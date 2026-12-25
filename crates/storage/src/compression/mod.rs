@@ -24,6 +24,8 @@ pub(crate) mod patas;
 pub(crate) mod primitive;
 pub(crate) mod rle;
 pub(crate) mod roaring;
+pub(crate) mod segment_reader;
+mod string_map;
 pub(crate) mod uncompressed;
 pub(crate) mod zstd;
 
@@ -32,6 +34,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
+use roastedduck_serde::StorageVersion;
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use crate::checkpoint::column_checkpointer::SegmentSink;
@@ -142,6 +145,23 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
         Ok(false)
     }
 
+    /// Scans rows `start..start + count` into `result` from `result_offset` on like
+    /// [`SegmentScan::scan`], decoding only the rows of `sel` (ascending, relative to `start`);
+    /// the others are left empty. Returns `false`, doing nothing, if the codec cannot do
+    /// better than a full scan. For the parts of a vector that spans segments.
+    fn select_part(
+        &mut self,
+        segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+        result: &mut Vector,
+        result_offset: usize,
+        sel: &[u32],
+    ) -> Result<bool> {
+        let _ = (segment, start, count, result, result_offset, sel);
+        Ok(false)
+    }
+
     /// Scans rows `start..start + count` into row 0 of `result` like
     /// [`SegmentScan::scan`], decoding only the rows of `sel` (ascending, relative to
     /// `start`); the others may hold anything (DuckDB's `CompressionFunction::select`).
@@ -168,6 +188,11 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
     ) -> Result<Option<Vector>> {
         let _ = (segment, start, count);
         Ok(None)
+    }
+
+    /// Whether [`SegmentScan::scan_dictionary`] returns dictionary vectors.
+    fn has_dictionary(&self) -> bool {
+        false
     }
 
     /// Rows `start..start + count` (a whole vector) as a dictionary vector over the
@@ -204,6 +229,52 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
     ) -> Result<bool> {
         let _ = (segment, start, count, result, sel, all_rows, filter, needs_values);
         Ok(false)
+    }
+}
+
+/// Evaluates `filter` on the `size` entries of a segment's `dictionary`, unless `verdicts`
+/// already holds its result: the filter (by address) and whether each entry passes.
+pub(crate) fn filter_dictionary(
+    verdicts: &mut Option<(usize, Vec<bool>)>,
+    filter: &TableFilter,
+    dictionary: &Vector,
+    size: usize,
+) -> Result<()> {
+    let key = std::ptr::from_ref(filter) as usize;
+    if verdicts.as_ref().is_some_and(|(cached, _)| *cached == key) {
+        return Ok(());
+    }
+    let mut passing: Vec<u32> = (0..size as u32).collect();
+    filter.select(dictionary, size, &mut passing)?;
+    let mut results = vec![false; size];
+    for &entry in &passing {
+        results[entry as usize] = true;
+    }
+    *verdicts = Some((key, results));
+    Ok(())
+}
+
+/// Keeps the rows of `sel` (every row if `all_rows`) whose dictionary entry, `codes[row]`,
+/// passes. Branch-free: every row is written, and kept if its entry passes.
+pub(crate) fn keep_passing_rows(sel: &mut Vec<u32>, all_rows: bool, codes: &[u32], verdicts: &[bool]) {
+    let mut kept = 0;
+    if all_rows {
+        sel.clear();
+        sel.reserve(codes.len());
+        let slots = sel.spare_capacity_mut();
+        for (row, &code) in codes.iter().enumerate() {
+            slots[kept].write(row as u32);
+            kept += usize::from(verdicts[code as usize]);
+        }
+        // SAFETY: the first `kept` slots were written above.
+        unsafe { sel.set_len(kept) };
+    } else {
+        for index in 0..sel.len() {
+            let row = sel[index];
+            sel[kept] = row;
+            kept += usize::from(verdicts[codes[row as usize] as usize]);
+        }
+        sel.truncate(kept);
     }
 }
 
@@ -435,16 +506,42 @@ pub(crate) fn segment_info(segment: &ColumnSegment) -> Result<Option<Vec<(String
     })
 }
 
-/// `CompressionFunction::fetch_row`: reads row `row` of a compressed segment into
-/// `result[result_index]`.
-pub(crate) fn fetch_row(
-    segment: &ColumnSegment,
-    row: usize,
-    result: &mut Vector,
-    result_index: usize,
-) -> Result<()> {
-    let mut state = init_scan(segment)?;
-    state.scan(segment, row, 1, result, result_index)
+/// Reads single rows of a compressed segment (`CompressionFunction::fetch_row`).
+pub(crate) enum RowFetch {
+    /// `StringFetchRow` reads the layout without validating the whole index buffer.
+    Dictionary(dictionary::DictionaryScanState),
+    /// `StringFetchRow` does not build the dictionary.
+    DictFsst(dict_fsst::DictFsstScanState),
+    Scan(Box<dyn SegmentScan>),
+}
+
+impl RowFetch {
+    pub(crate) fn new(segment: &ColumnSegment) -> Result<Self> {
+        Ok(match segment.compression() {
+            CompressionType::Dictionary if physical_type(segment) == PhysicalType::Varchar => {
+                Self::Dictionary(dictionary::DictionaryScanState::read_layout(segment)?)
+            }
+            CompressionType::DictFsst if physical_type(segment) == PhysicalType::Varchar => {
+                Self::DictFsst(dict_fsst::DictFsstScanState::initialize(segment)?)
+            }
+            _ => Self::Scan(init_scan(segment)?),
+        })
+    }
+
+    /// Reads row `row` into `result[result_index]`.
+    pub(crate) fn fetch_row(
+        &mut self,
+        segment: &ColumnSegment,
+        row: usize,
+        result: &mut Vector,
+        result_index: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Dictionary(state) => state.scan_to_flat(row, 1, result, result_index, true),
+            Self::DictFsst(state) => state.scan_rows(row, 1, 0..1, result, result_index),
+            Self::Scan(state) => state.scan(segment, row, 1, result, result_index),
+        }
+    }
 }
 
 impl CompressionType {
@@ -553,8 +650,8 @@ pub(crate) struct CompressionInfo {
     pub block_size: usize,
     /// The block header in front of it (`GetBlockHeaderSize`): larger in encrypted files.
     pub block_header_size: usize,
-    /// The serialization version written (`StorageManager::GetStorageVersion`).
-    pub storage_version: u64,
+    /// The storage version written (`StorageManager::GetStorageVersion`).
+    pub storage_version: roastedduck_serde::StorageVersion,
     pub config: CompressionConfig,
 }
 
@@ -645,14 +742,20 @@ pub enum CompressionAvailability {
 /// `storage_version` (`None`: unknown, so available unless always deprecated).
 pub fn compression_type_is_available(
     compression: CompressionType,
-    storage_version: Option<u64>,
+    storage_version: Option<StorageVersion>,
 ) -> CompressionAvailability {
     use CompressionType as C;
-    // (type, minimum storage version, maximum storage version); no minimum: deprecated.
-    let (minimum, maximum): (Option<u64>, Option<u64>) = match compression {
-        C::Patas | C::Chimp => (None, Some(0)),
-        C::Dictionary | C::Fsst => (Some(0), Some(4)),
-        C::DictFsst => (Some(5), None),
+    // (minimum, maximum) storage version; no minimum: deprecated (phased out).
+    let (minimum, maximum): (Option<StorageVersion>, Option<StorageVersion>) = match compression {
+        C::Patas | C::Chimp => (None, Some(StorageVersion::V0_10_2)),
+        C::Dictionary | C::Fsst => (Some(StorageVersion::V0_10_2), Some(StorageVersion::V1_2_0)),
+        C::Roaring | C::Zstd => (Some(StorageVersion::V1_2_0), Some(StorageVersion::LATEST)),
+        C::DictFsst => (Some(StorageVersion::V1_3_0), Some(StorageVersion::LATEST)),
+        // Not implemented yet.
+        C::PforDelta => (
+            Some(StorageVersion::from_raw(StorageVersion::LATEST.raw() + 1)),
+            None,
+        ),
         _ => return CompressionAvailability::Available,
     };
     let Some(minimum) = minimum else {

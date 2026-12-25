@@ -1,0 +1,66 @@
+# name: conformance/regressions/variant_columns.test
+# description: Casts of whole columns to VARIANT and back: nested types with NULLs on every level,
+#              dictionaries and constants, more than one chunk, and Parquet with and without shredding.
+# group: [regressions]
+
+require json
+
+require parquet
+
+statement ok
+CREATE TABLE source AS SELECT i,
+  CASE WHEN i % 7 <> 3 THEN {
+    'n': CASE WHEN i % 5 <> 0 THEN (i * 1.25)::DECIMAL(9, 2) END,
+    's': CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'duck' ELSE repeat('x', i::INTEGER % 90) END,
+    'l': CASE WHEN i % 3 <> 0 THEN list_transform(range(i % 4), lambda x: {'k': x::TINYINT, 'K2': NULLIF(x, 1)}) END,
+    'a': CASE WHEN i % 6 <> 1 THEN [i, NULL]::BIGINT[2] END,
+    'm': MAP {'key': [i::DOUBLE]}
+  } END c
+FROM range(5000) t(i);
+
+query IIII
+SELECT count(*), count(c), count(*) FILTER (c::VARIANT::VARCHAR IS NOT DISTINCT FROM c::VARCHAR), count(DISTINCT variant_typeof(c::VARIANT))
+FROM source WHERE i % 4 = 0;
+----
+1250	1072	178	2
+
+query I
+SELECT count(*) FROM source WHERE c::VARIANT::STRUCT(n DECIMAL(9, 2), s VARCHAR, l STRUCT(k TINYINT, K2 BIGINT)[], a BIGINT[2], m MAP(VARCHAR, DOUBLE[])) IS DISTINCT FROM c;
+----
+0
+
+# The rows of a join are a dictionary of the table's.
+query I
+SELECT count(*) FROM range(9000) r(k) JOIN source ON i = k % 50 WHERE c::VARIANT.s IS DISTINCT FROM c.s::VARIANT;
+----
+0
+
+statement ok
+COPY (SELECT i, c::VARIANT v FROM source) TO '{TEST_DIR}/variant_columns.parquet';
+
+statement ok
+COPY (SELECT i, c::VARIANT v FROM source) TO '{TEST_DIR}/variant_columns_shredded.parquet'
+(SHREDDING {v: 'STRUCT(n DECIMAL(9, 2), s VARCHAR, l STRUCT(k TINYINT)[], a VARCHAR)'});
+
+query II
+SELECT count(*), count(*) FILTER (p.v::VARCHAR IS DISTINCT FROM c::VARIANT::VARCHAR)
+FROM '{TEST_DIR}/variant_columns.parquet' p JOIN source USING (i);
+----
+5000	0
+
+query II
+SELECT count(*), count(*) FILTER (p.v::VARCHAR IS DISTINCT FROM c::VARIANT::VARCHAR)
+FROM '{TEST_DIR}/variant_columns_shredded.parquet' p JOIN source USING (i);
+----
+5000	0
+
+statement error
+COPY (SELECT ['1 day'::INTERVAL]::VARIANT v) TO '{TEST_DIR}/variant_columns_error.parquet';
+----
+Invalid Input Error: Can't convert VARIANT of type 'INTERVAL' to Parquet VARIANT
+
+# A UNION in a UNION without a value.
+query T
+SELECT union_value(x := NULL::UNION(y INTEGER))::VARIANT::VARCHAR;
+----
+NULL

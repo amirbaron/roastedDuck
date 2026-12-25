@@ -1,10 +1,5 @@
-//! `reservoir_quantile(x, q[, sample_size])` (DuckDB's `reservoir_quantile.cpp`): the
+//! `reservoir_quantile(x[, q[, sample_size]])` (DuckDB's `reservoir_quantile.cpp`): the
 //! quantile of a reservoir sample of at most `sample_size` (default 8192) values.
-//!
-//! Like DuckDB, the sample holds the first `sample_size` values: `FillReservoir` only
-//! replaces an entry when `next_index_to_sample` equals `num_entries_to_skip_b4_next_sample`,
-//! and as the skip counter is never advanced (while `SetNextEntry` draws a skip of at least
-//! one) that never happens.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -13,6 +8,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::reservoir::BaseReservoirSampling;
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, AggregateOps, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value, Vector};
 
@@ -44,6 +40,7 @@ impl FunctionData for Bounds {
 struct Reservoir<T> {
     values: Vec<T>,
     len: usize,
+    sampling: Option<Box<BaseReservoirSampling>>,
 }
 
 impl<T: Copy> Reservoir<T> {
@@ -52,10 +49,17 @@ impl<T: Copy> Reservoir<T> {
         self.len = self.len.max(len);
     }
 
-    /// `FillReservoir`: values beyond the sample size are not sampled (see the module docs).
+    /// Delay allocating the weights until we actually need to sample.
     fn fill(&mut self, value: T) {
         if self.values.len() < self.len {
             self.values.push(value);
+        } else {
+            let sampler = self
+                .sampling
+                .get_or_insert_with(|| Box::new(BaseReservoirSampling::for_quantile(self.len)));
+            if let Some(slot) = sampler.quantile_slot() {
+                self.values[slot] = value;
+            }
         }
     }
 }
@@ -84,6 +88,7 @@ impl<T: Element + 'static> Aggregate for ReservoirQuantile<T> {
         Reservoir {
             values: Vec::new(),
             len: 0,
+            sampling: None,
         }
     }
 
@@ -196,6 +201,9 @@ fn check_quantile(value: &Value) -> Result<f64> {
         .ok()
         .and_then(|value| value.as_f64())
         .ok_or_else(|| Error::binder("RESERVOIR_QUANTILE can only take parameters in the range [0, 1]"))?;
+    if quantile.is_nan() {
+        return Err(Error::binder("RESERVOIR_QUANTILE parameter cannot be NaN"));
+    }
     if !(0.0..=1.0).contains(&quantile) {
         return Err(Error::binder(
             "RESERVOIR_QUANTILE can only take parameters in the range [0, 1]",
@@ -209,12 +217,8 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     if input.argument_types[1].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
-    let Some(quantile) = &input.constants[1] else {
-        return Err(Error::binder(
-            "RESERVOIR_QUANTILE can only take constant quantile parameters",
-        ));
-    };
-    let quantiles = if quantile.logical_type().id() == LogicalTypeId::List {
+    let quantile = input.required_constant("reservoir_quantile", 1, "quantile")?;
+    let quantiles = if !quantile.is_null() && quantile.logical_type().id() == LogicalTypeId::List {
         quantile
             .children()
             .unwrap_or_default()
@@ -224,40 +228,28 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     } else {
         vec![check_quantile(quantile)?]
     };
-    let mut sample_size = 8192;
-    if input.argument_types.len() > 2 {
-        let Some(size) = &input.constants[2] else {
-            return Err(Error::binder(
-                "RESERVOIR_QUANTILE can only take constant sample size parameters",
-            ));
-        };
-        if size.is_null() {
-            return Err(Error::binder(
-                "Size of the RESERVOIR_QUANTILE sample cannot be NULL",
-            ));
-        }
-        let size = size.as_i128().unwrap_or(0);
-        if size <= 0 {
-            return Err(Error::binder(
-                "Size of the RESERVOIR_QUANTILE sample must be bigger than 0",
-            ));
-        }
-        sample_size = usize::try_from(size).unwrap_or(usize::MAX);
-    }
+    let size = crate::constant_argument(input, 2, "sample_size", "reservoir_quantile", false)?;
+    let size = size.default_cast_as(&LogicalType::INTEGER)?;
+    let Some(size) = size.as_i128() else {
+        return Err(Error::binder(
+            "Size of the RESERVOIR_QUANTILE sample cannot be NULL",
+        ));
+    };
+    let sample_size = usize::try_from(size).ok().filter(|&size| size > 0).ok_or_else(|| {
+        Error::binder("Size of the RESERVOIR_QUANTILE sample must be bigger than 0")
+    })?;
     let ty = input.argument_types[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
-        // `BindReservoirQuantileDecimal` binds the scalar integer function of the physical
-        // type for both forms (the list form then returns the first quantile).
-        function.ops = typed_ops(ty.physical_type(), false)?;
-        let integer = super::integer_type_of(ty.physical_type())?;
-        function.return_type = integer.clone();
-        function.arguments[0] = integer;
-        function.arguments.truncate(1);
-    } else {
-        // `EraseArgument` of the quantile (and sample size) arguments.
-        while function.arguments.len() > 1 {
-            function.erase_argument(function.arguments.len() - 1);
-        }
+        // Preserve the logical DECIMAL width and scale. The physical
+        // integer kernel writes the unscaled result into the typed vector.
+        let list = function.return_type.id() == LogicalTypeId::List;
+        function.ops = typed_ops(ty.physical_type(), list)?;
+        function.return_type = if list {
+            LogicalType::list(ty.clone())
+        } else {
+            ty.clone()
+        };
+        function.arguments[0] = ty;
     }
     Ok(Some(Arc::new(Bounds {
         quantiles,
@@ -269,17 +261,52 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
 fn serialize_bounds(
     serializer: &mut dyn roastedduck_serde::Serializer,
     bind_data: Option<&dyn FunctionData>,
-    _: &AggregateFunction,
+    function: &AggregateFunction,
 ) -> Result<()> {
     let bounds = bind_data
         .and_then(|data| data.as_any().downcast_ref::<Bounds>())
         .ok_or_else(|| Error::internal("reservoir_quantile without its bind data"))?;
     serializer.write_property(100, "quantiles", &bounds.quantiles)?;
-    serializer.write_property(101, "sample_size", &(bounds.sample_size as u64))
+    serializer.write_property(101, "sample_size", &(bounds.sample_size as u64))?;
+    let decimal = function
+        .arguments
+        .first()
+        .filter(|ty| ty.id() == LogicalTypeId::Decimal)
+        .cloned()
+        .unwrap_or(LogicalType::INVALID);
+    serializer.write_property(102, "decimal_type", &decimal)
 }
 
-/// The four overloads of a type: scalar and list quantiles, each with and without a
-/// sample size.
+fn deserialize_bounds(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut AggregateFunction,
+    target: &LogicalType,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let quantiles: Vec<f64> = d.read_property(100, "quantiles")?;
+    let sample_size = d.read_property::<u64>(101, "sample_size")? as usize;
+    let decimal = d.read_property_with_explicit_default(102, "decimal_type", LogicalType::INVALID)?;
+    let list = target.id() == LogicalTypeId::List;
+    if sample_size == 0
+        || (!list && quantiles.len() != 1)
+        || quantiles.iter().any(|q| !(0.0..=1.0).contains(q))
+    {
+        return Err(Error::serialization("Invalid reservoir quantile parameters"));
+    }
+    let ty = function
+        .arguments
+        .first()
+        .ok_or_else(|| Error::serialization("Missing reservoir argument"))?;
+    if decimal.id() != LogicalTypeId::Invalid && &decimal != ty {
+        return Err(Error::serialization("Inconsistent reservoir decimal type"));
+    }
+    function.ops = typed_ops(ty.physical_type(), list)?;
+    Ok(Some(Arc::new(Bounds {
+        quantiles,
+        sample_size,
+    })))
+}
+
+/// The scalar overload defaults to the median. Both have an optional sample size.
 fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
     let physical = if ty.id() == LogicalTypeId::Decimal {
         PhysicalType::Int64
@@ -296,7 +323,7 @@ fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
     ] {
         let mut function = AggregateFunction::new(
             "reservoir_quantile",
-            vec![ty.clone(), quantile_type],
+            vec![ty.clone(), quantile_type, LogicalType::INTEGER],
             return_type,
             Typed(ReservoirQuantile::<f64> {
                 list,
@@ -306,10 +333,12 @@ fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
         .with_bind(bind);
         function.ops = typed_ops(physical, list)?;
         function.serialize = Some(Arc::new(serialize_bounds));
-        let mut sized = function.clone();
-        sized.arguments.push(LogicalType::INTEGER);
+        function.deserialize = Some(deserialize_bounds);
+        if !list {
+            function.trailing_defaults.push(Value::double(0.5));
+        }
+        function.trailing_defaults.push(Value::integer(8192));
         set.add(function);
-        set.add(sized);
     }
     Ok(())
 }

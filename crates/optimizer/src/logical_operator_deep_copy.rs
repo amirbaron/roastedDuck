@@ -9,13 +9,22 @@ use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperat
 use crate::optimizer::Optimizer;
 
 /// A copy of `op` whose operators define new table indexes, with every column
-/// reference in the copy following them.
-pub fn deep_copy(optimizer: &Optimizer, op: &LogicalOperator) -> LogicalOperator {
+/// reference in the copy following them. `None` if it scans an object of this process, which may
+/// give its rows only once.
+pub fn deep_copy(optimizer: &Optimizer, op: &LogicalOperator) -> Option<LogicalOperator> {
+    if !can_copy(op) {
+        return None;
+    }
     let mut copy = op.clone();
     let mut replacements = HashMap::new();
     replace_table_indexes(optimizer, &mut copy, &mut replacements);
     replace_bindings(&mut copy, &replacements);
-    copy
+    Some(copy)
+}
+
+/// Whether [`deep_copy`] can copy `op`.
+pub fn can_copy(op: &LogicalOperator) -> bool {
+    !matches!(&op.kind, LogicalKind::Get(get) if get.process_local) && op.children.iter().all(can_copy)
 }
 
 /// Gives every operator below and including `op` new table indexes, children first.
@@ -26,6 +35,15 @@ fn replace_table_indexes(
 ) {
     for child in &mut op.children {
         replace_table_indexes(optimizer, child, replacements);
+    }
+    if let LogicalKind::EmptyResult { bindings, .. } = &op.kind {
+        // The operators that defined these tables are gone.
+        for binding in bindings {
+            replacements
+                .entry(binding.table_index)
+                .or_insert_with(|| optimizer.generate_table_index());
+        }
+        return;
     }
     let mut replace = |index: &mut u64| {
         let new_index = optimizer.generate_table_index();
@@ -57,8 +75,15 @@ fn replace_table_indexes(
         LogicalKind::DependentJoin(join) if join.join.join_type == JoinType::Mark => {
             replace(&mut join.join.mark_index);
         }
+        LogicalKind::AnyJoin {
+            join_type: JoinType::Mark,
+            mark_index,
+            ..
+        } => replace(mark_index),
         LogicalKind::Insert(insert) => replace(&mut insert.table_index),
         LogicalKind::Delete(delete) => replace(&mut delete.table_index),
+        LogicalKind::Update(update) => replace(&mut update.table_index),
+        LogicalKind::CopyToFile(copy) => replace(&mut copy.table_index),
         LogicalKind::MergeInto(merge) => replace(&mut merge.table_index),
         _ => {}
     }
@@ -68,6 +93,22 @@ fn replace_table_indexes(
 /// (DuckDB's `TableBindingReplacer`).
 fn replace_bindings(op: &mut LogicalOperator, replacements: &HashMap<u64, u64>) {
     match &mut op.kind {
+        LogicalKind::SecureView(view) => {
+            if let Some(source) = &mut view.source {
+                for (binding, _) in &mut source.outputs {
+                    if let Some(&index) = replacements.get(&binding.table_index) {
+                        binding.table_index = index;
+                    }
+                }
+            }
+        }
+        LogicalKind::EmptyResult { bindings, .. } => {
+            for binding in bindings {
+                if let Some(&index) = replacements.get(&binding.table_index) {
+                    binding.table_index = index;
+                }
+            }
+        }
         LogicalKind::CteRef { cte_index, .. } => {
             if let Some(&new_index) = replacements.get(cte_index) {
                 *cte_index = new_index;
@@ -75,15 +116,25 @@ fn replace_bindings(op: &mut LogicalOperator, replacements: &HashMap<u64, u64>) 
         }
         LogicalKind::RecursiveCte {
             correlated_columns, ..
-        }
-        | LogicalKind::MaterializedCte {
-            correlated_columns, ..
         } => {
             for column in correlated_columns.iter_mut() {
                 if let Some(&new_index) = replacements.get(&column.binding.table_index) {
                     column.binding.table_index = new_index;
                 }
             }
+        }
+        LogicalKind::MaterializedCte {
+            correlated_columns,
+            filter_dependency,
+            ..
+        } => {
+            for column in correlated_columns.iter_mut() {
+                if let Some(&new_index) = replacements.get(&column.binding.table_index) {
+                    column.binding.table_index = new_index;
+                }
+            }
+            // DuckDB copies through serialization, which does not keep the dependency.
+            *filter_dependency = None;
         }
         LogicalKind::DependentJoin(join) => {
             for column in &mut join.correlated_columns {

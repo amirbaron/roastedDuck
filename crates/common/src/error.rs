@@ -50,9 +50,72 @@ pub enum ErrorKind {
     Autoload = 40,
     Sequence = 41,
     InvalidConfiguration = 42,
+    /// Data corruption was detected in persistent storage (`DataCorruptionException`,
+    /// DuckDB 2.0).
+    DataCorruption = 43,
+    /// A resource is already in use (`ResourceInUseException`, DuckDB 2.0): a statement does not
+    /// invalidate the transaction by failing with it.
+    ResourceInUse = 44,
 }
 
 impl ErrorKind {
+    const ALL: [Self; 45] = [
+        Self::Invalid,
+        Self::OutOfRange,
+        Self::Conversion,
+        Self::UnknownType,
+        Self::Decimal,
+        Self::MismatchType,
+        Self::DivideByZero,
+        Self::ObjectSize,
+        Self::InvalidType,
+        Self::Serialization,
+        Self::Transaction,
+        Self::NotImplemented,
+        Self::Expression,
+        Self::Catalog,
+        Self::Parser,
+        Self::Planner,
+        Self::Scheduler,
+        Self::Executor,
+        Self::Constraint,
+        Self::Index,
+        Self::Stat,
+        Self::Connection,
+        Self::Syntax,
+        Self::Settings,
+        Self::Binder,
+        Self::Network,
+        Self::Optimizer,
+        Self::NullPointer,
+        Self::Io,
+        Self::Interrupt,
+        Self::Fatal,
+        Self::Internal,
+        Self::InvalidInput,
+        Self::OutOfMemory,
+        Self::Permission,
+        Self::ParameterNotResolved,
+        Self::ParameterNotAllowed,
+        Self::Dependency,
+        Self::Http,
+        Self::MissingExtension,
+        Self::Autoload,
+        Self::Sequence,
+        Self::InvalidConfiguration,
+        Self::DataCorruption,
+        Self::ResourceInUse,
+    ];
+
+    /// Whether evaluating an expression raised the error, so that `TRY` turns it into NULL
+    /// (DuckDB's `Exception::IsExecutionError`).
+    pub const fn is_execution_error(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidInput | Self::OutOfRange | Self::Conversion | Self::ParameterNotAllowed
+        )
+    }
+
     /// The name DuckDB prints in front of `Error:` (`Exception::ExceptionTypeToString`).
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -99,7 +162,15 @@ impl ErrorKind {
             Self::Autoload => "Extension Autoloading",
             Self::Sequence => "Sequence",
             Self::InvalidConfiguration => "Invalid Configuration",
+            Self::DataCorruption => "Data Corruption",
+            Self::ResourceInUse => "Resource In Use",
         }
+    }
+
+    /// The category with this [`Self::display_name`] (`Exception::StringToExceptionType`), for an
+    /// error that another process sent as text.
+    pub fn from_display_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.display_name() == name)
     }
 }
 
@@ -144,6 +215,13 @@ enum ExtraInfoStep {
 }
 
 impl ExtraInfo {
+    /// Whether `key` is set or holds its place.
+    fn holds(&self, key: &str) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, ExtraInfoStep::Entry { key: entry, .. } if entry.as_ref() == key))
+    }
+
     fn get(&self, key: &str) -> Option<&[u8]> {
         self.steps.iter().find_map(|step| match step {
             ExtraInfoStep::Entry {
@@ -211,8 +289,9 @@ impl ExtraInfo {
 
 /// Rebuilds a map of `entries` (in iteration order) as `ErrorData` does from the
 /// exception's JSON: the JSON object, with `exception_type` and `exception_message`
-/// first, is parsed into a map (`ComplexJSON`), that one is flattened into another, whose
-/// entries but the type and message make the new extra info.
+/// first, is parsed directly into one map in DuckDB 2.0's `ParseJSONMap`. Its
+/// entries except the type and message make the new extra info. The intermediate
+/// `ComplexJSON` map used by 1.5 changed the observable key order.
 fn round_trip<'a>(
     entries: &[(&'a str, &'a [u8])],
 ) -> (
@@ -238,7 +317,7 @@ fn round_trip<'a>(
         .copied()
         .chain(entries.iter().copied())
         .collect();
-    let flattened = rebuild(&rebuild(&json));
+    let flattened = rebuild(&json);
     let mut table = crate::platform_order::UnorderedOrder::default();
     let mut order = Vec::with_capacity(entries.len());
     for entry in flattened {
@@ -260,7 +339,16 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 const INTERNAL_ERROR_SUFFIX: &str = "\nThis error signals an assertion failure within DuckDB. This usually occurs due to \
 unexpected conditions or errors in the program's logic.\nFor more information, see \
-https://duckdb.org/docs/stable/dev/internal_errors";
+https://duckdb.org/docs/current/dev/internal_errors";
+
+/// Where in the query text an expression or a table reference is (DuckDB's `QueryLocation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryLocation {
+    /// The first byte, if known.
+    pub offset: Option<u64>,
+    /// The number of bytes.
+    pub length: u32,
+}
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<Cow<'static, str>>) -> Self {
@@ -302,10 +390,28 @@ impl Error {
         self
     }
 
+    /// The same error with `prefix` before its message and its extra info kept.
+    #[must_use]
+    pub fn with_message_prefix(mut self, prefix: &str) -> Self {
+        self.message.to_mut().splice(..0, prefix.bytes());
+        self
+    }
+
     /// Tags the error with DuckDB's `error_subtype` extra info (such as `"SYNTAX_ERROR"`).
     #[must_use]
     pub fn with_subtype(self, subtype: &'static str) -> Self {
         self.with_extra_info("error_subtype", subtype)
+    }
+
+    /// Whether extra info `key` is set or has its place held for a value attached later
+    /// ([`Error::with_extra_info_slot`]).
+    pub fn holds_extra_info(&self, key: &str) -> bool {
+        self.extra_info.holds(key)
+    }
+
+    /// The value of extra info `key`.
+    pub fn extra_info_value(&self, key: &str) -> Option<&[u8]> {
+        self.extra_info.get(key)
     }
 
     /// The `error_subtype` extra info, if any.
@@ -405,6 +511,45 @@ impl Error {
         }
     }
 
+    /// Attach DuckDB 2.0's byte range alongside its backwards-compatible position.
+    /// The inner error wins when an outer expression reports a different position.
+    #[must_use]
+    pub fn with_source_range(self, position: Option<u64>, length: u32) -> Self {
+        let Some(start) = position else {
+            return self;
+        };
+        if self.position().is_some_and(|current| current != start) || self.extra_info.get("location").is_some() {
+            return self;
+        }
+        self.with_position(position)
+            .with_extra_info("location", format!("[{start},{length}]"))
+    }
+
+    /// Attaches the source range `location`, unless the error has one
+    /// (see [`Error::with_source_range`]).
+    #[must_use]
+    pub fn with_location(self, location: QueryLocation) -> Self {
+        self.with_source_range(location.offset, location.length)
+    }
+
+    /// Replaces the source range by `location`, when that is known (DuckDB's
+    /// `ErrorData::AddQueryLocation`).
+    #[must_use]
+    pub fn with_location_override(self, location: QueryLocation) -> Self {
+        match location.offset {
+            Some(start) => self
+                .with_extra_info("position", start.to_string())
+                .with_extra_info("location", format!("[{start},{}]", location.length)),
+            None => self,
+        }
+    }
+
+    pub fn source_length(&self) -> Option<u32> {
+        let location = std::str::from_utf8(self.extra_info.get("location")?).ok()?;
+        let (_, length) = location.split_once(',')?;
+        length.strip_suffix(']')?.parse().ok()
+    }
+
     /// Replaces the query position with `position`, if any (DuckDB's
     /// `ErrorData::AddQueryLocation`, which overwrites the `position` extra info).
     #[must_use]
@@ -445,8 +590,13 @@ impl Error {
         if !query.is_empty()
             && let Some(position) = self.position()
         {
+            // The `location` (`[start,length]`) carries the length the carets underline.
+            let length = self.source_length().unwrap_or(0) as usize;
+            if self.extra_info.get("location").is_some() {
+                self.extra_info.set("location", None);
+            }
             let mut message = self.message.to_vec();
-            message.extend_from_slice(crate::query_context::format_bytes(query, b"", position).as_bytes());
+            message.extend_from_slice(crate::query_context::format_bytes(query, b"", position, length).as_bytes());
             self.message = message.into();
             self.extra_info.set("position", None);
         }
@@ -785,7 +935,7 @@ mod tests {
 
     #[test]
     fn extra_info_json_order_matches_duckdb() {
-        // The key orders of DuckDB 1.5.6's `errors_as_json` objects.
+        // The key orders of DuckDB 2.0.1's `errors_as_json` objects.
         let column = |candidates: bool| {
             let error = Error::binder("m").with_subtype("COLUMN_NOT_FOUND");
             if candidates {
@@ -803,15 +953,15 @@ mod tests {
         };
         assert_eq!(
             json_keys(column(true)),
-            if cfg!(target_os = "linux") {
-                vec!["candidates", "name", "error_subtype", "position"]
-            } else {
-                vec!["candidates", "position", "error_subtype", "name"]
-            }
+            vec!["name", "candidates", "position", "error_subtype"]
         );
         assert_eq!(
             json_keys(column(false)),
-            vec!["error_subtype", "position", "name"]
+            vec!["name", "position", "error_subtype"]
+        );
+        assert_eq!(
+            json_keys(column(false).with_extra_info("location", "[7,3]")),
+            vec!["name", "location", "position", "error_subtype"]
         );
         let missing = |position: Option<u64>| {
             Error::catalog("m")
@@ -826,14 +976,18 @@ mod tests {
         assert_eq!(
             json_keys(missing(Some(14))),
             if cfg!(target_os = "linux") {
-                vec!["candidates", "type", "name", "error_subtype", "position"]
+                vec!["type", "name", "candidates", "position", "error_subtype"]
             } else {
-                vec!["candidates", "position", "type", "error_subtype", "name"]
+                vec!["name", "candidates", "position", "type", "error_subtype"]
             }
         );
         assert_eq!(
             json_keys(missing(None)),
-            vec!["candidates", "type", "error_subtype", "name"]
+            if cfg!(target_os = "linux") {
+                vec!["type", "name", "candidates", "error_subtype"]
+            } else {
+                vec!["name", "candidates", "type", "error_subtype"]
+            }
         );
         let function = Error::binder("m")
             .with_subtype("NO_MATCHING_FUNCTION")
@@ -848,37 +1002,30 @@ mod tests {
             json_keys(function),
             if cfg!(target_os = "linux") {
                 vec![
+                    "name",
+                    "position",
                     "candidates",
                     "call",
                     "schema",
-                    "error_subtype",
                     "catalog",
-                    "name",
-                    "position",
+                    "error_subtype",
                 ]
             } else {
                 vec![
-                    "catalog",
-                    "candidates",
-                    "call",
-                    "error_subtype",
-                    "position",
                     "schema",
                     "name",
+                    "position",
+                    "candidates",
+                    "call",
+                    "catalog",
+                    "error_subtype",
                 ]
             }
         );
         let syntax = Error::parser("m")
             .with_subtype("SYNTAX_ERROR")
             .with_query_location(14);
-        assert_eq!(
-            json_keys(syntax),
-            if cfg!(target_os = "linux") {
-                vec!["position", "error_subtype"]
-            } else {
-                vec!["error_subtype", "position"]
-            }
-        );
+        assert_eq!(json_keys(syntax), vec!["position", "error_subtype"]);
     }
 
     #[test]

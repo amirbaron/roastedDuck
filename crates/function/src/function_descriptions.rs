@@ -4,9 +4,65 @@
 //! them, and which function a name is an alias of.
 
 mod definitions;
+mod signatures;
 
 use definitions::FUNCTION_DEFINITIONS;
 use roastedduck_types::{LogicalType, LogicalTypeId};
+
+/// One parameter of a built-in overload (DuckDB's `FunctionParameter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureParameter {
+    /// `None` for a parameter declared without a name, which prints as its bare type.
+    pub name: Option<&'static str>,
+    /// Whether a call can only pass it by position.
+    pub positional_only: bool,
+    /// The default as displayed, if a call can leave the parameter out.
+    pub default: Option<&'static str>,
+}
+
+/// The parameters DuckDB's signature gives the built-in `kind` ("scalar", "aggregate", "table" or
+/// "pragma") overload of `name` with `arguments`, without the variadic and keyword-only ones and
+/// the options; `None` if there is no such overload.
+pub fn signature_parameters(
+    name: &[u8],
+    kind: &str,
+    arguments: &[LogicalType],
+) -> Option<Vec<SignatureParameter>> {
+    let table = signatures::SIGNATURE_PARAMETERS;
+    let first = table.partition_point(|row| row.0.as_bytes() < name);
+    let mut overloads = table[first..]
+        .iter()
+        .take_while(|row| row.0.as_bytes() == name)
+        .filter(|row| row.1 == kind)
+        .peekable();
+    overloads.peek()?;
+    let types: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let types = types.join("\u{1}");
+    let (.., parameters) = overloads.find(|row| row.2 == types)?;
+    if arguments.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        parameters
+            .split(',')
+            .map(|parameter| {
+                let (name, default) = match parameter.split_once('=') {
+                    Some((name, default)) => (name, Some(default)),
+                    None => (parameter, None),
+                };
+                let (name, positional_only) = match name.strip_suffix('/') {
+                    Some(name) => (name, true),
+                    None => (name, false),
+                };
+                SignatureParameter {
+                    name: (!name.is_empty()).then_some(name),
+                    positional_only,
+                    default,
+                }
+            })
+            .collect(),
+    )
+}
 
 /// One entry of a function list: the strings of its function struct, with variants
 /// separated by `\u{1}` and examples of a variant by `\u{2}`.

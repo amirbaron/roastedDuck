@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_storage::CatalogUndo;
-use roastedduck_storage::transaction::{TRANSACTION_ID_START, Transaction};
+use roastedduck_storage::transaction::{DatabaseId, TRANSACTION_ID_START, Transaction, TransactionData};
 
 use super::KeyValueSecret;
 
@@ -23,11 +23,16 @@ pub(super) struct SecretCatalog {
     chains: Mutex<Chains>,
 }
 
-fn visible(version: &Version, transaction: Option<&Transaction>) -> bool {
-    let timestamp = version.timestamp.load(Ordering::Acquire);
-    transaction.map_or(timestamp < TRANSACTION_ID_START, |transaction| {
-        timestamp == transaction.transaction_id || timestamp < transaction.start_time
+/// The secrets `transaction` sees (those of the `system` database), or every committed one.
+fn snapshot(transaction: Option<&Transaction>) -> TransactionData {
+    transaction.map_or_else(TransactionData::latest_committed, |transaction| {
+        transaction.snapshot(DatabaseId::SYSTEM)
     })
+}
+
+fn visible(version: &Version, snapshot: TransactionData) -> bool {
+    let timestamp = version.timestamp.load(Ordering::Acquire);
+    timestamp == snapshot.transaction_id || timestamp < snapshot.start_time
 }
 
 impl SecretCatalog {
@@ -53,18 +58,20 @@ impl SecretCatalog {
     }
 
     pub(super) fn get(&self, name: &[u8], transaction: Option<&Transaction>) -> Option<KeyValueSecret> {
+        let snapshot = snapshot(transaction);
         self.lock()
             .get(name)?
             .iter()
-            .find(|version| visible(version, transaction))?
+            .find(|version| visible(version, snapshot))?
             .secret
             .clone()
     }
 
     pub(super) fn all(&self, transaction: Option<&Transaction>) -> Vec<KeyValueSecret> {
+        let snapshot = snapshot(transaction);
         self.lock()
             .values()
-            .filter_map(|chain| chain.iter().find(|version| visible(version, transaction)))
+            .filter_map(|chain| chain.iter().find(|version| visible(version, snapshot)))
             .filter_map(|version| version.secret.clone())
             .collect()
     }
@@ -76,11 +83,12 @@ impl SecretCatalog {
         transaction: &Transaction,
         operation: &str,
     ) -> Result<()> {
+        let snapshot = transaction.snapshot(DatabaseId::SYSTEM);
         let mut chains = self.lock();
         if let Some(head) = chains.get(&name).and_then(|chain| chain.first()) {
             let timestamp = head.timestamp.load(Ordering::Acquire);
             if timestamp >= TRANSACTION_ID_START && timestamp != transaction.transaction_id
-                || timestamp < TRANSACTION_ID_START && timestamp > transaction.start_time
+                || timestamp < TRANSACTION_ID_START && timestamp > snapshot.start_time
             {
                 return Err(Error::new_bytes(
                     ErrorKind::Transaction,
@@ -116,6 +124,14 @@ struct SecretChange {
 }
 
 impl CatalogUndo for SecretChange {
+    fn changes_database(&self) -> bool {
+        false
+    }
+
+    fn database(&self) -> Option<DatabaseId> {
+        Some(DatabaseId::SYSTEM)
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.timestamp.store(commit_id, Ordering::Release);
     }

@@ -4,7 +4,7 @@
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
-use roastedduck_planner::{Expression, ExpressionKind};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalOperatorType};
 use roastedduck_types::Value;
 
 use super::RuleOutcome;
@@ -14,7 +14,7 @@ use crate::expression_util::{boolean_value, try_evaluate_scalar};
 pub fn conjunction_simplification(
     context: &RuleContext<'_>,
     expression: &mut Expression,
-    _: bool,
+    is_root: bool,
 ) -> Result<RuleOutcome> {
     let is_and = expression.expression_type == ExpressionType::ConjunctionAnd;
     let ExpressionKind::Conjunction(conjunction) = &mut expression.kind else {
@@ -27,9 +27,13 @@ pub fn conjunction_simplification(
     let Some(value) = try_evaluate_scalar(context.client, &conjunction.children[index]) else {
         return Ok(RuleOutcome::Unchanged);
     };
-    let Some(value) = boolean_value(&value)? else {
-        // A constant NULL cannot be simplified away.
-        return Ok(RuleOutcome::Unchanged);
+    let value = match boolean_value(&value)? {
+        Some(value) => value,
+        // Only a predicate root rejects FALSE and NULL identically.
+        // A NOT or comparison above this expression can distinguish them.
+        None if !is_and && is_root && matches!(context.op_type,
+            LogicalOperatorType::LogicalFilter | LogicalOperatorType::LogicalAnyJoin) => false,
+        None => return Ok(RuleOutcome::Unchanged),
     };
     if value != is_and {
         // FALSE in an AND, TRUE in an OR: the result is that constant.
@@ -40,7 +44,7 @@ pub fn conjunction_simplification(
     if conjunction.children.len() == 1 {
         return Ok(RuleOutcome::Replaced(conjunction.children.remove(0)));
     }
-    Ok(RuleOutcome::Unchanged)
+    Ok(RuleOutcome::Changed)
 }
 
 /// The child of `IS NULL`.
@@ -98,11 +102,19 @@ fn has_two_is_null(expression: &Expression) -> bool {
 }
 
 pub fn equal_or_null_simplification(
-    _: &RuleContext<'_>,
+    context: &RuleContext<'_>,
     expression: &mut Expression,
-    _: bool,
+    is_root: bool,
 ) -> Result<RuleOutcome> {
-    if expression.expression_type != ExpressionType::ConjunctionOr {
+    // If exactly one operand is NULL the OR gives NULL, but IS NOT
+    // DISTINCT FROM gives false. Only a predicate root treats them alike.
+    if !is_root
+        || !matches!(
+            context.op_type,
+            LogicalOperatorType::LogicalFilter | LogicalOperatorType::LogicalAnyJoin
+        )
+        || expression.expression_type != ExpressionType::ConjunctionOr
+    {
         return Ok(RuleOutcome::Unchanged);
     }
     let ExpressionKind::Conjunction(conjunction) = &expression.kind else {

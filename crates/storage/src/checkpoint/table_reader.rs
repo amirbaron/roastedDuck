@@ -23,8 +23,14 @@ pub struct PersistentTableData {
     pub statistics: Vec<BaseStatistics>,
     /// The distinct statistics of each column, if stored.
     pub distinct: Vec<Option<DistinctStatistics>>,
+    /// The table sample (`TableStatistics::table_sample`).
+    pub sample: crate::statistics::TableSample,
     pub row_groups: Vec<RowGroupPointer>,
     pub total_rows: u64,
+    /// The row id the next append gets (`next_row_id`, stored from v2.0.0 on; the row
+    /// count before). Row groups keep their stored `row_start`, so the row ids of a table
+    /// whose checkpoints dropped deleted row groups have gaps.
+    pub next_row_id: u64,
     /// Where the statistics and row group pointers start, and every metadata block they
     /// span (`base_table_pointer` and `read_metadata_pointers`).
     pub metadata_pointer: TableMetadataPointer,
@@ -37,10 +43,11 @@ pub fn read_table_data(
     table_pointer: MetaBlockPointer,
     types: &[LogicalType],
     total_rows: u64,
+    next_row_id: u64,
 ) -> Result<PersistentTableData> {
     let mut reader = MetadataReader::new(metadata, table_pointer, true)?;
     reader.track_read_pointers();
-    let (statistics, distinct) = {
+    let (mut statistics, distinct, sample) = {
         let mut deserializer = StreamDeserializer::new(&mut reader);
         deserializer.begin()?;
         let statistics = deserialize_table_statistics(&mut deserializer, types)?;
@@ -55,16 +62,70 @@ pub fn read_table_data(
         row_groups.push(RowGroupPointer::deserialize_fields(&mut deserializer)?);
         deserializer.end()?;
     }
+    for (index, (stats, ty)) in statistics.iter_mut().zip(types).enumerate() {
+        if stats.has_unshredded_variants() {
+            check_variant_statistics(metadata, &row_groups, index, ty, stats);
+        }
+    }
     Ok(PersistentTableData {
         statistics,
         distinct,
+        sample,
         row_groups,
         total_rows,
+        next_row_id,
         metadata_pointer: TableMetadataPointer {
             pointer: table_pointer,
             blocks: reader.take_read_pointers(),
         },
     })
+}
+
+/// Corrects the statistics of column `index`, whose VARIANTs are partly stored unshredded.
+/// Those that DuckDB 2.0.1 writes for a table leave out the values of row groups that are not
+/// shredded at all. Usually that is the last one.
+fn check_variant_statistics(
+    metadata: &MetadataManager,
+    row_groups: &[RowGroupPointer],
+    index: usize,
+    ty: &LogicalType,
+    stats: &mut BaseStatistics,
+) {
+    for row_group in row_groups.iter().rev() {
+        let Some(pointer) = row_group.data_pointers.get(index) else {
+            continue;
+        };
+        match read_column(metadata, *pointer, ty) {
+            Ok(column) => forget_missed_variants(&column, stats),
+            // The scan of the column reports the error.
+            Err(_) => *stats = BaseStatistics::create_unknown(ty.clone()),
+        }
+        if !stats.has_unshredded_variants() {
+            break;
+        }
+    }
+}
+
+/// Drops the statistics of the shredded VARIANTs in `stats` for which the row group with
+/// `column` stores its rows unshredded.
+fn forget_missed_variants(column: &PersistentColumnData, stats: &mut BaseStatistics) {
+    let Some((validity, children)) = column.child_columns.split_first() else {
+        return;
+    };
+    if let Some(variant) = stats.variant_mut() {
+        let has_rows = validity.pointers.iter().any(|segment| segment.tuple_count > 0);
+        if has_rows && column.variant_shredded_type.is_none() && variant.is_shredded() {
+            variant.make_inconsistent();
+        }
+        return;
+    }
+    if let Some(fields) = stats.struct_children_mut() {
+        for (field, stats) in children.iter().zip(fields) {
+            forget_missed_variants(field, stats);
+        }
+    } else if let (Some(child), Some(stats)) = (children.first(), stats.child_mut()) {
+        forget_missed_variants(child, stats);
+    }
 }
 
 /// Reads the `PersistentColumnData` of one column (`ColumnData::Deserialize`).
@@ -112,7 +173,10 @@ fn read_validity_mask(reader: &mut MetadataReader<'_>) -> Result<Vec<u64>> {
 }
 
 /// `RowVersionManager::Deserialize`: the deletes of a row group.
-fn read_deletes(metadata: &MetadataManager, pointer: MetaBlockPointer) -> Result<RowVersionManager> {
+pub(crate) fn read_deletes(
+    metadata: &MetadataManager,
+    pointer: MetaBlockPointer,
+) -> Result<RowVersionManager> {
     const CONSTANT_INFO: u8 = 0;
     const VECTOR_INFO: u8 = 1;
     const EMPTY_INFO: u8 = 2;
@@ -163,7 +227,8 @@ fn read_deletes(metadata: &MetadataManager, pointer: MetaBlockPointer) -> Result
 }
 
 /// Builds the row groups of a table from its checkpoint data; their columns are read when
-/// first used.
+/// first used. Each row group starts at its stored row id (`RowGroupSegmentTree::LoadSegment`),
+/// and appends continue at the stored next row id.
 pub fn load_row_groups(
     io: &Arc<TableIoManager>,
     metadata: &Arc<MetadataManager>,
@@ -190,12 +255,11 @@ pub fn load_row_groups(
                 per_column_metadata_blocks: pointer.per_column_metadata_blocks.clone(),
             },
             pointer.tuple_count,
+            std::mem::take(&mut pointer.deletes_pointers),
         );
-        if let Some(first) = pointer.deletes_pointers.first() {
-            row_group.set_version_info(Arc::new(read_deletes(metadata, *first)?));
-        }
-        collection.append_existing_row_group(Arc::new(row_group));
+        collection.append_existing_row_group_at(Arc::new(row_group), pointer.row_start)?;
     }
+    collection.set_next_row_id(data.next_row_id)?;
     // Types that keep distinct statistics get empty ones when none were stored
     // (`ColumnStatistics::CreateEmptyStats` before `SetDistinct`).
     let distinct = types
@@ -209,6 +273,7 @@ pub fn load_row_groups(
     collection.set_statistics(TableStatistics {
         columns: data.statistics,
         distinct,
+        sample: data.sample,
     });
     collection.set_metadata_pointer(Some(data.metadata_pointer));
     if !collection.is_empty() {

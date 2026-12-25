@@ -2,10 +2,12 @@
 //! transactions, rollback, write-write conflicts and cleanup.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
-use roastedduck_storage::table::StorageIndex;
+use roastedduck_row::sort::{NullOrder, OrderType};
+use roastedduck_storage::table::{OrderByColumnType, OrderByStatistics, RowGroupOrderOptions, StorageIndex};
 use roastedduck_storage::table_filter::{TableFilter, TableFilterSet};
 use roastedduck_storage::{
     ColumnDefinition, DataTable, TableConstraints, TableIoManager, TableScanState, Transaction,
@@ -25,7 +27,7 @@ fn io() -> Arc<TableIoManager> {
 fn table() -> Arc<DataTable> {
     DataTable::new(
         io(),
-        "main",
+        roastedduck_ast::SchemaKey::main(),
         "t",
         vec![
             ColumnDefinition::new("i", LogicalType::INTEGER),
@@ -259,6 +261,7 @@ fn snapshots_see_old_versions_until_cleanup() {
     manager.commit(&setup).unwrap();
 
     let reader = manager.begin();
+    reader.snapshot(table.database());
     let writer = manager.begin();
     let mut update = Vector::flat(LogicalType::INTEGER, 2);
     update.set_value(0, &Value::integer(10)).unwrap();
@@ -334,18 +337,14 @@ fn not_null_constraints_reject_rows() {
     manager.rollback(&t1);
 }
 
-#[test]
-fn large_appends_span_row_groups_and_scan_in_parallel() {
-    let manager = TransactionManager::default();
-    let table = table();
-    let total = 300_000i32;
-    let t1 = manager.begin();
+/// Appends the rows `(i, 'constant')` for `i` in `first..end`.
+fn append_range(table: &Arc<DataTable>, transaction: &Transaction, first: i32, end: i32) {
     let mut state = table
-        .initialize_local_append(&t1, TableConstraints::default())
+        .initialize_local_append(transaction, TableConstraints::default())
         .unwrap();
-    let mut next = 0;
-    while next < total {
-        let count = (total - next).min(2048) as usize;
+    let mut next = first;
+    while next < end {
+        let count = (end - next).min(2048) as usize;
         let mut ints = Vector::flat(LogicalType::INTEGER, count);
         ints.values_mut::<i32>()[..count]
             .iter_mut()
@@ -357,12 +356,60 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
             .unwrap();
         next += count as i32;
     }
-    table.finalize_local_append(state);
+    table.finalize_local_append(state).unwrap();
+}
+
+/// An OFFSET leaves out the row groups the planner chose, although a row group that sorts
+/// before them came in between.
+#[test]
+fn an_offset_skips_the_row_groups_it_was_planned_for() {
+    const ROW_GROUP: i32 = 122_880;
+    let manager = TransactionManager::default();
+    let table = table();
+    for group in 0..3 {
+        let writer = manager.begin();
+        append_range(&table, &writer, group * ROW_GROUP, (group + 1) * ROW_GROUP);
+        manager.commit(&writer).unwrap();
+    }
+    assert_eq!(table.row_group_count(), 3);
+    let order = RowGroupOrderOptions {
+        column: 0,
+        order_by: OrderByStatistics::Max,
+        order_type: OrderType::Descending,
+        null_order: NullOrder::NullsLast,
+        column_type: OrderByColumnType::Numeric,
+        row_limit: None,
+        row_group_offset: 1,
+        leading_null_group_offset: 0,
+        // The second row group was the last one.
+        skipped_row_groups: BTreeSet::from([ROW_GROUP as u64]),
+    };
+    let reader = manager.begin();
+    let parallel = table.initialize_parallel_scan(&reader, Some(&order)).unwrap();
+    let mut state = TableScanState::default();
+    state.initialize(vec![StorageIndex::new(0)], None);
+    let mut first_values = Vec::new();
+    let mut chunk = DataChunk::default();
+    while table.next_parallel_scan(&reader, &parallel, &mut state).unwrap() {
+        table.scan_morsel(&reader, &mut chunk, &mut state).unwrap();
+        first_values.push(chunk.column(0).get_value(0));
+    }
+    assert_eq!(first_values, [Value::integer(2 * ROW_GROUP), Value::integer(0)]);
+    manager.commit(&reader).unwrap();
+}
+
+#[test]
+fn large_appends_span_row_groups_and_scan_in_parallel() {
+    let manager = TransactionManager::default();
+    let table = table();
+    let total = 300_000i32;
+    let t1 = manager.begin();
+    append_range(&table, &t1, 0, total);
     manager.commit(&t1).unwrap();
     assert_eq!(table.row_group_count(), 3);
 
     let t2 = manager.begin();
-    let parallel = table.initialize_parallel_scan(&t2, None);
+    let parallel = table.initialize_parallel_scan(&t2, None).unwrap();
     let sums: Vec<i64> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
@@ -388,6 +435,31 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
     assert_eq!(sums.iter().sum::<i64>(), expected);
     let stats = table.column_statistics(0).unwrap();
     assert_eq!(stats.numeric_max(), Some(Value::integer(total - 1)));
+
+    // `verify_parallelism`: every morsel is one vector, and the morsels cover every row
+    // exactly once.
+    let parallel = table.initialize_parallel_scan(&t2, None).unwrap();
+    parallel.set_verify_parallelism(true);
+    let mut state = TableScanState::default();
+    state.initialize(vec![StorageIndex::new(0)], None);
+    let (mut morsels, mut rows, mut sum) = (0usize, 0usize, 0i64);
+    let mut chunk = DataChunk::default();
+    while table.next_parallel_scan(&t2, &parallel, &mut state).unwrap() {
+        morsels += 1;
+        let mut morsel_rows = 0;
+        while table.scan_morsel(&t2, &mut chunk, &mut state).unwrap() {
+            morsel_rows += chunk.len();
+            for row in 0..chunk.len() {
+                sum += i64::from(chunk.column(0).get_value(row).as_i32().unwrap());
+            }
+        }
+        assert!(morsel_rows <= 2048, "a verify_parallelism morsel is one vector");
+        rows += morsel_rows;
+    }
+    assert_eq!(rows, total as usize);
+    assert_eq!(sum, expected);
+    assert_eq!(morsels, (total as usize).div_ceil(2048));
+    assert!(table.max_scan_threads(&t2, true) > table.max_scan_threads(&t2, false));
     manager.commit(&t2).unwrap();
 }
 
@@ -718,7 +790,12 @@ fn failed_struct_update_does_not_leave_unregistered_field_version() {
         ("a".into(), LogicalType::INTEGER),
         ("b".into(), LogicalType::INTEGER),
     ]);
-    let table = DataTable::new(io(), "main", "nested", vec![ColumnDefinition::new("s", ty)]);
+    let table = DataTable::new(
+        io(),
+        roastedduck_ast::SchemaKey::main(),
+        "nested",
+        vec![ColumnDefinition::new("s", ty)],
+    );
     let value = |a, b| {
         Value::struct_value(vec![
             ("a".into(), Value::integer(a)),

@@ -1,0 +1,223 @@
+# name: conformance/regressions/drop_commit_race.test
+# description: A DROP commits only if no other transaction committed an entry depending on the
+#              dropped one after the dropping transaction started (CatalogSet::CommitDrop,
+#              DependencyManager::VerifyCommitDrop). It is judged by the dependency links in the
+#              committed view, so a third transaction's uncommitted change of the dependent (a
+#              DROP it later rolls back) cannot hide it (re-review 2, R1). Without that, the
+#              dependent survived its schema, type or table: a committed table was lost, or a
+#              checkpoint was written that C++ 2.0.1 cannot open. The links are versioned as
+#              DuckDB's dependency entries are, so an ALTER and a DROP touching the same link
+#              conflict on it, named as DuckDB names it.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/drop_commit_race.db' AS db;
+
+statement ok
+USE db;
+
+statement ok con1
+USE db;
+
+statement ok con2
+USE db;
+
+statement ok con3
+USE db;
+
+# The schema (re-review 2's orphan_schema): the table created in it after DROP SCHEMA started
+# keeps it.
+statement ok
+CREATE SCHEMA s;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DROP SCHEMA s;
+
+statement ok con1
+CREATE TABLE s.t AS SELECT range AS k FROM range(1000);
+
+statement ok con3
+BEGIN;
+
+statement ok con3
+DROP TABLE s.t;
+
+statement error con2
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit DROP of "s" because a dependency was created after the transaction started
+
+statement ok con3
+ROLLBACK;
+
+query I
+SELECT count(*) FROM s.t;
+----
+1000
+
+# The type (orphan_type): a table using it was created after DROP TYPE started.
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DROP TYPE mood;
+
+statement ok con1
+CREATE TABLE t2(x mood);
+
+statement ok con3
+BEGIN;
+
+statement ok con3
+DROP TABLE t2;
+
+statement error con2
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit DROP of "mood" because a dependency was created after the transaction started
+
+statement ok con3
+ROLLBACK;
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 'db' AND type_name = 'mood';
+----
+mood
+
+# The table (orphan_index): an index created on it after DROP TABLE started.
+statement ok
+CREATE TABLE tbl(i INT);
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DROP TABLE tbl;
+
+statement ok con1
+CREATE INDEX idx ON tbl(i);
+
+statement ok con3
+BEGIN;
+
+statement ok con3
+DROP INDEX idx;
+
+statement error con2
+COMMIT;
+----
+TransactionContext Error: Failed to commit: Could not commit DROP of "tbl" because a dependency was created after the transaction started
+
+statement ok con3
+ROLLBACK;
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 'db';
+----
+idx	tbl
+
+# An entry this transaction knew of and dropped with CASCADE does not block the drop.
+statement ok
+CREATE TYPE mood2 AS ENUM ('x');
+
+statement ok
+CREATE TABLE t3(m mood2);
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+DROP TYPE mood2 CASCADE;
+
+statement ok con2
+COMMIT;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'db' AND table_name = 't3';
+----
+0
+
+# An ALTER writes the links of the table again: a concurrent DROP INDEX conflicts on the
+# index's link (re-review 2, outside the range: it committed beside the ALTER).
+statement ok con1
+BEGIN;
+
+statement ok con1
+ALTER TABLE tbl ADD COLUMN j INT;
+
+statement error con2
+DROP INDEX idx;
+----
+TransactionContext Error: Catalog write-write conflict on alter with "Table\0main\0tbl\0Index\0main\0idx"
+
+statement ok con1
+COMMIT;
+
+# A DROP TABLE of a table another transaction adds a foreign key to conflicts on the link of
+# the table to its schema first.
+statement ok
+CREATE TABLE p(id INT PRIMARY KEY);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE c(x INT REFERENCES p(id));
+
+statement error con2
+DROP TABLE p;
+----
+TransactionContext Error: Catalog write-write conflict on alter with "Schema\0main\0Table\0main\0p"
+
+statement ok con1
+COMMIT;
+
+# Everything survives a checkpoint and a reattach, which C++ 2.0.1 opens too.
+statement ok
+CHECKPOINT db;
+
+statement ok
+USE memory;
+
+statement ok con1
+USE memory;
+
+statement ok con2
+USE memory;
+
+statement ok con3
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '__TEST_DIR__/drop_commit_race.db' AS db;
+
+query I
+SELECT count(*) FROM db.s.t;
+----
+1000
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY 1;
+----
+c
+p
+t
+t2
+tbl
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 'db';
+----
+idx	tbl

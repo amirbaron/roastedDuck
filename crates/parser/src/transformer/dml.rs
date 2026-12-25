@@ -89,9 +89,10 @@ fn dummy_on_conflict_clause(alias: OnConflictActionAlias) -> Result<OnConflictIn
 /// `CopyInfo()`: the defaults of a COPY / EXPORT.
 pub(crate) fn copy_info() -> CopyInfo {
     CopyInfo {
-        catalog: String::new().into(),
-        schema: "main".to_owned().into(),
-        table: String::new().into(),
+        qualified_name: roastedduck_ast::QualifiedName::from_path(vec![
+            "main".into(),
+            roastedduck_common::ByteString::new(),
+        ]),
         select_list: Vec::new(),
         is_from: false,
         format: roastedduck_common::ByteString::new(),
@@ -198,7 +199,7 @@ impl<'a> Transformer<'a> {
             select_statement,
             columns,
             catalog: qname.catalog,
-            schema: qname.schema,
+            schema: roastedduck_ast::SchemaKey::new(qname.schema),
             table: qname.name,
             table_ref,
             returning_list,
@@ -347,13 +348,21 @@ impl<'a> Transformer<'a> {
         })))
     }
 
-    /// `TransformCopyOptions`: `(FORMAT csv, HEADER, ...)`.
+    /// `TransformCopyOptions`: `(FORMAT csv, HEADER, ...)`. The names are lowercased, as the
+    /// 2.0.1 `legacy_parser` extension does (like the PEG parser).
     pub(crate) fn transform_copy_options(&mut self, info: &mut CopyInfo, options: &'a List) -> Result<()> {
         let mut parsed: CiHashMap<Option<ParsedExpression>, roastedduck_common::ByteString> =
             CiHashMap::new_with_keys();
         for node in options {
             let def_elem: &'a DefElem = cast_node(node)?;
-            let name = def_elem.defname.clone().unwrap_or_default();
+            let name = roastedduck_common::ByteString::from(
+                def_elem
+                    .defname
+                    .clone()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_ascii_lowercase(),
+            );
             if parsed.contains_key(&name) {
                 return Err(Error::parser(roastedduck_common::byte_format!(
                     "Unexpected duplicate option \"{name}\""
@@ -373,9 +382,9 @@ impl<'a> Transformer<'a> {
         let file_path = self.transform_required(stmt.filename.as_ref(), "file name")?;
         match &file_path.kind {
             ParsedExpressionKind::Constant(constant)
-                if constant.value.logical_type().id() == LogicalTypeId::Varchar =>
+                if constant.value()?.logical_type().id() == LogicalTypeId::Varchar =>
             {
-                info.file_path = constant.value.as_bytes().unwrap_or_default().into();
+                info.file_path = constant.value()?.as_bytes().unwrap_or_default().into();
             }
             _ => info.file_path_expression = Some(Box::new(file_path)),
         }
@@ -389,9 +398,7 @@ impl<'a> Transformer<'a> {
             let TableRefKind::BaseTable(table) = table_ref.kind else {
                 return Err(Error::internal("COPY relation is not a base table"));
             };
-            info.table = table.table_name;
-            info.schema = table.schema_name;
-            info.catalog = table.catalog_name;
+            info.qualified_name = table.qualified_name.clone();
         } else {
             let query = self.transform_select_node(required(stmt.query.as_ref(), "query")?, true)?;
             info.select_statement = Some(Box::new(query));

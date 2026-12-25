@@ -15,7 +15,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 
 use crate::MAXIMUM_BLOCK;
 use crate::block_manager::BlockManager;
@@ -254,17 +254,11 @@ impl BlockMemory {
         self.destroy_upon() == DestroyBufferUpon::Block
     }
 
-    /// Whether the block can be unloaded right now (call with the lock held for a
-    /// stable answer).
-    pub(crate) fn can_unload(&self) -> bool {
-        if !self.is_loaded() || self.readers() > 0 {
-            return false;
-        }
-        // Without a temporary directory, data that must survive eviction cannot be
-        // written out, so the block cannot be unloaded.
-        !(self.is_temporary()
+    /// The block can only be evicted once a spill directory is set.
+    pub(crate) fn needs_temporary_directory(&self) -> bool {
+        self.is_temporary()
             && self.must_write_to_temporary_file()
-            && !self.shared.has_temporary_directory())
+            && !self.shared.has_temporary_directory()
     }
 
     /// Marks the block loaded with `buffer` (the caller holds the lock).
@@ -401,6 +395,12 @@ impl std::fmt::Debug for BlockHandle {
 }
 
 impl BlockHandle {
+    /// Heap storage of a block descriptor and the shared memory state
+    /// it owns. The buffer contents are charged independently.
+    pub const fn metadata_size() -> usize {
+        size_of::<Self>() + size_of::<BlockMemory>()
+    }
+
     pub(crate) fn new(
         block_id: BlockId,
         block_manager: Option<Arc<dyn BlockManager>>,
@@ -420,7 +420,8 @@ impl BlockHandle {
     /// Frees the buffer of this persistent block whenever its last pin is released,
     /// instead of keeping it cached until memory runs short as DuckDB does. Table data is
     /// read in a stream by scans: re-reading a block from the file (the operating
-    /// system's cache) costs less than keeping every scanned block resident.
+    /// system's cache) costs less than keeping every scanned block resident. Blocks of a
+    /// remote file stay cached.
     ///
     /// Called once for every segment stored in the block. A block holding several of them
     /// (DuckDB packs small segments of consecutive row groups into shared blocks) is
@@ -428,7 +429,7 @@ impl BlockHandle {
     /// loaded among the pool's recently released blocks
     /// ([`BufferPool::retain_released`](crate::BufferPool)) instead of being read again.
     pub fn release_on_unpin(&self) {
-        if self.block_manager.is_some() {
+        if self.block_manager.as_ref().is_some_and(|manager| !manager.is_remote()) {
             self.memory.release_on_unpin.store(true, Ordering::Relaxed);
             self.memory.segments.fetch_add(1, Ordering::Relaxed);
         }
@@ -491,6 +492,31 @@ impl BlockHandle {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+
+    /// Install one already verified block without taking a reader pin.
+    /// The buffer manager registers the live queue entry under this lock.
+    pub(crate) fn install_prefetched(
+        &self,
+        inner: &mut BlockInner,
+        bytes: &[u8],
+        reusable: Option<FileBuffer>,
+    ) -> Result<()> {
+        let manager = self
+            .block_manager
+            .as_ref()
+            .ok_or_else(|| Error::internal("prefetch of a temporary block"))?;
+        let mut buffer = self
+            .memory
+            .shared
+            .create_block_buffer(manager.as_ref(), reusable)?;
+        if bytes.len() != buffer.alloc_size() {
+            return Err(Error::internal("invalid prefetch block size"));
+        }
+        buffer.internal_mut().copy_from_slice(bytes);
+        self.memory.read_before.store(true, Ordering::Relaxed);
+        self.memory.install(inner, buffer);
+        Ok(())
     }
 
     /// Loads the block's data (the caller holds the lock and has reserved memory).

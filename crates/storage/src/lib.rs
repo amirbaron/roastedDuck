@@ -25,6 +25,7 @@ pub mod checkpoint;
 pub mod checkpoint_lock;
 pub mod compression;
 pub mod encryption;
+pub mod database_io;
 pub mod file_system;
 pub mod index;
 pub mod metadata;
@@ -36,14 +37,16 @@ pub mod storage_manager;
 pub mod table;
 pub mod table_filter;
 pub mod transaction;
+pub mod unordered_map;
 pub mod wal;
 
 mod data_table;
 mod generated;
+mod parallel;
 
 pub use data_table::{
     BoundForeignKey, ColumnDefinition, ConstraintVerifier, DataTable, DataTableInfo, ForeignKeyKind,
-    LocalAppendState, OptimisticCollection, TableConstraints, TableIoManager,
+    LocalAppendState, OptimisticCollection, PartialBlocks, TableConstraints, TableIoManager,
 };
 pub use generated::enums::{OrderByColumnType, OrderByStatistics, StorageIndexType, TableFilterType};
 pub use optimistic_data_writer::{OptimisticDataWriter, OptimisticWriteConfig};
@@ -64,6 +67,8 @@ pub const MAX_ROW_GROUP_SIZE: u64 = 1 << 30;
 
 /// The column id of the `rowid` pseudo column (DuckDB's `COLUMN_IDENTIFIER_ROW_ID`).
 pub const COLUMN_IDENTIFIER_ROW_ID: u64 = u64::MAX;
+/// One-based position among the rows visible to a native scan.
+pub const COLUMN_IDENTIFIER_ROW_NUMBER: u64 = u64::MAX - 2;
 
 /// `STANDARD_VECTOR_SIZE` as a `u64`, for row arithmetic.
 pub(crate) const VECTOR_SIZE: u64 = roastedduck_common::STANDARD_VECTOR_SIZE as u64;

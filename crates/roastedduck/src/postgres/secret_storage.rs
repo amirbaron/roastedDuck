@@ -1,7 +1,9 @@
-//! Transactional PostgreSQL storage for DuckDB's serialized key/value secrets.
+//! Secrets that are kept in a table of an attached database
+//! (`postgres_secret_storage.cpp`).
 use crate::secrets::{KeyValueSecret, SecretEntry};
 use roastedduck_ast::{OnCreateConflict, OnEntryNotFound};
 use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_postgres::Session;
 use roastedduck_serde::SerializationOptions;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_storage::transaction::Transaction;
@@ -42,7 +44,7 @@ impl PostgresSecretStorage {
         let Some(attached) = instance.databases.get(&self.attached) else {
             return Ok(None);
         };
-        let crate::attached::DatabaseStorage::Postgres(catalog) = &attached.storage else {
+        let Some(catalog) = attached.postgres() else {
             return Ok(None);
         };
         let client = roastedduck_function::file_system::opener()
@@ -86,49 +88,40 @@ impl PostgresSecretStorage {
             storage: self.name.clone(),
         }))
     }
+    fn select(
+        &self,
+        columns: &str,
+        condition: &str,
+        transaction: Option<&Transaction>,
+    ) -> Result<Vec<SecretEntry>> {
+        let Some(pg) = self.transaction(transaction)? else {
+            return Ok(Vec::new());
+        };
+        let result = pg.query(&format!("SELECT {columns} FROM {}{condition}", self.table))?;
+        let serialized = result.columns.len().saturating_sub(1);
+        (0..result.len())
+            .filter_map(|row| self.decode(result.get(row, serialized)).transpose())
+            .collect()
+    }
+
     pub fn get(&self, name: &str, transaction: Option<&Transaction>) -> Result<Option<SecretEntry>> {
-        let Some(pg) = self.transaction(transaction)? else {
-            return Ok(None);
-        };
-        let result = pg.text_query(&format!(
-            "SELECT serialized_secret FROM {} WHERE secret_name = {}",
-            self.table,
-            super::literal(name)
-        ))?;
-        result
-            .rows
-            .first()
-            .map_or(Ok(None), |r| self.decode(r.first().and_then(Option::as_deref)))
+        let condition = format!(" WHERE secret_name = {}", super::literal(name));
+        let secrets = self.select("serialized_secret", &condition, transaction)?;
+        Ok(secrets.into_iter().next())
     }
+
     pub fn all(&self, transaction: Option<&Transaction>) -> Result<Vec<SecretEntry>> {
-        let Some(pg) = self.transaction(transaction)? else {
-            return Ok(Vec::new());
-        };
-        let result = pg.text_query(&format!(
-            "SELECT secret_name, serialized_secret FROM {}",
-            self.table
-        ))?;
-        result
-            .rows
-            .iter()
-            .filter_map(|r| self.decode(r.get(1).and_then(Option::as_deref)).transpose())
-            .collect()
+        self.select("secret_name, serialized_secret", "", transaction)
     }
+
     pub fn for_type(&self, secret_type: &str, transaction: Option<&Transaction>) -> Result<Vec<SecretEntry>> {
-        let Some(pg) = self.transaction(transaction)? else {
-            return Ok(Vec::new());
-        };
-        let result = pg.text_query(&format!(
-            "SELECT secret_name, serialized_secret FROM {} WHERE LOWER(secret_type) = {}",
-            self.table,
+        let condition = format!(
+            " WHERE LOWER(secret_type) = {}",
             super::literal(&secret_type.to_ascii_lowercase())
-        ))?;
-        result
-            .rows
-            .iter()
-            .filter_map(|r| self.decode(r.get(1).and_then(Option::as_deref)).transpose())
-            .collect()
+        );
+        self.select("secret_name, serialized_secret", &condition, transaction)
     }
+
     pub fn store(
         &self,
         secret: &KeyValueSecret,
@@ -172,15 +165,14 @@ impl PostgresSecretStorage {
             super::literal(name),
             super::literal(&secret.secret_type)
         );
-        pg.execute(&query, true).map_err(|error| {
-            if error.kind() == ErrorKind::Interrupt {
+        pg.connection()?.try_query(&query).map(drop).map_err(|error| {
+            if error.kind() != ErrorKind::Io {
                 return error;
             }
+            let message = error.raw_message();
             Error::new(
                 ErrorKind::Io,
-                error
-                    .raw_message()
-                    .replacen(&serialized, "<serialized_secret>", 1),
+                message.replacen(&serialized, "<serialized_secret>", 1),
             )
         })
     }
@@ -206,58 +198,80 @@ impl PostgresSecretStorage {
                 self.name
             )));
         }
-        pg.execute(
-            &format!(
-                "DELETE FROM {} WHERE secret_name = {}",
-                self.table,
-                super::literal(name)
-            ),
-            true,
-        )
+        pg.query(&format!(
+            "DELETE FROM {} WHERE secret_name = {}",
+            self.table,
+            super::literal(name)
+        ))
+        .map(drop)
     }
 }
 
-/// Probe/create on an independent pool lease before publishing the attachment.
-/// Empty explicit names disable even the probe, as in the pinned extension.
+/// Whether `table` exists (`SecretStorageTable::Exists`).
+fn exists(session: &Session, table: &str) -> bool {
+    // This needs the fewest rights.
+    if let Ok(result) = session.query(&format!("SELECT to_regclass('{table}')"), None) {
+        return result.get(0, 0).is_some();
+    }
+    // The name is not valid, or the server only speaks the protocol of Postgres.
+    let sql = format!(
+        "SELECT EXISTS (
+			SELECT 1
+			FROM information_schema.tables
+			WHERE table_schema = 
+				CASE WHEN '{table}' LIKE '%.%'
+				THEN split_part('{table}', '.', 1)
+				ELSE 'public'
+				END
+			AND table_name = 
+				CASE
+				WHEN '{table}' LIKE '%.%'
+				THEN split_part('{table}', '.', 2)
+				ELSE '{table}'
+				END
+	)"
+    );
+    let result = session.query(&sql, None).ok();
+    result.is_some_and(|result| result.get(0, 0) == Some("t"))
+}
+
+/// Whether the database has a table with secrets. One that the user asks for is created
+/// (`PostgresCatalog::RegisterSecretStorage`).
 pub(crate) fn initialize(
     catalog: &super::catalog::PgCatalog,
     table: &str,
     explicit: bool,
     attached: &str,
 ) -> Result<bool> {
-    if table.is_empty() && explicit {
+    if table.is_empty() {
         return Ok(false);
     }
     let lease = catalog.pool.acquire(None)?;
     let session = lease.session()?;
-    let exists = if let Ok(result) =
-        session.text_query(&format!("SELECT to_regclass({})", super::literal(table)), None)
-    {
-        result
-            .rows
-            .first()
-            .and_then(|r| r.first())
-            .is_some_and(Option::is_some)
-    } else {
-        let name = super::literal(table);
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=CASE WHEN {name} LIKE '%.%' THEN split_part({name},'.',1) ELSE 'public' END AND table_name=CASE WHEN {name} LIKE '%.%' THEN split_part({name},'.',2) ELSE {name} END)"
-        );
-        session
-            .text_query(&sql, None)
-            .ok()
-            .and_then(|r| r.rows.first().and_then(|r| r.first()).cloned().flatten())
-            .is_some_and(|v| v == "t")
-    };
-    if exists {
+    if exists(session, table) {
         return Ok(true);
     }
     if !explicit {
         return Ok(false);
     }
+    // Another client may have created it by now.
     let sql = format!(
-        "CREATE TABLE IF NOT EXISTS {table} (secret_name VARCHAR PRIMARY KEY, secret_type VARCHAR NOT NULL, serialized_secret BYTEA NOT NULL)"
+        "
+		CREATE TABLE IF NOT EXISTS {table} (
+			secret_name VARCHAR PRIMARY KEY,
+			secret_type VARCHAR NOT NULL,
+			serialized_secret BYTEA NOT NULL
+		)
+	"
     );
-    session.text_query(&sql,None).map_err(|error| Error::new(ErrorKind::Io,format!("Error initializing secrets storage table, name: \"{table}\" in attached database: \"{attached}\": {}",super::transaction::query_error(&sql,error).raw_message())))?;
+    session.query(&sql, None).map_err(|error| {
+        Error::new(
+            ErrorKind::Io,
+            format!(
+                "Error initializing secrets storage table, name: \"{table}\" in attached database: \"{attached}\": {}",
+                error.raw_message()
+            ),
+        )
+    })?;
     Ok(true)
 }

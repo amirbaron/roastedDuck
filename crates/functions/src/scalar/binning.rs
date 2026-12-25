@@ -9,7 +9,7 @@ use roastedduck_types::{
     DataChunk, Date, Interval, LogicalType, LogicalTypeId, Time, Timestamp, Value, Vector,
 };
 
-use crate::temporal::{interval_invert, timestamp_add_interval};
+use crate::temporal::{timestamp_add_interval};
 
 /// DuckDB's `NiceRounding`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ fn integer_bins(input_min: i64, input_max: i64, mut bin_count: u64, nice: bool) 
     let min = i128::from(input_min) * FACTOR;
     let mut max = i128::from(input_max) * FACTOR;
     let span = max - min;
-    let mut step = span / i128::from(bin_count);
+    let mut step = (span / i128::from(bin_count)).max(1);
     if nice {
         let new_step = make_nice_int(step, step, Rounding::Round);
         let new_max = round_to_number_int(max, new_step, Rounding::Ceiling);
@@ -96,10 +96,6 @@ fn integer_bins(input_min: i64, input_max: i64, mut bin_count: u64, nice: bool) 
         };
         if !skip {
             result.push(real);
-        }
-        if step == 0 {
-            // DuckDB loops forever here; stop instead.
-            break;
         }
         boundary -= step;
     }
@@ -172,10 +168,10 @@ fn double_bins(min: f64, input_max: f64, mut bin_count: u64, nice: bool) -> Resu
         max = round_to_number(input_max, step, Rounding::Ceiling);
         bin_count *= 2;
     }
-    if step == 0.0 {
-        return Err(Error::internal("step is 0!?"));
-    }
     let round_multiplication = 10.0 / step_power_of_ten;
+    if max - step >= max || (nice && !round_multiplication.is_finite()) {
+        return Ok(vec![max]);
+    }
     let mut result: Vec<f64> = Vec::new();
     let mut boundary = max;
     while boundary > min {
@@ -386,7 +382,7 @@ fn timestamp_bins(
     let mut result = Vec::new();
     while value.0 >= input_min.0 && (result.len() as u64) < bin_count {
         result.push(value);
-        value = timestamp_add_interval(value, interval_invert(step))?;
+        value = timestamp_add_interval(value, step.try_invert()?)?;
     }
     Ok(result)
 }
@@ -566,5 +562,5 @@ pub fn equi_width_bins_functions() -> ScalarFunctionSet {
     for function in &mut set.functions {
         function.serialize = Some(std::sync::Arc::new(|_, _, _| Ok(())));
     }
-    set
+    set.fallible()
 }

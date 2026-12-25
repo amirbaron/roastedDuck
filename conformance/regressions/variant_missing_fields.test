@@ -1,0 +1,43 @@
+# name: conformance/regressions/variant_missing_fields.test
+# description: IS NULL and IS NOT NULL on a field of a shredded VARIANT column that has no NULLs
+#              itself, over several segments.
+# group: [regressions]
+
+statement ok
+ATTACH '__TEST_DIR__/variant_missing_fields.db' AS d (STORAGE_VERSION 'v2.0.0');
+
+statement ok
+CREATE TABLE d.t AS SELECT i AS id, CASE WHEN i < 20000 THEN {'a': i, 'b': [i]}::VARIANT ELSE {'a': 'x'}::VARIANT END v
+FROM range(40000) r(i);
+
+statement ok
+CREATE TABLE d.s AS SELECT id, {'v': v} st FROM d.t;
+
+statement ok
+CHECKPOINT d;
+
+query II
+SELECT count(*), min(id) FROM d.t WHERE v.b IS NULL;
+----
+20000	20000
+
+query II
+SELECT count(*), max(id) FROM d.t WHERE v.b IS NOT NULL;
+----
+20000	19999
+
+query II
+SELECT count(*), count(*) FILTER (id >= 20000) FROM d.t WHERE v.b IS NULL OR id < 10;
+----
+20010	20000
+
+query II
+SELECT (SELECT count(*) FROM d.t WHERE v.a IS NULL), (SELECT count(*) FROM d.t WHERE v.c IS NULL);
+----
+0	40000
+
+query III
+SELECT (SELECT count(*) FROM d.s WHERE st.v.b IS NULL), (SELECT count(*) FROM d.s WHERE st.v.b IS NOT NULL),
+       (SELECT count(*) FROM d.s WHERE st.v IS NULL);
+----
+20000	20000	0

@@ -6,9 +6,9 @@
 
 use std::convert::Infallible;
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 
-use crate::{NativeType, ValidityMask, Vector, VectorKind};
+use crate::{Gather, ListEntry, NativeType, SelectionVector, ValidityMask, Vector, VectorKind};
 
 fn is_constant(vector: &Vector) -> bool {
     vector.kind() == VectorKind::Constant
@@ -69,8 +69,11 @@ where
             }
         } else if let crate::Sel::Indices(indices) = input.sel {
             // A dictionary (e.g. a filtered scan): no per-row selection dispatch.
-            for (out, &slot) in out[..count].iter_mut().zip(&indices[..count]) {
-                *out = f(input.values[slot as usize])?;
+            for (out, value) in out
+                .iter_mut()
+                .zip(Gather::new(input.values, &indices[..count]).iter())
+            {
+                *out = f(value)?;
             }
         } else {
             for (row, out) in out[..count].iter_mut().enumerate() {
@@ -111,10 +114,7 @@ where
             None => nulls.push(row),
         }
     }
-    let validity = result.validity_mut();
-    for row in nulls {
-        validity.set_invalid(row, count);
-    }
+    result.validity_mut().set_all_invalid(nulls, count);
     Ok(())
 }
 
@@ -205,38 +205,34 @@ where
             }
             // Dictionaries (e.g. filtered scans): no per-row selection dispatch.
             (crate::Sel::Indices(left), crate::Sel::Indices(right)) => {
-                for ((out, &ls), &rs) in out[..count].iter_mut().zip(&left[..count]).zip(&right[..count]) {
-                    *out = f(lu.values[ls as usize], ru.values[rs as usize])?;
+                let left = Gather::new(lu.values, &left[..count]);
+                let right = Gather::new(ru.values, &right[..count]);
+                for ((out, l), r) in out.iter_mut().zip(left.iter()).zip(right.iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Indices(left), crate::Sel::Constant) => {
                 let r = ru.values[0];
-                for (out, &ls) in out[..count].iter_mut().zip(&left[..count]) {
-                    *out = f(lu.values[ls as usize], r)?;
+                for (out, l) in out.iter_mut().zip(Gather::new(lu.values, &left[..count]).iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Constant, crate::Sel::Indices(right)) => {
                 let l = lu.values[0];
-                for (out, &rs) in out[..count].iter_mut().zip(&right[..count]) {
-                    *out = f(l, ru.values[rs as usize])?;
+                for (out, r) in out.iter_mut().zip(Gather::new(ru.values, &right[..count]).iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Indices(left), crate::Sel::Identity) => {
-                for ((out, &ls), &r) in out[..count]
-                    .iter_mut()
-                    .zip(&left[..count])
-                    .zip(&ru.values[..count])
-                {
-                    *out = f(lu.values[ls as usize], r)?;
+                let left = Gather::new(lu.values, &left[..count]);
+                for ((out, l), &r) in out.iter_mut().zip(left.iter()).zip(&ru.values[..count]) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Identity, crate::Sel::Indices(right)) => {
-                for ((out, &l), &rs) in out[..count]
-                    .iter_mut()
-                    .zip(&lu.values[..count])
-                    .zip(&right[..count])
-                {
-                    *out = f(l, ru.values[rs as usize])?;
+                let right = Gather::new(ru.values, &right[..count]);
+                for ((out, &l), r) in out.iter_mut().zip(&lu.values[..count]).zip(right.iter()) {
+                    *out = f(l, r)?;
                 }
             }
             _ => {
@@ -294,15 +290,13 @@ where
             _ => nulls.push(row),
         }
     }
-    let validity = result.validity_mut();
-    for row in nulls {
-        validity.set_invalid(row, count);
-    }
+    result.validity_mut().set_all_invalid(nulls, count);
     Ok(())
 }
 
 /// Writes row `i` of `source` (for `i < positions.len()`) into row `positions[i]` of
-/// `target`, a flat vector of the same type (DuckDB's `FillSwitch`).
+/// `target`, a flat vector of the same type (DuckDB's `FillSwitch`). A written row is NULL if the
+/// row of `source` is, whatever it was before.
 pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Result<()> {
     fn typed<T: NativeType>(source: &Vector, target: &mut Vector, positions: &[u32]) {
         let src = source.unified::<T>();
@@ -315,13 +309,16 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
                 None => any_null = true,
             }
         }
-        if any_null {
-            // The NULLs in one pass over the words, not a copy-on-write check per row.
+        if any_null || !target.validity().is_all_valid() {
+            // The validity in one pass over the words, not a copy-on-write check per row.
             let words = target.validity_mut().ensure_writable(capacity);
             for (row, &position) in positions.iter().enumerate() {
-                if !src.is_valid(row) {
-                    let position = position as usize;
-                    words[position / 64] &= !(1 << (position % 64));
+                let position = position as usize;
+                let bit = 1 << (position % 64);
+                if src.is_valid(row) {
+                    words[position / 64] |= bit;
+                } else {
+                    words[position / 64] &= !bit;
                 }
             }
         }
@@ -345,8 +342,12 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
             typed::<crate::StringT>(source, target, positions);
             target.add_heap_references(source);
         }
+        P::Struct | P::List | P::Array => {
+            let source = source.flattened(positions.len());
+            let (rows, positions) = valid_rows(&source, target, positions);
+            scatter_nested(&source, target, &rows, &positions)?;
+        }
         _ => {
-            // Nested and other types: value-wise copy until specialised paths exist.
             for (row, &position) in positions.iter().enumerate() {
                 target.set_value(position as usize, &source.get_value(row))?;
             }
@@ -355,10 +356,84 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
     Ok(())
 }
 
+/// Gives the rows at `positions` of `target` the validity of the rows of `source`. Returns the valid
+/// rows and their positions.
+fn valid_rows(source: &Vector, target: &mut Vector, positions: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut rows = Vec::with_capacity(positions.len());
+    let mut valid_positions = Vec::with_capacity(positions.len());
+    let overwrites_nulls = !target.validity().is_all_valid();
+    for (row, &position) in (0..).zip(positions) {
+        if source.is_null(row as usize) {
+            target.set_null(position as usize);
+            continue;
+        }
+        if overwrites_nulls {
+            target.validity_mut().set_valid(position as usize);
+        }
+        rows.push(row);
+        valid_positions.push(position);
+    }
+    (rows, valid_positions)
+}
+
+/// [`scatter`] of the values below the rows `rows` of a flat nested vector.
+fn scatter_nested(source: &Vector, target: &mut Vector, rows: &[u32], positions: &[u32]) -> Result<()> {
+    let child_missing = || Error::internal("nested vector without a child");
+    match source.logical_type().physical_type() {
+        crate::PhysicalType::Struct => {
+            let sources = source.struct_children().ok_or_else(child_missing)?;
+            let targets = target.struct_children_mut().ok_or_else(child_missing)?;
+            for (source, target) in sources.iter().zip(targets) {
+                scatter_rows(source, target, rows.to_vec(), positions)?;
+            }
+        }
+        crate::PhysicalType::List => {
+            let (elements, _) = source.list_child().ok_or_else(child_missing)?;
+            let start = target.list_child().map_or(0, |(_, size)| size);
+            let mut size = start;
+            let mut selected = Vec::new();
+            let entries = source.values::<ListEntry>();
+            let new_entries = target.values_mut::<ListEntry>();
+            for (&row, &position) in rows.iter().zip(positions) {
+                let ListEntry { offset, length } = entries[row as usize];
+                new_entries[position as usize] = ListEntry::new(size, length as usize);
+                selected.extend((offset..offset + length).map(|element| element as u32));
+                size += length as usize;
+            }
+            let child = target.list_child_mut().ok_or_else(child_missing)?;
+            if child.row_capacity() < size {
+                child.resize(size.max(child.row_capacity() * 2));
+            }
+            let element_positions: Vec<u32> = (start as u32..size as u32).collect();
+            scatter_rows(elements, child, selected, &element_positions)?;
+            target.set_list_size(size);
+        }
+        _ => {
+            let (_, length) = source.logical_type().array_child().ok_or_else(child_missing)?;
+            let elements_of = |rows: &[u32]| -> Vec<u32> {
+                rows.iter()
+                    .flat_map(|&row| row * length..(row + 1) * length)
+                    .collect()
+            };
+            let elements = source.array_child().ok_or_else(child_missing)?;
+            let child = target.array_child_mut().ok_or_else(child_missing)?;
+            scatter_rows(elements, child, elements_of(rows), &elements_of(positions))?;
+        }
+    }
+    Ok(())
+}
+
+fn scatter_rows(source: &Vector, target: &mut Vector, rows: Vec<u32>, positions: &[u32]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    scatter(&source.slice(&SelectionVector::new(rows)), target, positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LogicalType, SelectionVector, Value};
+    use crate::{LogicalType, Value};
 
     fn int_vector(values: &[Option<i32>]) -> Vector {
         let mut vector = Vector::flat(LogicalType::INTEGER, values.len());
@@ -386,6 +461,58 @@ mod tests {
                 Value::integer(1)
             ]
         );
+    }
+
+    #[test]
+    fn scatter_writes_nested_values() {
+        let struct_type = LogicalType::struct_type(vec![("s".into(), LogicalType::VARCHAR)]);
+        let list_type = LogicalType::list(struct_type.clone());
+        let array_type = LogicalType::array(list_type.clone(), 2);
+        let list = |texts: &[&str]| {
+            let values = texts
+                .iter()
+                .map(|text| Value::struct_value(vec![("s".into(), Value::varchar(*text))]))
+                .collect();
+            Value::list(struct_type.clone(), values)
+        };
+        let array = |a, b| Value::array(list_type.clone(), vec![a, b]);
+        let null = Value::null(array_type.clone());
+        let rows = [
+            array(list(&["a string longer than inline", "b"]), list(&[])),
+            null.clone(),
+            array(Value::null(list_type.clone()), list(&["c"])),
+        ];
+        let mut source = Vector::flat(array_type.clone(), rows.len());
+        for (row, value) in rows.iter().enumerate() {
+            source.set_value(row, value).unwrap();
+        }
+        let mut target = Vector::flat(array_type, 4);
+        target.set_null(0);
+        scatter(&source, &mut target, &[3, 1, 0]).unwrap();
+        // Overwrites a value of the first call, and reads a dictionary.
+        let sliced = source.slice(&SelectionVector::new(vec![2, 1]));
+        scatter(&sliced, &mut target, &[3, 2]).unwrap();
+        let values: Vec<_> = (0..4).map(|row| target.get_value(row)).collect();
+        assert_eq!(values, [rows[2].clone(), null.clone(), null, rows[2].clone()]);
+    }
+
+    /// The fields of a NULL struct are NULL. A value written over it has its own.
+    #[test]
+    fn scatter_over_a_null_struct_writes_its_fields() {
+        let ty = LogicalType::struct_type(vec![
+            ("a".into(), LogicalType::INTEGER),
+            ("b".into(), LogicalType::VARCHAR),
+        ]);
+        let value = |a, b| Value::struct_value(vec![("a".into(), a), ("b".into(), b)]);
+        let first = value(Value::integer(1), Value::null(LogicalType::VARCHAR));
+        let second = value(Value::null(LogicalType::INTEGER), Value::varchar("b"));
+        let mut source = Vector::flat(ty.clone(), 2);
+        source.set_value(0, &first).unwrap();
+        source.set_value(1, &second).unwrap();
+        let mut target = source.select_rows(&[None, None, Some(1)]);
+        scatter(&source, &mut target, &[0, 1]).unwrap();
+        let values: Vec<_> = (0..3).map(|row| target.get_value(row)).collect();
+        assert_eq!(values, [first, second.clone(), second]);
     }
 
     #[test]

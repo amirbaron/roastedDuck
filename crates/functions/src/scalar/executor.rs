@@ -60,13 +60,13 @@ pub fn str_at(vector: &Vector, row: usize) -> Option<&[u8]> {
 }
 
 /// An argument prepared for row access.
-struct Input<'a, A: ScalarArg> {
+pub(crate) struct Input<'a, A: ScalarArg> {
     vector: &'a Vector,
     unified: Unified<'a, A::Native>,
 }
 
 impl<'a, A: ScalarArg> Input<'a, A> {
-    fn new(vector: &'a Vector) -> Self {
+    pub(crate) fn new(vector: &'a Vector) -> Self {
         Self {
             vector,
             unified: vector.unified::<A::Native>(),
@@ -74,7 +74,7 @@ impl<'a, A: ScalarArg> Input<'a, A> {
     }
 
     #[inline]
-    fn get(&self, row: usize) -> Option<A::Item<'a>> {
+    pub(crate) fn get(&self, row: usize) -> Option<A::Item<'a>> {
         let slot = self.unified.slot(row);
         self.unified
             .validity
@@ -119,24 +119,34 @@ impl<T: NativeType> ScalarOutput for T {
                 }
             }
         }
-        if !nulls.is_empty() {
-            let validity = result.validity_mut();
-            for row in nulls {
-                validity.set_invalid(row, rows);
-            }
-        }
+        result.validity_mut().set_all_invalid(nulls, rows);
         Ok(())
     }
 }
 
 /// DuckDB's `string_t::MAX_STRING_SIZE`.
-const MAX_STRING_SIZE: u64 = u32::MAX as u64;
+pub const MAX_STRING_SIZE: u64 = u32::MAX as u64;
 
 /// The error for a string result longer than DuckDB supports (`StringHeap::EmptyString`).
 pub fn string_too_large(size: u64) -> roastedduck_common::Error {
     roastedduck_common::Error::out_of_range(format!(
         "Cannot create a string of size: '{size}', the maximum supported string size is: '{MAX_STRING_SIZE}'"
     ))
+}
+
+/// Appends `unit` repeated until it fills `size` bytes, the last repetition cut off if need be.
+pub fn append_repeated(out: &mut Vec<u8>, unit: &[u8], size: usize) {
+    let start = out.len();
+    out.reserve(size);
+    out.extend_from_slice(&unit[..unit.len().min(size)]);
+    // Double what is there.
+    loop {
+        let filled = out.len() - start;
+        if filled == 0 || filled == size {
+            return;
+        }
+        out.extend_from_within(start..start + filled.min(size - filled));
+    }
 }
 
 /// A string result: the kernel appends the row's bytes to the given buffer.
@@ -170,12 +180,7 @@ impl ScalarOutput for StrOut {
             }
         }
         result.add_heap(heap);
-        if !nulls.is_empty() {
-            let validity = result.validity_mut();
-            for row in nulls {
-                validity.set_invalid(row, rows);
-            }
-        }
+        result.validity_mut().set_all_invalid(nulls, rows);
         Ok(())
     }
 }

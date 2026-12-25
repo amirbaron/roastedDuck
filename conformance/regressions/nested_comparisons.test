@@ -1,0 +1,48 @@
+# name: conformance/regressions/nested_comparisons.test
+# description: Compare collated string leaves by field and export lambdas with captures.
+# group: [regressions]
+
+query II
+SELECT list_contains([{'a':'Foo','b':'BAR'}],{'B':'BAR','A':'foo' COLLATE nocase}),
+       list_contains([{'a':'Foo','b':'BAR'}],{'b':'bar','a':'foo' COLLATE nocase});
+----
+true	false
+
+query III
+SELECT list_has_any(['a','b'],['A' COLLATE nocase]),
+       list_has_all(['A' COLLATE nocase,'B'],['b','a']),
+       list_position([['A','B'],['A','C']], ['a' COLLATE nocase,'c']);
+----
+true	true	2
+
+statement error
+SELECT list_contains(['x' COLLATE nocase], 'x' COLLATE noaccent);
+----
+Cannot combine types with different collation
+
+statement ok
+CREATE SEQUENCE witness;
+
+query II
+SELECT cast_to_type(1, nextval('witness')),nextval('witness');
+----
+1	1
+
+statement ok
+SET debug_verify_statement='explain_sql_strict';
+
+query TI
+SELECT list_transform(l, lambda x: list_transform(l, lambda y: x + y + c)),
+       list_reduce(l,lambda a,b,i:a+b+i+c,10::BIGINT)
+FROM (VALUES ([1,2], 3)) t(l,c);
+----
+[[5, 6], [6, 7]]	22
+
+query TI
+SELECT v,count(*) FROM (
+ SELECT CASE WHEN i=2 THEN NULL ELSE struct_pack(v := s COLLATE NOCASE) END v
+ FROM (VALUES (0,'A'),(1,'a'),(2,'A')) t(i,s)
+) GROUP BY v ORDER BY v NULLS LAST;
+----
+{'v': A}	2
+NULL	1

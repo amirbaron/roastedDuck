@@ -1,8 +1,9 @@
 //! DuckDB's `RandomEngine`: a `pcg32` generator (PCG XSH-RR 64/32 with the default
 //! stream), ported bit for bit so that `setseed` reproduces DuckDB's sequences.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use roastedduck_types::Uuid;
 
 /// The LCG multiplier of `pcg32`.
 const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
@@ -13,22 +14,37 @@ const INCREMENT: u64 = 1_442_695_040_888_963_407;
 #[derive(Clone, Debug)]
 pub struct RandomEngine {
     state: u64,
+    /// Whether it was given its seed, so that its numbers can be repeated.
+    explicitly_seeded: bool,
+}
+
+/// A seed from the operating system (`EntropySeed`). A process forked from this one, which has
+/// a copy of every generator, gets another one.
+fn entropy_seed() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |elapsed| elapsed.as_nanos() as u64)
+    })
 }
 
 impl Default for RandomEngine {
     /// An engine seeded from the operating system's randomness (DuckDB's
     /// `RandomEngine(-1)`).
     fn default() -> Self {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(0x5eed);
-        Self::new(hasher.finish())
+        Self {
+            explicitly_seeded: false,
+            ..Self::new(entropy_seed())
+        }
     }
 }
 
 impl RandomEngine {
     /// An engine seeded with `seed`.
     pub fn new(seed: u64) -> Self {
-        let mut engine = Self { state: 0 };
+        let mut engine = Self {
+            state: 0,
+            explicitly_seeded: true,
+        };
         engine.set_seed(seed);
         engine
     }
@@ -36,6 +52,27 @@ impl RandomEngine {
     /// Reseeds the engine (`pcg32::seed`, which also resets the stream).
     pub fn set_seed(&mut self, seed: u64) {
         self.state = Self::bump(seed.wrapping_add(INCREMENT));
+        self.explicitly_seeded = true;
+    }
+
+    /// A seed for another generator (`NextSeed`).
+    pub fn next_seed(&mut self) -> u64 {
+        let seed = self.next_random_integer64();
+        if self.explicitly_seeded {
+            seed
+        } else {
+            seed ^ entropy_seed()
+        }
+    }
+
+    /// A 32-bit seed for another generator (`NextSeed32`).
+    pub fn next_seed32(&mut self) -> u32 {
+        let seed = self.next_random_integer();
+        if self.explicitly_seeded {
+            seed
+        } else {
+            seed ^ entropy_seed() as u32
+        }
     }
 
     #[inline]
@@ -102,6 +139,37 @@ impl RandomEngine {
     /// A random double in `[min, max)` from 32 random bits (`NextRandom32(min, max)`).
     pub fn next_random32_in(&mut self, min: f64, max: f64) -> f64 {
         min + self.next_random32() * (max - min)
+    }
+
+    /// A random version 4 UUID (DuckDB's `UUIDv4::GenerateRandomUUID`, which stores the bytes
+    /// without flipping the top bit).
+    pub fn uuid_v4(&mut self) -> Uuid {
+        let mut bytes = [0u8; 16];
+        for chunk in bytes.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&self.next_random_integer().to_le_bytes());
+        }
+        bytes[8] = (bytes[8] & 0xBF) | 0x80;
+        bytes[6] = (bytes[6] & 0x4F) | 0x40;
+        Uuid(i128::from_be_bytes(bytes))
+    }
+
+    /// A random version 7 UUID with the current time (DuckDB's `UUIDv7::GenerateRandomUUID`).
+    #[allow(clippy::cast_possible_truncation, reason = "byte extraction")]
+    pub fn uuid_v7(&mut self) -> Uuid {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let mut bytes = [0u8; 16];
+        bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+        let a = self.next_random_integer().to_be_bytes();
+        let b = self.next_random_integer().to_be_bytes();
+        let c = self.next_random_integer().to_be_bytes();
+        bytes[6..10].copy_from_slice(&a);
+        bytes[10..14].copy_from_slice(&b);
+        bytes[14..16].copy_from_slice(&c[..2]);
+        bytes[6] = (bytes[6] & 0x0f) | (7 << 4);
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_u128(u128::from_be_bytes(bytes))
     }
 
     /// A uniform integer in `[0, bound]` as libc++'s `uniform_int_distribution` draws it

@@ -111,11 +111,15 @@ pub fn read_legacy_index_storage(
     })
 }
 
-/// Whether `options` ask for the v1.0.0 layout (the default when the option is absent).
+/// Whether `options` ask for the v1.0.0 layout (the default when the option is absent):
+/// `option != Value(false)`, so an INTEGER 0, which the WAL's options hold, does not.
 fn wants_v1_0_0_storage(options: &CaseInsensitiveMap<Value>) -> bool {
     options
         .get("v1_0_0_storage")
-        .is_none_or(|value| value.as_bool() != Some(false))
+        .is_none_or(|value| match value.as_bool() {
+            Some(flag) => flag,
+            None => value.as_i128().is_none_or(|number| number != 0),
+        })
 }
 
 impl Art {
@@ -139,6 +143,13 @@ impl Art {
         self.tree = Node::default();
         self.persisted_deprecated_layout = false;
         self.buffer_loader = Some(loader);
+        // Existing buffers keep the `Node256Leaf` layout they were written with.
+        if let Some(stored) = NType::Node256Leaf
+            .allocator_index()
+            .and_then(|index| info.allocator_infos.get(index))
+        {
+            self.node256_leaf_size = Self::persisted_node256_leaf_size(stored.segment_size)?;
+        }
         self.init_allocators()?;
         for (allocator, stored) in self.allocators.iter_mut().zip(&info.allocator_infos) {
             if stored.segment_size != allocator.segment_size() as u64 {

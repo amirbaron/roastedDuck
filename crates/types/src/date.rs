@@ -126,6 +126,7 @@ impl Date {
     pub const MAX: Self = Self(i32::MAX - 1);
 
     /// Whether the date is neither `infinity` nor `-infinity`.
+    #[inline]
     pub const fn is_finite(self) -> bool {
         self.0 != Self::INFINITY.0 && self.0 != Self::NEG_INFINITY.0
     }

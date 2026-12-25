@@ -36,34 +36,47 @@ fn property(codepoint: i32) -> (usize, u8, u8) {
     )
 }
 
+/// `Utf8Proc::UTF8ToCodepoint` (2.0.1): the code point at `offset` and its length; the
+/// sequence length comes from the lead byte, and its bytes must all be there.
 fn codepoint(bytes: &[u8], offset: usize) -> Result<(i32, usize)> {
-    let byte = |n| i32::from(bytes.get(offset + n).copied().unwrap_or(0));
+    let rest = bytes.get(offset..).unwrap_or_default();
+    let byte = |n: usize| i32::from(rest.get(n).copied().unwrap_or(0));
     let u0 = byte(0);
     if u0 <= 127 {
         return Ok((u0, 1));
     }
+    let needed = match u0 {
+        240..=247 => 4,
+        224..=239 => 3,
+        192..=223 => 2,
+        _ => {
+            return Err(Error::invalid_input(
+                "invalid lead byte detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8",
+            ));
+        }
+    };
+    if rest.len() < needed {
+        return Err(Error::invalid_input(
+            "truncated UTF-8 sequence detected in Utf8Proc::UTF8ToCodepoint",
+        ));
+    }
     let u1 = byte(1);
-    if (192..=223).contains(&u0) {
+    if needed == 2 {
         return Ok(((u0 - 192) * 64 + u1 - 128, 2));
     }
     if u0 == 0xed && u1 & 0xa0 == 0xa0 {
-        return Err(Error::internal(
+        return Err(Error::invalid_input(
             "invalid code point detected in Utf8Proc::UTF8ToCodepoint (0xd800 to 0xdfff), likely due to invalid UTF-8",
         ));
     }
     let u2 = byte(2);
-    if (224..=239).contains(&u0) {
+    if needed == 3 {
         return Ok(((u0 - 224) * 4096 + (u1 - 128) * 64 + u2 - 128, 3));
     }
     let u3 = byte(3);
-    if (240..=247).contains(&u0) {
-        return Ok((
-            (u0 - 240) * 262_144 + (u1 - 128) * 4096 + (u2 - 128) * 64 + u3 - 128,
-            4,
-        ));
-    }
-    Err(Error::internal(
-        "invalid code point detected in Utf8Proc::UTF8ToCodepoint, likely due to invalid UTF-8",
+    Ok((
+        (u0 - 240) * 262_144 + (u1 - 128) * 4096 + (u2 - 128) * 64 + u3 - 128,
+        4,
     ))
 }
 
@@ -124,8 +137,41 @@ fn grapheme_break(left: i32, right: i32, state: &mut (u8, u8)) -> bool {
     permitted
 }
 
+/// The width of each ASCII character (`property(c).0`), looked up once.
+fn ascii_widths() -> &'static [u8; 128] {
+    static WIDTHS: std::sync::OnceLock<[u8; 128]> = std::sync::OnceLock::new();
+    WIDTHS.get_or_init(|| {
+        let mut widths = [0; 128];
+        for (c, width) in (0i32..).zip(widths.iter_mut()) {
+            *width = property(c).0 as u8;
+        }
+        widths
+    })
+}
+
 /// Next cluster boundary and the width of its first codepoint.
+///
+/// Two ASCII characters are always separate clusters but a CR followed by an LF (ASCII has
+/// only controls, CR, LF and "other" grapheme classes: GB3 to GB5 and GB999), so the common
+/// case skips the property table's binary searches; the result is the same.
 pub(crate) fn cluster(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
+    if let Some(&first) = bytes.get(start)
+        && first.is_ascii()
+    {
+        let width = usize::from(ascii_widths()[usize::from(first)]);
+        match bytes.get(start + 1) {
+            None => return Ok((bytes.len(), width)),
+            Some(&second) if second.is_ascii() && !(first == b'\r' && second == b'\n') => {
+                return Ok((start + 1, width));
+            }
+            _ => {}
+        }
+    }
+    cluster_by_properties(bytes, start)
+}
+
+/// [`cluster`] by the grapheme break rules over the property table.
+fn cluster_by_properties(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
     let (mut previous, mut size) = codepoint(bytes, start)?;
     let width = property(previous).0;
     let mut offset = start;
@@ -141,5 +187,32 @@ pub(crate) fn cluster(bytes: &[u8], start: usize) -> Result<(usize, usize)> {
         }
         previous = next;
         size = next_size;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ASCII fast path gives the grapheme rules' answer for every pair, at the end and
+    /// before a non-ASCII codepoint.
+    #[test]
+    fn ascii_fast_path_matches_the_properties() {
+        for first in 0u8..128 {
+            let seconds = (0u8..128)
+                .map(|b| vec![b])
+                .chain([vec![0xcc, 0x81], vec![0xe2, 0x94, 0x80]]);
+            for second in seconds {
+                let text = [&[first][..], &second, b"x"].concat();
+                assert_eq!(
+                    cluster(&text, 0).unwrap(),
+                    cluster_by_properties(&text, 0).unwrap()
+                );
+            }
+            assert_eq!(
+                cluster(&[first], 0).unwrap(),
+                cluster_by_properties(&[first], 0).unwrap()
+            );
+        }
     }
 }

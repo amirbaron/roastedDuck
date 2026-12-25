@@ -156,12 +156,12 @@ impl<V, K> DefaultValue for CaseInsensitiveMap<V, K> {
     }
 }
 
-impl DefaultValue for CaseInsensitiveSet {
+impl<K> DefaultValue for CaseInsensitiveSet<K> {
     fn is_default(&self) -> bool {
-        self.is_empty()
+        self.iter_keys().len() == 0
     }
 
     fn default_value() -> Self {
-        Self::new()
+        Self::default()
     }
 }

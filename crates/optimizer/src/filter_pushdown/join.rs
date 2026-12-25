@@ -5,19 +5,69 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use roastedduck_ast::{ExpressionType, JoinRefType, JoinType};
 use roastedduck_common::{Error, Result};
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::binding_rewrite::{projection_map_mut, promote_join_side, remap_projection_map};
+use roastedduck_planner::operator::{JoinCondition, split_predicates};
 use roastedduck_planner::{
-    Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType, create_join,
-    extract_join_conditions,
+    ColumnBinding, Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType,
+    create_join, extract_join_conditions,
 };
-use roastedduck_types::Value;
+use roastedduck_types::{LogicalType, Value};
 
 use super::{Filter, FilterPushdown, empty_result, table_references};
 use crate::expression_rewriter::ExpressionRewriter;
 use crate::expression_util::{
-    boolean_value, can_throw, enumerate_expression, evaluate_scalar, replace_column_refs,
+    boolean_value, can_throw, enumerate_expression, replace_column_refs, try_evaluate_scalar,
 };
 use crate::filter_combiner::{FilterCombiner, FilterResult};
+
+/// Recombine bounds before splitting the input filters if a join
+/// inequality might propagate a constant bound from another relation.
+fn has_transitive_join_bounds(filters: &[Filter]) -> bool {
+    let mut bounded = BTreeSet::new();
+    for filter in filters {
+        if filter.bindings.len() != 1 {
+            continue;
+        }
+        let has_bound = match &filter.filter.kind {
+            ExpressionKind::Comparison(cmp) => cmp.left.is_foldable() || cmp.right.is_foldable(),
+            ExpressionKind::Between(cmp) => cmp.lower.is_foldable() || cmp.upper.is_foldable(),
+            _ => false,
+        };
+        if has_bound {
+            bounded.extend(filter.bindings.iter().copied());
+        }
+    }
+    !bounded.is_empty()
+        && filters.iter().any(|filter| {
+            filter.bindings.len() >= 2
+                && matches!(
+                    filter.filter.expression_type,
+                    ExpressionType::CompareGreaterthan
+                        | ExpressionType::CompareGreaterthanorequalto
+                        | ExpressionType::CompareLessthan
+                        | ExpressionType::CompareLessthanorequalto
+                )
+                && matches!(&filter.filter.kind, ExpressionKind::Comparison(cmp)
+                if cmp.right.as_column_ref().is_some_and(|r| bounded.contains(&r.binding.table_index)))
+        })
+}
+
+/// A cross-relation predicate containing a long IN list must stay a
+/// filter until statistics can simplify it or the IN rewrite creates
+/// a MARK join. Turning it into an arbitrary join hides the expression.
+fn with_deferred_filters(input: LogicalOperator, expressions: Vec<Expression>) -> LogicalOperator {
+    if expressions.is_empty() {
+        return input;
+    }
+    let estimate = input.estimated_cardinality;
+    let mut result = LogicalOperator::new(LogicalKind::Filter {
+        projection_map: Vec::new(),
+    })
+    .with_expressions(expressions)
+    .with_children(vec![input]);
+    result.estimated_cardinality = estimate;
+    result
+}
 
 /// The side of a join a set of tables belongs to (DuckDB's `JoinSide::GetJoinSide` over
 /// bindings): tables not on the left are on the right.
@@ -39,7 +89,16 @@ fn join_info(op: &LogicalOperator) -> Option<(JoinType, Vec<u64>, Vec<u64>)> {
             join.left_projection_map.clone(),
             join.right_projection_map.clone(),
         )),
-        LogicalKind::AnyJoin { join_type, .. } => Some((*join_type, Vec::new(), Vec::new())),
+        LogicalKind::AnyJoin {
+            join_type,
+            left_projection_map,
+            right_projection_map,
+            ..
+        } => Some((
+            *join_type,
+            left_projection_map.clone(),
+            right_projection_map.clone(),
+        )),
         _ => None,
     }
 }
@@ -61,6 +120,37 @@ fn take_children(op: &mut LogicalOperator) -> Result<(LogicalOperator, LogicalOp
     }
 }
 
+/// Once a MARK join is reduced to SEMI, a null-safe equality is equivalent to regular equality
+/// if either join key is known not to be NULL; regular equality unlocks the run-time join
+/// filters (DuckDB 2.0.1's `SimplifyNullSafeSemiJoinConditions`).
+fn simplify_null_safe_semi_join_conditions(
+    context: &roastedduck_planner::ClientContext,
+    op: &mut LogicalOperator,
+) {
+    let analyzer = crate::expression_nullability::NotNullExpressionAnalyzer::new(None).with_context(context);
+    let (left, right) = (&op.children[0], &op.children[1]);
+    let LogicalKind::ComparisonJoin(join) = &op.kind else {
+        return;
+    };
+    let simplify: Vec<bool> = join
+        .conditions
+        .iter()
+        .map(|condition| {
+            condition.comparison == ExpressionType::CompareNotDistinctFrom
+                && (analyzer.is_not_null(left, &condition.left)
+                    || analyzer.is_not_null(right, &condition.right))
+        })
+        .collect();
+    let LogicalKind::ComparisonJoin(join) = &mut op.kind else {
+        return;
+    };
+    for (condition, simplify) in join.conditions.iter_mut().zip(simplify) {
+        if simplify {
+            condition.comparison = ExpressionType::CompareEqual;
+        }
+    }
+}
+
 /// Replaces column references of the right side by NULL (DuckDB's `ReplaceColRefWithNull`).
 fn replace_right_with_null(expression: &mut Expression, right: &BTreeSet<u64>) {
     replace_column_refs(expression, &mut |column| {
@@ -71,6 +161,32 @@ fn replace_right_with_null(expression: &mut Expression, right: &BTreeSet<u64>) {
     });
 }
 
+/// Makes `op`, which replaces an inner join that emitted `output`, emit the same bindings in
+/// the same order: the operators above may select its columns by position. DuckDB keeps the
+/// residual predicate among the join's conditions; here it is a filter above the join, which
+/// takes over the projection.
+fn keep_output(mut op: LogicalOperator, output: &[ColumnBinding]) -> Result<LogicalOperator> {
+    if op.column_bindings() == output {
+        return Ok(op);
+    }
+    let positions = |bindings: &[ColumnBinding]| -> Result<Vec<u64>> {
+        output
+            .iter()
+            .map(|column| bindings.iter().position(|binding| binding == column))
+            .map(|position| position.map(|position| position as u64))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error::internal("filter pushdown lost an output column of an inner join"))
+    };
+    if let LogicalKind::Filter { projection_map } = &mut op.kind
+        && projection_map.is_empty()
+    {
+        *projection_map = positions(&op.children[0].column_bindings())?;
+        return Ok(op);
+    }
+    let projection_map = positions(&op.column_bindings())?;
+    promote_join_side(op, projection_map)
+}
+
 impl FilterPushdown<'_> {
     /// DuckDB's `PushdownJoin`: dispatches on the join type and restores the projection
     /// maps of the join afterwards.
@@ -79,6 +195,12 @@ impl FilterPushdown<'_> {
             return self.finish_pushdown(op);
         };
         let restore = !left_projection_map.is_empty() || !right_projection_map.is_empty();
+        let child_bindings_before = if restore {
+            [op.children[0].column_bindings(), op.children[1].column_bindings()]
+        } else {
+            [Vec::new(), Vec::new()]
+        };
+        let output_before = if restore { op.column_bindings() } else { Vec::new() };
         let left_bindings = table_references(&op.children[0]);
         let right_bindings = table_references(&op.children[1]);
         let is_asof = op.operator_type() == LogicalOperatorType::LogicalAsofJoin;
@@ -92,9 +214,32 @@ impl FilterPushdown<'_> {
             JoinType::Semi | JoinType::Anti => self.pushdown_semi_anti_join(op)?,
             _ => return self.finish_pushdown(op),
         };
-        if restore && let LogicalKind::ComparisonJoin(join) = &mut result.kind {
-            join.left_projection_map = left_projection_map;
-            join.right_projection_map = right_projection_map;
+        if restore {
+            // The join's projection maps keep selecting the same bindings of its rewritten
+            // children (`RewriteChild`'s `RemapProjectionMap`); an inner join re-created from
+            // its cross product with the same children gets them back (`PushdownInnerJoin`).
+            let join_type_of = |op: &LogicalOperator| join_info(op).map(|(join_type, ..)| join_type);
+            let join_op = if join_type_of(&result).is_some() {
+                Some(&mut result)
+            } else if matches!(&result.kind, LogicalKind::Filter { projection_map } if projection_map.is_empty())
+                && join_type_of(&result.children[0]).is_some_and(|join_type| join_type != JoinType::Inner)
+            {
+                result.children.first_mut()
+            } else if matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Outer) {
+                // An inner join, or an outer join that became one.
+                return keep_output(result, &output_before);
+            } else {
+                None
+            };
+            if let Some(join_op) = join_op {
+                let maps = [left_projection_map, right_projection_map];
+                for (side, (mut map, before)) in maps.into_iter().zip(&child_bindings_before).enumerate() {
+                    remap_projection_map(&mut map, before, &join_op.children[side].column_bindings());
+                    if let Some(target) = projection_map_mut(join_op, side) {
+                        *target = map;
+                    }
+                }
+            }
         }
         Ok(result)
     }
@@ -125,6 +270,11 @@ impl FilterPushdown<'_> {
                         return empty_result(op);
                     }
                 }
+                if let Some(residual) = join.predicate.take()
+                    && self.add_filter(residual)? == FilterResult::Unsatisfiable
+                {
+                    return empty_result(op);
+                }
             }
             _ => {}
         }
@@ -143,12 +293,24 @@ impl FilterPushdown<'_> {
         let mut left_pushdown = self.child();
         let mut right_pushdown = self.child();
         let mut join_expressions = Vec::new();
+        let mut deferred = Vec::new();
+        if has_transitive_join_bounds(&self.filters) {
+            if self.push_filters()? == FilterResult::Unsatisfiable {
+                return empty_result(op);
+            }
+            self.generate_filters();
+        }
         let left_bindings = table_references(&op.children[0]);
         if !self.filters.is_empty() {
             for filter in std::mem::take(&mut self.filters) {
                 match join_side(&filter.bindings, &left_bindings) {
                     JoinSide::Left => left_pushdown.filters.push(filter),
                     JoinSide::Right => right_pushdown.filters.push(filter),
+                    JoinSide::Both | JoinSide::None
+                        if crate::in_clause_rewriter::has_rewritable_in_clause(&filter.filter) =>
+                    {
+                        deferred.push(filter.filter);
+                    }
                     JoinSide::Both | JoinSide::None => join_expressions.push(filter.filter),
                 }
             }
@@ -158,7 +320,7 @@ impl FilterPushdown<'_> {
         let mut right = right_pushdown.rewrite(right)?;
         if join_expressions.is_empty() {
             op.children = vec![left, right];
-            return Ok(op);
+            return Ok(with_deferred_filters(op, deferred));
         }
         let mut conditions: Vec<JoinCondition> = Vec::new();
         let mut arbitrary_expressions = Vec::new();
@@ -188,7 +350,7 @@ impl FilterPushdown<'_> {
                 join.estimated_cardinality = Some(estimate);
             }
         }
-        Ok(new_op)
+        Ok(with_deferred_filters(new_op, deferred))
     }
 
     /// Whether a filter is NULL or false once the right side is NULL, i.e. it removes the
@@ -205,7 +367,11 @@ impl FilterPushdown<'_> {
             if !expression.is_foldable() {
                 return Ok(false);
             }
-            let value = evaluate_scalar(self.optimizer.context(), expression)?;
+            // An error does not show that the NULL rows are filtered out: the filter may never
+            // be evaluated (`TryEvaluateScalar`).
+            let Some(value) = try_evaluate_scalar(self.optimizer.context(), expression) else {
+                continue;
+            };
             if boolean_value(&value)? != Some(true) {
                 return Ok(true);
             }
@@ -235,6 +401,11 @@ impl FilterPushdown<'_> {
                     condition.left.clone(),
                     condition.right.clone(),
                 ))?;
+            }
+            let mut residual: Vec<_> = join.predicate.iter().cloned().collect();
+            split_predicates(&mut residual);
+            for predicate in residual {
+                filter_combiner.add_filter(predicate)?;
             }
         }
         let mut remaining_filters: Vec<Filter> = Vec::new();
@@ -277,13 +448,21 @@ impl FilterPushdown<'_> {
         right_pushdown.generate_filters();
         let (left, right) = take_children(&mut op)?;
         let left = left_pushdown.rewrite(left)?;
-        let mut never_matches = false;
-        if let LogicalKind::AnyJoin { join_type, condition } = &op.kind {
-            let join_type = *join_type;
-            let condition = (**condition).clone();
-            never_matches =
-                self.add_filter(condition)? == FilterResult::Unsatisfiable && join_type == JoinType::Left;
-        }
+        let predicate = match &op.kind {
+            LogicalKind::AnyJoin { condition, .. } => Some(condition.as_ref()),
+            LogicalKind::ComparisonJoin(join) if op_type == LogicalOperatorType::LogicalComparisonJoin => {
+                join.predicate.as_ref()
+            }
+            _ => None,
+        };
+        // Test ON separately from WHERE. Even a satisfiable residual must
+        // never become a post-join filter on the NULL-extended rows.
+        let never_matches = if let Some(expr) = predicate {
+            op.join_type() == Some(JoinType::Left)
+                && self.child().add_filter(expr.clone())? == FilterResult::Unsatisfiable
+        } else {
+            false
+        };
         let op = if never_matches {
             // The condition is never true: the right side contributes one NULL row.
             let null_side = self.null_row_of(right)?;
@@ -304,10 +483,15 @@ impl FilterPushdown<'_> {
         op.resolve_operator_types()?;
         let mut groups: BTreeMap<u64, Vec<Expression>> = BTreeMap::new();
         for (binding, ty) in bindings.iter().zip(&op.types) {
-            groups
-                .entry(binding.table_index)
-                .or_default()
-                .push(Expression::constant(Value::null(ty.clone())));
+            // The input may leave out columns of its tables; the others keep their positions.
+            let columns = groups.entry(binding.table_index).or_default();
+            let position = binding.column_index as usize;
+            if columns.len() <= position {
+                columns.resize_with(position + 1, || {
+                    Expression::constant(Value::null(LogicalType::SQLNULL))
+                });
+            }
+            columns[position] = Expression::constant(Value::null(ty.clone()));
         }
         let mut result: Option<LogicalOperator> = None;
         for (table_index, expressions) in groups {
@@ -381,6 +565,9 @@ impl FilterPushdown<'_> {
         let mut right_pushdown = right_pushdown;
         let right = right_pushdown.rewrite(right)?;
         op.children = vec![left, right];
+        if op.join_type() == Some(JoinType::Semi) {
+            simplify_null_safe_semi_join_conditions(self.optimizer.context(), &mut op);
+        }
         Ok(self.push_final_filters(op))
     }
 
@@ -409,6 +596,7 @@ impl FilterPushdown<'_> {
     /// simplify the join.
     fn pushdown_semi_anti_join(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
         let join_type = op.join_type();
+        let left_bindings_before = op.children[0].column_bindings();
         let (left, right) = take_children(&mut op)?;
         let left = self.rewrite(left)?;
         let right = self.child().rewrite(right)?;
@@ -424,8 +612,19 @@ impl FilterPushdown<'_> {
         if right_empty {
             match join_type {
                 Some(JoinType::Anti) => {
+                    // Nothing to match against: every left row passes, and the join's output
+                    // layout stays (`PromoteJoinSide`).
+                    let mut left_projection_map = match &mut op.kind {
+                        LogicalKind::ComparisonJoin(join) => std::mem::take(&mut join.left_projection_map),
+                        _ => Vec::new(),
+                    };
                     let left = op.children.swap_remove(0);
-                    return Ok(left);
+                    remap_projection_map(
+                        &mut left_projection_map,
+                        &left_bindings_before,
+                        &left.column_bindings(),
+                    );
+                    return promote_join_side(left, left_projection_map);
                 }
                 Some(JoinType::Semi) => return empty_result(op),
                 _ => {}

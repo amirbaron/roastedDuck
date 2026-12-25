@@ -1,17 +1,21 @@
 //! Comparisons with constants (DuckDB's `ComparisonSimplificationRule`): a comparison
-//! with NULL is NULL, and `CAST(x AS T) <op> constant` compares `x` with the constant
+//! with NULL is NULL or a check for NULL, a comparison with a comparison's outcome is that
+//! comparison or its negation, and `CAST(x AS T) <op> constant` compares `x` with the constant
 //! cast back when the cast is invertible. Also `CAST(x AS T) IN (constants)` (DuckDB's
 //! `InClauseSimplificationRule`).
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_function::cast::ValueCast;
-use roastedduck_planner::{Expression, ExpressionKind};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalOperatorType};
 use roastedduck_types::{Date, LogicalType, LogicalTypeId, Value};
 
 use super::RuleOutcome;
+use super::not_simplification::negate_comparison;
 use crate::expression_rewriter::RuleContext;
-use crate::expression_util::{cast_is_invertible, constant_or_null, evaluate_scalar, try_evaluate_scalar};
+use roastedduck_planner::expression::cast_is_invertible;
+
+use crate::expression_util::{constant_or_null, evaluate_scalar, try_evaluate_scalar};
 
 /// The microseconds in a day.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -31,6 +35,9 @@ fn date_timestamp_comparison(
     let Some(timestamp) = constant.as_timestamp() else {
         return Ok(Ok(Some(cast_constant.clone())));
     };
+    if !timestamp.is_finite() {
+        return Ok(Ok(None));
+    }
     if timestamp.0.rem_euclid(MICROS_PER_DAY) == 0 {
         return Ok(Ok(Some(cast_constant.clone())));
     }
@@ -64,10 +71,32 @@ fn date_timestamp_comparison(
     Ok(Ok(Some(cast_constant.clone())))
 }
 
+/// Whether every value of the integral `source_type` survives a cast to the floating point
+/// `target_type` (DuckDB's `IsLosslessIntegralToFloatingCast`).
+fn is_lossless_integral_to_floating_cast(source_type: &LogicalType, target_type: &LogicalType) -> bool {
+    use LogicalTypeId as L;
+    match target_type.id() {
+        L::Double => matches!(
+            source_type.id(),
+            L::TinyInt | L::SmallInt | L::Integer | L::UTinyInt | L::USmallInt | L::UInteger
+        ),
+        L::Float => matches!(
+            source_type.id(),
+            L::TinyInt | L::SmallInt | L::UTinyInt | L::USmallInt
+        ),
+        _ => false,
+    }
+}
+
+/// The side of a comparison that replaces it.
+fn take(side: &mut Expression) -> Expression {
+    std::mem::replace(side, Expression::constant(Value::default()))
+}
+
 pub fn comparison_simplification(
     context: &RuleContext<'_>,
     expression: &mut Expression,
-    _: bool,
+    is_root: bool,
 ) -> Result<RuleOutcome> {
     let comparison_type = expression.expression_type;
     let ExpressionKind::Comparison(comparison) = &mut expression.kind else {
@@ -100,25 +129,67 @@ pub fn comparison_simplification(
         ))));
     }
     let column_ref_expr = if column_ref_left {
-        &comparison.left
+        &mut comparison.left
     } else {
-        &comparison.right
+        &mut comparison.right
     };
+    if constant_value.is_null() && matches!(column_ref_expr.kind, ExpressionKind::ColumnRef(_)) {
+        let check = if comparison_type == ExpressionType::CompareNotDistinctFrom {
+            ExpressionType::OperatorIsNull
+        } else {
+            ExpressionType::OperatorIsNotNull
+        };
+        let column = take(column_ref_expr);
+        return Ok(RuleOutcome::Replaced(Expression::operator(
+            check,
+            LogicalType::BOOLEAN,
+            vec![column],
+        )));
+    }
+    if let (ExpressionKind::Comparison(_), Some(outcome)) = (&column_ref_expr.kind, constant_value.as_bool())
+    {
+        // Where only true passes, NULL and false are the same.
+        let in_filter = is_root && context.op_type == LogicalOperatorType::LogicalFilter;
+        if comparison_type == ExpressionType::CompareEqual
+            || (comparison_type == ExpressionType::CompareNotDistinctFrom && in_filter)
+        {
+            if !outcome && let Some(negated) = negate_comparison(column_ref_expr.expression_type) {
+                column_ref_expr.expression_type = negated;
+            }
+            return Ok(RuleOutcome::Replaced(take(column_ref_expr)));
+        }
+    }
     let ExpressionKind::Cast(cast) = &column_ref_expr.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
+    // The comparison can move to the uncast side when the cast is invertible: a cast that
+    // can lose values (a narrowing integer cast, ...) would also lose its error.
     let target_type = cast.child.return_type.clone();
-    if !cast_is_invertible(&target_type, &column_ref_expr.return_type) {
+    let cast_type = &column_ref_expr.return_type;
+    if !cast_is_invertible(&target_type, cast_type)
+        && !is_lossless_integral_to_floating_cast(&target_type, cast_type)
+    {
         return Ok(RuleOutcome::Unchanged);
     }
     let Ok(cast_constant) = constant_value.try_cast_as(&context.client.casts, &target_type, true) else {
         return Ok(RuleOutcome::Unchanged);
     };
     let mut new_constant = cast_constant.clone();
-    if !cast_constant.is_null() && !cast_is_invertible(&column_ref_expr.return_type, &target_type) {
-        if target_type.id() != LogicalTypeId::Date
-            || column_ref_expr.return_type.id() != LogicalTypeId::Timestamp
-        {
+    // DuckDB's `ConstantCastIsInvertible`: the constant must survive the cast back.
+    let round_trips = || {
+        cast_constant
+            .try_cast_as(&context.client.casts, cast_type, true)
+            .is_ok_and(|round_trip| round_trip == constant_value)
+    };
+    let constant_invertible = cast_constant.is_null()
+        || cast_is_invertible(cast_type, &target_type)
+        || (cast_type.is_integral() && target_type.is_integral())
+        || (is_lossless_integral_to_floating_cast(&target_type, cast_type) && round_trips())
+        || (target_type.id() == LogicalTypeId::Decimal
+            && cast_type.id() == LogicalTypeId::Decimal
+            && round_trips());
+    if !constant_invertible {
+        if target_type.id() != LogicalTypeId::Date || cast_type.id() != LogicalTypeId::Timestamp {
             return Ok(RuleOutcome::Unchanged);
         }
         match date_timestamp_comparison(
@@ -170,6 +241,10 @@ pub fn in_clause_simplification(
     let ExpressionKind::Cast(cast) = &probe.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
+    if cast.try_cast {
+        // A TRY_CAST turns failing values into NULL, which is lost when the cast is removed.
+        return Ok(RuleOutcome::Unchanged);
+    }
     if !matches!(cast.child.kind, ExpressionKind::ColumnRef(_)) {
         return Ok(RuleOutcome::Unchanged);
     }
@@ -194,10 +269,56 @@ pub fn in_clause_simplification(
     for (slot, constant) in operator.children[1..].iter_mut().zip(cast_list) {
         *slot = constant;
     }
-    let probe = std::mem::replace(&mut operator.children[0], Expression::constant(Value::default()));
+    let probe = take(&mut operator.children[0]);
     if let ExpressionKind::Cast(cast) = probe.kind {
         operator.children[0] = cast.child;
     }
     // DuckDB changes the expression in place without reporting it.
     Ok(RuleOutcome::Unchanged)
+}
+
+/// DuckDB's `RowComparisonSimplificationRule`. In a filter, equal rows can
+/// be split into null-safe predicates on same-typed scalar columns.
+pub fn row_comparison_simplification(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    is_root: bool,
+) -> Result<RuleOutcome> {
+    if !is_root
+        || context.op_type != LogicalOperatorType::LogicalFilter
+        || expression.expression_type != ExpressionType::CompareEqual
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let ExpressionKind::Comparison(cmp) = &mut expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let (ExpressionKind::Function(left), ExpressionKind::Function(right)) =
+        (&mut cmp.left.kind, &mut cmp.right.kind)
+    else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*left.function.name != b"row"
+        || &*right.function.name != b"row"
+        || left.children.is_empty()
+        || left.children.len() != right.children.len()
+        || left.children.iter().zip(&right.children).any(|(a, b)| {
+            a.as_column_ref().is_none()
+                || b.as_column_ref().is_none()
+                || a.return_type.is_nested()
+                || a.return_type != b.return_type
+        })
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let conditions = left
+        .children
+        .drain(..)
+        .zip(right.children.drain(..))
+        .map(|(a, b)| Expression::comparison(ExpressionType::CompareNotDistinctFrom, a, b))
+        .collect();
+    Ok(RuleOutcome::Replaced(Expression::conjunction(
+        ExpressionType::ConjunctionAnd,
+        conditions,
+    )))
 }

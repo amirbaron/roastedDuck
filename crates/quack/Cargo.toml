@@ -1,0 +1,17 @@
+[package]
+name = "roastedduck-quack"
+description = "DuckDB's quack client/server protocol: messages, addresses, stream buffers and the HTTP transport."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+roastedduck-common.workspace = true
+roastedduck-serde.workspace = true
+roastedduck-storage = { path = "../storage" }
+roastedduck-types.workspace = true
+openssl = { version = "=0.10.81", features = ["vendored"] }
+
+[lints]
+workspace = true

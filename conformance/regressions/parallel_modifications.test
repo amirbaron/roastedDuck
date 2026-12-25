@@ -1,0 +1,119 @@
+# name: conformance/regressions/parallel_modifications.test
+# description: UPDATE, DELETE and MERGE that change every row group leave the rows, the indexes and the file consistent.
+# group: [regressions]
+
+statement ok
+ATTACH '{TEST_DIR}/parallel_modifications.db' AS db;
+
+statement ok
+USE db;
+
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE t AS SELECT i, i % 1000 g, 'value ' || i s, [i, NULL] l, {'a': i, 'b': i::VARCHAR} st FROM range(700000) r(i);
+
+statement ok
+CREATE INDEX i_idx ON t (i);
+
+query I
+UPDATE t SET g = g + 1, s = s || 'x';
+----
+700000
+
+query I
+UPDATE t SET l = [i + 1], st = {'a': -i, 'b': NULL} WHERE i % 5 = 0;
+----
+140000
+
+query I
+DELETE FROM t WHERE i % 3 = 0;
+----
+233334
+
+query IIIIIII
+SELECT count(*), sum(i), sum(g), sum(length(s)), sum(l[1]), sum(st.a), count(st.b) FROM t;
+----
+466666	163332866667	233566333	5992588	163332960000	97999999997	373333
+
+statement ok
+CHECKPOINT;
+
+query IIIIIII
+SELECT count(*), sum(i), sum(g), sum(length(s)), sum(l[1]), sum(st.a), count(st.b) FROM t;
+----
+466666	163332866667	233566333	5992588	163332960000	97999999997	373333
+
+query IIIII
+SELECT i, g, s, l, st FROM t WHERE i = 500000;
+----
+500000	1	value 500000x	[500001]	{'a': -500000, 'b': NULL}
+
+query I
+MERGE INTO t USING (SELECT i, i % 2 = 0 e FROM t) u ON t.i = u.i WHEN MATCHED AND e THEN UPDATE SET s = 'merged' WHEN MATCHED THEN DELETE;
+----
+466666
+
+query IIII
+SELECT count(*), sum(i), sum(length(s)), count(*) FILTER (s = 'merged') FROM t;
+----
+233333	81666433334	1399998	233333
+
+query I
+MERGE INTO t USING (SELECT i FROM range(600000, 900000) r(i)) u ON t.i = u.i WHEN MATCHED THEN UPDATE SET g = -1 WHEN NOT MATCHED THEN INSERT (i, g, s) VALUES (u.i, -2, 'new');
+----
+300000
+
+query IIIII
+SELECT count(*), sum(i), sum(g), count(*) FILTER (g = -1), count(*) FILTER (g = -2) FROM t;
+----
+500000	284999850000	99433333	33333	266667
+
+statement ok
+BEGIN;
+
+query I
+UPDATE t SET s = 'only here' WHERE i = 500002;
+----
+1
+
+statement ok
+DELETE FROM t WHERE i > 600000;
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT count(*), sum(length(s)) FROM t;
+----
+500000	2199999
+
+statement ok
+CHECKPOINT;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '{TEST_DIR}/parallel_modifications.db' AS db;
+
+query IIIIII
+SELECT count(*), sum(i), sum(g), sum(length(s)), count(*) FILTER (g = -1), count(*) FILTER (g = -2) FROM db.t;
+----
+500000	284999850000	99433333	2199999	33333	266667
+
+query III
+SELECT i, g, s FROM db.t WHERE i IN (500000, 500002, 650000, 650001, 899999) ORDER BY i;
+----
+500000	1	merged
+500002	3	merged
+650000	-1	merged
+650001	-2	new
+899999	-2	new
+
+statement ok
+DETACH db;

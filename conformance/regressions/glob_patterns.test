@@ -1,0 +1,102 @@
+# name: conformance/regressions/glob_patterns.test
+# description: GLOB patterns that are a prefix, suffix, substring or equality test.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+CREATE TABLE g AS SELECT * FROM (VALUES ('abc'), ('abcd'), ('xabc'), ('xabcx'), (NULL), ('a*c'), ('a?c'), ('[a]'), ('a\c'), (''), ('%a_')) t(s)
+
+query I
+SELECT s FROM g WHERE s GLOB 'abc*' ORDER BY ALL
+----
+abc
+abcd
+
+query I
+SELECT s FROM g WHERE s GLOB '*abc' ORDER BY ALL
+----
+abc
+xabc
+
+query I
+SELECT s FROM g WHERE s GLOB '**abc**' ORDER BY ALL
+----
+abc
+abcd
+xabc
+xabcx
+
+query I
+SELECT s FROM g WHERE s NOT GLOB '*abc*' ORDER BY ALL
+----
+(empty)
+%a_
+[a]
+a*c
+a?c
+a\c
+
+query I
+SELECT s FROM g WHERE s GLOB 'abc' ORDER BY ALL
+----
+abc
+
+query I
+SELECT count(*) FROM g WHERE s GLOB '*'
+----
+10
+
+query I
+SELECT count(*) FROM g WHERE s GLOB ''
+----
+1
+
+query I
+SELECT s FROM g WHERE s GLOB 'a\**' ORDER BY ALL
+----
+a*c
+
+query I
+SELECT s FROM g WHERE s GLOB 'a[*]*' ORDER BY ALL
+----
+a*c
+
+query I
+SELECT s FROM g WHERE s GLOB '*%*' ORDER BY ALL
+----
+%a_
+
+query I
+SELECT s FROM g WHERE s GLOB 'a?c*' ORDER BY ALL
+----
+a*c
+a?c
+a\c
+abc
+abcd
+
+query I
+SELECT count(*) FROM g WHERE s GLOB NULL
+----
+0
+
+query II
+EXPLAIN SELECT s FROM g WHERE s GLOB '*abc*'
+----
+physical_plan	<REGEX>:.*contains.*
+
+query II
+EXPLAIN SELECT s FROM g WHERE s GLOB '*abc'
+----
+physical_plan	<REGEX>:.*suffix.*
+
+query II
+EXPLAIN SELECT s FROM g WHERE s NOT GLOB 'abc*'
+----
+physical_plan	<REGEX>:.*NOT prefix.*
+
+query II
+EXPLAIN SELECT s FROM g WHERE s GLOB 'a[b]*'
+----
+physical_plan	<REGEX>:.*~~~.*

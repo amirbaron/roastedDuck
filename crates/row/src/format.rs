@@ -1,16 +1,15 @@
 //! Representation-independent views of input vectors (DuckDB's `TupleDataVectorFormat`).
 //!
-//! A [`VectorFormat`] resolves a vector's representation (flat, constant, dictionary) into
+//! A [`VectorFormat`] resolves a vector's representation into
 //! raw slot data plus a mapping from logical row to slot, recursively for nested types.
 //! Struct children are mapped through their parent's selection, so a dictionary over a
 //! STRUCT vector is read correctly without flattening it.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{
-    DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector, VectorKind,
-};
+use roastedduck_types::{DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector};
 
 /// Maps logical rows to slots of a vector's data.
 #[derive(Clone, Debug)]
@@ -78,6 +77,7 @@ pub(crate) enum FormatKind {
 #[derive(Debug)]
 pub struct VectorFormat<'a> {
     pub(crate) kind: FormatKind,
+    pub(crate) physical: PhysicalType,
     pub(crate) vector: &'a Vector,
     data: &'a [u8],
     pub(crate) sel: SlotMap<'a>,
@@ -108,14 +108,9 @@ fn format_kind(vector: &Vector) -> Result<FormatKind> {
 }
 
 impl<'a> VectorFormat<'a> {
-    /// A view of the first `count` rows of `vector`. Sequence vectors must be flattened
-    /// first.
+    /// A view of the first `count` rows. Sequence vectors provide their
+    /// shared expansion through `data_bytes()`, including inside a struct.
     pub fn new(vector: &'a Vector, count: usize) -> Result<Self> {
-        if vector.kind() == VectorKind::Sequence {
-            return Err(Error::internal(
-                "sequence vectors must be flattened before row formatting",
-            ));
-        }
         Self::build(vector, SlotMap::from_sel(vector.sel()), count)
     }
 
@@ -123,6 +118,7 @@ impl<'a> VectorFormat<'a> {
         let kind = format_kind(vector)?;
         let mut format = Self {
             kind,
+            physical: vector.logical_type().physical_type(),
             vector,
             data: vector.data_bytes(),
             sel,
@@ -133,11 +129,6 @@ impl<'a> VectorFormat<'a> {
         match kind {
             FormatKind::Struct => {
                 for child in vector.struct_children().unwrap_or_default() {
-                    if child.kind() == VectorKind::Sequence {
-                        return Err(Error::internal(
-                            "sequence vectors must be flattened before row formatting",
-                        ));
-                    }
                     let child_sel = format.sel.compose(SlotMap::from_sel(child.sel()), count);
                     format.children.push(Self::build(child, child_sel, count)?);
                 }
@@ -186,6 +177,18 @@ impl<'a> VectorFormat<'a> {
     #[inline]
     pub(crate) fn slot_bytes(&self, slot: usize, width: usize) -> &'a [u8] {
         &self.data[slot * width..(slot + 1) * width]
+    }
+
+    /// The bytes of the fixed-width rows `rows`, if they follow each other and none is NULL.
+    #[inline]
+    pub(crate) fn run(&self, rows: Range<usize>, width: usize) -> Option<&'a [u8]> {
+        (matches!(self.sel, SlotMap::Identity) && self.all_valid())
+            .then(|| &self.data[rows.start * width..rows.end * width])
+    }
+
+    /// The bytes of every row of an 8-byte vector whose rows are its slots.
+    pub(crate) fn flat_words(&self) -> Option<&'a [[u8; 8]]> {
+        matches!(self.sel, SlotMap::Identity).then(|| self.data.as_chunks().0)
     }
 
     /// Pointer to the data of slot 0 of a fixed-width vector: slot `slot` is

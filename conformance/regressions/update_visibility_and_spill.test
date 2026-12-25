@@ -1,0 +1,75 @@
+# name: conformance/regressions/update_visibility_and_spill.test
+# description: Retain undo values for a reader and restore multiple types after a second writer aborts.
+# group: [regressions]
+
+require skip_reload
+
+load {TEST_DIR}/update_visibility_and_spill.db
+
+statement ok
+SET threads=1;
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE TABLE t AS
+SELECT i, CASE WHEN i % 2 = 0 THEN i::BIGINT ELSE NULL END n,
+       (i::HUGEINT * 1000000000000000000::HUGEINT) wide,
+       CASE WHEN i%3=0 THEN repeat('before', 4) ELSE 'short' END s
+FROM range(200000) r(i);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+SET memory_limit='16MB';
+
+statement ok reader
+BEGIN;
+
+query I reader
+SELECT count(*) FROM t;
+----
+200000
+
+statement ok
+UPDATE t SET n=i+1, wide=wide+1, s=repeat('after', 4);
+
+query III reader
+SELECT count(n), sum(wide % 10), count(*) FILTER (WHERE s='short') FROM t;
+----
+100000	0	133333
+
+query III
+SELECT count(n), sum(wide % 10), count(*) FILTER (WHERE s='short') FROM t;
+----
+200000	200000	0
+
+statement ok reader
+COMMIT;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET n=NULL, wide=-2, s='aborted';
+
+statement ok
+UPDATE t SET n=1, wide=3, s='replaced' WHERE i%2=0;
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET memory_limit;
+
+statement ok
+CHECKPOINT;
+
+restart
+
+query IIII
+SELECT count(n), sum(n), sum(wide % 10), count(*) FILTER (WHERE s=repeat('after',4)) FROM t;
+----
+200000	20000100000	200000	200000

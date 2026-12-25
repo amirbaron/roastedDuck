@@ -7,7 +7,7 @@
 //! rows that fail to convert.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{NativeType, Sel, StringHeap, StringT, Vector, VectorKind};
+use roastedduck_types::{NativeType, Sel, StringHeap, StringT, Vector, VectorKind, kernels};
 
 use super::CastParameters;
 
@@ -116,12 +116,7 @@ pub fn cast_rows<O: NativeType>(
             }
         }
     }
-    if !null_rows.is_empty() {
-        let mask = result.validity_mut();
-        for row in null_rows {
-            mask.set_invalid(row, rows);
-        }
-    }
+    result.validity_mut().set_all_invalid(null_rows, rows);
     if constant {
         result.make_constant();
     }
@@ -159,6 +154,32 @@ pub fn try_map_values<I: NativeType, O: NativeType>(
     let source = addressable(source, count);
     let values = source.values::<I>();
     cast_rows(&source, result, count, params, |slot| convert(values[slot]))
+}
+
+/// Like [`try_map_values`] for conversions that are cheaper than the branch on their failure: all
+/// rows are converted without one, which the compiler can vectorise, and again one by one only if
+/// some have failed. `message` returns the error of a value that does not convert.
+pub fn try_cast_values<I: NativeType, O: NativeType>(
+    source: &Vector,
+    result: &mut Vector,
+    count: usize,
+    params: &mut CastParameters,
+    convert: impl Fn(I) -> Option<O>,
+    message: impl Fn(I) -> String,
+) -> Result<bool> {
+    let source = addressable(source, count);
+    let mut failed = false;
+    kernels::unary(&source, count, result, |value| {
+        let converted = convert(value);
+        failed |= converted.is_none();
+        converted.unwrap_or_default()
+    });
+    if !failed {
+        return Ok(true);
+    }
+    try_map_values(&source, result, count, params, |value| {
+        convert(value).ok_or_else(|| RowError::Invalid(message(value)))
+    })
 }
 
 /// Renders the values of a fixed-width vector as text.
@@ -266,12 +287,8 @@ impl StringColumn {
         let rows = self.values.len();
         let mut vector = Vector::flat(roastedduck_types::LogicalType::VARCHAR, rows);
         vector.values_mut::<StringT>()[..rows].copy_from_slice(&self.values);
-        if self.valid.iter().any(|valid| !valid) {
-            let mask = vector.validity_mut();
-            for (row, _) in self.valid.iter().enumerate().filter(|(_, valid)| !**valid) {
-                mask.set_invalid(row, rows);
-            }
-        }
+        let nulls = (0..rows).filter(|&row| !self.valid[row]);
+        vector.validity_mut().set_all_invalid(nulls, rows);
         vector.add_heap(self.heap);
         vector
     }

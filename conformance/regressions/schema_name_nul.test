@@ -1,0 +1,108 @@
+# name: conformance/regressions/schema_name_nul.test
+# description: A string holding NUL never names a schema path (M3 part 1 review, backlog 2).
+#              Each place where a string becomes a name reads a NUL as part of one name: SET
+#              search_path / schema, pragma_table_info and the other qualified-name arguments,
+#              query_table, nextval. JSON strings: schema_name_nul_json.test. Identifiers holding
+#              NUL, which SQL text cannot carry, are tested natively
+#              (crates/roastedduck/tests/schema_names.rs). Expectations are C++ DuckDB 2.0.1's;
+#              run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE SCHEMA a;
+
+statement ok
+CREATE SCHEMA a.b;
+
+statement ok
+CREATE TABLE a.b.t(i INTEGER);
+
+statement ok
+INSERT INTO a.b.t VALUES (42);
+
+statement ok
+CREATE SEQUENCE a.b.s;
+
+statement ok
+CREATE TABLE plain(i INTEGER);
+
+statement error
+SET search_path = 'a' || chr(0) || 'b'
+----
+Catalog Error: SET search_path: No catalog + schema named "a\0b" found.
+
+statement error
+SET search_path = 'a.b' || chr(0) || 'main'
+----
+Catalog Error: SET search_path: No catalog + schema named "a.b\0main" found.
+
+statement error
+SET schema = 'a' || chr(0) || 'b'
+----
+Catalog Error: SET schema: No catalog + schema named "a\0b" found.
+
+query T
+SELECT current_schema()
+----
+main
+
+statement error
+SELECT * FROM t
+----
+Catalog Error: Table with name t does not exist!
+
+statement error
+SELECT * FROM pragma_table_info('a' || chr(0) || 'b.t')
+----
+Catalog Error: Table with name "a\0b.t" does not exist because schema "a\0b" does not exist.
+
+statement error
+SELECT * FROM pragma_table_info('a.b' || chr(0) || 't')
+----
+Catalog Error: Table with name b\0t does not exist!
+
+statement error
+PRAGMA table_info('a' || chr(0) || 'b.t')
+----
+Catalog Error: Table with name "a\0b.t" does not exist because schema "a\0b" does not exist.
+
+statement error
+SELECT * FROM pragma_storage_info('a' || chr(0) || 'b.t')
+----
+Catalog Error: Table with name "a\0b.t" does not exist because schema "a\0b" does not exist.
+
+statement error
+SELECT * FROM pragma_show('a' || chr(0) || 'b.t')
+----
+Catalog Error: Table with name "a\0b.t" does not exist because schema "a\0b" does not exist.
+
+statement error
+SELECT * FROM duckdb_table_sample('a' || chr(0) || 'b.t')
+----
+Catalog Error: Table with name "a\0b.t" does not exist because schema "a\0b" does not exist.
+
+statement error
+SELECT * FROM query_table('a' || chr(0) || 'b')
+----
+Catalog Error: Table with name a\0b does not exist!
+
+statement error
+SELECT * FROM query_table(['a' || chr(0) || 'b', 't'])
+----
+Catalog Error: Table with name a\0b does not exist!
+
+statement error
+SELECT nextval('a' || chr(0) || 'b.s')
+----
+Catalog Error: Sequence with name s does not exist!
+
+# The path written out reads the nested schema.
+query I
+SELECT cid FROM pragma_table_info('a.b.t')
+----
+0
+
+query I
+SELECT nextval('a.b.s')
+----
+1

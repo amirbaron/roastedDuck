@@ -1,4 +1,4 @@
-//! Cast throughput: roastedduck's vector casts against DuckDB 1.5.6, single-threaded.
+//! Cast throughput: roastedduck's vector casts against DuckDB 2.0.1, single-threaded.
 //!
 //! Each benchmark casts 10M pre-generated values in flat vectors of 2048 rows through a
 //! cast bound once (like an expression executor would), runs twice and reports the second
@@ -19,7 +19,7 @@
 
 use std::error::Error;
 use std::hint::black_box;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,9 @@ type BenchResult<T> = Result<T, Box<dyn Error>>;
 
 const ROWS: usize = 10_000_000;
 
-const DEFAULT_DUCKDB: &str = "/Users/amirbaron/conductor/workspaces/duckdb-rust/ottawa/.context/duckdb-download/duckdb-1.5.6/build/release/duckdb";
+#[path = "../tests/cast_oracle/cli.rs"]
+mod cli;
+
 
 /// Wall-clock and CPU time of one run.
 #[derive(Clone, Copy, Debug)]
@@ -206,9 +208,10 @@ fn benchmarks() -> Vec<(&'static str, InputFn, LogicalType)> {
 
 /// Runs `casts_duckdb.sql` in the DuckDB CLI; returns the second timing per benchmark.
 fn duckdb_timings(cli: &Path) -> BenchResult<Vec<(String, Timing)>> {
+    cli::verify(cli)?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("benches/casts_duckdb.sql");
     let output = Command::new(cli)
-        .args(["-list", "-noheader"])
+        .args(["-no-agent", "-no-init", "-list", "-noheader"])
         .stdin(std::fs::File::open(script)?)
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -287,7 +290,7 @@ fn main() -> BenchResult<()> {
         }
         rust.push((name, timing.ok()));
     }
-    let cli = std::env::var_os("DUCKDB_ORACLE").map_or_else(|| PathBuf::from(DEFAULT_DUCKDB), PathBuf::from);
+    let cli = cli::path();
     let duckdb = if std::env::var("CASTS_BENCH_DUCKDB").is_ok_and(|v| v == "0") || !cli.exists() {
         println!("DuckDB CLI not run (set DUCKDB_ORACLE, or unset CASTS_BENCH_DUCKDB=0)");
         Vec::new()

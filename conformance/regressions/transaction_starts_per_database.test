@@ -1,0 +1,151 @@
+# name: conformance/regressions/transaction_starts_per_database.test
+# description: A transaction sees a database as of the moment it first looks into it, whatever was checkpointed since BEGIN
+# group: [regressions]
+
+statement ok
+ATTACH '__TEST_DIR__/transaction_starts_per_database.db' AS d
+
+statement ok
+ATTACH '__TEST_DIR__/transaction_starts_per_database_2.db' AS e
+
+statement ok
+SET force_compression = 'uncompressed'
+
+# the blocks of a column that was replaced are used again
+statement ok
+CREATE TABLE d.t AS SELECT i, i AS v FROM range(500000) r(i)
+
+statement ok
+CHECKPOINT d
+
+statement ok reader
+BEGIN
+
+statement ok reader
+SELECT 1
+
+statement ok
+ALTER TABLE d.t ALTER v TYPE INTEGER USING (7)
+
+statement ok
+CHECKPOINT d
+
+statement ok
+CREATE TABLE d.u AS SELECT -i * 3 AS a, 7::BIGINT AS b FROM range(500000) r(i)
+
+statement ok
+CHECKPOINT d
+
+query III reader
+SELECT count(*), sum(v), sum(i) FROM d.t
+----
+500000	3500000	124999750000
+
+# from now on its snapshot stays
+statement ok
+INSERT INTO d.t VALUES (1, 1)
+
+query I reader
+SELECT count(*) FROM d.t
+----
+500000
+
+# but it starts in another database when it looks into that
+statement ok
+CREATE TABLE e.t AS SELECT 42 AS i
+
+query I reader
+SELECT i FROM e.t
+----
+42
+
+statement ok
+INSERT INTO e.t VALUES (43)
+
+query I reader
+SELECT i FROM e.t
+----
+42
+
+statement ok reader
+COMMIT
+
+# a table that was dropped before the first look does not exist
+statement ok reader
+BEGIN
+
+statement ok reader
+SELECT 1
+
+statement ok
+DROP TABLE d.u
+
+statement ok
+CHECKPOINT d
+
+statement error reader
+SELECT * FROM d.u
+----
+Table with name u does not exist
+
+statement ok reader
+ROLLBACK
+
+# one that was dropped and created again takes rows
+statement ok reader
+BEGIN
+
+statement ok reader
+SELECT 1
+
+statement ok
+DROP TABLE e.t
+
+statement ok
+CREATE TABLE e.t AS SELECT 1 AS i
+
+statement ok reader
+INSERT INTO e.t VALUES (2)
+
+query I reader
+SELECT i FROM e.t ORDER BY i
+----
+1
+2
+
+statement ok reader
+COMMIT
+
+# a transaction in one database does not hold back a checkpoint of another
+statement ok reader
+BEGIN
+
+query I reader
+SELECT count(*) FROM e.t
+----
+2
+
+statement ok
+UPDATE d.t SET v = 8
+
+statement ok
+CHECKPOINT d
+
+query II reader
+SELECT min(v), max(v) FROM d.t
+----
+8	8
+
+statement ok
+UPDATE d.t SET v = 9
+
+statement error
+CHECKPOINT d
+----
+there are other write transactions active
+
+statement ok reader
+COMMIT
+
+statement ok
+CHECKPOINT d

@@ -1,0 +1,162 @@
+# name: conformance/regressions/aggregate_rewrites.test
+# description: Rewritten aggregate projections keep grouping metadata, nullability and numeric bounds.
+# group: [regressions]
+
+statement ok
+CREATE TABLE amounts AS SELECT * FROM (VALUES
+    (1, 10::DECIMAL(8,2), NULL::INT), (1, NULL, 7), (1, 15.50, 3), (2, NULL, 6)
+) t(g, v, w);
+
+statement ok
+CREATE TABLE wide_totals AS SELECT 4000000000000000000::BIGINT v FROM range(5);
+
+statement ok
+SET debug_verify_serializer = true;
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# The CTE has a known row count, but its total exceeds the signed 64-bit range.
+query I
+WITH chosen AS MATERIALIZED (FROM wide_totals) SELECT sum(v) FROM chosen;
+----
+20000000000000000000
+
+# Each read starts from the same producer statistics, with independent filters.
+query II
+WITH chosen AS MATERIALIZED (FROM amounts)
+SELECT (SELECT count(*) FROM chosen WHERE v IS NOT NULL), (SELECT count(*) FROM chosen WHERE v IS NULL);
+----
+2	2
+
+query IRRII
+SELECT g, avg(v), avg(w), count(v), count(w) FROM amounts GROUP BY g ORDER BY g;
+----
+1	12.75	5	2	2
+2	NULL	6	0	1
+
+query IIT
+SELECT grouping(g), g, list(w ORDER BY w DESC NULLS FIRST)
+FROM amounts GROUP BY ROLLUP(g) ORDER BY grouping(g), g;
+----
+0	1	[NULL, 7, 3]
+0	2	[6]
+1	NULL	[NULL, 7, 6, 3]
+
+query T
+SELECT list(w ORDER BY v ASC NULLS LAST, w) FROM amounts;
+----
+[NULL, 3, 6, 7]
+
+endloop
+
+statement ok
+CREATE TABLE pairs AS SELECT * FROM (VALUES
+    (NULL, 1), (NULL, 2), (10, NULL), (10, 1), (20, 1), (20, 2), (20, 2), (30, NULL)
+) p(k, v);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# A NULL key does not join even when its values differ. A NULL value
+# cannot establish inequality with a non-NULL one.
+query I
+SELECT k FROM (VALUES (10), (20), (30)) q(k)
+WHERE k NOT IN (SELECT a.k FROM pairs a JOIN pairs b ON a.k=b.k AND a.v<>b.v)
+ORDER BY k;
+----
+10
+30
+
+# A second reader that counts matching pairs prevents deduplication.
+query II
+WITH matches AS MATERIALIZED (
+    SELECT a.k, a.v FROM pairs a JOIN pairs b ON a.k=b.k AND a.v<>b.v
+)
+SELECT count(*), sum(v) FROM matches WHERE k IN (SELECT k FROM matches);
+----
+4	6
+
+endloop
+
+# Moving an aggregate across an inner join must not evaluate a throwing cast
+# on key 3, which has no matching dimension row.
+statement ok
+CREATE TABLE buckets AS SELECT i AS k, i % 2 AS a, i % 3 AS b FROM range(6) t(i) WHERE i <> 3;
+
+statement ok
+CREATE TABLE measures AS SELECT i % 6 AS k,
+    CASE WHEN i % 6 = 3 THEN 'bad' ELSE '7' END AS v, 1.25::DECIMAL(38,2) AS d
+FROM range(600) t(i);
+
+query III rowsort
+SELECT a, b, sum(v::INT) FROM measures JOIN buckets USING(k) GROUP BY a, b;
+----
+0	0	700
+0	1	700
+0	2	700
+1	1	700
+1	2	700
+
+query IIII rowsort
+SELECT a, b, sum(try_cast(v AS INT)), sum(d+d) FROM measures JOIN buckets USING(k) GROUP BY a, b;
+----
+0	0	700	250
+0	1	700	250
+0	2	700	250
+1	1	700	250
+1	2	700	250
+
+# A range proof must itself tolerate overflow. The execution still raises.
+statement ok
+CREATE TABLE large_values AS SELECT '99999999999999999999999999999999999999'::DECIMAL(38,0) AS x;
+
+statement error
+SELECT x+x FROM large_values;
+----
+Overflow in addition of DECIMAL(38)
+
+statement ok
+CREATE TABLE owners AS SELECT * FROM (VALUES (1), (1), (2), (3), (NULL)) o(k);
+
+statement ok
+CREATE TABLE visits AS SELECT 1 + (i % 2)::INT AS k,
+    CASE WHEN i % 4 = 0 THEN NULL ELSE 1 END AS v FROM range(80) t(i);
+
+statement ok
+ANALYZE;
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query II
+SELECT o.k, count(v.v) FROM owners o LEFT JOIN visits v USING(k) GROUP BY o.k ORDER BY o.k NULLS LAST;
+----
+1	40
+2	40
+3	0
+NULL	0
+
+query II
+SELECT o.k, count(*) FROM owners o LEFT JOIN visits v USING(k) GROUP BY o.k ORDER BY o.k NULLS LAST;
+----
+1	80
+2	40
+3	1
+NULL	1
+
+# Both sides have forty rows per key, half of key one's values are NULL.
+query IIII
+SELECT a.k, count(*), count(a.v), sum(b.v) FROM visits a JOIN visits b USING(k)
+GROUP BY a.k ORDER BY a.k;
+----
+1	1600	800	800
+2	1600	1600	1600
+
+endloop

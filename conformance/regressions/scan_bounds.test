@@ -1,0 +1,100 @@
+# name: conformance/regressions/scan_bounds.test
+# description: Row-group pruning preserves updates, partial string prefixes and NULL/overflow semantics.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+ATTACH '{TEST_DIR}/scan_bounds.duckdb' AS bounded (ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE TABLE bounded.items AS SELECT i AS id,
+    (i//2048)::INT AS a, (CASE WHEN i BETWEEN 2048 AND 4095 THEN -1 ELSE i//2048 END)::INT AS b,
+    CASE WHEN i=0 THEN NULL ELSE repeat('x',20)||'a' END AS s,
+    repeat('x',20)||CASE WHEN i<4096 THEN 'b' ELSE 'a' END AS t
+FROM range(6144) r(i);
+
+statement ok
+CHECKPOINT bounded;
+
+statement ok
+SET debug_verify_serializer=true;
+
+# Equal prefixes alone are insufficient to infer full string equality.
+query III
+SELECT count(*) FILTER (WHERE s=t), count(*) FILTER (WHERE s<>t), count(*) FILTER (WHERE s IS NULL)
+FROM bounded.items;
+----
+2048	4095	1
+
+query I
+SELECT count(*) FROM bounded.items WHERE s<>t;
+----
+4095
+
+# The scan must use the two predicate columns even though the result reads only id.
+query II
+SELECT min(id),max(id) FROM bounded.items WHERE a<>b;
+----
+2048	4095
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+UPDATE bounded.items SET b=99 WHERE id=7;
+
+query III
+SELECT count(*), min(id), max(id) FROM bounded.items WHERE a<>b;
+----
+2049	7	4095
+
+statement ok
+ROLLBACK;
+
+query III
+SELECT count(*), min(id), max(id) FROM bounded.items WHERE a<>b;
+----
+2048	2048	4095
+
+# A group that can raise must still be evaluated.
+statement error
+SELECT count(*) FROM bounded.items WHERE 10%(a-1)=100;
+----
+<REGEX>:.*(Division by zero|division by zero).*
+
+statement ok
+SET error_on_division_by_zero=false;
+
+query I
+SELECT count(*) FROM bounded.items WHERE 10%(a-1) IS NULL;
+----
+2048
+
+statement ok
+DETACH bounded;
+
+# LIST offsets alone say nothing about the validity of a row. The
+# dictionary-compressed child and the offset segment are independent.
+statement ok
+PRAGMA force_compression='dictionary';
+
+statement ok
+CREATE TABLE bags AS SELECT CASE i%3 WHEN 0 THEN ['first','second'] WHEN 1 THEN [] ELSE NULL END AS a
+FROM range(10002) r(i);
+
+query I
+SELECT count(*) FROM bags WHERE a=['first','second'];
+----
+3334
+
+query I
+SELECT count(*) FROM bags WHERE a=[];
+----
+3334
+
+query I
+SELECT count(*) FROM bags WHERE a IS NULL;
+----
+3334

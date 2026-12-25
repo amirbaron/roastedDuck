@@ -19,6 +19,16 @@ pub(crate) enum Table {
 }
 
 impl Table {
+    /// Whether generating this table gives rows of the stored table `stored`
+    /// (`DBGenPhysicalTableMatches`).
+    pub(crate) fn fills(self, stored: Self) -> bool {
+        match self {
+            Self::OrderLine => matches!(stored, Self::Order | Self::Line),
+            Self::PartPsupp => matches!(stored, Self::Part | Self::Psupp),
+            _ => self == stored,
+        }
+    }
+
     /// Every table, by number (`PART` ... `REGION`).
     pub(crate) const ALL: [Self; 10] = [
         Self::Part,
@@ -192,7 +202,7 @@ const fn seed(table: Option<Table>, value: i64, boundary: i64) -> Seed {
 }
 
 /// The initial streams (`DBGenContext::Seed`).
-const INITIAL_SEEDS: [Seed; MAX_STREAM + 1] = {
+pub(super) const INITIAL_SEEDS: [Seed; MAX_STREAM + 1] = {
     use Table::{Cust, Line, Nation, Order, Part, Psupp, Region, Supp};
     let lines = O_LCNT_MAX as i64;
     let parts = SUPP_PER_PART as i64;
@@ -280,6 +290,8 @@ const INITIAL_TDEFS: [TableDef; 10] = [
 #[derive(Clone, Debug)]
 pub(crate) struct DbgenContext {
     pub(crate) seeds: [Seed; MAX_STREAM + 1],
+    /// All workers of a single dbgen invocation share lazily generated text.
+    pub(super) text_pool: std::sync::Arc<super::text::TextPool>,
     pub(crate) tdefs: [TableDef; 10],
     pub(crate) scale_factor: i64,
     /// The permutation buffer of `agg_str` (`permute`).
@@ -290,6 +302,7 @@ impl Default for DbgenContext {
     fn default() -> Self {
         Self {
             seeds: INITIAL_SEEDS,
+            text_pool: std::sync::Arc::default(),
             tdefs: INITIAL_TDEFS,
             scale_factor: 1,
             permute: Vec::new(),
@@ -298,6 +311,16 @@ impl Default for DbgenContext {
 }
 
 impl DbgenContext {
+    /// `GetDBGenTableRowCount`.
+    pub(crate) const fn row_count(&self, table: Table) -> i64 {
+        let base = self.tdefs[table.index()].base;
+        if table.index() < Table::Nation.index() {
+            base * self.scale_factor
+        } else {
+            base
+        }
+    }
+
     /// `PS_SKEY_MAX`-style bound: the number of suppliers.
     pub(crate) const fn supplier_count(&self) -> i64 {
         self.tdefs[Table::Supp.index()].base * self.scale_factor
@@ -324,7 +347,7 @@ pub(crate) struct Customer {
     pub(crate) phone: [u8; 15],
     pub(crate) acctbal: i64,
     pub(crate) mktsegment: &'static [u8],
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
 }
 
 /// A lineitem row (`line_t`); dates are indexes into the generated date range.
@@ -345,7 +368,7 @@ pub(crate) struct LineItem {
     pub(crate) rdate: usize,
     pub(crate) shipinstruct: &'static [u8],
     pub(crate) shipmode: &'static [u8],
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
 }
 
 /// An order row and its lineitems (`order_t`).
@@ -360,7 +383,7 @@ pub(crate) struct Order {
     pub(crate) clerk: Vec<u8>,
     pub(crate) spriority: i32,
     pub(crate) lines: usize,
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
     pub(crate) l: [LineItem; O_LCNT_MAX],
 }
 
@@ -371,7 +394,7 @@ pub(crate) struct PartSupp {
     pub(crate) suppkey: i64,
     pub(crate) qty: i64,
     pub(crate) scost: i64,
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
 }
 
 /// A part row and its partsupp rows (`part_t`).
@@ -385,7 +408,7 @@ pub(crate) struct Part {
     pub(crate) size: i64,
     pub(crate) container: &'static [u8],
     pub(crate) retailprice: i64,
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
     pub(crate) s: [PartSupp; SUPP_PER_PART],
 }
 
@@ -409,5 +432,5 @@ pub(crate) struct Code {
     pub(crate) code: i64,
     pub(crate) text: &'static [u8],
     pub(crate) join: i64,
-    pub(crate) comment: &'static [u8],
+    pub(super) comment: super::text::Comment,
 }

@@ -1,0 +1,47 @@
+# name: conformance/regressions/multi_file_source_alias.test
+# description: Prune by bound Hive and filename columns even when SQL aliases shadow them.
+# group: [regressions]
+
+require parquet
+
+require json
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE payload AS FROM (VALUES (1,7),(2,7),(NULL,8),(4,8)) t(id,part);
+
+foreach fmt parquet csv json
+
+statement ok
+COPY payload TO '{TEST_DIR}/parts_{fmt}' (FORMAT {fmt}, PARTITION_BY(part));
+
+query II
+SELECT sum(part),count(*) FROM read_{fmt}('{TEST_DIR}/parts_{fmt}/*/*', hive_partitioning=true)
+AS t(part,p) WHERE p=7 AND part<4;
+----
+3	2
+
+query I
+SELECT count(*) FROM read_{fmt}('{TEST_DIR}/parts_{fmt}/*/*', hive_partitioning=true)
+AS t(part,p) WHERE part IS NULL;
+----
+1
+
+query II
+EXPLAIN SELECT part FROM read_{fmt}('{TEST_DIR}/parts_{fmt}/*/*', hive_partitioning=true)
+AS t(part,p) WHERE p=8;
+----
+physical_plan	<REGEX>:.*Scanning Files: 1/2.*
+
+endloop
+
+statement ok
+COPY payload TO '{TEST_DIR}/stored.parquet' (FORMAT parquet);
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/stored.parquet', filename='src')
+AS t(src,part,origin) WHERE src=4 AND origin LIKE '%stored.parquet';
+----
+1

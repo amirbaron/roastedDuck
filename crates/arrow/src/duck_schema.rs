@@ -166,7 +166,8 @@ impl ArrowType {
         if use_dictionary && let Some(dictionary) = &self.dictionary_type {
             return dictionary.duck_type(true);
         }
-        if !use_dictionary {
+        // An extension's children describe its storage, which need not mirror its type.
+        if !use_dictionary || self.extension_data.is_some() {
             return self.ty.clone();
         }
         // Dictionaries can exist in arbitrarily nested schemas: rebuild the type.
@@ -307,9 +308,10 @@ impl ArrowType {
                 )
             }
             _ if bytes.starts_with(b"ts") => {
-                // A timestamp with a time zone; the values are read as UTC.
+                // A timestamp with a time zone; the values are read as UTC. Nanoseconds are
+                // a TIMESTAMPTZ_NS (2.0.1).
                 let unit = match bytes.get(2) {
-                    Some(b'n') => T::Nanoseconds,
+                    Some(b'n') => return Ok(Some(date_time(LogicalType::TIMESTAMP_TZ_NS, T::Nanoseconds))),
                     Some(b'u') => T::Microseconds,
                     Some(b'm') => T::Milliseconds,
                     Some(b's') => T::Seconds,
@@ -369,11 +371,6 @@ impl ArrowType {
                 ))
             }
             "+s" => {
-                if children.is_empty() {
-                    return Err(Error::invalid_input(
-                        "Attempted to convert a STRUCT with no fields to DuckDB which is not supported",
-                    ));
-                }
                 // SAFETY: the children follow the C data interface.
                 let (child_types, fields) = unsafe { Self::member_types(&children) }?;
                 Ok(Self::new(
@@ -502,8 +499,11 @@ impl ArrowType {
         if metadata.has_extension()
             && let Some(extension) = arrow_type_extensions().for_metadata(&metadata.extension_info(format))
         {
-            arrow_type = extension.get_type(format, &metadata)?;
-            arrow_type.extension_data = Some(Arc::clone(extension.type_extension()));
+            // SAFETY: as above.
+            arrow_type = unsafe { extension.get_type(schema, format, &metadata) }?;
+            arrow_type
+                .extension_data
+                .get_or_insert_with(|| Arc::clone(extension.type_extension()));
         }
         Ok(arrow_type)
     }

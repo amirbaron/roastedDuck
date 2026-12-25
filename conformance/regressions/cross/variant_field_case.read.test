@@ -1,0 +1,17 @@
+# name: conformance/regressions/cross/variant_field_case.read.test
+# description: Read both the exact typed key and differently cased remainder keys
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+query IIIII
+SELECT id, "Mixed Value".foo::INTEGER, "Mixed Value".Foo::INTEGER,
+       "Mixed Value".FOO::INTEGER, "Mixed Value".Bar::BOOLEAN
+FROM read_parquet('${REGRESSION_CROSS_DIR}/key_case.parquet')
+ORDER BY id
+----
+1	42	NULL	NULL	NULL
+2	NULL	43	NULL	NULL
+3	NULL	NULL	44	false

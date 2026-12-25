@@ -6,7 +6,9 @@
 
 #include "duckdb.h"
 
+#include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -27,6 +29,7 @@
 
 namespace duckdb {
 
+using std::atomic;
 using std::make_pair;
 using std::move;
 using std::pair;
@@ -192,6 +195,24 @@ struct NumericLimits {
 	}
 };
 
+// The C API tests use these helpers only for DuckDB's infinity sentinels.
+struct timestamp_t {
+	int64_t value;
+	static timestamp_t infinity() {
+		return {NumericLimits<int64_t>::Maximum()};
+	}
+	static timestamp_t ninfinity() {
+		return {-NumericLimits<int64_t>::Maximum()};
+	}
+};
+struct Timestamp {
+	static duckdb_date GetDate(timestamp_t ts) {
+		if (ts.value == timestamp_t::infinity().value) return {NumericLimits<int32_t>::Maximum()};
+		if (ts.value == timestamp_t::ninfinity().value) return {-NumericLimits<int32_t>::Maximum()};
+		throw std::invalid_argument("expected an infinite timestamp");
+	}
+};
+
 //! The profiling metrics the tests name (DuckDB's `MetricType`), spelled like
 //! `EnumUtil::ToString` renders them.
 enum class MetricType {
@@ -232,6 +253,34 @@ template <class TO, class FROM>
 TO NumericCast(FROM value) {
 	return static_cast<TO>(value);
 }
+
+template <class TO, class FROM>
+TO UnsafeNumericCast(FROM value) {
+	return static_cast<TO>(value);
+}
+
+// Startup and instance cache tests inspect the actual names created on disk.
+inline string TestJoinPath(const string &dir, const string &file) {
+	return (std::filesystem::path(dir) / file).string();
+}
+
+struct FileSystem {
+	static string GetWorkingDirectory() {
+		return std::filesystem::current_path().string();
+	}
+	static unique_ptr<FileSystem> CreateLocal() {
+		return make_uniq<FileSystem>();
+	}
+	void TryRemoveFile(const string &path) {
+		std::filesystem::remove(path);
+	}
+	template <class Callback>
+	void ListFiles(const string &path, Callback callback) {
+		for (const auto &entry : std::filesystem::directory_iterator(path)) {
+			callback(entry.path().filename().string(), entry.is_directory());
+		}
+	}
+};
 
 struct Printer {
 	static void Print(const string &message) {

@@ -52,7 +52,7 @@ pub struct SchemaField {
 
 impl SchemaField {
     /// A nullable field without a format yet (`InitializeChild`).
-    fn new(name: impl AsRef<[u8]>) -> Self {
+    pub(crate) fn new(name: impl AsRef<[u8]>) -> Self {
         let mut name = name.as_ref().to_vec();
         name.push(0);
         Self {
@@ -80,6 +80,15 @@ impl SchemaField {
     /// Sets the binary field metadata (`metadata_info`).
     pub(crate) fn set_metadata(&mut self, metadata: Box<[u8]>) {
         self.metadata = Some(metadata);
+    }
+
+    /// Clears the nullable flag.
+    pub(crate) fn set_not_nullable(&mut self) {
+        self.flags = 0;
+    }
+
+    pub(crate) fn add_child(&mut self, child: SchemaField) {
+        self.children.push(child);
     }
 
     fn format_ptr(&self) -> *const c_char {
@@ -207,13 +216,14 @@ fn set_arrow_struct_format(
     map_is_parent: bool,
 ) -> Result<()> {
     child.set_format(c"+s");
-    for (name, child_type) in ty.struct_children().unwrap_or_default() {
+    // `TupleType::NamedChildren`: a TUPLE's members are named `element1`, ...
+    for (name, child_type) in &ty.named_struct_children() {
         let mut field = SchemaField::new(name);
         set_arrow_format(&mut field, child_type, options)?;
         child.children.push(field);
     }
     if map_is_parent && let Some(keys) = child.children.first_mut() {
-        keys.flags = 0;
+        keys.set_not_nullable();
     }
     Ok(())
 }
@@ -222,7 +232,7 @@ fn set_arrow_struct_format(
 fn set_arrow_map_format(child: &mut SchemaField, ty: &LogicalType, options: &ClientProperties) -> Result<()> {
     child.set_format(c"+m");
     let mut entries = SchemaField::new("entries");
-    entries.flags = 0;
+    entries.set_not_nullable();
     let entry_type = ty
         .child_type()
         .ok_or_else(|| Error::internal("MAP type without an entry type"))?;
@@ -316,6 +326,7 @@ fn set_arrow_format(child: &mut SchemaField, ty: &LogicalType, options: &ClientP
         LogicalTypeId::TimeNs => child.set_format(c"ttn"),
         LogicalTypeId::Timestamp => child.set_format(c"tsu:"),
         LogicalTypeId::TimestampTz => child.set_owned_format(&format!("tsu:{}", options.time_zone)),
+        LogicalTypeId::TimestampTzNs => child.set_owned_format(&format!("tsn:{}", options.time_zone)),
         LogicalTypeId::TimestampSec => child.set_format(c"tss:"),
         LogicalTypeId::TimestampNs => child.set_format(c"tsn:"),
         LogicalTypeId::TimestampMs => child.set_format(c"tsm:"),
@@ -363,7 +374,7 @@ fn set_arrow_format(child: &mut SchemaField, ty: &LogicalType, options: &ClientP
             set_arrow_format(&mut element, child_type, options)?;
             child.children.push(element);
         }
-        LogicalTypeId::Struct => set_arrow_struct_format(child, ty, options, false)?,
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => set_arrow_struct_format(child, ty, options, false)?,
         LogicalTypeId::Array => {
             let (child_type, size) = ty
                 .array_child()

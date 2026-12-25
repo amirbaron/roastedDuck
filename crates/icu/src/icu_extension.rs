@@ -1,54 +1,20 @@
 //! DuckDB's `icu_extension.cpp`: the `TimeZone` and `Calendar` settings and
 //! `icu_calendar_names()`.
 
-use std::sync::Arc;
-
 use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{ExtensionOption, TableFunction, TableFunctionBindOutput, TableFunctionSet};
 use roastedduck_types::{LogicalType, Value, Vector};
 
+use crate::datetime::{System, TimeZone};
 use crate::icu_helpers;
-use crate::icu4c::timezone::host_time_zone_id;
-
-/// The calendar keyword values (`Calendar::getKeywordValuesForLocale("calendar", ...)`),
-/// in ICU's order.
-pub(crate) const CALENDAR_NAMES: [&str; 18] = [
-    "gregorian",
-    "japanese",
-    "buddhist",
-    "roc",
-    "persian",
-    "islamic-civil",
-    "islamic",
-    "hebrew",
-    "chinese",
-    "indian",
-    "coptic",
-    "ethiopic",
-    "ethiopic-amete-alem",
-    "iso8601",
-    "dangi",
-    "islamic-umalqura",
-    "islamic-tbla",
-    "islamic-rgsa",
-];
-
-/// The `getType()` of the calendar `@calendar=name` creates (`createStandardCalendar`):
-/// unknown names give a Gregorian calendar, and `iso8601` is a Gregorian calendar.
-pub(crate) fn calendar_type_for(name: &str) -> &'static str {
-    match CALENDAR_NAMES
-        .iter()
-        .find(|calendar| calendar.eq_ignore_ascii_case(name))
-    {
-        Some(&"iso8601") | None => "gregorian",
-        Some(calendar) => calendar,
-    }
-}
 
 /// `SetICUTimeZone`: the value must name a time zone, and is replaced by its normalised
 /// spelling.
 fn set_icu_time_zone(parameter: &mut Value) -> Result<()> {
+    if parameter.is_null() {
+        return Err(Error::invalid_input("TimeZone setting cannot be NULL"));
+    }
     let mut tz_str = parameter.to_varchar()?;
     icu_helpers::get_time_zone(&mut tz_str)?;
     *parameter = Value::varchar(tz_str);
@@ -56,22 +22,20 @@ fn set_icu_time_zone(parameter: &mut Value) -> Result<()> {
 }
 
 /// `SetICUCalendar`: the value must name a calendar (case-insensitively, then replaced by
-/// ICU's spelling).
+/// the calendar's own spelling).
 fn set_icu_calendar(parameter: &mut Value) -> Result<()> {
+    if parameter.is_null() {
+        return Err(Error::invalid_input("Calendar setting cannot be NULL"));
+    }
     let name = parameter.to_varchar()?;
-    if name == calendar_type_for(&name) {
+    // Try to be friendlier: look for a case insensitive match, and if we don't find one,
+    // make a suggestion.
+    let names = System::ALL.map(System::name);
+    if let Some(calendar) = names.iter().find(|calendar| calendar.eq_ignore_ascii_case(&name)) {
+        *parameter = Value::varchar(*calendar);
         return Ok(());
     }
-    // Try to be friendlier: go through all the calendar names and look for a case
-    // insensitive match. If we don't find one, make a suggestion.
-    let mut candidates = Vec::new();
-    for calendar in CALENDAR_NAMES {
-        if calendar.eq_ignore_ascii_case(&name) {
-            *parameter = Value::varchar(calendar);
-            return Ok(());
-        }
-        candidates.push(calendar.to_owned());
-    }
+    let candidates = names.map(str::to_owned);
     let candidate_str = candidates_message(&top_n_jaro_winkler(&candidates, &name), "Candidate calendars");
     Err(Error::not_implemented(format!(
         "Unknown Calendar '{name}'!\n{candidate_str}"
@@ -79,30 +43,25 @@ fn set_icu_calendar(parameter: &mut Value) -> Result<()> {
 }
 
 /// The `TimeZone` and `Calendar` options (`config.AddExtensionOption` in `LoadInternal`).
-/// The default time zone is the host's, if ICU knows it (else UTC).
+/// The default time zone is the host's, if it is known (else UTC).
 pub(crate) fn extension_options() -> Vec<ExtensionOption> {
-    let mut tz_string = host_time_zone_id();
-    // If the environment TZ is invalid, look for some alternatives
-    if icu_helpers::try_get_normalized_time_zone(&mut tz_string).is_none() {
-        "UTC".clone_into(&mut tz_string);
-    }
+    let tz_string =
+        TimeZone::try_create_default().map_or_else(|| "UTC".to_owned(), |zone| zone.id().to_owned());
     vec![
-        ExtensionOption {
-            name: "TimeZone".to_owned(),
-            description: "The current time zone".to_owned(),
-            input_type: LogicalType::VARCHAR,
-            default_value: Value::varchar(tz_string),
-            set_function: Some(Arc::new(set_icu_time_zone)),
-            global_by_default: false,
-        },
-        ExtensionOption {
-            name: "Calendar".to_owned(),
-            description: "The current calendar".to_owned(),
-            input_type: LogicalType::VARCHAR,
-            default_value: Value::varchar("gregorian"),
-            set_function: Some(Arc::new(set_icu_calendar)),
-            global_by_default: false,
-        },
+        ExtensionOption::new(
+            "TimeZone",
+            "The current time zone",
+            LogicalType::VARCHAR,
+            Value::varchar(tz_string),
+        )
+        .on_set(|value, _| set_icu_time_zone(value)),
+        ExtensionOption::new(
+            "Calendar",
+            "The current calendar",
+            LogicalType::VARCHAR,
+            Value::varchar("gregorian"),
+        )
+        .on_set(|value, _| set_icu_calendar(value)),
     ]
 }
 
@@ -117,14 +76,14 @@ pub(crate) fn icu_calendar_names() -> TableFunctionSet {
             })
         })
         .with_scan(|_, _, state, output| {
-            let names: &[&str] = if state.position == 0 { &CALENDAR_NAMES } else { &[] };
+            let systems: &[System] = if state.position == 0 { &System::ALL } else { &[] };
             state.position = 1;
-            let mut vector = Vector::flat(LogicalType::VARCHAR, names.len());
-            for (row, name) in names.iter().enumerate() {
-                vector.set_value(row, &Value::varchar(*name))?;
+            let mut vector = Vector::flat(LogicalType::VARCHAR, systems.len());
+            for (row, system) in systems.iter().enumerate() {
+                vector.set_value(row, &Value::varchar(system.name()))?;
             }
-            output.set_columns(vec![vector], names.len());
-            Ok(!names.is_empty())
+            output.set_columns(vec![vector], systems.len());
+            Ok(!systems.is_empty())
         });
     let mut set = TableFunctionSet::new("icu_calendar_names");
     set.add(function);

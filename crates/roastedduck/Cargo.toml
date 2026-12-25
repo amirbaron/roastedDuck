@@ -6,18 +6,25 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Only the SQL logic test driver requests the filesystem delay model.
+debug-fs = ["roastedduck-function/debug-fs"]
+
 [dependencies]
-apache-avro = { version = "0.23", default-features = false }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder", "optimization", "std"] }
 serde_json = "1"
+# The pinned keys of extension repositories: RSA public keys and their SHA-256 fingerprints
+# (the same crates and features as roastedduck-capi's extension signature checks).
+rsa = { version = "=0.10.0", features = ["pkcs1v15"] }
 snap = "1"
 crc32fast = "1"
 roastedduck-zstd = { path = "../zstd" }
 roastedduck-postgres = { path = "../postgres" }
+roastedduck-quack = { path = "../quack" }
 roastedduck-aws = { path = "../aws" }
 flate2 = "1"
-roxmltree = { version = "0.21", default-features = false, features = ["std"] }
-ssf-rs = "0.1.1"
+quick-xml = { version = "0.43", default-features = false }
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
 roastedduck-snowball = { path = "../snowball" }
 roastedduck-common.workspace = true
@@ -50,3 +57,4 @@ workspace = true
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"

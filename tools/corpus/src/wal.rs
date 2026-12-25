@@ -7,8 +7,8 @@
 use roastedduck_ast::{AlterInfoKind, CreateInfo, ParseInfo};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::{
-    DeserializePointee, Deserializer, Pointee, SerializationCompatibility, SerializationOptions,
-    deserialize_present, serialize_present,
+    DeserializeObject, DeserializePointee, Deserializer, Pointee, SerializationOptions, SerializeObject,
+    Serializer, StorageCompatibility, deserialize_present, serialize_present,
 };
 
 /// `WALType` values of entries holding a serialized catalog entry (a `CreateInfo`).
@@ -76,7 +76,7 @@ pub struct Mismatch {
 /// how it differs.
 pub fn check_entry(
     entry: &Entry<'_>,
-    compatibility: &SerializationCompatibility,
+    compatibility: &StorageCompatibility,
 ) -> Option<Result<String, Mismatch>> {
     if CREATE_ENTRY_TYPES.iter().any(|(t, _)| *t == entry.wal_type) {
         Some(round_trip::<CreateInfo>(
@@ -95,10 +95,94 @@ pub fn check_entry(
     }
 }
 
+/// Round-trips a whole WAL entry of a type generated from DuckDB's `wal.json` through
+/// roastedduck's entry struct (`WalDropTable`, `WalUseTable`, ...): `None` for other entry
+/// types, else the entry's kind or how it differs.
+pub fn check_wal_entry(entry: &Entry<'_>, compatibility: &StorageCompatibility) -> Option<Result<String, Mismatch>> {
+    use roastedduck_storage::wal as w;
+    fn round<T: DeserializeObject + SerializeObject>(
+        name: &str,
+        payload: &[u8],
+        compatibility: &StorageCompatibility,
+    ) -> Result<String, Mismatch> {
+        round_trip_entry::<T>(&format!("WAL {name}"), payload, compatibility)
+    }
+    let payload = entry.payload;
+    Some(match entry.wal_type {
+        1 => round::<w::WalCreateTable>("CREATE_TABLE", payload, compatibility),
+        2 => round::<w::WalDropTable>("DROP_TABLE", payload, compatibility),
+        3 => round::<w::WalCreateSchema>("CREATE_SCHEMA", payload, compatibility),
+        4 => round::<w::WalDropSchema>("DROP_SCHEMA", payload, compatibility),
+        5 => round::<w::WalCreateView>("CREATE_VIEW", payload, compatibility),
+        6 => round::<w::WalDropView>("DROP_VIEW", payload, compatibility),
+        8 => round::<w::WalCreateSequence>("CREATE_SEQUENCE", payload, compatibility),
+        9 => round::<w::WalDropSequence>("DROP_SEQUENCE", payload, compatibility),
+        10 => round::<w::WalSequenceValue>("SEQUENCE_VALUE", payload, compatibility),
+        11 => round::<w::WalCreateMacro>("CREATE_MACRO", payload, compatibility),
+        12 => round::<w::WalDropMacro>("DROP_MACRO", payload, compatibility),
+        13 => round::<w::WalCreateType>("CREATE_TYPE", payload, compatibility),
+        14 => round::<w::WalDropType>("DROP_TYPE", payload, compatibility),
+        21 => round::<w::WalCreateTableMacro>("CREATE_TABLE_MACRO", payload, compatibility),
+        22 => round::<w::WalDropTableMacro>("DROP_TABLE_MACRO", payload, compatibility),
+        24 => round::<w::WalDropIndex>("DROP_INDEX", payload, compatibility),
+        25 => round::<w::WalUseTable>("USE_TABLE", payload, compatibility),
+        99 => round::<w::WalCheckpoint>("CHECKPOINT", payload, compatibility),
+        _ => return None,
+    })
+}
+
+/// Reads a whole WAL entry (its type, then `T`'s properties), writes it back, and compares
+/// the bytes.
+fn round_trip_entry<T: DeserializeObject + SerializeObject>(
+    kind: &str,
+    payload: &[u8],
+    compatibility: &StorageCompatibility,
+) -> Result<String, Mismatch> {
+    let read_error = |e: roastedduck_common::Error| Mismatch {
+        kind: kind.to_owned(),
+        detail: format!("unreadable: {e}"),
+    };
+    let mut deserializer = BinaryDeserializer::new(payload);
+    deserializer.on_object_begin().map_err(read_error)?;
+    let wal_type: u8 = (&mut deserializer as &mut dyn Deserializer)
+        .read_property(100, "wal_type")
+        .map_err(read_error)?;
+    let value = T::deserialize_fields(&mut deserializer).map_err(read_error)?;
+    deserializer.on_object_end().map_err(read_error)?;
+    let mut serializer = BinarySerializer::new(SerializationOptions {
+        compatibility: compatibility.clone(),
+        ..SerializationOptions::default()
+    });
+    {
+        let s: &mut dyn Serializer = &mut serializer;
+        s.on_object_begin();
+        s.write_property(100, "wal_type", &wal_type).map_err(read_error)?;
+        value.serialize_fields(s).map_err(read_error)?;
+        s.on_object_end();
+    }
+    let written = serializer.bytes();
+    if written == payload {
+        return Ok(kind.to_owned());
+    }
+    let at = written
+        .iter()
+        .zip(payload)
+        .position(|(a, b)| a != b)
+        .unwrap_or(written.len().min(payload.len()));
+    Err(Mismatch {
+        kind: kind.to_owned(),
+        detail: format!(
+            "first difference at byte {at} of {} (written {})",
+            payload.len(),
+            written.len()
+        ),
+    })
+}
+
 /// Reads property 101 of a WAL entry as `T`, writes it back, and compares the bytes.
 fn round_trip<T: Pointee + DeserializePointee>(
     payload: &[u8],
-    compatibility: &SerializationCompatibility,
+    compatibility: &StorageCompatibility,
     describe: impl Fn(&T) -> String,
 ) -> Result<String, Mismatch> {
     let read_error = |e: roastedduck_common::Error| Mismatch {

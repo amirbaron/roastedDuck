@@ -20,9 +20,6 @@ pub(crate) struct Interval {
     pub(crate) micros: i64,
 }
 
-const MICROS_PER_DAY: i64 = 86_400_000_000;
-const DAYS_PER_MONTH: i64 = 30;
-
 impl Interval {
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         let mut months = [0; 4];
@@ -41,12 +38,7 @@ impl Interval {
     /// `(months, days, micros)` with micros carried into days and days into months
     /// (`interval_t::Normalize`).
     pub(crate) fn normalize(self) -> (i64, i64, i64) {
-        let carry_days = self.micros / MICROS_PER_DAY;
-        let micros = self.micros - carry_days * MICROS_PER_DAY;
-        let days = i64::from(self.days) + carry_days;
-        let carry_months = days / DAYS_PER_MONTH;
-        let days = days - carry_months * DAYS_PER_MONTH;
-        (i64::from(self.months) + carry_months, days, micros)
+        roastedduck_types::Interval::new(self.months, self.days, self.micros).normalized_parts()
     }
 }
 
@@ -112,7 +104,7 @@ pub(crate) fn compare_rows(
     }
     match lhs.kind {
         FormatKind::Fixed(width) => compare_fixed(
-            lhs.vector.logical_type().physical_type(),
+            lhs.physical,
             lhs.slot_bytes(lhs_slot, width),
             rhs.slot_bytes(rhs_slot, width),
         ),
@@ -128,12 +120,31 @@ pub(crate) fn compare_rows(
             let (lhs_offset, lhs_len) = lhs.list_entry(lhs_slot);
             let (rhs_offset, rhs_len) = rhs.list_entry(rhs_slot);
             let (lhs_child, rhs_child) = (&lhs.children[0], &rhs.children[0]);
+            // The same bytes are the same elements, which is what a join mostly finds.
+            if lhs_len == rhs_len
+                && let FormatKind::Fixed(width) = lhs_child.kind
+                && let Some(lhs_run) = lhs_child.run(lhs_offset..lhs_offset + lhs_len, width)
+                && rhs_child.run(rhs_offset..rhs_offset + rhs_len, width) == Some(lhs_run)
+            {
+                return Ordering::Equal;
+            }
             (0..lhs_len.min(rhs_len))
                 .map(|i| compare_rows(lhs_child, lhs_offset + i, rhs_child, rhs_offset + i))
                 .find(|ordering| ordering.is_ne())
                 .unwrap_or_else(|| lhs_len.cmp(&rhs_len))
         }
     }
+}
+
+/// Compares two rows of prepared formats (of the same type) with NULL above every value,
+/// for callers that compare many rows of the same vectors.
+pub fn compare_format_rows(lhs: &VectorFormat<'_>, lhs_row: usize, rhs: &VectorFormat<'_>, rhs_row: usize) -> Ordering {
+    compare_rows(lhs, lhs_row, rhs, rhs_row)
+}
+
+/// Whether row `row` of a prepared format is NULL.
+pub fn format_row_is_null(format: &VectorFormat<'_>, row: usize) -> bool {
+    !format.slot_is_valid(format.slot(row))
 }
 
 /// Compares row `lhs_row` of `lhs` with row `rhs_row` of `rhs` (vectors of the same type)

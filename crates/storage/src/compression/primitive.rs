@@ -8,9 +8,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_types::{PhysicalType, StringT, ValidityMask, Vector};
+use roastedduck_types::{LogicalType, PhysicalType, StringT, ValidityMask, Vector};
 
-use crate::statistics::BaseStatistics;
+use crate::statistics::{BaseStatistics, StringStatsWriter};
 
 /// A value with a little-endian on-disk representation of `SIZE` bytes (the `T` of
 /// DuckDB's templated codecs).
@@ -22,6 +22,9 @@ pub(crate) trait Primitive: Copy + Default + PartialEq + Send + Sync + fmt::Debu
     fn load(bytes: &[u8]) -> Self;
     /// Writes the value to the first `SIZE` bytes of `out`.
     fn store(self, out: &mut [u8]);
+    /// Whether the two values have the same bits (2.0.1's `RLEValueEqual`: floats are not
+    /// compared with IEEE `==`, which merges +0 and -0 and never NaN).
+    fn bit_eq(self, other: Self) -> bool;
 }
 
 macro_rules! primitive {
@@ -40,6 +43,11 @@ macro_rules! primitive {
             #[inline]
             fn store(self, out: &mut [u8]) {
                 out[..size_of::<$ty>()].copy_from_slice(&self.to_le_bytes());
+            }
+
+            #[inline]
+            fn bit_eq(self, other: Self) -> bool {
+                self.to_le_bytes() == other.to_le_bytes()
             }
         }
     )*};
@@ -65,18 +73,6 @@ pub(crate) fn load<T: Primitive>(data: &[u8], offset: usize) -> Result<T> {
             corrupt(format!(
                 "read of {} bytes at offset {offset} is out of the segment",
                 T::SIZE
-            ))
-        })
-}
-
-/// `data[offset..offset + len]`, failing on reads past the end of the segment's block.
-#[inline]
-pub(crate) fn slice(data: &[u8], offset: usize, len: usize) -> Result<&[u8]> {
-    data.get(offset..offset.saturating_add(len))
-        .filter(|bytes| bytes.len() == len)
-        .ok_or_else(|| {
-            corrupt(format!(
-                "read of {len} bytes at offset {offset} is out of the segment"
             ))
         })
 }
@@ -141,6 +137,38 @@ pub(crate) fn set_invalid_where(
     }
 }
 
+/// Marks rows `offset..offset + count` of a result vector as NULL where the bits of `valid`
+/// from `start` on are not set.
+pub(crate) fn set_invalid_bits(
+    result: &mut Vector,
+    offset: usize,
+    valid: &[u64],
+    start: usize,
+    count: usize,
+) {
+    // The bits of `valid` from `position` on; those past its end count as valid.
+    let load = |position: usize| {
+        let word = |index: usize| valid.get(index).copied().unwrap_or(u64::MAX);
+        let (index, shift) = (position / 64, position % 64);
+        match shift {
+            0 => word(index),
+            _ => word(index) >> shift | word(index + 1) << (64 - shift),
+        }
+    };
+    let mut row = 0;
+    while row < count {
+        let target = offset + row;
+        let rows = (64 - target % 64).min(count - row);
+        let invalid = !load(start + row) & (u64::MAX >> (64 - rows));
+        if invalid != 0 {
+            let capacity = result.capacity().max(offset + count);
+            let words = result.validity_mut().ensure_writable(capacity);
+            words[target / 64] &= !(invalid << (target % 64));
+        }
+        row += rows;
+    }
+}
+
 /// Reads bit `index` of a little-endian bitmap of 64-bit words (bit set = 1).
 #[inline]
 pub(crate) fn bit(words: &[u64], index: usize) -> bool {
@@ -161,24 +189,42 @@ pub(crate) fn write_string_ranges<O>(
 where
     O: AsRef<[u8]> + Send + Sync + 'static,
 {
+    write_strings(result, (offset..).zip(ranges), owner)
+}
+
+/// [`write_string_ranges`] to chosen rows: `strings` holds each row with its range.
+pub(crate) fn write_strings<O>(
+    result: &mut Vector,
+    strings: impl IntoIterator<Item = (usize, Range<usize>)>,
+    owner: &Arc<O>,
+) -> Result<()>
+where
+    O: AsRef<[u8]> + Send + Sync + 'static,
+{
     let bytes = (**owner).as_ref();
-    let mut values = Vec::new();
-    for range in ranges {
+    let values = result.values_mut::<StringT>();
+    let mut written = Ok(());
+    for (row, range) in strings {
         let string = bytes
             .get(range)
-            .ok_or_else(|| corrupt("string out of range of its segment - corrupt database file"))?;
-        // SAFETY: the bytes belong to `owner`, which is immutable behind its `Arc` and is
-        // kept alive by `result` below for as long as the vector (and its copies) exist.
-        values.push(unsafe { StringT::from_raw(string) });
+            .ok_or_else(|| corrupt("string out of range of its segment - corrupt database file"));
+        let target = values
+            .get_mut(row)
+            .ok_or_else(|| Error::internal("scan target vector too small"));
+        match (string, target) {
+            // SAFETY: the bytes belong to `owner`, which is immutable behind its `Arc` and
+            // is kept alive by `result` below for as long as the vector (and its copies)
+            // exist, also when a later string fails.
+            (Ok(string), Ok(target)) => *target = unsafe { StringT::from_raw(string) },
+            (Err(error), _) | (_, Err(error)) => {
+                written = Err(error);
+                break;
+            }
+        }
     }
-    result
-        .values_mut::<StringT>()
-        .get_mut(offset..offset + values.len())
-        .ok_or_else(|| Error::internal("scan target vector too small"))?
-        .copy_from_slice(&values);
     let keep_alive: Arc<dyn Any + Send + Sync> = Arc::clone(owner) as Arc<dyn Any + Send + Sync>;
     result.add_keep_alive(keep_alive);
-    Ok(())
+    written
 }
 
 /// The rows `0..count` of a fixed-width vector as `(value, valid)` pairs (DuckDB's
@@ -237,12 +283,55 @@ pub(crate) const fn align8_floor(value: usize) -> usize {
 pub(crate) fn unified_strings(input: &Vector, count: usize) -> impl Iterator<Item = Option<&[u8]>> + '_ {
     let validity = input.validity();
     let sel = input.sel();
-    (0..count).map(move |row| validity.is_valid(sel.slot(row)).then(|| input.string_bytes(row)))
+    let values = input.values::<StringT>();
+    (0..count).map(move |row| {
+        let slot = sel.slot(row);
+        validity.is_valid(slot).then(|| input.string_value(&values[slot]))
+    })
 }
 
-/// `UncompressedStringStorage::UpdateStringStats`.
-pub(crate) fn update_string_stats(stats: &mut BaseStatistics, bytes: &[u8]) -> Result<()> {
-    stats.set_has_no_null_fast();
-    let check_unicode = stats.logical_type().id() == roastedduck_types::LogicalTypeId::Varchar;
-    stats.update_string(bytes, check_unicode)
+/// The statistics of a finished segment of type `ty`: what `writer` saw, merged into empty
+/// statistics; the writer starts over for the next segment (`FlushCurrentSegment`).
+pub(crate) fn take_string_stats(writer: &mut StringStatsWriter, ty: &LogicalType) -> BaseStatistics {
+    let mut stats = BaseStatistics::create_empty(ty.clone());
+    writer.merge_into(&mut stats);
+    writer.clear();
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use roastedduck_types::{LogicalType, Vector};
+
+    use super::{bit, set_invalid_bits};
+
+    #[test]
+    fn invalid_bits_are_copied_from_any_position_to_any_row() {
+        let valid = [0xF0F0_1234_5678_9ABD, u64::MAX, 0, 0x8000_0000_0000_0001];
+        for start in [0, 1, 63, 64, 100, 128, 190] {
+            for offset in [0, 5, 63, 64, 130] {
+                for count in [0, 1, 2, 63, 64, 65] {
+                    let mut result = Vector::flat(LogicalType::INTEGER, 256);
+                    result.validity_mut().set_invalid(offset + 1, 256);
+                    set_invalid_bits(&mut result, offset, &valid, start, count);
+                    for row in 0..256 {
+                        let copied = row >= offset && row < offset + count;
+                        let expected = row != offset + 1 && (!copied || bit(&valid, start + row - offset));
+                        assert_eq!(
+                            result.validity().is_valid(row),
+                            expected,
+                            "{start} {offset} {count} {row}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_bits_leave_the_mask_unallocated() {
+        let mut result = Vector::flat(LogicalType::INTEGER, 256);
+        set_invalid_bits(&mut result, 3, &[u64::MAX; 4], 7, 200);
+        assert!(result.validity().is_all_valid());
+    }
 }

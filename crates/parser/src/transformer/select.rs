@@ -3,9 +3,9 @@
 //! `transform_insert.cpp`).
 
 use roastedduck_ast::{
-    DistinctModifier, ExpressionListRef, LimitModifier, LimitPercentModifier, OrderModifier, QueryNode,
-    QueryNodeKind, ResultModifier, SelectStatement, SetOperationNode, SetOperationType, ShowRef, ShowType,
-    TableRef, TableRefKind,
+    DistinctModifier, ExpressionListRef, LimitModifier, OrderModifier, QueryNode, QueryNodeKind,
+    ResultModifier, SelectStatement, SetOperationNode, SetOperationType, ShowRef, ShowType, TableRef,
+    TableRefKind,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_pg_parser::nodes::{
@@ -106,16 +106,17 @@ impl<'a> Transformer<'a> {
         if let Some(Node::LimitPercent(percent)) = &stmt.limit_count {
             let limit = self.transform_opt_boxed(percent.limit_percent.as_ref())?;
             let offset = self.transform_opt_boxed(stmt.limit_offset.as_ref())?;
-            node.modifiers
-                .push(ResultModifier::LimitPercent(LimitPercentModifier {
-                    limit,
-                    offset,
-                }));
+            node.modifiers.push(ResultModifier::Limit(LimitModifier {
+                limit,
+                offset,
+                limit_type: roastedduck_ast::LimitValueType::Percentage,
+            }));
             return Ok(());
         }
         let mut modifier = LimitModifier {
             limit: None,
             offset: None,
+            limit_type: roastedduck_ast::LimitValueType::RowCount,
         };
         if stmt.offset_first {
             modifier.offset = self.transform_opt_boxed(stmt.limit_offset.as_ref())?;
@@ -150,6 +151,7 @@ impl<'a> Transformer<'a> {
                 i += 1;
             }
         }
+        self.record_set_operation(children.len());
         Ok(children)
     }
 
@@ -269,11 +271,9 @@ impl<'a> Transformer<'a> {
     /// `TransformShow`: `SHOW TABLES`, `DESCRIBE tbl`, `SUMMARIZE tbl`, ...
     fn transform_show(&mut self, stmt: &'a VariableShowStmt) -> Result<QueryNode> {
         let mut showref = ShowRef {
-            table_name: String::new().into(),
             query: None,
             show_type: ShowType::Describe,
-            catalog_name: String::new().into(),
-            schema_name: String::new().into(),
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         if let Some(set) = &stmt.set {
             if set == "__show_tables_from_database" {
@@ -286,15 +286,17 @@ impl<'a> Transformer<'a> {
                          FROM database.schema\"",
                     ));
                 }
-                if qualified_name.schema.is_empty() {
-                    showref.schema_name = qualified_name.name;
-                } else {
-                    showref.catalog_name = qualified_name.schema;
-                    showref.schema_name = qualified_name.name;
-                }
+                let mut path = roastedduck_ast::QualifiedName::from_parts(
+                    roastedduck_common::ByteString::new(),
+                    &roastedduck_ast::SchemaKey::new(qualified_name.schema),
+                    qualified_name.name,
+                )
+                .path;
+                path.push(roastedduck_common::ByteString::new());
+                showref.qualified_name = roastedduck_ast::QualifiedName::from_path(path);
             } else {
-                showref.table_name = set.into();
-                showref.show_type = ShowType::ShowUnqualified;
+                showref.qualified_name = roastedduck_ast::QualifiedName::new(set.clone());
+                showref.show_type = ShowType::ShowSpecial;
             }
         } else {
             let relation = required(stmt.relation.as_deref(), "relation")?;
@@ -308,12 +310,14 @@ impl<'a> Transformer<'a> {
                     table_name.as_slice(),
                     b"databases" | b"schemas" | b"tables" | b"variables"
                 ) {
-                    showref.table_name = roastedduck_common::byte_format!("\"{table_name}\"");
-                    showref.show_type = ShowType::ShowUnqualified;
+                    showref.qualified_name = roastedduck_ast::QualifiedName::new(
+                        roastedduck_common::byte_format!("\"{table_name}\""),
+                    );
+                    showref.show_type = ShowType::ShowSpecial;
                 }
             }
         }
-        if showref.table_name.is_empty() && showref.show_type != ShowType::ShowFrom {
+        if showref.table_name().clone().is_empty() && showref.show_type != ShowType::ShowFrom {
             let mut select = build::select_node();
             select.select_list.push(build::star());
             *select.from_table = self.transform_range_var(required(stmt.relation.as_deref(), "relation")?)?;
@@ -343,15 +347,13 @@ impl<'a> Transformer<'a> {
     fn transform_show_select(&mut self, stmt: &'a VariableShowSelectStmt) -> Result<QueryNode> {
         let query = self.transform_select_node(required(stmt.stmt.as_ref(), "statement")?, true)?;
         let showref = ShowRef {
-            table_name: String::new().into(),
             query: Some(Box::new(query)),
             show_type: if stmt.is_summary != 0 {
                 ShowType::Summary
             } else {
                 ShowType::Describe
             },
-            catalog_name: String::new().into(),
-            schema_name: String::new().into(),
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         };
         let mut select = build::select_node();
         select.select_list.push(build::star());

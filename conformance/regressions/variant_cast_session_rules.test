@@ -1,0 +1,43 @@
+# name: conformance/regressions/variant_cast_session_rules.test
+# description: VARIANT -> scalar casts cast the stored value with the connection's casts, not strictly
+#              (2.0.1 FromVariantConversionData::TryCastAs -> Value::TryCastAs(client, ...)): strings
+#              convert to BOOLEAN, integers, DOUBLE, DATE and TIME, and TIMESTAMPTZ values render in the
+#              session time zone (review M4 part 2, backlog 3; expectations from C++ 2.0.1).
+# group: [regressions]
+
+require icu
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query TTTTT
+SELECT '1'::VARIANT::BOOLEAN, '03'::VARIANT::TINYINT, '2 '::VARIANT::DOUBLE, '2024-01-02 03:04:05'::VARIANT::DATE,
+       '2024-01-02 03:04:05'::VARIANT::TIME;
+----
+true	3	2.0	2024-01-02	03:04:05
+
+query TTTT
+SELECT TIMESTAMPTZ '2024-03-10 06:59:59+00'::VARIANT, TIMESTAMPTZ_NS '2024-03-10 06:59:59.123456789+00'::VARIANT,
+       {'t': TIMESTAMPTZ '2024-03-10 06:59:59+00'}::VARIANT, [TIMESTAMPTZ '2024-03-10 06:59:59+00']::VARIANT;
+----
+2024-03-10 01:59:59-05	2024-03-10 01:59:59.123456789-05	{'t': '2024-03-10 01:59:59-05'}	['2024-03-10 01:59:59-05']
+
+query TT
+SELECT TIMESTAMPTZ '2024-03-10 06:59:59+00'::VARIANT::VARCHAR, {'t': TIMESTAMPTZ '2024-03-10 06:59:59+00'}::VARIANT::VARCHAR;
+----
+2024-03-10 01:59:59-05	{'t': '2024-03-10 01:59:59-05'}
+
+query TT
+SELECT '2024-01-02 03:04:05+05'::VARIANT::TIMESTAMPTZ, '2024-01-02 03:04:05 Europe/Berlin'::VARIANT::TIMESTAMPTZ;
+----
+2024-01-01 17:04:05-05	2024-01-01 21:04:05-05
+
+query TTT
+SELECT TRY_CAST('abc'::VARIANT AS INTEGER), TRY_CAST('1.5'::VARIANT AS INTEGER), '1.5'::VARIANT::INTEGER;
+----
+NULL	2	2
+
+statement error
+SELECT 'abc'::VARIANT::INTEGER;
+----
+Conversion Error: Can't convert VARIANT(VARCHAR) value 'abc' to 'INTEGER'

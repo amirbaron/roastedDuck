@@ -1,0 +1,41 @@
+# name: conformance/regressions/extension_install_access.test
+# description: INSTALL respects enable_external_access, for files and for urls
+# group: [regressions]
+
+statement ok
+SET extension_directories=['{TEST_DIR}/extensions'];
+
+statement ok
+SET allowed_directories=['{TEST_DIR}', 'http://127.0.0.1:1/allowed'];
+
+statement ok
+SET enable_external_access=false;
+
+statement error
+INSTALL '/etc/bogus.duckdb_extension';
+----
+Permission Error: Cannot access file "/etc/bogus.duckdb_extension"
+
+statement error
+INSTALL bogus FROM '/etc/repository';
+----
+Permission Error: Cannot access file "/etc/repository/
+
+statement error
+FORCE INSTALL 'http://example.com/bogus.duckdb_extension';
+----
+Permission Error: Cannot download extension from "http://example.com/bogus.duckdb_extension" - external access is disabled by configuration. Add the repository to allowed_directories to allow it
+
+statement error
+INSTALL bogus FROM 'http://extensions.duckdb.org.example.com';
+----
+Permission Error: Cannot download extension from
+
+# An alias has no effect on an extension that is part of the engine.
+statement ok
+LOAD json AS other;
+
+query I
+SELECT count(*) FROM duckdb_extensions() WHERE extension_name = 'other';
+----
+0

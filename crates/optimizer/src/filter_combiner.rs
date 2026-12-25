@@ -12,13 +12,17 @@ use roastedduck_common::Result;
 use roastedduck_planner::expression::{BoundBetweenExpression, BoundComparisonExpression};
 use std::sync::Arc;
 
+use roastedduck_planner::function_binder::add_cast_to_type;
 use roastedduck_planner::operator::{ColumnIndex, ExpressionTableFilter, LogicalGet};
-use roastedduck_planner::{ClientContext, Expression, ExpressionKind};
+use roastedduck_planner::{ClientContext, ColumnBinding, Expression, ExpressionKind};
 use roastedduck_storage::{TableFilter, TableFilterSet};
 use roastedduck_types::compare::CompareOp;
-use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
+use roastedduck_types::{Interval, LogicalType, LogicalTypeId, PhysicalType, Value};
 
-use crate::expression_util::{boolean_value, compare_values, flip_comparison, try_evaluate_scalar};
+use crate::expression_util::{
+    boolean_value, compare_values, flip_comparison, replace_column_refs, struct_field, try_evaluate_scalar,
+    visit_column_refs,
+};
 
 /// What adding a filter to the combiner found (DuckDB's `FilterResult`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +436,10 @@ impl<'a> FilterCombiner<'a> {
         if !is_greater_than(comparison_type) && !is_less_than(comparison_type) {
             return Ok(FilterResult::Unsupported);
         }
+        // Derived bounds must not duplicate volatile or throwing expressions.
+        if transitive.is_volatile() || crate::expression_util::can_throw(transitive) {
+            return Ok(FilterResult::Unsupported);
+        }
         let left_node = self.get_node(&comparison.left);
         let right_node = self.get_node(&comparison.right);
         if left_node == right_node {
@@ -523,8 +531,10 @@ impl<'a> FilterCombiner<'a> {
         }
         let stored = std::mem::take(&mut self.stored_expressions);
         let mut constant_values = std::mem::take(&mut self.constant_values);
-        for (set, nodes) in std::mem::take(&mut self.equivalence_map) {
-            let constants = constant_values.remove(&set).unwrap_or_default();
+        let equivalence_set_of = std::mem::take(&mut self.equivalence_set_of);
+        let equivalence_map = std::mem::take(&mut self.equivalence_map);
+        for (set, nodes) in &equivalence_map {
+            let constants = constant_values.remove(set).unwrap_or_default();
             for (i, &node) in nodes.iter().enumerate() {
                 let entry = &stored[node];
                 for &other in &nodes[i + 1..] {
@@ -542,14 +552,36 @@ impl<'a> FilterCombiner<'a> {
                     } else if is_less_than(info.comparison_type) {
                         upper = Some(k);
                     } else {
-                        callback(Expression::comparison(
+                        let comparison = Expression::comparison(
                             info.comparison_type,
                             entry.clone(),
                             Expression::constant(info.constant.clone()),
-                        ));
+                        );
+                        // The columns of the set itself have their own comparison.
+                        if !matches!(entry.kind, ExpressionKind::ColumnRef(_)) {
+                            generate_equivalent_filters(
+                                &comparison,
+                                &stored,
+                                &equivalence_set_of,
+                                &equivalence_map,
+                                &mut callback,
+                            );
+                        }
+                        callback(comparison);
                     }
                 }
                 match (lower, upper) {
+                    (Some(lower), Some(upper))
+                        if constants[lower].comparison_type == ExpressionType::CompareGreaterthanorequalto
+                            && constants[upper].comparison_type == ExpressionType::CompareLessthanorequalto
+                            && constants[lower].constant == constants[upper].constant =>
+                    {
+                        callback(Expression::comparison(
+                            ExpressionType::CompareEqual,
+                            entry.clone(),
+                            Expression::constant(constants[lower].constant.clone()),
+                        ));
+                    }
                     (Some(lower), Some(upper)) => {
                         let (lower, upper) = (&constants[lower], &constants[upper]);
                         callback(Expression::new(
@@ -578,7 +610,6 @@ impl<'a> FilterCombiner<'a> {
                 }
             }
         }
-        self.equivalence_set_of.clear();
         self.set_index = 0;
     }
 
@@ -587,7 +618,7 @@ impl<'a> FilterCombiner<'a> {
         self.remaining_filters.is_empty() && self.equivalence_map.is_empty()
     }
 
-    /// Turns the filters on columns of a scan into table filters keyed by column index
+    /// Turns the filters on columns of a scan into table filters keyed by scan position
     /// (DuckDB's `GenerateTableScanFilters`). `pushdown_results` gets the result of each
     /// remaining filter that was not pushed down completely.
     pub fn generate_table_scan_filters(
@@ -599,13 +630,25 @@ impl<'a> FilterCombiner<'a> {
         let mut table_filters = TableFilterSet::default();
         let sets: Vec<usize> = self.constant_values.keys().copied().collect();
         for set in sets {
-            self.try_pushdown_constant_filter(&mut table_filters, column_ids, set, supported);
+            if !self.try_pushdown_constant_filter(&mut table_filters, column_ids, set, supported) {
+                self.try_pushdown_relaxed_filter(
+                    &mut table_filters,
+                    column_ids,
+                    pushdown_results,
+                    set,
+                    supported,
+                );
+            }
         }
         let mut index = 0;
         while index < self.remaining_filters.len() {
             let mut candidates = TableFilterSet::default();
-            let mut result =
-                try_pushdown_expression(&mut candidates, column_ids, &self.remaining_filters[index]);
+            let mut result = try_pushdown_expression(
+                self.context,
+                &mut candidates,
+                column_ids,
+                &self.remaining_filters[index],
+            );
             if candidates
                 .filters
                 .iter()
@@ -627,35 +670,64 @@ impl<'a> FilterCombiner<'a> {
         Ok(table_filters)
     }
 
-    /// DuckDB's `TryPushdownConstantFilter`.
+    /// Pushes the constant comparisons of an equivalence set of one column into the scan;
+    /// whether they were pushed (DuckDB's `TryPushdownConstantFilter`).
     fn try_pushdown_constant_filter(
         &mut self,
         table_filters: &mut TableFilterSet,
         column_ids: &[ColumnIndex],
         set: usize,
         supported: &dyn Fn(usize, &TableFilter) -> bool,
-    ) {
+    ) -> bool {
         let Some(info_list) = self.constant_values.get(&set) else {
-            return;
+            return false;
         };
         let Some(first) = info_list.first() else {
-            return;
+            return false;
         };
         if !type_supports_constant_filter(first.constant.logical_type())
             || !supported_filter_comparison(first.comparison_type)
         {
-            return;
+            return false;
         }
         let Some(nodes) = self.equivalence_map.get(&set) else {
-            return;
+            return false;
         };
         let [node] = nodes.as_slice() else {
-            return;
+            return false;
         };
         let expression = &self.stored_expressions[*node];
         let Some(column) = bound_column_index(column_ids, expression) else {
-            return;
+            return false;
         };
+        // Equal inclusive endpoints identify a single value. Emit an
+        // equality so the scan can probe the column's Bloom filter.
+        if let [a, b] = info_list.as_slice()
+            && matches!(
+                (a.comparison_type, b.comparison_type),
+                (
+                    ExpressionType::CompareGreaterthanorequalto,
+                    ExpressionType::CompareLessthanorequalto
+                ) | (
+                    ExpressionType::CompareLessthanorequalto,
+                    ExpressionType::CompareGreaterthanorequalto
+                )
+            )
+            && a.constant == b.constant
+        {
+            let filter = push_down_filter_into_expression(
+                expression,
+                TableFilter::ConstantComparison {
+                    op: CompareOp::Equal,
+                    constant: a.constant.clone(),
+                },
+            );
+            if supported(column, &filter) {
+                table_filters.push_filter(column, filter);
+                self.equivalence_map.remove(&set);
+                return true;
+            }
+        }
         let mut candidates = Vec::new();
         for info in info_list {
             let Some(op) = compare_op(info.comparison_type) else {
@@ -668,12 +740,95 @@ impl<'a> FilterCombiner<'a> {
             candidates.push(push_down_filter_into_expression(expression, filter));
         }
         if !candidates.iter().all(|filter| supported(column, filter)) {
-            return;
+            return false;
         }
         for filter in candidates {
             table_filters.push_filter(column, filter);
         }
         self.equivalence_map.remove(&set);
+        true
+    }
+
+    /// Comparisons of an expression the scan cannot apply, a temporal cast of a column, as
+    /// wider ones on the column that only skip row groups (DuckDB's
+    /// `TryPushdownRelaxedFilter`). The comparisons stay in the combiner.
+    fn try_pushdown_relaxed_filter(
+        &self,
+        table_filters: &mut TableFilterSet,
+        column_ids: &[ColumnIndex],
+        pushdown_results: &mut Vec<FilterPushdownResult>,
+        set: usize,
+        supported: &dyn Fn(usize, &TableFilter) -> bool,
+    ) {
+        let (Some([node]), Some(info_list)) = (
+            self.equivalence_map.get(&set).map(Vec::as_slice),
+            self.constant_values.get(&set),
+        ) else {
+            return;
+        };
+        for info in info_list {
+            let comparison = Expression::comparison(
+                info.comparison_type,
+                self.stored_expressions[*node].clone(),
+                Expression::constant(info.constant.clone()),
+            );
+            let mut candidates = TableFilterSet::default();
+            let result = try_pushdown_temporal_cast_filter(
+                self.context,
+                &mut candidates,
+                column_ids,
+                &comparison,
+            );
+            for (column, filter) in candidates.filters {
+                if supported(column, &filter) {
+                    table_filters.push_filter(column, filter);
+                }
+            }
+            if result != FilterPushdownResult::NoPushdown {
+                pushdown_results.push(result);
+            }
+        }
+    }
+}
+
+/// `filter`, a comparison of an expression with a constant, again for every expression
+/// equal to one of its columns: `a = b AND f(a) = 1` gives `f(b) = 1` (DuckDB's
+/// `GenerateEquivalentFilters`).
+fn generate_equivalent_filters(
+    filter: &Expression,
+    stored: &[Expression],
+    equivalence_set_of: &[Option<usize>],
+    equivalence_map: &BTreeMap<usize, Vec<usize>>,
+    callback: &mut impl FnMut(Expression),
+) {
+    if filter.is_volatile() {
+        return;
+    }
+    let mut columns: Vec<(ColumnBinding, usize)> = Vec::new();
+    visit_column_refs(filter, &mut |column| {
+        if columns.iter().any(|(binding, _)| *binding == column.binding) {
+            return;
+        }
+        let node = stored.iter().position(|expression| {
+            matches!(&expression.kind, ExpressionKind::ColumnRef(stored) if stored == column)
+        });
+        if let Some(set) = node.and_then(|node| equivalence_set_of[node]) {
+            columns.push((column.binding, set));
+        }
+    });
+    for (binding, set) in columns {
+        for &node in equivalence_map.get(&set).into_iter().flatten() {
+            let item = &stored[node];
+            if matches!(&item.kind, ExpressionKind::ColumnRef(column) if column.binding == binding) {
+                continue;
+            }
+            let mut copy = filter.clone();
+            replace_column_refs(&mut copy, &mut |expression| match &expression.kind {
+                ExpressionKind::ColumnRef(column) if column.binding == binding => Some(item.clone()),
+                _ => None,
+            });
+            callback(copy);
+        }
     }
 }
 
@@ -701,24 +856,35 @@ fn type_supports_constant_filter(ty: &LogicalType) -> bool {
         )
 }
 
-/// The table filter key of a scan column; `None` for a pushed-down extract, which
-/// filters cannot be pushed into yet (DuckDB's FIXMEs on `IsPushdownExtract`).
-fn filter_key(column: &ColumnIndex) -> Option<usize> {
-    if column.is_pushdown_extract() {
-        return None;
-    }
-    Some(usize::try_from(column.index).unwrap_or(usize::MAX))
+/// Whether the scan function takes `filter` on its scanned column at `position`.
+pub fn supports_table_filter(get: &LogicalGet, position: usize, filter: &TableFilter) -> bool {
+    let (Some(supported), Some(data)) = (&get.function.filter_support, &get.bind_data) else {
+        return true;
+    };
+    // The functions judge filters on their whole columns.
+    get.column_ids
+        .get(position)
+        .filter(|column| !column.is_pushdown_extract())
+        .and_then(|column| usize::try_from(column.index).ok())
+        .is_some_and(|column| supported(data.as_ref(), column, filter))
+}
+
+/// The table filter key of a column reference: the position of the scanned column (DuckDB's
+/// `ProjectionIndex`).
+fn filter_key(column_ids: &[ColumnIndex], binding: ColumnBinding) -> Option<usize> {
+    usize::try_from(binding.column_index)
+        .ok()
+        .filter(|&index| index < column_ids.len())
 }
 
 /// The scanned column a column reference, possibly inside `struct_extract` calls, reads
 /// (DuckDB's `TryGetBoundColumnIndex`).
 fn bound_column_index(column_ids: &[ColumnIndex], expression: &Expression) -> Option<usize> {
     match &expression.kind {
-        ExpressionKind::ColumnRef(column) => column_ids
-            .get(usize::try_from(column.binding.column_index).ok()?)
-            .and_then(filter_key),
+        ExpressionKind::ColumnRef(column) => filter_key(column_ids, column.binding),
         ExpressionKind::Function(function)
-            if matches!(&*function.function.name, b"struct_extract" | b"struct_extract_at") =>
+            if matches!(&*function.function.name, b"struct_extract" | b"struct_extract_at")
+                && struct_field(function).is_some() =>
         {
             bound_column_index(column_ids, function.children.first()?)
         }
@@ -780,21 +946,25 @@ fn column_and_constant<'e>(
         return None;
     };
     let constant = children.get(1)?.as_constant()?;
-    let column = column_ids.get(usize::try_from(column.binding.column_index).ok()?)?;
-    Some((filter_key(column)?, constant))
+    Some((filter_key(column_ids, column.binding)?, constant))
 }
 
 /// The next string after every string starting with `prefix` (DuckDB's
-/// `FindNextLegalUTF8`): the last code point incremented.
+/// `FindNextLegalUTF8`): the last code point incremented, or the one before it if it is
+/// already the greatest.
 pub fn find_next_legal_utf8(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
-    let last = chars.pop()?;
-    let mut next = u32::from(last) + 1;
-    if (0xD800..=0xDFFF).contains(&next) {
-        next = 0xE000;
+    while let Some(last) = chars.pop() {
+        let mut next = u32::from(last) + 1;
+        if (0xD800..=0xDFFF).contains(&next) {
+            next = 0xE000;
+        }
+        if let Some(next) = char::from_u32(next) {
+            chars.push(next);
+            return Some(chars.into_iter().collect());
+        }
     }
-    chars.push(char::from_u32(next)?);
-    Some(chars.into_iter().collect())
+    None
 }
 
 /// `prefix(column, 'literal')` as a range on the column (DuckDB's `TryPushdownPrefixFilter`).
@@ -806,7 +976,7 @@ fn try_pushdown_prefix_filter(
     let ExpressionKind::Function(function) = &expression.kind else {
         return FilterPushdownResult::NoPushdown;
     };
-    if &*function.function.name != b"prefix" {
+    if !matches!(&*function.function.name, b"prefix" | b"starts_with" | b"^@") {
         return FilterPushdownResult::NoPushdown;
     }
     let Some((column, constant)) = column_and_constant(column_ids, &function.children) else {
@@ -850,16 +1020,13 @@ fn try_pushdown_like_filter(
     let ExpressionKind::Function(function) = &expression.kind else {
         return FilterPushdownResult::NoPushdown;
     };
-    if &*function.function.name != b"~~" {
+    let case_insensitive = function.function.name == "~~*";
+    if function.function.name != "~~" && !case_insensitive {
         return FilterPushdownResult::NoPushdown;
     }
     let Some((column, constant)) = column_and_constant(column_ids, &function.children) else {
         return FilterPushdownResult::NoPushdown;
     };
-    if constant.is_null() {
-        table_filters.push_filter(column, TableFilter::IsNotNull);
-        return FilterPushdownResult::PushedDownFully;
-    }
     let Some(pattern) = constant.as_bytes() else {
         return FilterPushdownResult::NoPushdown;
     };
@@ -867,6 +1034,33 @@ fn try_pushdown_like_filter(
         return FilterPushdownResult::NoPushdown;
     }
     let wildcard = pattern.iter().position(|&c| c == b'%' || c == b'_');
+    if case_insensitive {
+        // Bound ASCII prefixes in binary order, including the non-ASCII
+        // characters whose simple lowercase mappings are ASCII.
+        let prefix = &pattern[..wildcard.unwrap_or(pattern.len())];
+        if prefix.is_empty() || !prefix.is_ascii() {
+            return FilterPushdownResult::NoPushdown;
+        }
+        let lower = prefix.to_ascii_uppercase();
+        let upper: String = prefix
+            .iter()
+            .map(|ch| match ch.to_ascii_lowercase() {
+                b'i' => 'İ',
+                b'k' => '\u{212a}',
+                other => char::from(other),
+            })
+            .collect();
+        let Some(upper) = find_next_legal_utf8(&upper) else {
+            return FilterPushdownResult::NoPushdown;
+        };
+        table_filters.push_filter(column, TableFilter::ConstantComparison {
+            op: CompareOp::GreaterThanOrEqual, constant: Value::bytes(LogicalType::VARCHAR, &lower)
+        });
+        table_filters.push_filter(column, TableFilter::ConstantComparison {
+            op: CompareOp::LessThan, constant: Value::varchar(upper)
+        });
+        return FilterPushdownResult::PushedDownPartially;
+    }
     let Some(end) = wildcard else {
         table_filters.push_filter(
             column,
@@ -877,25 +1071,27 @@ fn try_pushdown_like_filter(
         );
         return FilterPushdownResult::PushedDownFully;
     };
-    let prefix = pattern[..end].to_vec();
-    let mut upper = prefix.clone();
-    if let Some(last) = upper.last_mut() {
-        *last = last.wrapping_add(1);
-    }
+    // `%` and `_` are never part of a longer character, so the prefix is text if the
+    // pattern is.
+    let Ok(prefix) = std::str::from_utf8(&pattern[..end]) else {
+        return FilterPushdownResult::NoPushdown;
+    };
     table_filters.push_filter(
         column,
         TableFilter::ConstantComparison {
             op: CompareOp::GreaterThanOrEqual,
-            constant: Value::bytes(LogicalType::VARCHAR, &prefix),
+            constant: Value::varchar(prefix),
         },
     );
-    table_filters.push_filter(
-        column,
-        TableFilter::ConstantComparison {
-            op: CompareOp::LessThan,
-            constant: Value::bytes(LogicalType::VARCHAR, &upper),
-        },
-    );
+    if let Some(upper) = find_next_legal_utf8(prefix) {
+        table_filters.push_filter(
+            column,
+            TableFilter::ConstantComparison {
+                op: CompareOp::LessThan,
+                constant: Value::varchar(upper),
+            },
+        );
+    }
     FilterPushdownResult::PushedDownPartially
 }
 
@@ -920,6 +1116,34 @@ fn is_dense_range(values: &mut [Value]) -> bool {
     true
 }
 
+/// Consecutive integers as a range on the column (DuckDB's `TryPushdownDenseInFilter`);
+/// sorts `values` unless they are no integers.
+fn try_pushdown_dense_in_filter(
+    table_filters: &mut TableFilterSet,
+    column: usize,
+    values: &mut [Value],
+) -> bool {
+    if !is_dense_range(values) {
+        return false;
+    }
+    let (Some(min), Some(max)) = (values.first(), values.last()) else {
+        return false;
+    };
+    for (op, constant) in [
+        (CompareOp::GreaterThanOrEqual, min),
+        (CompareOp::LessThanOrEqual, max),
+    ] {
+        table_filters.push_filter(
+            column,
+            TableFilter::ConstantComparison {
+                op,
+                constant: constant.clone(),
+            },
+        );
+    }
+    true
+}
+
 /// `column IN (constants)` as an equality, a range, or a zone-map-only IN filter
 /// (DuckDB's `TryPushdownInFilter`).
 fn try_pushdown_in_filter(
@@ -936,11 +1160,7 @@ fn try_pushdown_in_filter(
     let Some(ExpressionKind::ColumnRef(column)) = operator.children.first().map(|child| &child.kind) else {
         return FilterPushdownResult::NoPushdown;
     };
-    let Some(column) = usize::try_from(column.binding.column_index)
-        .ok()
-        .and_then(|index| column_ids.get(index))
-        .and_then(filter_key)
-    else {
+    let Some(column) = filter_key(column_ids, column.binding) else {
         return FilterPushdownResult::NoPushdown;
     };
     let mut values = Vec::with_capacity(operator.children.len() - 1);
@@ -966,24 +1186,7 @@ fn try_pushdown_in_filter(
         );
         return FilterPushdownResult::PushedDownFully;
     }
-    if ty.is_integral() && is_dense_range(&mut values) {
-        let (Some(min), Some(max)) = (values.first().cloned(), values.last().cloned()) else {
-            return FilterPushdownResult::NoPushdown;
-        };
-        table_filters.push_filter(
-            column,
-            TableFilter::ConstantComparison {
-                op: CompareOp::GreaterThanOrEqual,
-                constant: min,
-            },
-        );
-        table_filters.push_filter(
-            column,
-            TableFilter::ConstantComparison {
-                op: CompareOp::LessThanOrEqual,
-                constant: max,
-            },
-        );
+    if try_pushdown_dense_in_filter(table_filters, column, &mut values) {
         return FilterPushdownResult::PushedDownFully;
     }
     table_filters.push_filter(
@@ -993,8 +1196,8 @@ fn try_pushdown_in_filter(
     FilterPushdownResult::PushedDownPartially
 }
 
-/// An OR of comparisons of one column with constants as a zone-map-only filter (DuckDB's
-/// `TryPushdownOrClause`).
+/// An OR of comparisons of one column with constants as a range, if it lists consecutive
+/// integers, or as a zone-map-only filter (DuckDB's `TryPushdownOrClause`).
 fn try_pushdown_or_clause(
     table_filters: &mut TableFilterSet,
     column_ids: &[ColumnIndex],
@@ -1011,6 +1214,8 @@ fn try_pushdown_or_clause(
     }
     let mut column_id = None;
     let mut children = Vec::new();
+    let mut equality_values = Vec::new();
+    let mut only_equalities = true;
     for child in &conjunction.children {
         let ExpressionKind::Comparison(comparison) = &child.kind else {
             return FilterPushdownResult::NoPushdown;
@@ -1024,11 +1229,7 @@ fn try_pushdown_or_clause(
             }
             _ => return FilterPushdownResult::NoPushdown,
         };
-        let Some(id) = usize::try_from(column.binding.column_index)
-            .ok()
-            .and_then(|index| column_ids.get(index))
-            .and_then(filter_key)
-        else {
+        let Some(id) = filter_key(column_ids, column.binding) else {
             return FilterPushdownResult::NoPushdown;
         };
         match column_id {
@@ -1041,6 +1242,7 @@ fn try_pushdown_or_clause(
         } else {
             child.expression_type
         };
+        only_equalities &= comparison_type == ExpressionType::CompareEqual;
         if constant.value.is_null() {
             match comparison_type {
                 ExpressionType::CompareDistinctFrom => children.push(TableFilter::IsNotNull),
@@ -1048,6 +1250,9 @@ fn try_pushdown_or_clause(
                 _ => {}
             }
         } else if let Some(op) = compare_op(comparison_type) {
+            if only_equalities {
+                equality_values.push(constant.value.clone());
+            }
             children.push(TableFilter::ConstantComparison {
                 op,
                 constant: constant.value.clone(),
@@ -1059,6 +1264,9 @@ fn try_pushdown_or_clause(
     let Some(column) = column_id else {
         return FilterPushdownResult::NoPushdown;
     };
+    if only_equalities && try_pushdown_dense_in_filter(table_filters, column, &mut equality_values) {
+        return FilterPushdownResult::PushedDownFully;
+    }
     table_filters.push_filter(
         column,
         TableFilter::Optional(Some(Box::new(TableFilter::Or(children)))),
@@ -1079,11 +1287,7 @@ pub fn try_pushdown_generic_expression(
     if bindings.iter().any(|binding| binding != first) {
         return FilterPushdownResult::NoPushdown;
     }
-    let Some(column) = get
-        .column_ids
-        .get(first.column_index as usize)
-        .and_then(filter_key)
-    else {
+    let Some(column) = filter_key(&get.column_ids, *first) else {
         return FilterPushdownResult::NoPushdown;
     };
     let mut filter = expression.clone();
@@ -1095,17 +1299,131 @@ pub fn try_pushdown_generic_expression(
         ))
     });
     let filter = TableFilter::Expression(Arc::new(ExpressionTableFilter { expression: filter }));
-    if let (Some(supported), Some(data)) = (&get.function.filter_support, &get.bind_data)
-        && !supported(data.as_ref(), column, &filter)
-    {
+    if !supports_table_filter(get, column, &filter) {
         return FilterPushdownResult::NoPushdown;
     }
     get.table_filters.push_filter(column, filter);
     FilterPushdownResult::PushedDownFully
 }
 
+/// How far a comparison of `CAST(column AS target)` must be widened, in units of the
+/// `source` type, to hold for the column itself: 2 hours for the ambiguous hours of a time
+/// zone, a day for a lost time of day, a second for a lost fraction; `None` if the cast
+/// says nothing about the column (DuckDB's `GetTemporalCastMargin`).
+fn temporal_cast_margin(source: LogicalTypeId, target: LogicalTypeId) -> Option<i64> {
+    use LogicalTypeId::{
+        Date, Timestamp, TimestampMs, TimestampNs, TimestampSec, TimestampTz, TimestampTzNs,
+    };
+    const NANOS_PER_MICRO: i64 = 1_000;
+    const MICROS_PER_MILLI: i64 = 1_000;
+    Some(match (source, target) {
+        (Date, Date | Timestamp | TimestampMs | TimestampSec | TimestampNs)
+        | (Timestamp, Timestamp)
+        | (TimestampTz, TimestampTz)
+        | (TimestampNs, TimestampNs)
+        | (TimestampTzNs, TimestampTzNs)
+        | (TimestampMs, TimestampMs)
+        | (TimestampSec, TimestampSec) => 0,
+        (Date, TimestampTz | TimestampTzNs) => 1,
+        (Timestamp, TimestampTz) | (TimestampTz, Timestamp) => 2 * Interval::MICROS_PER_HOUR,
+        (Timestamp | TimestampTz, Date) => Interval::MICROS_PER_DAY,
+        (Timestamp | TimestampTz, TimestampMs | TimestampSec) => Interval::MICROS_PER_SEC,
+        (TimestampNs | TimestampTzNs, Timestamp | TimestampMs | TimestampSec) => {
+            Interval::MICROS_PER_SEC * NANOS_PER_MICRO
+        }
+        (TimestampNs | TimestampTzNs, Date) => Interval::MICROS_PER_DAY * NANOS_PER_MICRO,
+        (TimestampMs, Date) => Interval::MICROS_PER_DAY / MICROS_PER_MILLI,
+        (TimestampMs, TimestampSec) => Interval::MICROS_PER_SEC / MICROS_PER_MILLI,
+        (TimestampSec, Date) => Interval::MICROS_PER_DAY / Interval::MICROS_PER_SEC,
+        _ => return None,
+    })
+}
+
+/// `value` moved by `margin` units of its temporal type; `None` on overflow (DuckDB's
+/// `AdjustTemporalValue`). Dates are clamped to their range.
+fn adjust_temporal_value(value: &Value, margin: i64) -> Option<Value> {
+    if margin == 0 {
+        return Some(value.clone());
+    }
+    let ty = value.logical_type();
+    let mut result = i64::try_from(value.as_i128()?).ok()?.checked_add(margin)?;
+    if ty.id() == LogicalTypeId::Date {
+        result = result.clamp(i32::MIN.into(), i32::MAX.into());
+    }
+    Some(Value::from_i64_as(ty, result))
+}
+
+/// A comparison of a temporal cast of a column with a constant as a wider, zone-map-only
+/// comparison of the column (DuckDB's `TryPushdownTemporalCastFilter`):
+/// `ts::DATE > '2020-06-01'` skips the row groups that end before `2020-05-31`.
+fn try_pushdown_temporal_cast_filter(
+    context: &ClientContext,
+    table_filters: &mut TableFilterSet,
+    column_ids: &[ColumnIndex],
+    expression: &Expression,
+) -> FilterPushdownResult {
+    let ExpressionKind::Comparison(comparison) = &expression.kind else {
+        return FilterPushdownResult::NoPushdown;
+    };
+    let (cast, constant, comparison_type) = match (&comparison.left.kind, &comparison.right.kind) {
+        (ExpressionKind::Cast(cast), _) if comparison.right.is_foldable() => {
+            (cast, &comparison.right, expression.expression_type)
+        }
+        (_, ExpressionKind::Cast(cast)) if comparison.left.is_foldable() => (
+            cast,
+            &comparison.left,
+            flip_comparison(expression.expression_type),
+        ),
+        _ => return FilterPushdownResult::NoPushdown,
+    };
+    let is_equal = comparison_type == ExpressionType::CompareEqual;
+    let (is_lower, is_upper) = (
+        is_equal || is_greater_than(comparison_type),
+        is_equal || is_less_than(comparison_type),
+    );
+    if !is_lower && !is_upper {
+        return FilterPushdownResult::NoPushdown;
+    }
+    let source_type = &cast.child.return_type;
+    let target_type = if std::ptr::eq(constant, &raw const comparison.right) {
+        &comparison.left.return_type
+    } else {
+        &comparison.right.return_type
+    };
+    let Some(margin) = temporal_cast_margin(source_type.id(), target_type.id()) else {
+        return FilterPushdownResult::NoPushdown;
+    };
+    let Some(column) = bound_column_index(column_ids, &cast.child) else {
+        return FilterPushdownResult::NoPushdown;
+    };
+    // The constant in the column's type, through the session's time zone if need be.
+    let Some(constant) = add_cast_to_type(context, constant.clone(), source_type, true)
+        .ok()
+        .and_then(|constant| try_evaluate_scalar(context, &constant))
+        .filter(|constant| !constant.is_null())
+    else {
+        return FilterPushdownResult::NoPushdown;
+    };
+    for (applies, op, margin) in [
+        (is_lower, CompareOp::GreaterThanOrEqual, -margin),
+        (is_upper, CompareOp::LessThanOrEqual, margin),
+    ] {
+        if !applies {
+            continue;
+        }
+        let Some(constant) = adjust_temporal_value(&constant, margin) else {
+            return FilterPushdownResult::NoPushdown;
+        };
+        let filter =
+            push_down_filter_into_expression(&cast.child, TableFilter::ConstantComparison { op, constant });
+        table_filters.push_filter(column, TableFilter::Optional(Some(Box::new(filter))));
+    }
+    FilterPushdownResult::PushedDownPartially
+}
+
 /// DuckDB's `TryPushdownExpression`.
 fn try_pushdown_expression(
+    context: &ClientContext,
     table_filters: &mut TableFilterSet,
     column_ids: &[ColumnIndex],
     expression: &Expression,
@@ -1121,5 +1439,5 @@ fn try_pushdown_expression(
             return result;
         }
     }
-    FilterPushdownResult::NoPushdown
+    try_pushdown_temporal_cast_filter(context, table_filters, column_ids, expression)
 }

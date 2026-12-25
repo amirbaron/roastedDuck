@@ -54,15 +54,14 @@ pub(crate) struct ResultData {
     pub(crate) properties: ClientProperties,
     state: ResultState,
     pub(crate) result_set_type: ResultSetType,
+    /// Only a complete set of columns may be handed out to subsequent accessors.
+    deprecated_ready: bool,
     names: Vec<CString>,
     pub(crate) types: Vec<LogicalType>,
     statement_type: StatementType,
     return_type: StatementReturnType,
     /// The error and its message (`QueryResult::GetError`).
     error: Option<(Error, CString)>,
-    /// The rows in chunks of `STANDARD_VECTOR_SIZE` rows, as DuckDB's
-    /// `ColumnDataCollection` holds them; made on first use.
-    collection: Option<Vec<DataChunk>>,
     /// The next chunk `duckdb_fetch_chunk` hands out of a materialized result.
     next_chunk: usize,
 }
@@ -82,12 +81,12 @@ impl ResultData {
             },
             state: ResultState::Failed,
             result_set_type: ResultSetType::None,
+            deprecated_ready: false,
             names: Vec::new(),
             types: Vec::new(),
             statement_type: StatementType::InvalidStatement,
             return_type: StatementReturnType::QueryResult,
             error: None,
-            collection: None,
             next_chunk: 0,
         };
         match outcome {
@@ -126,8 +125,35 @@ impl ResultData {
         self.error.is_some()
     }
 
-    fn is_streaming(&self) -> bool {
+    pub(crate) fn is_streaming(&self) -> bool {
         matches!(self.state, ResultState::Stream(_))
+    }
+
+    /// Ends the query of a streaming result, of which no more rows can be fetched.
+    pub(crate) fn close_stream(&mut self) {
+        if let ResultState::Stream(stream) = &self.state {
+            let id = stream.id();
+            self.state = ResultState::Failed;
+            if let Some(context) = self.context.take() {
+                context.lock().close_query(id);
+            }
+        }
+    }
+
+    /// The number of rows the statement changed, unless it returns something else.
+    pub(crate) fn changed_rows(&self) -> Option<Idx> {
+        if self.return_type != StatementReturnType::ChangedRows {
+            return None;
+        }
+        Some(match &self.state {
+            ResultState::Materialized(result) if result.row_count() == 1 && result.column_count() == 1 => {
+                roastedduck_function::cast::ValueCast::try_cast(&result.value(0, 0), &LogicalType::UBIGINT)
+                    .ok()
+                    .and_then(|count| count.as_u64())
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        })
     }
 
     pub(crate) fn column_count(&self) -> usize {
@@ -160,28 +186,21 @@ impl ResultData {
             .ok_or_else(|| Error::internal("Streaming C API result has no connection"))
     }
 
-    /// The rows in chunks of `STANDARD_VECTOR_SIZE` rows (`MaterializedQueryResult::Collection`).
-    fn collection(&mut self) -> &[DataChunk] {
-        if self.collection.is_none() {
-            let packed = match &self.state {
-                ResultState::Materialized(result) => pack_chunks(&self.types, &materialized_chunks(result)),
-                ResultState::Stream(_) | ResultState::Failed => Vec::new(),
-            };
-            self.collection = Some(packed);
+    /// The rows of a materialized result.
+    fn materialized(&self) -> Option<&MaterializedResult> {
+        match &self.state {
+            ResultState::Materialized(result) => Some(result),
+            ResultState::Stream(_) | ResultState::Failed => None,
         }
-        self.collection.as_deref().unwrap_or_default()
     }
 
     /// The next chunk of the result (`QueryResult::Fetch`): of the collection for a
     /// materialized result, from the query for a streaming one; `None` at the end.
     fn fetch(&mut self) -> roastedduck::Result<Option<DataChunk>> {
         match &self.state {
-            ResultState::Materialized(_) => {
-                let index = self.next_chunk;
-                let chunk = self.collection().get(index).map(flat_chunk);
-                if chunk.is_some() {
-                    self.next_chunk += 1;
-                }
+            ResultState::Materialized(result) => {
+                let chunk = client_chunk(result, self.next_chunk)?;
+                self.next_chunk += 1;
                 Ok(chunk)
             }
             ResultState::Stream(stream) => {
@@ -201,61 +220,41 @@ impl ResultData {
 impl Drop for ResultData {
     fn drop(&mut self) {
         // A stream still open ends with its result (`StreamQueryResult::Close`).
-        if let ResultState::Stream(stream) = &self.state
-            && let Some(context) = &self.context
-        {
-            context.lock().close_query(stream.id());
-        }
+        self.close_stream();
     }
 }
 
-/// The chunks of a materialized result: those of an in-memory result, or copies read
-/// from a buffer-managed one (none if they cannot be read).
-pub(crate) fn materialized_chunks(result: &MaterializedResult) -> std::borrow::Cow<'_, [DataChunk]> {
-    match result.in_memory_chunks() {
-        Some(chunks) => std::borrow::Cow::Borrowed(chunks),
-        None => std::borrow::Cow::Owned(result.collect_chunks().unwrap_or_default()),
-    }
+/// How many chunks a client sees of `result`.
+pub(crate) fn client_chunk_count(result: &MaterializedResult) -> usize {
+    result.row_count().div_ceil(STANDARD_VECTOR_SIZE)
 }
 
-/// Packs the rows of `chunks` into flat chunks of `STANDARD_VECTOR_SIZE` rows, like
-/// appending them to a `ColumnDataCollection`.
-pub(crate) fn pack_chunks(types: &[LogicalType], chunks: &[DataChunk]) -> Vec<DataChunk> {
-    let mut packed = Vec::new();
-    let mut current = DataChunk::with_types(types, STANDARD_VECTOR_SIZE);
-    for chunk in chunks {
-        if current.is_empty() && chunk.len() == STANDARD_VECTOR_SIZE {
-            packed.push(flat_chunk(chunk));
-            continue;
-        }
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let count = (chunk.len() - offset).min(STANDARD_VECTOR_SIZE - current.len());
-            let start = current.len();
-            for column in 0..chunk.column_count() {
-                // Copying between vectors of one type only fails for corrupt vectors.
-                let _ = roastedduck_types::vector_ops::copy_rows(
-                    chunk.column(column),
-                    offset,
-                    count,
-                    current.column_mut(column),
-                    start,
-                );
-            }
-            current.set_len(start + count);
-            offset += count;
-            if current.len() == STANDARD_VECTOR_SIZE {
-                packed.push(std::mem::replace(
-                    &mut current,
-                    DataChunk::with_types(types, STANDARD_VECTOR_SIZE),
-                ));
-            }
-        }
+/// Chunk `index` as a client sees it, `None` after the last one: a copy in flat vectors, and all
+/// but the last chunk have `STANDARD_VECTOR_SIZE` rows. In DuckDB's `ColumnDataCollection` there can be
+/// smaller ones between them, where the rows of several threads or of a `UNION ALL` meet.
+pub(crate) fn client_chunk(
+    result: &MaterializedResult,
+    index: usize,
+) -> roastedduck::Result<Option<DataChunk>> {
+    if index >= client_chunk_count(result) {
+        return Ok(None);
     }
-    if !current.is_empty() {
-        packed.push(current);
+    let start = index * STANDARD_VECTOR_SIZE;
+    let count = (result.row_count() - start).min(STANDARD_VECTOR_SIZE);
+    let mut copy = DataChunk::with_types(result.types(), STANDARD_VECTOR_SIZE);
+    let mut copied = 0;
+    while copied < count {
+        let (source, offset) = result.locate(start + copied);
+        let chunk = result.chunk(source)?;
+        let rows = (chunk.len() - offset).min(count - copied);
+        for (column, vector) in chunk.columns().iter().enumerate() {
+            let target = copy.column_mut(column);
+            roastedduck_types::vector_ops::copy_rows(vector, offset, rows, target, copied)?;
+        }
+        copied += rows;
     }
-    packed
+    copy.set_len(count);
+    Ok(Some(copy))
 }
 
 /// The data of a result.
@@ -321,7 +320,7 @@ pub(crate) unsafe fn deprecated_materialize(result: *mut DuckdbResult) -> bool {
         return false;
     }
     match data.result_set_type {
-        ResultSetType::Deprecated => return true,
+        ResultSetType::Deprecated => return data.deprecated_ready,
         ResultSetType::Materialized | ResultSetType::Streaming => return false,
         ResultSetType::None => {}
     }
@@ -365,6 +364,7 @@ pub(crate) unsafe fn deprecated_materialize(result: *mut DuckdbResult) -> bool {
             return false;
         }
     }
+    data.deprecated_ready = true;
     true
 }
 
@@ -378,24 +378,44 @@ fn translate_column(
 ) -> bool {
     let row_count = result.row_count();
     column.deprecated_nullmask = duckdb_malloc(row_count).cast::<bool>();
+    if column.deprecated_nullmask.is_null() {
+        return row_count == 0;
+    }
     let type_size = c_type_size(column.deprecated_type);
     if type_size == 0 {
-        if !column.deprecated_nullmask.is_null() {
-            // SAFETY: the mask has `row_count` bytes.
-            unsafe { std::ptr::write_bytes(column.deprecated_nullmask, 0, row_count) };
+        // SAFETY: the mask has `row_count` bytes.
+        unsafe { std::ptr::write_bytes(column.deprecated_nullmask, 0, row_count) };
+        return true;
+    }
+    let Some(size) = type_size.checked_mul(row_count) else {
+        return false;
+    };
+    column.deprecated_data = duckdb_malloc(size);
+    if column.deprecated_data.is_null() {
+        return row_count == 0;
+    }
+    if ty.id() == LogicalTypeId::SqlNull {
+        // SQLNULL has no physical input values. The deprecated API exposes a
+        // zeroed int32 per row and a true null mask, even across chunk boundaries.
+        // SAFETY: both allocations above succeeded for exactly these lengths.
+        unsafe {
+            std::ptr::write_bytes(column.deprecated_nullmask, 1, row_count);
+            std::ptr::write_bytes(column.deprecated_data.cast::<u8>(), 0, size);
         }
         return true;
     }
-    column.deprecated_data = duckdb_malloc(type_size * row_count);
-    if column.deprecated_nullmask.is_null() || column.deprecated_data.is_null() {
-        return row_count == 0;
+    if matches!(ty.id(), LogicalTypeId::Varchar | LogicalTypeId::Blob) {
+        // SAFETY: destroy_column also visits any unwritten pointer slots if
+        // the collection cannot be read completely.
+        unsafe { std::ptr::write_bytes(column.deprecated_data.cast::<u8>(), 0, size) };
     }
     let mut writer = ColumnWriter {
         nullmask: column.deprecated_nullmask,
         data: column.deprecated_data,
         row: 0,
     };
-    for chunk in materialized_chunks(result).iter() {
+    for chunk in result.chunks() {
+        let Ok(chunk) = chunk else { break };
         let vector = chunk.column(col).flattened(chunk.len());
         let written = match ty.id() {
             LogicalTypeId::Boolean => writer.copy(&vector, chunk.len(), |value: bool| value),
@@ -416,9 +436,11 @@ fn translate_column(
             LogicalTypeId::Float => writer.copy(&vector, chunk.len(), |value: f32| value),
             LogicalTypeId::Double => writer.copy(&vector, chunk.len(), |value: f64| value),
             // `CTimestamp*Converter`: finite values become microseconds.
-            LogicalTypeId::TimestampNs => writer.copy(&vector, chunk.len(), |nanos: i64| {
-                finite_or(nanos, || Timestamp::from_epoch_nanoseconds(nanos).0)
-            }),
+            LogicalTypeId::TimestampNs | LogicalTypeId::TimestampTzNs => {
+                writer.copy(&vector, chunk.len(), |nanos: i64| {
+                    finite_or(nanos, || Timestamp::from_epoch_nanoseconds(nanos).0)
+                })
+            }
             LogicalTypeId::TimestampMs => writer.copy(&vector, chunk.len(), |millis: i64| {
                 finite_or(millis, || {
                     Timestamp::try_from_epoch_ms(millis).map_or(millis, |timestamp| timestamp.0)
@@ -455,7 +477,7 @@ fn translate_column(
             return false;
         }
     }
-    true
+    writer.row == row_count
 }
 
 /// `value` itself unless it is a finite timestamp, which `convert` turns into
@@ -676,18 +698,7 @@ pub unsafe extern "C" fn duckdb_rows_changed(result: *mut DuckdbResult) -> Idx {
         // SAFETY: `result` is non-null (it has data).
         return unsafe { (*result).deprecated_rows_changed };
     }
-    if data.return_type != StatementReturnType::ChangedRows {
-        return 0;
-    }
-    match &data.state {
-        ResultState::Materialized(result) if result.row_count() == 1 && result.column_count() == 1 => {
-            roastedduck_function::cast::ValueCast::try_cast(&result.value(0, 0), &LogicalType::UBIGINT)
-                .ok()
-                .and_then(|count| count.as_u64())
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    data.changed_rows().unwrap_or(0)
 }
 
 /// `void *duckdb_column_data(duckdb_result *result, idx_t col)` (capi/result-c.cpp): the C
@@ -696,12 +707,10 @@ pub unsafe extern "C" fn duckdb_rows_changed(result: *mut DuckdbResult) -> Idx {
 pub unsafe extern "C" fn duckdb_column_data(result: *mut DuckdbResult, col: Idx) -> *mut c_void {
     // SAFETY: `result` is NULL or a result filled in by this library.
     unsafe {
-        match result.as_ref() {
-            Some(r) if col < r.deprecated_column_count && deprecated_materialize(result) => {
-                (*r.deprecated_columns.add(col as usize)).deprecated_data
-            }
-            _ => std::ptr::null_mut(),
+        if result.is_null() || col >= (*result).deprecated_column_count || !deprecated_materialize(result) {
+            return std::ptr::null_mut();
         }
+        deprecated_column(result, col).deprecated_data
     }
 }
 
@@ -711,12 +720,10 @@ pub unsafe extern "C" fn duckdb_column_data(result: *mut DuckdbResult, col: Idx)
 pub unsafe extern "C" fn duckdb_nullmask_data(result: *mut DuckdbResult, col: Idx) -> *mut bool {
     // SAFETY: `result` is NULL or a result filled in by this library.
     unsafe {
-        match result.as_ref() {
-            Some(r) if col < r.deprecated_column_count && deprecated_materialize(result) => {
-                (*r.deprecated_columns.add(col as usize)).deprecated_nullmask
-            }
-            _ => std::ptr::null_mut(),
+        if result.is_null() || col >= (*result).deprecated_column_count || !deprecated_materialize(result) {
+            return std::ptr::null_mut();
         }
+        deprecated_column(result, col).deprecated_nullmask
     }
 }
 
@@ -749,7 +756,7 @@ pub unsafe extern "C" fn duckdb_result_chunk_count(result: DuckdbResult) -> Idx 
     if data.result_set_type == ResultSetType::Deprecated || data.is_streaming() {
         return 0;
     }
-    data.collection().len() as Idx
+    data.materialized().map_or(0, client_chunk_count) as Idx
 }
 
 /// `duckdb_data_chunk duckdb_result_get_chunk(duckdb_result result, idx_t chunk_index)`
@@ -764,9 +771,13 @@ pub unsafe extern "C" fn duckdb_result_get_chunk(result: DuckdbResult, chunk_ind
         return std::ptr::null_mut();
     }
     data.result_set_type = ResultSetType::Materialized;
-    data.collection()
-        .get(chunk_index as usize)
-        .map_or(std::ptr::null_mut(), |chunk| wrap_chunk(flat_chunk(chunk)))
+    let Some(Ok(Some(chunk))) = data
+        .materialized()
+        .map(|result| client_chunk(result, chunk_index as usize))
+    else {
+        return std::ptr::null_mut();
+    };
+    wrap_chunk(chunk)
 }
 
 /// `bool duckdb_result_is_streaming(duckdb_result result)` (capi/result-c.cpp)
@@ -802,15 +813,11 @@ pub unsafe extern "C" fn duckdb_result_statement_type(result: DuckdbResult) -> D
 }
 
 /// `duckdb_data_chunk duckdb_stream_fetch_chunk(duckdb_result result)` (capi/stream-c.cpp):
-/// only for streaming results.
+/// a statement submitted for streaming can also return a collected result.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duckdb_stream_fetch_chunk(result: DuckdbResult) -> DuckdbDataChunk {
-    // SAFETY: `result` was filled in by this library (or zeroed).
-    match unsafe { result_data(&raw const result) } {
-        // SAFETY: forwarded.
-        Some(data) if data.is_streaming() => unsafe { duckdb_fetch_chunk(result) },
-        _ => std::ptr::null_mut(),
-    }
+    // SAFETY: both readers take the same result handle.
+    unsafe { duckdb_fetch_chunk(result) }
 }
 
 /// `duckdb_data_chunk duckdb_fetch_chunk(duckdb_result result)` (capi/stream-c.cpp): the

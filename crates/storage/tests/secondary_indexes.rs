@@ -9,8 +9,8 @@ use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManage
 use roastedduck_common::{Error, Result};
 use roastedduck_function::ObjectCache;
 use roastedduck_storage::index::{
-    BoundIndex, IndexConstraintType, IndexKeyExpressions, IndexRemovalType, IndexType, IndexTypeRegistry,
-    SecondaryIndex, SecondaryIndexSpec,
+    BoundIndex, IndexBlocks, IndexConstraintType, IndexKeyExpressions, IndexRemovalType, IndexType,
+    IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
 };
 use roastedduck_storage::table::StorageIndex;
 use roastedduck_storage::{
@@ -93,9 +93,6 @@ impl SecondaryIndex for RowIndex {
             removals: Vec::new(),
         }))
     }
-    fn compact(&mut self) -> Result<()> {
-        Ok(())
-    }
     fn reset(&mut self) {
         self.rows.clear();
         self.retired.clear();
@@ -141,7 +138,8 @@ fn spec(name: &str, reject: Option<i32>) -> SecondaryIndexSpec {
         key_types: vec![LogicalType::INTEGER],
         expressions: IndexKeyExpressions::Columns(vec!["i".into()]),
         options,
-        persistent: false,
+        blocks: None,
+        estimated_rows: 0,
     }
 }
 fn registry() -> IndexTypeRegistry {
@@ -156,7 +154,7 @@ fn table() -> Arc<DataTable> {
     ));
     DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "t",
         vec![ColumnDefinition::new("i", LogicalType::INTEGER)],
     )
@@ -209,8 +207,11 @@ fn registry_is_database_owned_and_rejects_replacement() {
     );
     assert!(first.register(Arc::new(RowIndexType)).is_err());
     let mut persistent = spec("persisted", None);
-    persistent.persistent = true;
-    assert!(first.create("row_test", persistent).is_err());
+    persistent.blocks = Some(IndexBlocks {
+        buffer_manager: BufferManager::new(BufferManagerConfig::default()).unwrap(),
+        block_size: 262_144,
+    });
+    assert!(first.check("row_test", &persistent, None).is_err());
 }
 
 #[test]
@@ -296,6 +297,7 @@ fn deleted_candidates_survive_old_readers_until_cleanup() {
     insert(&table, &create, &[4, 5]);
     manager.commit(&create).unwrap();
     let old_reader = manager.begin();
+    old_reader.snapshot(table.database());
     let writer = manager.begin();
     table.delete(&writer, &[0]).unwrap();
     manager.commit(&writer).unwrap();
@@ -354,7 +356,7 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
     io.set_vacuum_rebuild_index_threshold(10_000, &vacuum_lock);
     let table = DataTable::new(
         io,
-        "main",
+        roastedduck_ast::SchemaKey::new("main"),
         "vacuumed",
         vec![ColumnDefinition::new("i", LogicalType::INTEGER)],
     );
@@ -379,12 +381,14 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
         .unwrap();
     insert(&table, &create, &(0..4096).collect::<Vec<_>>());
     manager.commit(&create).unwrap();
+    // Every even row goes: the two half-deleted row groups are merged into one, which
+    // moves row ids (a fully deleted row group would leave a row-id gap instead).
     let delete = manager.begin();
-    table.delete(&delete, &(0..2048).collect::<Vec<_>>()).unwrap();
+    table.delete(&delete, &(0..4096).step_by(2).collect::<Vec<_>>()).unwrap();
     manager.commit(&delete).unwrap();
     assert_eq!(
         rows(&table, "secondary").0.first_key_value(),
-        Some((&2048, &2048))
+        Some((&1, &1))
     );
     checkpoint_in_memory_table(
         &table,
@@ -398,14 +402,14 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
     .unwrap();
     let candidates = rows(&table, "secondary").0;
     assert_eq!(candidates.len(), 2048);
-    assert_eq!(candidates.first_key_value(), Some((&0, &2048)));
+    assert_eq!(candidates.first_key_value(), Some((&0, &1)));
     assert_eq!(candidates.last_key_value(), Some((&2047, &4095)));
     let reader = manager.begin();
     let mut fetched = DataChunk::with_types(&[LogicalType::INTEGER], 2);
     table
         .fetch(&reader, &mut fetched, &[StorageIndex::new(0)], &[0, 2047])
         .unwrap();
-    assert_eq!(fetched.column(0).get_value(0), Value::integer(2048));
+    assert_eq!(fetched.column(0).get_value(0), Value::integer(1));
     assert_eq!(fetched.column(0).get_value(1), Value::integer(4095));
     let entry = table.indexes().find("ordinary").unwrap();
     let mut row_ids = BTreeSet::new();
@@ -415,12 +419,12 @@ fn vacuum_relocates_secondary_candidates_together_with_art() {
         .as_art()
         .unwrap()
         .search_equal(
-            &roastedduck_storage::index::art::create_key(&Value::integer(2048)).unwrap(),
+            &roastedduck_storage::index::art::create_key(&Value::integer(4095)).unwrap(),
             2,
             &mut row_ids,
         )
         .unwrap();
-    assert_eq!(row_ids, BTreeSet::from([0]));
+    assert_eq!(row_ids, BTreeSet::from([2047]));
     manager.rollback(&reader);
 }
 
@@ -443,6 +447,10 @@ fn failed_later_delete_restores_secondary_rows_with_and_without_old_readers() {
         insert(&later, &seed, &[8]);
         manager.commit(&seed).unwrap();
         let old_reader = retain_old_rows.then(|| manager.begin());
+        if let Some(reader) = &old_reader {
+            reader.snapshot(first.database());
+            reader.snapshot(later.database());
+        }
         let writer = manager.begin();
         first.delete(&writer, &[0]).unwrap();
         later.delete(&writer, &[0]).unwrap();

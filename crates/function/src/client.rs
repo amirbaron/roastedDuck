@@ -2,31 +2,74 @@
 //! `ClientContext` that functions use).
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
+use roastedduck_common::profiling::{LiveMetrics, QueryMetrics};
 use roastedduck_types::{LogicalType, Value};
 
 use crate::random::RandomEngine;
+
+thread_local! {
+    // None outside an index key, otherwise whether binding captured
+    // session state. Cast binders can run without a planner or binder.
+    static INDEX_KEY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bind a key and keep dependencies even when a bind callback consumes
+/// the expression. Nested calls share the outer key's scope.
+pub fn bind_index_key<T>(bind: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INDEX_KEY.set(None);
+        }
+    }
+    if binding_index_key() {
+        return Ok((bind()?, INDEX_KEY.get() == Some(true)));
+    }
+    let _reset = Reset;
+    INDEX_KEY.set(Some(false));
+    Ok((bind()?, INDEX_KEY.get() == Some(true)))
+}
+
+/// Whether explicit collations alone should determine the key.
+pub fn binding_index_key() -> bool {
+    INDEX_KEY.get().is_some()
+}
+
+/// Record a binding that may change between queries. This includes
+/// casts nested inside a container conversion or a folded argument.
+pub fn note_session_dependency() {
+    if binding_index_key() {
+        INDEX_KEY.set(Some(true));
+    }
+}
 
 /// One configuration option as `duckdb_settings()` lists it.
 #[derive(Clone, Debug)]
 pub struct SettingInfo {
     pub name: String,
-    /// The current value cast to VARCHAR, preserving SQL NULL.
-    pub value: Option<String>,
+    /// The current value, typed (`duckdb_settings()` shows it as VARCHAR and as VARIANT).
+    pub value: Value,
     pub description: String,
     pub input_type: String,
     /// `GLOBAL` (else `LOCAL`) scope.
     pub global: bool,
     pub aliases: Vec<String>,
+    /// A debug option (`duckdb_settings(debug := true)` lists it).
+    pub debug: bool,
+    /// A deprecated option (`duckdb_settings(deprecated := true)` lists it).
+    pub deprecated: bool,
 }
 
 /// Checks a new value of an extension option and may normalise it (DuckDB's
-/// `set_option_callback_t`).
-pub type ExtensionOptionSet = std::sync::Arc<dyn Fn(&mut Value) -> Result<()> + Send + Sync>;
+/// `set_option_callback_t`). The scope is the one `SET` was given, or the one `RESET` applies
+/// to.
+pub type ExtensionOptionSet = std::sync::Arc<dyn Fn(&mut Value, roastedduck_ast::SetScope) -> Result<()> + Send + Sync>;
 
 /// A configuration option an extension adds (DuckDB's `ExtensionOption`, registered with
 /// `DBConfig::AddExtensionOption`).
@@ -40,6 +83,86 @@ pub struct ExtensionOption {
     /// Whether `SET` without a scope sets the option globally (a `default_scope` of
     /// `GLOBAL`) rather than for the session.
     pub global_by_default: bool,
+    /// Whether the option can be set for a session at all.
+    pub session: bool,
+    /// Listed by `duckdb_settings(debug := true)` only.
+    pub debug: bool,
+    /// Listed by `duckdb_settings(deprecated := true)` only; `SET` logs a warning.
+    pub deprecated: bool,
+}
+
+impl ExtensionOption {
+    /// An option that `SET` sets for the session and whose values need no check.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_type: roastedduck_types::LogicalType,
+        default_value: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_type,
+            default_value,
+            set_function: None,
+            global_by_default: false,
+            session: true,
+            debug: false,
+            deprecated: false,
+        }
+    }
+
+    /// Checks every value with `set` before it is stored.
+    #[must_use]
+    pub fn on_set(mut self, set: impl Fn(&mut Value, roastedduck_ast::SetScope) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.set_function = Some(std::sync::Arc::new(set));
+        self
+    }
+
+    /// Makes `SET` without a scope set the option globally.
+    #[must_use]
+    pub fn global_by_default(mut self) -> Self {
+        self.global_by_default = true;
+        self
+    }
+
+    /// Refuses to set the option for a session.
+    #[must_use]
+    pub fn global_only(mut self) -> Self {
+        self.session = false;
+        self.global_by_default()
+    }
+
+    /// The scope that `scope` means for this option (`ExtensionOption::ResolveScope`).
+    pub fn resolve_scope(&self, scope: roastedduck_ast::SetScope) -> Result<roastedduck_ast::SetScope> {
+        use roastedduck_ast::SetScope;
+        let scope = match scope {
+            SetScope::Automatic if self.global_by_default => SetScope::Global,
+            SetScope::Automatic => SetScope::Session,
+            scope => scope,
+        };
+        if scope == SetScope::Session && !self.session {
+            return Err(Error::invalid_input(format!(
+                "Setting \"{}\" cannot be set as a session variable - it can only be set globally",
+                self.name
+            )));
+        }
+        Ok(scope)
+    }
+
+    /// An option for debugging.
+    #[must_use]
+    pub fn debug(mut self) -> Self {
+        self.debug = true;
+        self
+    }
+
+    /// An option that a later release removes.
+    #[must_use]
+    pub fn deprecated(mut self) -> Self {
+        self.deprecated = true;
+        self
+    }
 }
 
 impl std::fmt::Debug for ExtensionOption {
@@ -69,8 +192,90 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     /// The current value of option `name` and where it comes from (the
     /// `SettingLookupResult` of `TryGetCurrentSetting`); `None` for an unknown option.
     fn current_setting_scope(&self, name: &str) -> Option<(Value, SettingScope)>;
+    /// The value the user gave built-in option `name`, for the session or globally (DuckDB's
+    /// `TryGetCurrentUserSetting`); `None` while its default applies.
+    fn user_setting(&self, _name: &str) -> Option<Value> {
+        None
+    }
+    /// Check a configuration-changing call before performing any side effects.
+    /// Lightweight sources without a database configuration have no lock.
+    fn check_lock(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Whether `PRAGMA verify_parallelism` is on: scans hand out one vector at a time.
+    fn verify_parallelism(&self) -> bool {
+        false
+    }
     /// Every option with its current value.
     fn settings(&self) -> Vec<SettingInfo>;
+    /// What shows plans in the client's own formats, if it has any.
+    fn plan_presenter(&self) -> Option<Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>> {
+        None
+    }
+}
+
+/// Applies one `profiling_renderer_settings` entry to the text renderer's options
+/// (DuckDB's `TextTreeRenderer::Configure`); options of other renderers are ignored.
+pub fn configure_text_renderer(
+    config: &mut roastedduck_common::tree_renderer::TextTreeRendererConfig,
+    key: &str,
+    value: &Value,
+) {
+    use crate::cast::ValueCast;
+    let Ok(text) = value.to_varchar() else {
+        return;
+    };
+    match key.to_lowercase().as_str() {
+        "max_extra_lines" => {
+            if let Some(lines) = value
+                .default_cast_as(&LogicalType::UBIGINT)
+                .ok()
+                .and_then(|value| value.as_u64())
+            {
+                config.max_extra_lines = usize::try_from(lines).unwrap_or(usize::MAX);
+            }
+        }
+        "thousand_separator" => config.thousand_separator = text.bytes().next(),
+        "decimal_separator" => {
+            if let Some(separator) = text.bytes().next() {
+                config.decimal_separator = separator;
+            }
+        }
+        "expand_all" => {
+            if let Some(expand) = value
+                .default_cast_as(&LogicalType::BOOLEAN)
+                .ok()
+                .and_then(|value| value.as_bool())
+            {
+                config.expand_all = expand;
+            }
+        }
+        "operator_casing" => config.upper_case_operators = text.eq_ignore_ascii_case("upper"),
+        _ => {}
+    }
+}
+
+/// The text renderer's options from the `profiling_renderer_settings` setting.
+pub fn text_renderer_config(
+    settings: Option<&dyn SettingsSource>,
+) -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+    let mut config = roastedduck_common::tree_renderer::TextTreeRendererConfig::default();
+    let Some(settings) = settings else {
+        return config;
+    };
+    config.presenter = settings.plan_presenter();
+    let Ok(map) = settings.current_setting("profiling_renderer_settings") else {
+        return config;
+    };
+    for entry in map.children().unwrap_or_default() {
+        let pair = entry.children().unwrap_or_default();
+        if let (Some(key), Some(value)) = (pair.first(), pair.get(1))
+            && let Ok(key) = key.to_varchar()
+        {
+            configure_text_renderer(&mut config, &key, value);
+        }
+    }
+    config
 }
 
 /// Objects a database keeps for its lifetime, by key (DuckDB's `ObjectCache`), such as
@@ -147,6 +352,8 @@ pub enum ClientRequest {
     /// Sets a database-wide option (`DBConfig::SetOptionByName`), e.g. the
     /// `allow_parser_override_extension` of `enable_peg_parser()`.
     SetGlobalOption { name: String, value: Value },
+    /// A grammar extension call updates the parsing connection after execution.
+    SetShellGrammar { active: bool },
     /// Performs a checkpoint requested by the executing table function, before
     /// statement/profile finalization, including prepared/pending execution.
     Checkpoint {
@@ -157,6 +364,41 @@ pub enum ClientRequest {
 
 /// Connection ids handed out so far (DuckDB's `ConnectionManager` counter).
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The open connections of a database by id, with the metrics of their queries (DuckDB's
+/// `ConnectionManager`).
+#[derive(Debug, Default)]
+pub struct ConnectionRegistry(Mutex<BTreeMap<u64, Arc<QueryMetrics>>>);
+
+impl ConnectionRegistry {
+    fn connections(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<QueryMetrics>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a connection that opened.
+    pub fn add(&self, id: u64, metrics: Arc<QueryMetrics>) {
+        self.connections().insert(id, metrics);
+    }
+
+    /// Removes a connection that closed.
+    pub fn remove(&self, id: u64) {
+        self.connections().remove(&id);
+    }
+
+    /// The number of open connections (`ConnectionManager::GetConnectionCount`).
+    pub fn count(&self) -> u64 {
+        self.connections().len() as u64
+    }
+
+    /// The live metrics of every connection's current query, or of its most recent one if it
+    /// is idle (`ClientContext::GetLiveQueryMetrics`).
+    pub fn live_metrics(&self) -> Vec<(u64, LiveMetrics)> {
+        self.connections()
+            .iter()
+            .map(|(&id, metrics)| (id, metrics.live()))
+            .collect()
+    }
+}
 
 /// HTTP requests issued by one connection's current query, including binding I/O.
 #[derive(Clone, Copy, Debug, Default)]
@@ -221,7 +463,7 @@ impl HttpStats {
         out
     }
 
-    fn render_named(self, title: &str, include_delete: bool) -> roastedduck_common::ByteString {
+    fn render_named(self, title: &str, all_methods: bool) -> roastedduck_common::ByteString {
         let mut out = roastedduck_common::ByteString::new();
         if !self.active {
             return out;
@@ -237,8 +479,10 @@ impl HttpStats {
             format!("#PUT: {}", self.put),
             format!("#POST: {}", self.post),
         ];
-        if include_delete {
+        if all_methods {
             lines.push(format!("#DELETE: {}", self.delete));
+            // No client sends one, but DuckDB counts them.
+            lines.push("#OPTIONS: 0".into());
         }
         for line in lines {
             let padding = 35_usize.saturating_sub(line.chars().count());
@@ -260,6 +504,8 @@ impl HttpStats {
 #[derive(Debug)]
 pub struct FunctionClient {
     interrupt_flag: Mutex<Option<Arc<AtomicBool>>>,
+    /// When the running query runs out of time (`max_execution_time`).
+    query_deadline: Mutex<Option<std::time::Instant>>,
     random: Mutex<RandomEngine>,
     /// The id of the current transaction and its start time in microseconds since the
     /// epoch (DuckDB's `MetaTransaction::start_timestamp`).
@@ -270,15 +516,16 @@ pub struct FunctionClient {
     query_id: AtomicU64,
     /// Extension state scoped to the current statement, never shared across connections.
     query_cache: Mutex<Arc<ObjectCache>>,
+    /// Connection-owned extension state retained between transactions.
+    connection_cache: ObjectCache,
     http_stats: Mutex<HttpStats>,
     /// The default database (DuckDB's `DatabaseManager::GetDefaultDatabase`).
     database: Mutex<roastedduck_common::ByteString>,
     connection_id: u64,
     /// The configuration of the statement being run.
     settings: Mutex<Option<Arc<dyn SettingsSource>>>,
-    /// The number of open connections of the database (DuckDB's
-    /// `ConnectionManager::GetConnectionCount`), shared by its connections.
-    connections: Mutex<Option<Arc<AtomicU64>>>,
+    /// The open connections of the database, shared by them.
+    connections: Mutex<Option<Arc<ConnectionRegistry>>>,
     /// The connection's loggers (DuckDB's `ClientContext::GetLogger`).
     logger: Mutex<Option<Arc<dyn crate::logging::ClientLogger>>>,
     /// The database's object cache (`ObjectCache::GetObjectCache`).
@@ -295,6 +542,53 @@ pub struct FunctionClient {
     /// lookups, constant folding).
     transaction_context: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
     active_transaction: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
+    /// Whether the active transaction goes on after the statement (`BEGIN`).
+    is_transaction_explicit: AtomicBool,
+    /// The database's task scheduler (`TaskScheduler::GetScheduler(context)`).
+    scheduler: Mutex<Option<Arc<dyn FunctionScheduler>>>,
+    /// How many internal connections deep this connection runs (DuckDB 2.0.1's
+    /// `ClientContext::internal_depth`): 0 for a client's own connection, one more for each
+    /// internal connection a callback runs on (external resource callbacks).
+    internal_depth: AtomicU64,
+}
+
+/// A task a function hands to the database's scheduler ([`TaskGroup::schedule`]).
+pub type ScheduledTask = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// The database's task scheduler as functions see it (DuckDB's
+/// `TaskScheduler::GetScheduler(context)`). A function that works in parallel runs tasks on
+/// it rather than starting threads of its own, so the `threads` setting and the scheduler's
+/// cap on its workers bound the function too.
+pub trait FunctionScheduler: Send + Sync + std::fmt::Debug {
+    /// How many threads can work on a function's tasks at once: the `threads` setting, at
+    /// most the scheduler's workers and the calling thread.
+    fn parallelism(&self) -> usize;
+
+    /// A group of tasks that the calling thread helps run and waits for (DuckDB's
+    /// `TaskExecutor(context)`).
+    fn task_group(&self) -> Box<dyn TaskGroup>;
+}
+
+/// Tasks scheduled together (DuckDB's `TaskExecutor`): the scheduler's workers run them, and
+/// so does the thread that waits for them. Dropping the group makes its queued tasks skip
+/// their work and waits until none is running.
+pub trait TaskGroup: Send {
+    /// Queues `task` (`ScheduleTask`).
+    fn schedule(&mut self, task: ScheduledTask);
+
+    /// The tasks scheduled and not finished yet.
+    fn unfinished(&self) -> usize;
+
+    /// Runs the group's queued tasks on the calling thread, and waits for the ones other
+    /// threads run, until `done()` holds or every task finished. Once a task fails, the
+    /// others skip their work, and its error is returned when none is running any more
+    /// (`WorkOnTasks`).
+    fn work_until(&self, done: &dyn Fn() -> bool) -> Result<()>;
+
+    /// Waits until every task finished (`WorkOnTasks`).
+    fn work_on_tasks(&self) -> Result<()> {
+        self.work_until(&|| false)
+    }
 }
 
 /// The connection's temporary catalog, for functions that keep tables of their own
@@ -313,16 +607,30 @@ pub trait TempCatalog: Send + Sync + std::fmt::Debug {
 
 impl Default for FunctionClient {
     fn default() -> Self {
+        Self::with_connection_id(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl FunctionClient {
+    /// The state with which a database opens files of its own, outside any connection
+    /// (DuckDB's `DatabaseFileOpener`).
+    pub fn database_opener() -> Self {
+        Self::with_connection_id(u64::MAX)
+    }
+
+    fn with_connection_id(connection_id: u64) -> Self {
         Self {
             interrupt_flag: Mutex::default(),
+            query_deadline: Mutex::default(),
             random: Mutex::default(),
             transaction: Mutex::default(),
             query: Mutex::default(),
             query_id: AtomicU64::new(0),
             query_cache: Mutex::default(),
+            connection_cache: ObjectCache::default(),
             http_stats: Mutex::default(),
             database: Mutex::new("memory".into()),
-            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            connection_id,
             settings: Mutex::default(),
             connections: Mutex::default(),
             logger: Mutex::default(),
@@ -332,14 +640,62 @@ impl Default for FunctionClient {
             temp_catalog: Mutex::default(),
             transaction_context: Mutex::default(),
             active_transaction: Mutex::default(),
+            is_transaction_explicit: AtomicBool::new(false),
+            scheduler: Mutex::default(),
+            internal_depth: AtomicU64::new(0),
         }
     }
-}
 
-impl FunctionClient {
     /// Query cancellation shared with extension I/O.
     pub fn set_interrupt_flag(&self, flag: Arc<AtomicBool>) {
         *self.interrupt_flag.lock().unwrap_or_else(PoisonError::into_inner) = Some(flag);
+    }
+
+    /// Sets when the running query runs out of time (`ClientContext::query_deadline`).
+    pub fn set_query_deadline(&self, deadline: Option<std::time::Instant>) {
+        *self.query_deadline.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+
+    /// When the running query runs out of time, if it has a deadline.
+    pub fn query_deadline(&self) -> Option<std::time::Instant> {
+        *self.query_deadline.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See [`FunctionClient::set_internal_depth`].
+    pub fn internal_depth(&self) -> u64 {
+        self.internal_depth.load(Ordering::Relaxed)
+    }
+
+    /// Sets how many internal connections deep the connection runs (DuckDB 2.0.1's
+    /// `ClientContext::internal_depth`).
+    pub fn set_internal_depth(&self, depth: u64) {
+        self.internal_depth.store(depth, Ordering::Relaxed);
+    }
+
+    /// `ClientContext::InterruptCheck`: fails once the query was interrupted or ran past
+    /// its deadline.
+    pub fn interrupt_check(&self) -> Result<()> {
+        if self
+            .interrupt_flag()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(roastedduck_common::Error::new(
+                roastedduck_common::ErrorKind::Interrupt,
+                "Interrupted!",
+            ));
+        }
+        if self
+            .query_deadline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(roastedduck_common::Error::new(
+                roastedduck_common::ErrorKind::Interrupt,
+                "Query exceeded maximum execution time",
+            ));
+        }
+        Ok(())
     }
 
     pub fn interrupt_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -396,6 +752,12 @@ impl FunctionClient {
     /// The id of the running query (`current_query_id()`).
     pub fn query_id(&self) -> u64 {
         self.query_id.load(Ordering::Relaxed)
+    }
+
+    /// Resources scoped to this client, independent of the database cache
+    /// and the per-query cache. Dropped with the connection.
+    pub fn connection_cache(&self) -> &ObjectCache {
+        &self.connection_cache
     }
 
     pub fn query_cache(&self) -> Arc<ObjectCache> {
@@ -501,12 +863,24 @@ impl FunctionClient {
     }
 
     /// The engine transaction, independent of short-lived planner contexts.
-    pub fn set_active_transaction(&self, transaction: Option<Weak<dyn Any + Send + Sync>>) {
+    pub fn set_active_transaction(
+        &self,
+        transaction: Option<Weak<dyn Any + Send + Sync>>,
+        is_explicit: bool,
+    ) {
+        self.is_transaction_explicit.store(is_explicit, Ordering::Release);
         *self
             .active_transaction
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = transaction;
     }
+
+    /// Whether the active transaction does not end with the running statement
+    /// (`!TransactionContext::IsAutoCommit()`).
+    pub fn is_transaction_explicit(&self) -> bool {
+        self.is_transaction_explicit.load(Ordering::Acquire)
+    }
+
     pub fn active_transaction(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         self.active_transaction
             .lock()
@@ -548,6 +922,59 @@ impl FunctionClient {
         *self.object_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(cache);
     }
 
+    /// Shares the database's task scheduler with this connection.
+    pub fn set_scheduler(&self, scheduler: Arc<dyn FunctionScheduler>) {
+        *self.scheduler.lock().unwrap_or_else(PoisonError::into_inner) = Some(scheduler);
+    }
+
+    /// The database's task scheduler, if the connection belongs to a database.
+    pub fn scheduler(&self) -> Option<Arc<dyn FunctionScheduler>> {
+        self.scheduler.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Calls `work` with every index below `count` on the threads of the database, and returns
+    /// the results in order (DuckDB's `TaskExecutor` with one task per index). When several
+    /// calls fail, the error is that of the lowest index, as if they ran one after another.
+    pub fn map_in_parallel<T: Send + 'static>(
+        self: &Arc<Self>,
+        count: usize,
+        work: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Vec<T>> {
+        let Some(scheduler) = self
+            .scheduler()
+            .filter(|scheduler| count > 1 && scheduler.parallelism() > 1)
+        else {
+            return (0..count).map(work).collect();
+        };
+        let results = Arc::new(Mutex::new(BTreeMap::new()));
+        let first_failure = Arc::new(AtomicUsize::new(usize::MAX));
+        let work = Arc::new(work);
+        let mut tasks = scheduler.task_group();
+        for index in 0..count {
+            let (client, work) = (Arc::clone(self), Arc::clone(&work));
+            let (results, first_failure) = (Arc::clone(&results), Arc::clone(&first_failure));
+            tasks.schedule(Box::new(move || {
+                // The results after a failure are not wanted; the ones before it can fail too.
+                if index > first_failure.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let _opener = crate::file_system::activate_opener(client);
+                let result = work(index);
+                if result.is_err() {
+                    first_failure.fetch_min(index, Ordering::AcqRel);
+                }
+                results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(index, result);
+                Ok(())
+            }));
+        }
+        tasks.work_on_tasks()?;
+        let results = std::mem::take(&mut *results.lock().unwrap_or_else(PoisonError::into_inner));
+        results.into_values().collect()
+    }
+
     /// Shares the database's external file cache with this connection.
     pub fn set_external_file_cache(&self, cache: Arc<crate::external_file_cache::ExternalFileCache>) {
         *self
@@ -572,18 +999,17 @@ impl FunctionClient {
             .clone()
     }
 
-    /// Shares the database's open-connection counter with this connection.
-    pub fn set_connection_counter(&self, counter: Arc<AtomicU64>) {
-        *self.connections.lock().unwrap_or_else(PoisonError::into_inner) = Some(counter);
+    /// Shares the database's open connections with this connection.
+    pub fn set_connections(&self, connections: Arc<ConnectionRegistry>) {
+        *self.connections.lock().unwrap_or_else(PoisonError::into_inner) = Some(connections);
     }
 
-    /// The number of open connections of the database, if it is tracked.
-    pub fn connection_count(&self) -> Option<u64> {
+    /// The open connections of the database, if the connection belongs to one.
+    pub fn connections(&self) -> Option<Arc<ConnectionRegistry>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|counter| counter.load(Ordering::Relaxed))
+            .clone()
     }
 
     /// The configuration of the current statement, if the connection provided one.

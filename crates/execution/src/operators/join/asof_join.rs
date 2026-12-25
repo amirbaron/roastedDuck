@@ -14,10 +14,10 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_ast::{ExpressionType, JoinType};
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
 use roastedduck_planner::operator::JoinCondition;
@@ -25,7 +25,7 @@ use roastedduck_row::sort::{
     ChunkRow, ExternalBlockIteratorState, NullOrder, OrderModifiers, OrderType, SortColumn, SortConfig,
     SortKey, SortStrategy, SortedRun, StrategyGlobalState, StrategyLocalState, decode_sort_key_column,
 };
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, ValidityMask, Vector};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, ValidityMask, Vector};
 
 use super::range_join::{key_before, order_modifiers};
 use super::{
@@ -34,10 +34,8 @@ use super::{
 };
 use crate::join_hashtable::flatten_sequences;
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::parallel::{InterruptState, NextTask, ParkedTasks};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
-
-/// How long a thread without a task waits before checking for an interrupt again.
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -59,8 +57,7 @@ pub struct PhysicalAsOfJoin {
     descending: bool,
     /// Whether the inequality excludes equality.
     strict: bool,
-    /// Left key columns whose NULLs never match (DuckDB's `null_sensitive`, which
-    /// indexes the keys by the position of the order among the orders).
+    /// Positions in the evaluated keys where NULL never matches.
     null_sensitive: Vec<usize>,
     left_types: Vec<LogicalType>,
     right_types: Vec<LogicalType>,
@@ -86,22 +83,19 @@ impl PhysicalAsOfJoin {
         let mut strict = false;
         let mut null_sensitive = Vec::new();
         for (index, condition) in conditions.iter().enumerate() {
-            let orders = usize::from(inequality.is_some());
             match condition.comparison {
                 ExpressionType::CompareGreaterthanorequalto | ExpressionType::CompareGreaterthan => {
-                    null_sensitive.push(orders);
                     inequality = Some(index);
                     strict = condition.comparison == ExpressionType::CompareGreaterthan;
                 }
                 ExpressionType::CompareLessthanorequalto | ExpressionType::CompareLessthan => {
                     // Always put NULLS LAST so they can be ignored.
-                    null_sensitive.push(orders);
                     inequality = Some(index);
                     descending = true;
                     strict = condition.comparison == ExpressionType::CompareLessthan;
                 }
                 ExpressionType::CompareEqual => {
-                    null_sensitive.push(orders);
+                    null_sensitive.push(partitions.len());
                     partitions.push(index);
                 }
                 ExpressionType::CompareNotDistinctFrom => partitions.push(index),
@@ -109,6 +103,8 @@ impl PhysicalAsOfJoin {
             }
         }
         let inequality = inequality.ok_or_else(|| Error::internal("ASOF join without an inequality"))?;
+        // key_expressions places the ordering key after every partition key.
+        null_sensitive.push(partitions.len());
         Ok(Self {
             types,
             join_type,
@@ -202,6 +198,9 @@ impl PhysicalOperator for PhysicalAsOfJoin {
     fn parallel_source(&self) -> bool {
         true
     }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+    }
 }
 
 /// Both inputs, partitioned and sorted (DuckDB's `AsOfGlobalSinkState`).
@@ -230,6 +229,7 @@ impl Sink for PhysicalAsOfJoin {
             threads: ctx.env.threads(),
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         };
         let strategies = [self.sort_strategy(ctx, 0)?, self.sort_strategy(ctx, 1)?];
@@ -433,7 +433,6 @@ impl AsOfHashGroup {
                 }
             }
             Stage::Right if done(&self.right_completed, Stage::Right) => Stage::Done,
-            Stage::Done => return true,
             _ => return false,
         };
         schedule.stage = next;
@@ -522,8 +521,8 @@ pub struct AsOfSourceState {
     /// The groups, largest first: (maximum chunks, group).
     partition_blocks: Vec<(usize, usize)>,
     schedule: Mutex<SourceSchedule>,
-    /// Signalled when a stage completes or a task fails.
-    changed: Condvar,
+    /// The tasks without work in the current stages.
+    parked: ParkedTasks,
     total_tasks: usize,
     started: AtomicUsize,
     finished: AtomicUsize,
@@ -571,23 +570,48 @@ impl AsOfSourceState {
         }
         let mut schedule = lock(&self.schedule);
         self.finish_task(&mut schedule, task);
-        self.changed.notify_all();
+        let advanced = group.try_prepare_next_stage(&mut schedule.groups[task.group_idx]);
+        drop(schedule);
+        if advanced {
+            self.parked.unblock();
+        }
+    }
+
+    /// The next task. Without one, the calling task is parked under the lock of the failed
+    /// search, or no one might wake it.
+    fn next_task(&self, interrupt: &InterruptState) -> NextTask<AsOfSourceTask> {
+        let mut schedule = lock(&self.schedule);
+        let mut advanced = false;
+        let task = self.try_next_task(&mut schedule, &mut advanced);
+        let has_more_tasks = self.has_more_tasks();
+        if task.is_none() && has_more_tasks && !advanced {
+            return if self.parked.park(interrupt, schedule) {
+                NextTask::Parked
+            } else {
+                NextTask::Retry
+            };
+        }
+        drop(schedule);
+        if !has_more_tasks || advanced {
+            self.parked.unblock();
+        }
+        match task {
+            Some(task) => NextTask::Task(task),
+            None if has_more_tasks => NextTask::Retry,
+            None => NextTask::Finished,
+        }
     }
 
     /// The next task: from the active groups first, else from the next group to start
-    /// (`TryNextTask`).
-    fn try_next_task(&self) -> Option<AsOfSourceTask> {
-        let mut schedule = lock(&self.schedule);
+    /// (`TryNextTaskLocked`). Sets `advanced` if a group moved to its next stage.
+    fn try_next_task(&self, schedule: &mut SourceSchedule, advanced: &mut bool) -> Option<AsOfSourceTask> {
         if !self.has_more_tasks() {
             return None;
         }
-        let schedule = &mut *schedule;
         // Run through the active groups looking for one that can assign a task.
         for &group in &schedule.active_groups {
             let group_schedule = &mut schedule.groups[group];
-            if self.groups[group].try_prepare_next_stage(group_schedule) {
-                self.changed.notify_all();
-            }
+            *advanced |= self.groups[group].try_prepare_next_stage(group_schedule);
             if let Some(task) = self.groups[group].try_next_task(group_schedule) {
                 self.started.fetch_add(1, Ordering::AcqRel);
                 return Some(task);
@@ -599,9 +623,7 @@ impl AsOfSourceState {
             schedule.next_group += 1;
             schedule.active_groups.push(group);
             let group_schedule = &mut schedule.groups[group];
-            if self.groups[group].try_prepare_next_stage(group_schedule) {
-                self.changed.notify_all();
-            }
+            *advanced |= self.groups[group].try_prepare_next_stage(group_schedule);
             let Some(task) = self.groups[group].try_next_task(group_schedule) else {
                 // The group has no tasks (empty?).
                 continue;
@@ -642,10 +664,14 @@ impl SortKeyPrefixComparison {
     fn new(types: Vec<LogicalType>) -> Self {
         let columns = types
             .iter()
-            .map(|ty| match ty.id() {
-                LogicalTypeId::Varchar | LogicalTypeId::Blob => PrefixColumn::Varchar,
-                LogicalTypeId::Struct | LogicalTypeId::List | LogicalTypeId::Array => PrefixColumn::Nested,
-                _ => PrefixColumn::Fixed(1 + ty.physical_type().size()),
+            .map(|ty| match ty.physical_type() {
+                PhysicalType::Varchar if ty.id() == LogicalTypeId::Varchar => PrefixColumn::Varchar,
+                // BLOB and other binary strings can contain escaped NULs.
+                // Tuple, union and variant use the struct encoding.
+                PhysicalType::Varchar | PhysicalType::Struct | PhysicalType::List | PhysicalType::Array => {
+                    PrefixColumn::Nested
+                }
+                physical => PrefixColumn::Fixed(1 + physical.size()),
             })
             .collect();
         Self {
@@ -675,6 +701,13 @@ impl SortKeyPrefixComparison {
             let lhs_bytes = self.lhs.get(lhs_pos..).unwrap_or(&[]);
             let rhs_bytes = self.rhs.get(rhs_pos..).unwrap_or(&[]);
             let (lhs_width, rhs_width, cmp) = match *column {
+                // A NULL scalar has no payload or string terminator. Do not
+                // consume bytes belonging to the following key or timestamp.
+                PrefixColumn::Fixed(_) | PrefixColumn::Varchar
+                    if modifiers.is_null_sort_key(lhs_bytes) || modifiers.is_null_sort_key(rhs_bytes) =>
+                {
+                    (1, 1, lhs_bytes.first().cmp(&rhs_bytes.first()))
+                }
                 PrefixColumn::Fixed(width) => {
                     let width = width.min(lhs_bytes.len()).min(rhs_bytes.len());
                     (width, width, lhs_bytes[..width].cmp(&rhs_bytes[..width]))
@@ -847,26 +880,19 @@ impl AsOfLocalSourceState {
 }
 
 impl PhysicalAsOfJoin {
-    /// Takes the next task, completing the previous one (`TryAssignTask`).
-    fn try_assign_task(&self, gsource: &AsOfSourceState, local: &mut AsOfLocalSourceState) -> bool {
-        // Because downstream operators may be using our internal buffers, we can't
-        // "finish" a task until we are about to get the next one.
-        if let Some(task) = local.task.take() {
-            // `EndLeftScan` / `EndRightScan`: drop the readers first.
-            local.probe = None;
-            local.right_scanner = None;
-            gsource.complete_task(&task);
-        }
-        let Some(task) = gsource.try_next_task() else {
-            return false;
-        };
+    /// Sets up the state for `task` (`InitializeTask`).
+    fn initialize_task(
+        &self,
+        gsource: &AsOfSourceState,
+        local: &mut AsOfLocalSourceState,
+        task: AsOfSourceTask,
+    ) {
         local.task = Some(task);
         match task.stage {
             Stage::Left => local.probe = Some(Box::new(self.begin_left_scan(gsource, task))),
             Stage::Right => local.right_scanner = self.begin_right_scan(gsource, &task),
             _ => {}
         }
-        true
     }
 
     /// Sets up the probe of a left task (`BeginLeftScan`).
@@ -1347,7 +1373,7 @@ impl Source for PhysicalAsOfJoin {
                 active_groups: Vec::new(),
                 next_group: 0,
             }),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             total_tasks,
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
@@ -1360,7 +1386,7 @@ impl Source for PhysicalAsOfJoin {
         _: &ExecutionContext,
         global: &Arc<AsOfSourceState>,
     ) -> Result<AsOfLocalSourceState> {
-        let lhs_expressions = self
+        let lhs_expressions: Vec<_> = self
             .conditions
             .iter()
             .map(|condition| condition.left.clone())
@@ -1381,7 +1407,7 @@ impl Source for PhysicalAsOfJoin {
     }
 
     /// Any call must produce rows unless the operator is done, so this loops until it has
-    /// rows, waiting for stages other threads are still working on (`GetDataInternal`).
+    /// rows, or parks the task until others complete their stage (`GetDataInternal`).
     fn get_data(
         &self,
         ctx: &ExecutionContext,
@@ -1393,40 +1419,32 @@ impl Source for PhysicalAsOfJoin {
         chunk.set_columns(Vec::new(), 0);
         while gsource.has_unfinished_tasks() && chunk.is_empty() {
             ctx.check_interrupted()?;
-            let assigned = !local.task_finished() || self.try_assign_task(gsource, local);
-            let step = if assigned {
-                self.execute_task(gsource, local, chunk).map(|()| true)
-            } else {
-                Ok(false)
-            };
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    gsource.stopped.store(true, Ordering::Release);
-                    gsource.changed.notify_all();
-                    return Err(error);
+            if local.task_finished() {
+                // Because downstream operators may be using our internal buffers, we can't
+                // "finish" a task until we are about to get the next one.
+                if let Some(task) = local.task.take() {
+                    // `EndLeftScan` / `EndRightScan`: drop the readers first.
+                    local.probe = None;
+                    local.right_scanner = None;
+                    gsource.complete_task(&task);
+                }
+                match gsource.next_task(&ctx.interrupt_state) {
+                    NextTask::Task(task) => self.initialize_task(gsource, local, task),
+                    NextTask::Retry => continue,
+                    NextTask::Parked => return Ok(SourceResult::Blocked),
+                    NextTask::Finished => return Ok(SourceResult::Finished),
                 }
             }
-            let schedule = lock(&gsource.schedule);
-            if !gsource.has_more_tasks() {
-                // No more tasks: exit.
-                gsource.changed.notify_all();
-                break;
+            if let Err(error) = self.execute_task(gsource, local, chunk) {
+                gsource.stopped.store(true, Ordering::Release);
+                gsource.parked.unblock();
+                return Err(error);
             }
-            // There are more tasks, but we can't execute them yet.
-            drop(
-                gsource
-                    .changed
-                    .wait_timeout(schedule, WAIT_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
         }
-        Ok(if chunk.is_empty() {
-            SourceResult::Finished
-        } else {
-            SourceResult::HaveMoreOutput
-        })
+        if chunk.is_empty() {
+            return Ok(SourceResult::Finished);
+        }
+        Ok(SourceResult::HaveMoreOutput)
     }
 
     fn max_threads(&self, global: &Arc<AsOfSourceState>) -> usize {

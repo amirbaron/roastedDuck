@@ -81,6 +81,22 @@ static nw_endpoint_t fixture_endpoint(const char *host,const char *port) {
     if(!strcmp(host,"127.0.0.1") || !strcmp(host,"localhost") || !strcmp(host,"::1"))return nw_endpoint_create_host(host,port);
     fprintf(stderr,"fixture denied endpoint: %s\n",host);return nw_endpoint_create_host("127.0.0.1","1");
 }
+static nw_endpoint_t fixture_address(const struct sockaddr *address) {
+    struct sockaddr_storage copy;memset(&copy,0,sizeof(copy));
+    int loopback=0;
+    if(address->sa_family==AF_INET) {
+        struct sockaddr_in *a=(struct sockaddr_in*)&copy;memcpy(a,address,sizeof(*a));
+        if(public_address(a->sin_addr))return nw_endpoint_create_address(address);
+        route_metadata(a);
+        loopback=ntohl(a->sin_addr.s_addr)==INADDR_LOOPBACK;
+        if(loopback && ntohs(a->sin_port)==443)a->sin_port=htons((unsigned short)atoi(getenv("ROASTEDDUCK_FIXTURE_TLS_PORT")));
+    } else if(address->sa_family==AF_INET6) {
+        struct sockaddr_in6 *a=(struct sockaddr_in6*)&copy;memcpy(a,address,sizeof(*a));
+        loopback=IN6_IS_ADDR_LOOPBACK(&a->sin6_addr);
+    }
+    if(!loopback){fprintf(stderr,"fixture denied address\n");return nw_endpoint_create_host("127.0.0.1","1");}
+    return nw_endpoint_create_address((struct sockaddr*)&copy);
+}
 static FILE *fixture_fopen(const char *path,const char *mode) {
     if(strstr(path,"/sso/cache/"))fprintf(stderr,"fixture cache fopen: %s\n",path);
     if(!strcmp(path,"/etc/ssl/cert.pem")) {
@@ -167,13 +183,38 @@ static void anchor(SecTrustRef trust) {
 }
 static Boolean fixture_evaluate(SecTrustRef trust,CFErrorRef *error) {anchor(trust);Boolean ok=SecTrustEvaluateWithError(trust,error);if(!ok && error && *error) {CFStringRef description=CFErrorCopyDescription(*error);char text[1024];if(CFStringGetCString(description,text,sizeof(text),kCFStringEncodingUTF8))fprintf(stderr,"fixture TLS verification failed: %s\n",text);CFRelease(description);}return ok;}
 static OSStatus fixture_evaluate_old(SecTrustRef trust,SecTrustResultType *result) {anchor(trust);OSStatus status=SecTrustEvaluate(trust,result);fprintf(stderr,"fixture TLS result: %d/%u\n",status,(unsigned int)*result);return status;}
+// A Secure Transport client that leaves the verification to its handshake gets it here,
+// against the fixture's CA.
+static int client_verifies;
+static SSLContextRef fixture_ssl(CFAllocatorRef allocator,SSLProtocolSide side,SSLConnectionType type) {
+    SSLContextRef context=SSLCreateContext(allocator,side,type);
+    if(context && side==kSSLClientSide)SSLSetSessionOption(context,kSSLSessionOptionBreakOnServerAuth,true);
+    return context;
+}
+static OSStatus fixture_ssl_option(SSLContextRef context,SSLSessionOption option,Boolean value) {
+    if(option==kSSLSessionOptionBreakOnServerAuth)client_verifies=value;
+    return SSLSetSessionOption(context,option,value);
+}
+static OSStatus fixture_handshake(SSLContextRef context) {
+    OSStatus status=SSLHandshake(context);
+    if(status!=errSSLServerAuthCompleted || client_verifies)return status;
+    SecTrustRef trust=NULL;
+    if(SSLCopyPeerTrust(context,&trust)!=errSecSuccess || !trust)return errSSLXCertChainInvalid;
+    Boolean trusted=fixture_evaluate(trust,NULL);CFRelease(trust);
+    fprintf(stderr,"fixture handshake: %s\n",trusted?"trusted":"refused");
+    return trusted?SSLHandshake(context):errSSLXCertChainInvalid;
+}
 #define INTERPOSE(replacement,original) __attribute__((used)) static struct {const void *replacement;const void *original;} pair_##original __attribute__((section("__DATA,__interpose")))={(const void*)&replacement,(const void*)&original};
 INTERPOSE(fixture_getaddrinfo,getaddrinfo)
 INTERPOSE(fixture_connect,connect)
 INTERPOSE(fixture_evaluate,SecTrustEvaluateWithError)
+INTERPOSE(fixture_ssl,SSLCreateContext)
+INTERPOSE(fixture_ssl_option,SSLSetSessionOption)
+INTERPOSE(fixture_handshake,SSLHandshake)
 INTERPOSE(fixture_evaluate_old,SecTrustEvaluate)
 
 INTERPOSE(fixture_endpoint,nw_endpoint_create_host)
+INTERPOSE(fixture_address,nw_endpoint_create_address)
 INTERPOSE(fixture_fopen,fopen)
 
 INTERPOSE(fixture_connectx,connectx)

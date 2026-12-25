@@ -62,6 +62,9 @@ impl PhysicalOperator for PhysicalCreateType {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }

@@ -1,0 +1,34 @@
+# name: conformance/regressions/topn_signed_zero.test
+# description: A shared group for both signs of zero must not overwrite the projected values.
+# group: [regressions]
+
+statement ok
+CREATE TABLE zs AS SELECT i, d, d::FLOAT f, {'amount':d} s FROM
+    (VALUES (1,0.0::DOUBLE),(2,-0.0::DOUBLE),(3,0.0::DOUBLE),(4,-0.0::DOUBLE)) t(i,d);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query II
+SELECT i,signbit(d) FROM zs QUALIFY row_number() OVER (PARTITION BY d ORDER BY i) <= 3 ORDER BY i;
+----
+1	false
+2	true
+3	false
+
+query II
+SELECT i,signbit(f) FROM zs QUALIFY row_number() OVER (PARTITION BY f ORDER BY i DESC) <= 2 ORDER BY i;
+----
+3	false
+4	true
+
+query II
+SELECT i,signbit(s.amount) FROM zs QUALIFY row_number() OVER (PARTITION BY s ORDER BY i) <= 3 ORDER BY i;
+----
+1	false
+2	true
+3	false
+
+endloop

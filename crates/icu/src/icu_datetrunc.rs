@@ -2,15 +2,18 @@
 //! session's calendar and time zone, and `ICUDateFunc::TruncationFactory` /
 //! `CurrentMidnight`.
 
+use std::sync::Arc;
+
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, FunctionState, Monotonicity, ScalarFunction, ScalarFunctionSet, Stability,
+};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, binary, str_at, unary};
 use roastedduck_types::{DataChunk, LogicalType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, MONDAY, field};
 use crate::icu_datefunc::{self, BindData, CalendarPtr, extract_field, get_time, get_time_unsafe, set_time};
-use crate::icu4c::calendar::{Calendar, field};
-use crate::icu4c::grego::MONDAY;
 
 /// `ICUDateFunc::part_trunc_t`: truncates the calendar's time to a part's precision.
 pub(crate) type PartTrunc = fn(&mut Calendar, &mut u64) -> Result<()>;
@@ -216,6 +219,24 @@ fn date_trunc_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vec
     }
 }
 
+/// `ICUDateTrunc::Bind`: truncation keeps the order of the instants, except to the parts
+/// that skip year 0 at the BC/AD boundary.
+fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
+    let monotone = match input.constants.first() {
+        Some(Some(part)) if !part.is_null() => !matches!(
+            Part::parse(&part.to_varchar()?),
+            Ok(Part::Decade | Part::Century | Part::Millennium | Part::Era)
+        ),
+        _ => true,
+    };
+    if monotone {
+        function.argument_monotonicity = &[None, Some(Monotonicity::NonDecreasing)];
+    }
+    icu_datefunc::bind(function, input)
+}
+
+icu_datefunc::ns_kernel!(date_trunc_rows_ns, date_trunc_rows, [1]);
+
 /// `date_trunc` / `datetrunc` (`ICUDateTrunc::AddBinaryTimestampFunction`).
 pub(crate) fn date_trunc_functions() -> Vec<ScalarFunctionSet> {
     ["date_trunc", "datetrunc"]
@@ -229,9 +250,18 @@ pub(crate) fn date_trunc_functions() -> Vec<ScalarFunctionSet> {
                     LogicalType::TIMESTAMP_TZ,
                     date_trunc_rows,
                 )
-                .with_bind(icu_datefunc::bind),
+                .with_bind(bind),
             );
-            set
+            set.add(
+                ScalarFunction::new(
+                    name,
+                    vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ_NS],
+                    LogicalType::TIMESTAMP_TZ,
+                    date_trunc_rows_ns,
+                )
+                .with_bind(bind),
+            );
+            set.fallible().with_stability(Stability::ConsistentWithinQuery)
         })
         .collect()
 }

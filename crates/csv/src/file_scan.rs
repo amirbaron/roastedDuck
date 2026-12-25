@@ -104,7 +104,7 @@ pub struct CsvFileScan {
 
 impl CsvFileScan {
     /// `CSVFileScan(context, file, options, file_options, names, types, file_schema,
-    /// per_file_single_threaded, buffer_manager, fixed_schema)`.
+    /// per_file_single_threaded, buffer_manager)`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         casts: Arc<CastFunctionSet>,
@@ -116,7 +116,6 @@ impl CsvFileScan {
         types: &[LogicalType],
         file_schema: &CsvSchema,
         buffer_manager: Option<Arc<CsvBufferManager>>,
-        fixed_schema: bool,
     ) -> Result<Self> {
         let error_handler = Arc::new(CsvErrorHandler::new(options.ignore_errors.value()));
         let buffer_manager = match buffer_manager {
@@ -126,16 +125,7 @@ impl CsvFileScan {
         let mut names = names.to_vec();
         let mut types = types.to_vec();
         if options.auto_detect {
-            if fixed_schema {
-                let mut sniffer = CsvSniffer::new(
-                    &mut options,
-                    file_options,
-                    Arc::clone(&buffer_manager),
-                    Arc::clone(&casts),
-                    true,
-                );
-                sniffer.sniff_csv(false)?;
-            } else if file_schema.is_empty() {
+            if file_schema.is_empty() {
                 return Err(Error::internal(
                     "CSV File Scanner cannot be created without a schema",
                 ));

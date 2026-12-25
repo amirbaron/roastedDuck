@@ -1,455 +1,251 @@
-//! Join cardinality estimation (DuckDB's `CardinalityEstimator`): the product of the
-//! relations' cardinalities divided by the total domains (distinct counts) of the joined
-//! column equivalence classes.
+//! The estimated rows of joined relations (DuckDB's `CardinalityEstimator`).
+//!
+//! Every plan of the same relations has the same estimate. Inner joins multiply the rows of
+//! their inputs with the selectivity of all predicates between them. LEFT, SEMI and ANTI
+//! joins are boundaries: what is joined below one is estimated first, then its own output,
+//! then the predicates above it.
 
-use std::collections::{HashMap, HashSet};
+use roastedduck_ast::JoinType;
 
-use roastedduck_ast::{ExpressionType, JoinType};
-use roastedduck_planner::ColumnBinding;
+use super::cardinality_value::CardinalityValue;
+use super::domain::{Domain, build_domains};
+use super::join_model::JoinModel;
+use super::join_operator::{JoinOperator, OperatorType};
+use super::relation_set::{RelationSets, SetId, SetMap};
+use super::selectivity::{PairDomains, SelectivityEstimator, comparison_selectivity};
+use crate::relation_statistics::{DEFAULT_SELECTIVITY, RelationStats, semi_anti_join_fallback};
 
-use super::query_graph_manager::FilterInfo;
-use super::relation_set::RelationSet;
-use super::relation_statistics::{RelationStats, comparison_type};
-
-/// The selectivity assumed for SEMI and ANTI joins (DuckDB's
-/// `CardinalityEstimator::DEFAULT_SEMI_ANTI_SELECTIVITY`).
-pub const DEFAULT_SEMI_ANTI_SELECTIVITY: f64 = 5.0;
-
-/// Columns known equal through join filters and their total domain (DuckDB's
-/// `RelationsSetToStats`).
-#[derive(Clone, Debug)]
-struct RelationsSetToStats {
-    equivalent_relations: HashSet<ColumnBinding>,
-    distinct_count_hll: u64,
-    distinct_count_no_hll: u64,
-    has_distinct_count_hll: bool,
-    /// Indexes into the filter infos.
-    filters: Vec<usize>,
+/// A LEFT, SEMI or ANTI join and what it keeps of the pairs of rows.
+#[derive(Debug)]
+struct Boundary {
+    operator: usize,
+    /// The relations of its original inputs.
+    scope: SetId,
+    selectivity: CardinalityValue,
 }
 
-impl RelationsSetToStats {
-    fn new(equivalent_relations: HashSet<ColumnBinding>) -> Self {
-        Self {
-            equivalent_relations,
-            distinct_count_hll: 0,
-            distinct_count_no_hll: u64::MAX,
-            has_distinct_count_hll: false,
-            filters: Vec::new(),
-        }
-    }
+/// A predicate estimated with the default selectivity.
+#[derive(Debug)]
+struct Residual {
+    set: SetId,
+    /// The join it is applied with.
+    operator: Option<usize>,
 }
 
-/// A filter with the total domain of its equivalence class (DuckDB's
-/// `FilterInfoWithTotalDomains`).
-#[derive(Clone, Copy, Debug)]
-struct FilterWithTotalDomains {
-    filter: usize,
-    distinct_count_hll: u64,
-    distinct_count_no_hll: u64,
-    has_distinct_count_hll: bool,
+#[derive(Debug)]
+pub struct CardinalityEstimator<'a> {
+    model: &'a JoinModel,
+    leaf_rows: Vec<CardinalityValue>,
+    boundaries: Vec<Boundary>,
+    residuals: Vec<Residual>,
+    selectivity: SelectivityEstimator<'a>,
+    inner_selectivities: SetMap<CardinalityValue>,
+    cardinalities: SetMap<CardinalityValue>,
 }
 
-impl FilterWithTotalDomains {
-    fn total_domain(&self) -> f64 {
-        if self.has_distinct_count_hll {
-            self.distinct_count_hll as f64
-        } else {
-            self.distinct_count_no_hll as f64
-        }
-    }
-}
-
-/// A connected part of the set being estimated (DuckDB's `Subgraph2Denominator`).
-#[derive(Clone, Debug)]
-struct Subgraph {
-    relations: RelationSet,
-    numerator_relations: RelationSet,
-    denom: f64,
-}
-
-/// Estimates join cardinalities (DuckDB's `CardinalityEstimator`).
-#[derive(Debug, Default)]
-pub struct CardinalityEstimator {
-    relation_set_stats: Vec<RelationsSetToStats>,
-    /// Estimates by set, keyed by the set's text like DuckDB.
-    relation_set_cardinality: HashMap<String, f64>,
-}
-
-impl CardinalityEstimator {
-    /// Whether a filter has no relations on either side (DuckDB's `EmptyFilter`).
-    fn empty_filter(filter: &FilterInfo) -> bool {
-        filter.left_set.is_none() && filter.right_set.is_none()
-    }
-
-    /// DuckDB's `SingleColumnFilter`.
-    fn single_column_filter(filter: &FilterInfo) -> bool {
-        if filter.left_set.is_some() && filter.right_set.is_some() && filter.set.count() > 1 {
-            return false;
-        }
-        if Self::empty_filter(filter) {
-            return false;
-        }
-        !matches!(filter.join_type, JoinType::Semi | JoinType::Anti)
-    }
-
-    /// DuckDB's `AddRelationStats`.
-    fn add_relation_stats(&mut self, filter: &FilterInfo) {
-        if self
-            .relation_set_stats
+impl<'a> CardinalityEstimator<'a> {
+    pub fn new(model: &'a JoinModel, relations: &[&RelationStats], sets: &mut RelationSets) -> Self {
+        let leaf_rows: Vec<_> = relations
             .iter()
-            .any(|stats| stats.equivalent_relations.contains(&filter.left_binding))
-        {
-            return;
+            .map(|stats| CardinalityValue::new(stats.cardinality as f64))
+            .collect();
+        let mut cardinalities = SetMap::default();
+        for (relation, &rows) in leaf_rows.iter().enumerate() {
+            cardinalities.insert(sets.single(relation), rows);
         }
-        self.relation_set_stats
-            .push(RelationsSetToStats::new(HashSet::from([filter.left_binding])));
-    }
-
-    /// DuckDB's `DetermineMatchingEquivalentSets`.
-    fn matching_equivalent_sets(&self, filter: &FilterInfo) -> Vec<usize> {
-        self.relation_set_stats
-            .iter()
-            .enumerate()
-            .filter(|(_, stats)| {
-                stats.equivalent_relations.contains(&filter.left_binding)
-                    || stats.equivalent_relations.contains(&filter.right_binding)
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// DuckDB's `AddToEquivalenceSets`.
-    fn add_to_equivalence_sets(&mut self, filter_index: usize, filter: &FilterInfo, matching: &[usize]) {
-        match matching {
-            [first, second, ..] => {
-                let moved: Vec<ColumnBinding> = self.relation_set_stats[*second]
-                    .equivalent_relations
-                    .drain()
-                    .collect();
-                self.relation_set_stats[*first].equivalent_relations.extend(moved);
-                self.relation_set_stats[*first].filters.push(filter_index);
-            }
-            [single] => {
-                let stats = &mut self.relation_set_stats[*single];
-                stats.equivalent_relations.insert(filter.left_binding);
-                stats.equivalent_relations.insert(filter.right_binding);
-                stats.filters.push(filter_index);
-            }
-            [] => {
-                let mut stats =
-                    RelationsSetToStats::new(HashSet::from([filter.left_binding, filter.right_binding]));
-                stats.filters.push(filter_index);
-                self.relation_set_stats.push(stats);
-            }
-        }
-    }
-
-    /// Groups the join filters' columns into equivalence classes (DuckDB's
-    /// `InitEquivalentRelations`).
-    pub fn init_equivalent_relations(&mut self, filters: &[FilterInfo]) {
-        for (index, filter) in filters.iter().enumerate() {
-            if Self::single_column_filter(filter) {
-                self.add_relation_stats(filter);
-                continue;
-            }
-            if Self::empty_filter(filter) {
-                continue;
-            }
-            let matching = self.matching_equivalent_sets(filter);
-            self.add_to_equivalence_sets(index, filter, &matching);
-        }
-        self.relation_set_stats
-            .retain(|stats| !stats.equivalent_relations.is_empty());
-    }
-
-    /// Records a base relation's cardinality and distinct counts (DuckDB's
-    /// `InitCardinalityEstimatorProps`).
-    pub fn init_cardinality_estimator_props(&mut self, set: &RelationSet, stats: &RelationStats) {
-        self.relation_set_cardinality
-            .insert(set.to_string(), stats.cardinality as f64);
-        self.update_total_domains(set, stats);
-        self.relation_set_stats.sort_by(|a, b| {
-            // Largest total domain first (DuckDB's `SortTdoms`).
-            let key = |stats: &RelationsSetToStats| {
-                if stats.has_distinct_count_hll {
-                    stats.distinct_count_hll
-                } else {
-                    stats.distinct_count_no_hll
+        let domains = build_domains(model, relations);
+        let mut boundaries = Vec::new();
+        for (index, operator) in model.operators.iter().enumerate() {
+            let selectivity = match operator.operator_type {
+                OperatorType::Inner | OperatorType::CrossProduct => continue,
+                OperatorType::Left => {
+                    left_join_selectivity(model, index, operator, &domains, &leaf_rows, sets)
                 }
+                OperatorType::Semi | OperatorType::Anti => CardinalityValue::one(),
             };
-            key(b).cmp(&key(a))
-        });
-    }
-
-    /// DuckDB's `UpdateTotalDomains`.
-    fn update_total_domains(&mut self, set: &RelationSet, stats: &RelationStats) {
-        let Some(&relation_id) = set.relations().first() else {
-            return;
-        };
-        for (column, distinct) in stats.column_distinct_count.iter().enumerate() {
-            let key = ColumnBinding::new(relation_id as u64, column as u64);
-            let Some(domain) = self
-                .relation_set_stats
-                .iter_mut()
-                .find(|domain| domain.equivalent_relations.contains(&key))
-            else {
-                continue;
-            };
-            if distinct.from_hll && domain.has_distinct_count_hll {
-                domain.distinct_count_hll = domain.distinct_count_hll.max(distinct.distinct_count);
-            } else if distinct.from_hll {
-                domain.has_distinct_count_hll = true;
-                domain.distinct_count_hll = distinct.distinct_count;
-            } else {
-                domain.distinct_count_no_hll = domain.distinct_count_no_hll.min(distinct.distinct_count);
-            }
+            boundaries.push(Boundary {
+                operator: index,
+                scope: sets.union(operator.left_relations, operator.right_relations),
+                selectivity,
+            });
         }
-    }
-
-    /// The product of the base cardinalities of a set (DuckDB's `GetNumerator`).
-    fn numerator(&self, set: &RelationSet) -> f64 {
-        set.relations()
+        let residuals = model
+            .predicates
             .iter()
-            .map(|&relation| {
-                let cardinality = self
-                    .relation_set_cardinality
-                    .get(&RelationSet::single(relation).to_string())
-                    .copied()
-                    .unwrap_or(0.0);
-                if cardinality == 0.0 { 1.0 } else { cardinality }
+            .filter(|predicate| {
+                predicate.is_residual() && (predicate.operator.is_some() || sets.count(predicate.set) >= 2)
             })
-            .product()
-    }
-
-    /// Whether an edge touches a subgraph (DuckDB's `EdgeConnects`).
-    fn edge_connects(filter: &FilterInfo, subgraph: &Subgraph) -> bool {
-        filter
-            .left_set
-            .as_ref()
-            .is_some_and(|left| subgraph.relations.contains_set(left))
-            || filter
-                .right_set
-                .as_ref()
-                .is_some_and(|right| subgraph.relations.contains_set(right))
-    }
-
-    /// DuckDB's `SubgraphsConnectedByEdge`.
-    fn subgraphs_connected_by_edge(filter: &FilterInfo, subgraphs: &[Subgraph]) -> Vec<usize> {
-        for outer in 0..subgraphs.len() {
-            for inner in outer + 1..subgraphs.len() {
-                if Self::edge_connects(filter, &subgraphs[outer])
-                    && Self::edge_connects(filter, &subgraphs[inner])
-                {
-                    return vec![outer, inner];
-                }
-            }
-            if Self::edge_connects(filter, &subgraphs[outer]) {
-                return vec![outer];
-            }
-        }
-        Vec::new()
-    }
-
-    /// DuckDB's `UpdateNumeratorRelations`.
-    fn update_numerator_relations(left: &Subgraph, right: &Subgraph, filter: &FilterInfo) -> RelationSet {
-        match filter.join_type {
-            JoinType::Semi | JoinType::Anti => {
-                if Self::sides_match(left, right, filter) {
-                    left.numerator_relations.clone()
-                } else {
-                    right.numerator_relations.clone()
-                }
-            }
-            _ => left.numerator_relations.union(&right.numerator_relations),
-        }
-    }
-
-    fn sides_match(left: &Subgraph, right: &Subgraph, filter: &FilterInfo) -> bool {
-        filter
-            .left_set
-            .as_ref()
-            .is_some_and(|set| left.relations.contains_set(set))
-            && filter
-                .right_set
-                .as_ref()
-                .is_some_and(|set| right.relations.contains_set(set))
-    }
-
-    /// DuckDB's `CalculateUpdatedDenom`.
-    fn calculate_updated_denom(
-        left: &Subgraph,
-        right: &Subgraph,
-        edge: &FilterWithTotalDomains,
-        filter: &FilterInfo,
-    ) -> f64 {
-        let new_denom = left.denom * right.denom;
-        match filter.join_type {
-            JoinType::Inner => {
-                let comparison = filter.filter.as_ref().and_then(comparison_type);
-                let Some(comparison) = comparison else {
-                    return new_denom * edge.total_domain();
-                };
-                let extra_ratio = match comparison {
-                    ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom => {
-                        edge.total_domain()
-                    }
-                    ExpressionType::CompareLessthanorequalto
-                    | ExpressionType::CompareLessthan
-                    | ExpressionType::CompareGreaterthanorequalto
-                    | ExpressionType::CompareGreaterthan
-                    | ExpressionType::CompareNotequal
-                    | ExpressionType::CompareDistinctFrom => edge.total_domain().powf(2.0 / 3.0),
-                    _ => 1.0,
-                };
-                new_denom * extra_ratio
-            }
-            JoinType::Semi | JoinType::Anti => {
-                if Self::sides_match(left, right, filter) {
-                    left.denom * DEFAULT_SEMI_ANTI_SELECTIVITY
-                } else {
-                    right.denom * DEFAULT_SEMI_ANTI_SELECTIVITY
-                }
-            }
-            _ => new_denom,
-        }
-    }
-
-    /// The relations to multiply and the denominator to divide by (DuckDB's
-    /// `GetDenominator`).
-    fn denominator(&self, set: &RelationSet, filters: &[FilterInfo]) -> (RelationSet, f64) {
-        let mut subgraphs: Vec<Subgraph> = Vec::new();
-        let mut unused_edge_tdoms: HashSet<u64> = HashSet::new();
-        // Edges in order of decreasing total domain.
-        let edges: Vec<FilterWithTotalDomains> = self
-            .relation_set_stats
-            .iter()
-            .flat_map(|stats| {
-                stats
-                    .filters
-                    .iter()
-                    .filter(|&&filter| set.contains_set(&filters[filter].set))
-                    .map(|&filter| FilterWithTotalDomains {
-                        filter,
-                        distinct_count_hll: stats.distinct_count_hll,
-                        distinct_count_no_hll: stats.distinct_count_no_hll,
-                        has_distinct_count_hll: stats.has_distinct_count_hll,
-                    })
+            .map(|predicate| Residual {
+                set: predicate.set,
+                operator: model.applied_with(predicate),
             })
             .collect();
-        for edge in &edges {
-            let filter = &filters[edge.filter];
-            if subgraphs.len() == 1 && subgraphs[0].relations == *set {
-                if edge.has_distinct_count_hll {
-                    unused_edge_tdoms.insert(edge.distinct_count_hll);
-                }
-                continue;
-            }
-            let (Some(left_set), Some(right_set)) = (filter.left_set.clone(), filter.right_set.clone())
-            else {
-                continue;
-            };
-            let connections = Self::subgraphs_connected_by_edge(filter, &subgraphs);
-            match connections.as_slice() {
-                [] => {
-                    let mut left = Subgraph {
-                        relations: left_set.clone(),
-                        numerator_relations: left_set,
-                        denom: 1.0,
-                    };
-                    let right = Subgraph {
-                        relations: right_set.clone(),
-                        numerator_relations: right_set,
-                        denom: 1.0,
-                    };
-                    left.numerator_relations = Self::update_numerator_relations(&left, &right, filter);
-                    left.relations = filter.set.clone();
-                    left.denom = Self::calculate_updated_denom(&left, &right, edge, filter);
-                    subgraphs.push(left);
-                }
-                [index] => {
-                    let mut right = Subgraph {
-                        relations: right_set.clone(),
-                        numerator_relations: right_set,
-                        denom: 1.0,
-                    };
-                    let left = &subgraphs[*index];
-                    if left.relations.contains_set(&right.relations) {
-                        right.relations = left_set.clone();
-                        right.numerator_relations = left_set.clone();
-                    }
-                    if left.relations.contains_set(&left_set)
-                        && filter
-                            .right_set
-                            .as_ref()
-                            .is_some_and(|set| left.relations.contains_set(set))
-                    {
-                        continue;
-                    }
-                    let numerator = Self::update_numerator_relations(left, &right, filter);
-                    let relations = left.relations.union(&right.relations);
-                    let mut updated = left.clone();
-                    updated.numerator_relations = numerator;
-                    updated.relations = relations;
-                    updated.denom = Self::calculate_updated_denom(&updated, &right, edge, filter);
-                    subgraphs[*index] = updated;
-                }
-                [into, delete, ..] => {
-                    let to_delete = subgraphs[*delete].clone();
-                    let merge = &subgraphs[*into];
-                    let mut updated = merge.clone();
-                    updated.relations = merge.relations.union(&to_delete.relations);
-                    updated.numerator_relations =
-                        Self::update_numerator_relations(&updated, &to_delete, filter);
-                    updated.denom = Self::calculate_updated_denom(&updated, &to_delete, edge, filter);
-                    subgraphs[*into] = updated;
-                    subgraphs.remove(*delete);
-                }
-            }
-        }
-        let denom_multiplier = 1.0 + unused_edge_tdoms.len() as f64;
-        // DuckDB merges further subgraphs (connected by cross products) into a copy of the
-        // first one that it then discards, so only the first subgraph counts.
-        if let Some(returning) = subgraphs.first_mut()
-            && returning.relations.count() != set.count()
-        {
-            for &relation in set.relations() {
-                let single = RelationSet::single(relation);
-                if !returning.relations.contains_set(&single) {
-                    returning.numerator_relations = returning.numerator_relations.union(&single);
-                    returning.relations = returning.relations.union(&single);
-                }
-            }
-        }
-        match subgraphs.first() {
-            Some(subgraph) if subgraph.denom != 0.0 => (
-                subgraph.numerator_relations.clone(),
-                subgraph.denom * denom_multiplier,
-            ),
-            _ => (set.clone(), 1.0),
+        Self {
+            model,
+            selectivity: SelectivityEstimator::new(model, &domains, &leaf_rows, sets),
+            leaf_rows,
+            boundaries,
+            residuals,
+            inner_selectivities: SetMap::default(),
+            cardinalities,
         }
     }
 
-    /// The estimated cardinality of joining a set of relations (DuckDB's
-    /// `EstimateCardinalityWithSet<double>`).
-    pub fn estimate_cardinality(&mut self, set: &RelationSet, filters: &[FilterInfo]) -> f64 {
-        let key = set.to_string();
-        if let Some(&cardinality) = self.relation_set_cardinality.get(&key) {
-            return cardinality;
+    /// The rows of the joined relations of `set`.
+    pub fn estimate(&mut self, set: SetId, sets: &mut RelationSets) -> CardinalityValue {
+        if let Some(&rows) = self.cardinalities.get(set) {
+            return rows;
         }
-        let (numerator_relations, denominator) = self.denominator(set, filters);
-        let result = self.numerator(&numerator_relations) / denominator;
-        self.relation_set_cardinality.insert(key, result);
+        let rows = match self.last_boundary(set, sets) {
+            None => self.estimate_inner_joins(set, sets),
+            Some((_, region)) if region != set => {
+                let rest = sets.difference(set, region);
+                self.estimate(region, sets)
+                    * self.estimate(rest, sets)
+                    * self.selectivity_between(set, region, rest, sets)
+            }
+            Some((boundary, _)) => self.estimate_boundary(boundary, set, sets),
+        };
+        self.cardinalities.insert(set, rows);
+        rows
+    }
+
+    /// The outermost LEFT, SEMI or ANTI join `set` includes, and the relations of `set`
+    /// below it. The scopes are nested or disjoint, and the joins ordered bottom-up.
+    fn last_boundary(&self, set: SetId, sets: &mut RelationSets) -> Option<(usize, SetId)> {
+        let mut result: Option<(usize, SetId)> = None;
+        for (index, boundary) in self.boundaries.iter().enumerate() {
+            if !self.model.operators[boundary.operator].is_completed_by(set, sets) {
+                continue;
+            }
+            let region = sets.intersection(set, boundary.scope);
+            if result.is_none_or(|(_, last)| sets.count(region) >= sets.count(last)) {
+                result = Some((index, region));
+            }
+        }
         result
     }
 
-    /// [`CardinalityEstimator::estimate_cardinality`] as a row count (DuckDB's
-    /// `EstimateCardinalityWithSet<idx_t>`).
-    pub fn estimate_cardinality_rows(&mut self, set: &RelationSet, filters: &[FilterInfo]) -> u64 {
-        let estimate = self.estimate_cardinality(set, filters);
-        if estimate >= u64::MAX as f64 {
-            u64::MAX
-        } else {
-            estimate as u64
+    fn estimate_inner_joins(&mut self, set: SetId, sets: &mut RelationSets) -> CardinalityValue {
+        let rows = sets
+            .relations(set)
+            .fold(CardinalityValue::one(), |rows, relation| {
+                rows * self.leaf_rows[relation]
+            });
+        if rows.is_zero() {
+            return rows;
+        }
+        rows * self.inner_selectivity(set, sets)
+    }
+
+    fn estimate_boundary(&mut self, index: usize, set: SetId, sets: &mut RelationSets) -> CardinalityValue {
+        let operator = &self.model.operators[self.boundaries[index].operator];
+        let left = sets.intersection(set, operator.left_relations);
+        let right = sets.intersection(set, operator.right_relations);
+        let left_rows = self.estimate(left, sets);
+        let right_rows = self.estimate(right, sets);
+        let rows = match operator.operator_type {
+            OperatorType::Left => left_rows.max(left_rows * right_rows * self.boundaries[index].selectivity),
+            OperatorType::Anti => semi_anti_join_fallback(left_rows, right_rows.is_zero(), JoinType::Anti),
+            _ => semi_anti_join_fallback(left_rows, right_rows.is_zero(), JoinType::Semi),
+        };
+        // Predicates above the join see its output, including the rows a LEFT join adds.
+        rows * self.selectivity_between(set, left, right, sets)
+    }
+
+    /// The selectivity of the predicates of inner joins that `set` includes.
+    fn inner_selectivity(&mut self, set: SetId, sets: &mut RelationSets) -> CardinalityValue {
+        if let Some(&selectivity) = self.inner_selectivities.get(set) {
+            return selectivity;
+        }
+        let mut result = self.selectivity.estimate(set, sets);
+        for residual in &self.residuals {
+            if sets.contains(set, residual.set)
+                && residual
+                    .operator
+                    .is_none_or(|operator| self.model.operators[operator].is_completed_by(set, sets))
+            {
+                result *= CardinalityValue::new(DEFAULT_SELECTIVITY);
+            }
+        }
+        self.inner_selectivities.insert(set, result);
+        result
+    }
+
+    /// The selectivity of the predicates that `set` includes, but not its parts.
+    fn selectivity_between(
+        &mut self,
+        set: SetId,
+        left: SetId,
+        right: SetId,
+        sets: &mut RelationSets,
+    ) -> CardinalityValue {
+        let combined = self.inner_selectivity(set, sets);
+        let left = self.inner_selectivity(left, sets);
+        let right = self.inner_selectivity(right, sets);
+        CardinalityValue::one().min(combined / left / right)
+    }
+}
+
+/// The part of the pairs of rows that the conditions of a LEFT join match
+/// (`GetLeftJoinSelectivity`).
+fn left_join_selectivity(
+    model: &JoinModel,
+    index: usize,
+    operator: &JoinOperator,
+    domains: &[Domain],
+    leaf_rows: &[CardinalityValue],
+    sets: &RelationSets,
+) -> CardinalityValue {
+    let mut result = CardinalityValue::one();
+    let mut groups = Vec::new();
+    let mut accounted = Vec::new();
+    let mut pairs: Vec<(SetId, CardinalityValue, PairDomains)> = Vec::new();
+    for domain in domains {
+        for &predicate_index in &domain.predicates {
+            let predicate = &model.predicates[predicate_index];
+            if predicate.operator != Some(index) {
+                continue;
+            }
+            accounted.push(predicate_index);
+            if let Some(group) = predicate.left_equality_group {
+                if groups.contains(&group) {
+                    continue;
+                }
+                groups.push(group);
+            }
+            let distinct = domain.distinct_count();
+            let selectivity = comparison_selectivity(CardinalityValue::one(), predicate.comparison, distinct);
+            let Some(pair) = predicate.composite_pair else {
+                result *= selectivity;
+                continue;
+            };
+            let position = pairs
+                .iter()
+                .position(|(existing, ..)| *existing == pair)
+                .unwrap_or_else(|| {
+                    pairs.push((
+                        pair,
+                        CardinalityValue::one(),
+                        PairDomains::new(pair, leaf_rows, sets),
+                    ));
+                    pairs.len() - 1
+                });
+            let (_, product, statistics) = &mut pairs[position];
+            *product *= selectivity;
+            statistics.register(distinct);
         }
     }
+    for (_, product, statistics) in pairs {
+        result *= statistics.key_selectivity().unwrap_or(product);
+    }
+    for predicate in &operator.predicates {
+        if !accounted.contains(predicate) {
+            result *= CardinalityValue::new(DEFAULT_SELECTIVITY);
+        }
+    }
+    for &selectivity in model.left_residuals.get(&index).into_iter().flatten() {
+        result *= CardinalityValue::new(selectivity);
+    }
+    result
 }

@@ -250,8 +250,8 @@ pub(crate) fn mk_supp(index: i64, s: &mut Supplier, ctx: &mut DbgenContext) {
     s.acctbal = dss_random(S_ABAL_MIN, S_ABAL_MAX, &mut ctx.seeds[stream::S_ABAL_SD]);
 
     s.comment.clear();
-    s.comment
-        .extend_from_slice(text(S_CMNT_LEN, &mut ctx.seeds[stream::S_CMNT_SD]));
+    let comment = text(S_CMNT_LEN, &mut ctx.seeds[stream::S_CMNT_SD]);
+    s.comment.extend_from_slice(ctx.text_pool.get(comment));
     let clen = s.comment.len() as i64;
     // These draws happen for every row, which keeps the streams aligned for parallel
     // generation.

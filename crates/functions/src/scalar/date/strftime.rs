@@ -27,12 +27,8 @@ impl FunctionData for StrfTimeBindData {
 /// DuckDB's `StrfTimeBindFunction`.
 fn bind_strftime(format_index: usize) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult {
     move |_, input| {
-        if input.argument_types[format_index].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(format_index) else {
-            return Err(Error::invalid_input("strftime format must be a constant"));
-        };
+        // DuckDB 2.0.1: `input.GetConstant(format_idx)`.
+        let value = &crate::constant_argument(input, format_index, "format", "strftime", true)?;
         if value.is_null() {
             return Ok(Some(Arc::new(StrfTimeBindData(None))));
         }
@@ -165,14 +161,16 @@ pub fn strftime_functions() -> ScalarFunctionSet {
         };
     }
     add!(Date, LogicalType::DATE);
-    add!(Timestamp, LogicalType::TIMESTAMP);
-    add!(i64, LogicalType::TIMESTAMP_NS);
     add_reversed!(Date, LogicalType::DATE);
+    add!(Timestamp, LogicalType::TIMESTAMP);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP);
+    add!(i64, LogicalType::TIMESTAMP_NS);
     add_reversed!(i64, LogicalType::TIMESTAMP_NS);
     add!(Timestamp, LogicalType::TIMESTAMP_TZ);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP_TZ);
-    set
+    add!(i64, LogicalType::TIMESTAMP_TZ_NS);
+    add_reversed!(i64, LogicalType::TIMESTAMP_TZ_NS);
+    set.fallible()
 }
 
 /// The bound formats of a `strptime` call (empty for a NULL format).
@@ -195,17 +193,26 @@ fn parse_strptime_format(text: &str) -> Result<StrTimeFormat> {
 
 /// DuckDB's `StrpTimeFunction::Bind`.
 fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
-    if input.argument_types[1].id() == LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(Some(value)) = input.constants.get(1) else {
-        return Err(Error::invalid_input("strptime format must be a constant"));
+    // 2.0.1 reads the format with `GetConstant(1)`; `strptime`'s list parameter is named
+    // `format-list`.
+    let name = String::from_utf8_lossy(function.name.as_ref()).into_owned();
+    let parameter = if input.argument_types[1].id() == LogicalTypeId::List && name == "strptime" {
+        "format-list"
+    } else {
+        "format"
     };
+    let value = &crate::constant_argument(input, 1, parameter, &name, true)?;
     let formats: Vec<StrTimeFormat> = if value.is_null() {
         Vec::new()
-    } else if value.logical_type().id() == LogicalTypeId::Varchar {
-        vec![parse_strptime_format(&crate::values::as_text(value)?)?]
-    } else if *value.logical_type() == LogicalType::list(LogicalType::VARCHAR) {
+    } else if matches!(
+        value.logical_type().id(),
+        LogicalTypeId::Varchar | LogicalTypeId::Enum
+    ) {
+        vec![parse_strptime_format(&value_text(value)?)?]
+    } else if value.logical_type().child_type().is_some_and(|child| {
+        // the list isn't cast to the parameter's type yet: `[]` and `[NULL]` have no text
+        matches!(child.id(), LogicalTypeId::Varchar | LogicalTypeId::SqlNull)
+    }) {
         let children = value.children().unwrap_or_default();
         if children.is_empty() {
             return Err(Error::invalid_input("strptime format list must not be empty"));
@@ -221,12 +228,17 @@ fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRe
     let has_nanos = formats
         .iter()
         .any(|format| format.has_specifier(Spec::NanosecondPadded));
+    // 2.0.1: nanoseconds take precedence and keep an offset as TIMESTAMPTZ_NS.
     let mut nanos = false;
-    if has_offset {
-        function.return_type = LogicalType::TIMESTAMP_TZ;
-    } else if has_nanos {
-        function.return_type = LogicalType::TIMESTAMP_NS;
+    if has_nanos {
+        function.return_type = if has_offset {
+            LogicalType::TIMESTAMP_TZ_NS
+        } else {
+            LogicalType::TIMESTAMP_NS
+        };
         nanos = true;
+    } else if has_offset {
+        function.return_type = LogicalType::TIMESTAMP_TZ;
     }
     Ok(Some(Arc::new(StrpTimeBindData { formats, nanos })))
 }
@@ -325,7 +337,7 @@ fn strptime_set(name: &str, try_parse: bool) -> ScalarFunctionSet {
 /// `strptime` and `try_strptime`.
 pub fn strptime_functions() -> Vec<ScalarFunctionSet> {
     vec![
-        strptime_set("strptime", false),
+        strptime_set("strptime", false).fallible(),
         strptime_set("try_strptime", true),
     ]
 }

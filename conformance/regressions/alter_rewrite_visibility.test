@@ -1,0 +1,97 @@
+# name: conformance/regressions/alter_rewrite_visibility.test
+# description: Rewrites see later commits and local deletes. A failed cast must preserve storage.
+# group: [regressions]
+
+statement ok owner
+CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, optional INTEGER);
+
+statement ok owner
+INSERT INTO t VALUES (1, 10, 1), (2, 20, NULL);
+
+statement ok writer
+BEGIN;
+
+query I writer
+SELECT v FROM t WHERE id = 1;
+----
+10
+
+statement ok owner
+UPDATE t SET v = 42 WHERE id = 1;
+
+statement ok writer
+ALTER TABLE t ALTER v TYPE BIGINT;
+
+statement ok writer
+COMMIT;
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+DELETE FROM t WHERE id = 2;
+
+statement ok writer
+ALTER TABLE t ALTER optional SET NOT NULL;
+
+statement ok writer
+INSERT INTO t VALUES (2, 80, 3);
+
+statement ok writer
+COMMIT;
+
+statement ok writer
+BEGIN;
+
+statement ok writer
+INSERT INTO t VALUES (3, 100, 4);
+
+statement error writer
+ALTER TABLE t ALTER v TYPE BIGINT USING CASE WHEN id = 3 THEN NULL ELSE v END;
+----
+NOT NULL constraint failed
+
+statement ok writer
+ROLLBACK;
+
+statement error owner
+ALTER TABLE t ALTER id DROP NOT NULL;
+----
+is in a primary key
+
+statement error owner
+INSERT INTO t VALUES (3, 100, NULL);
+----
+NOT NULL constraint failed
+
+query III owner
+SELECT * FROM t ORDER BY id;
+----
+1	42	1
+2	80	3
+
+# Column and table renames propagate through both CHECK binding and metadata.
+statement ok owner
+CREATE TABLE checks(x INTEGER, b STRUCT(x INTEGER), CHECK (checks.b.x > 0));
+
+statement ok owner
+ALTER TABLE checks RENAME COLUMN b TO item;
+
+statement ok owner
+ALTER TABLE checks RENAME TO checked;
+
+query II owner
+SELECT constraint_column_indexes, constraint_column_names FROM duckdb_constraints()
+WHERE table_name = 'checked' AND constraint_type = 'CHECK';
+----
+[1]	[item]
+
+query I owner
+SELECT column_name FROM information_schema.constraint_column_usage WHERE table_name = 'checked';
+----
+item
+
+statement error owner
+INSERT INTO checked VALUES (1, {'x': -1});
+----
+CHECK constraint failed

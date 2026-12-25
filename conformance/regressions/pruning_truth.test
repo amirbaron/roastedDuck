@@ -1,0 +1,75 @@
+# name: conformance/regressions/pruning_truth.test
+# description: Compare filtered scans with row-wise predicates across NULLs and stored boundaries.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '{TEST_DIR}/pruning_truth.db' AS db (ROW_GROUP_SIZE 2048)
+
+statement ok
+USE db
+
+statement ok
+CREATE TABLE t AS SELECT i,
+  CASE WHEN i BETWEEN 2048 AND 4095 OR i%23=0 THEN NULL ELSE i%3+1 END AS n,
+  CASE WHEN i%5=0 THEN NULL ELSE (i%3=0) END AS b,
+  CASE WHEN i%11=0 THEN NULL ELSE {'a': {'v': i, 's': 'üa' || i::VARCHAR}} END AS s,
+  'p' || lpad(i::VARCHAR, 6, '0') AS txt,
+  TIMESTAMP '1969-12-31 23:00:00' + i * INTERVAL 1 MINUTE AS ts
+FROM range(8192) r(i)
+
+statement ok
+CHECKPOINT db
+
+# An update can invalidate bounds on both a parent and its child.
+statement ok
+UPDATE t SET s = NULL, n = 9000 WHERE i = 11
+
+statement ok
+UPDATE t SET s = {'a': {'v': -55, 's': 'new'}}, n = NULL WHERE i = 4096
+
+# Materialize truth values without pushing the predicates into the scan.
+statement ok
+PRAGMA disable_optimizer
+
+statement ok
+CREATE TEMP TABLE expected AS SELECT
+  i, n NOT IN (1, 2, 2, 3) AS absent, b IS DISTINCT FROM FALSE AS distinguish,
+  coalesce(n, -1) < 0 AS missing, s.a.v <= 0 OR s.a.v IS NULL AS nested,
+  (CASE WHEN b THEN i ELSE 3 END) > 7000 AS branch, power(i - 4000, 2) < 4 AS square,
+  substr(txt, 2, 4) > '0064' AS suffix, day(ts) = 1 AND hour(ts) = 0 AS new_day,
+  NOT (n = 1 OR NULL) AS negated
+FROM t
+
+statement ok
+PRAGMA enable_optimizer
+
+query I
+WITH actual AS (
+  SELECT 'absent' k, i FROM t WHERE n NOT IN (1, 2, 2, 3)
+  UNION ALL SELECT 'distinguish', i FROM t WHERE b IS DISTINCT FROM FALSE
+  UNION ALL SELECT 'missing', i FROM t WHERE coalesce(n, -1) < 0
+  UNION ALL SELECT 'nested', i FROM t WHERE s.a.v <= 0 OR s.a.v IS NULL
+  UNION ALL SELECT 'branch', i FROM t WHERE (CASE WHEN b THEN i ELSE 3 END) > 7000
+  UNION ALL SELECT 'square', i FROM t WHERE power(i - 4000, 2) < 4
+  UNION ALL SELECT 'suffix', i FROM t WHERE substr(txt, 2, 4) > '0064'
+  UNION ALL SELECT 'new_day', i FROM t WHERE day(ts) = 1 AND hour(ts) = 0
+  UNION ALL SELECT 'negated', i FROM t WHERE NOT (n = 1 OR NULL)
+), wanted AS (
+ SELECT k, i FROM (UNPIVOT expected ON COLUMNS(* EXCLUDE (i)) INTO NAME k VALUE matched)
+ WHERE matched
+)
+SELECT count(*) FROM ((FROM actual EXCEPT ALL FROM wanted) UNION ALL (FROM wanted EXCEPT ALL FROM actual))
+----
+0
+
+query II
+SELECT count(*), sum(n) FROM t WHERE n > 100
+----
+1	9000
+
+query I
+SELECT count(*) FROM t WHERE s.a.v = -55
+----
+1

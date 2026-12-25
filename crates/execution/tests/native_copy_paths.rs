@@ -71,15 +71,24 @@ fn physical_copy_writes_renames_and_returns_native_path() {
             file_extension: "bin".into(),
             per_thread_output: false,
             file_size_bytes: None,
+            batch_size: None,
+            batch_size_bytes: None,
+            batches_per_file: None,
             rotate: false,
             partition_output: false,
             partition_columns: Vec::new(),
+            order_columns: Vec::new(),
+            partition_path: None,
             write_partition_columns: false,
             write_empty_file: true,
             hive_file_pattern: true,
             return_type: CopyFunctionReturnType::ChangedRowsAndFileList,
+            query_names: vec!["bytes".into()],
+            query_types: vec![LogicalType::BLOB],
             names: vec!["bytes".into()],
             expected_types: vec![LogicalType::BLOB],
+            partitioned_write_flush_threshold: 524_288,
+            partitioned_write_max_open_files: 100,
         },
     ));
     let root_op: PhysicalRef = Arc::new(PhysicalResultCollector::new(copy));
@@ -112,9 +121,7 @@ fn physical_export_writes_native_sql_files() {
     let raw_path = roastedduck_common::ByteString::from(b"raw\xff'\\file.csv");
     let export = LogicalExport {
         copy_info: roastedduck_ast::CopyInfo {
-            catalog: "".into(),
-            schema: "main".into(),
-            table: "".into(),
+            qualified_name: roastedduck_ast::QualifiedName::from_path(vec!["main".into(), "".into()]),
             select_list: Vec::new(),
             is_from: false,
             format: "csv".into(),
@@ -132,7 +139,7 @@ fn physical_export_writes_native_sql_files() {
         catalog: "memory".into(),
         tables: vec![ExportedTable {
             database_name: "".into(),
-            schema_name: "main".into(),
+            schema_name: roastedduck_ast::SchemaKey::main(),
             table_name: b"t\xff".into(),
             file_path: raw_path,
             not_null_columns: Vec::new(),
@@ -149,7 +156,7 @@ fn physical_export_writes_native_sql_files() {
     assert_eq!(std::fs::read(directory.join("schema.sql")).unwrap(), b"\n");
     assert_eq!(
         std::fs::read(directory.join("load.sql")).unwrap(),
-        b"COPY \"t\xff\" FROM 'raw\xff''/file.csv' (FORMAT 'csv');\n"
+        b"COPY \"t\xff\" FROM 'raw\xff''/file.csv' (FORMAT 'csv', allow_quoted_nulls false);\n"
     );
     std::fs::remove_dir_all(directory).unwrap();
 }

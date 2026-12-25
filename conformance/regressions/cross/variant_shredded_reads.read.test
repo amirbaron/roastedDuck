@@ -1,0 +1,104 @@
+# name: conformance/regressions/cross/variant_shredded_reads.read.test
+# description: Opens the files variant_shredded_reads.write.test wrote (with either engine): a missing
+#              LIST-typed field is NULL, two-level paths over rows without the parent are NULL, a
+#              top-level {} stays an empty OBJECT, objects whose fields were all left unshredded keep
+#              them, and counts over a table changed after its first checkpoint follow 2.0.1's
+#              statistics (review M4 part 2, backlog 1; expectations from C++ 2.0.1).
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require json
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/variant_reads.db' AS db;
+
+statement ok
+USE db;
+
+query III
+SELECT count(v.b), count(*) FILTER (WHERE v.b IS NULL), count(v.a) FROM small;
+----
+20000	20000	40000
+
+query I
+SELECT count(*) FROM small WHERE v.b IS NULL;
+----
+20000
+
+query ITTTT
+SELECT id, v.b, v.b IS NULL, variant_typeof(v.b), v::VARCHAR FROM small WHERE id IN (0, 50000) ORDER BY id;
+----
+0	[0]	false	ARRAY(1)	{'a': 0, 'b': [0]}
+50000	NULL	true	VARIANT_NULL	{'a': x}
+
+query IIII
+SELECT count(v.nested.x), count(v.nested), count(v.nested.y), count(v.id) FROM nested;
+----
+39600	39600	39600	39600
+
+query II
+SELECT count(*) FILTER (WHERE v.nested.x IS NULL), count(*) FILTER (WHERE v.nested IS NULL) FROM nested;
+----
+400	400
+
+query ITTT
+SELECT id, v.nested.x, v.nested.x IS NULL, v.nested::VARCHAR FROM nested WHERE id IN (0, 1) ORDER BY id;
+----
+0	NULL	true	NULL
+1	1	false	{'x': 1, 'y': [1]}
+
+query IT
+SELECT id, v::VARCHAR FROM arrays WHERE id IN (0, 1, 2, 3, 50, 51) ORDER BY id;
+----
+0	[]
+1	{}
+2	{'e': {}, 'items': [{'k': 2, 'v': x0}, {'k': 3, 'v': x1}], 'n': [[2], [2, 2]]}
+3	{'e': {}, 'items': [{'k': 3, 'v': x0}, {'k': 4, 'v': x1}, {'k': 5, 'v': x2}], 'n': [[3], [3, 3]]}
+50	[]
+51	{}
+
+query TI
+SELECT variant_typeof(v) AS t, count(*) FROM arrays GROUP BY t ORDER BY t;
+----
+ARRAY(0)	800
+OBJECT()	800
+OBJECT(e, items, n)	38400
+
+query III
+SELECT count(v), count(v.items), count(v.e) FROM arrays;
+----
+40000	38400	38400
+
+query ITTTTT
+SELECT i, v::VARCHAR, variant_typeof(v), v IS NULL, v.a, v.a IS NULL FROM forced ORDER BY i;
+----
+1	{'a': 2}	OBJECT(a)	false	2	false
+2	{'b': 1}	OBJECT(b)	false	NULL	true
+3	{}	OBJECT()	false	NULL	true
+4	NULL	VARIANT_NULL	true	NULL	true
+5	{'a': NULL}	OBJECT(a)	false	NULL	true
+6	7	INT32	false	NULL	true
+7	{'a': 3, 'c': [1]}	OBJECT(a, c)	false	3	false
+
+query IIIIII
+SELECT count(*), count(*) FILTER (v.id IS NOT NULL), count(*) FILTER (v.nested IS NOT NULL),
+    count(*) FILTER (v.nested.x IS NOT NULL), count(*) FILTER (v.name IS NOT NULL), count(*) FILTER (v.other IS NOT NULL)
+FROM objects;
+----
+69100	69000	68930	68930	68930	100
+
+query II
+SELECT count(*) FILTER (WHERE v.id IS NULL), count(*) FILTER (WHERE v.nested.x IS NULL) FROM objects;
+----
+100	170
+
+query IT
+SELECT id, v::VARCHAR FROM objects WHERE id IN (0, 997, 300000) ORDER BY id;
+----
+0	{'id': str0, 'name': NULL}
+997	{'id': str997, 'name': NULL}
+300000	{'other': 0}

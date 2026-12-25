@@ -4,7 +4,7 @@ use roastedduck_common::{Error, Result};
 
 mod access;
 
-use crate::buffer::{RawBuffer, SharedBuffer};
+use crate::buffer::{KeepAlive, RawBuffer, SharedBuffer};
 use crate::selection::{Sel, SelectionVector};
 use crate::{LogicalType, NativeType, PhysicalType, StringT, TypeInfo, ValidityMask, Value};
 
@@ -19,15 +19,37 @@ pub enum VectorKind {
     Dictionary,
     /// Row `i` holds `start + i * increment` (integer types only).
     Sequence,
+    /// A VARIANT split into typed fields and a per-row pool of other values.
+    Shredded,
 }
 
-/// A whole dictionary of a storage segment, shared by the dictionary vectors scanned from
-/// it (DuckDB's `VectorChildBuffer` with its `size` and `id`). Operators may work on its
-/// entries once instead of once per row, e.g. hash them once
+/// The storage and Parquet readers own the physical shredding layout.
+/// Generic vector operations use the checked, resolved VARIANT view. Path
+/// extraction can instead project typed columns and their overflow pool.
+pub trait ShreddedVariant: std::fmt::Debug + Send + Sync {
+    /// The rows as a flat VARIANT vector, which may be made on the first call.
+    fn resolved(&self) -> &Vector;
+    fn retained_buffer_bytes(&self) -> usize;
+    fn slice(&self, sel: &SelectionVector) -> Vector;
+    fn extract(&self, path: &[crate::variant::VariantPathComponent], count: usize) -> Result<Vector>;
+    /// The two components as DuckDB stores them: the values that are not shredded, and the
+    /// typed tree. `None` if the implementation holds the values in another form.
+    fn components(&self) -> Option<(&Vector, &Vector)> {
+        None
+    }
+    /// Direct access when every non-null row uses one primitive type.
+    fn primitive(&self) -> Option<&Vector>;
+}
+
+/// A whole dictionary, of a storage segment or of the build side of a join, shared by the
+/// dictionary vectors made of it (DuckDB's `DictionaryEntry` with its `id`). Operators may
+/// work on its entries once instead of once per row, e.g. hash them once
 /// (`DictionaryVector::GetCachedHashes`).
 #[derive(Debug)]
 pub struct DictionaryInfo {
     size: usize,
+    /// The rows hashed without the hashes of the entries.
+    hashed_rows: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Box<[u64]>>,
 }
 
@@ -36,6 +58,7 @@ impl DictionaryInfo {
     pub fn new(size: usize) -> Self {
         Self {
             size,
+            hashed_rows: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
         }
     }
@@ -45,9 +68,19 @@ impl DictionaryInfo {
         self.size
     }
 
-    /// The hashes of the dictionary's entries, computed by `compute` on first use.
-    pub fn hashes(&self, compute: impl FnOnce() -> Vec<u64>) -> &[u64] {
-        self.hashes.get_or_init(|| compute().into_boxed_slice())
+    /// The hashes of the dictionary's entries for hashing `rows` more rows. `compute` makes
+    /// them as soon as as many rows were hashed as there are entries; `None` before that, so
+    /// that few rows of a large dictionary do not pay for all of it.
+    pub fn hashes(&self, rows: usize, compute: impl FnOnce() -> Vec<u64>) -> Option<&[u64]> {
+        if self.hashes.get().is_none() {
+            let hashed = self
+                .hashed_rows
+                .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+            if hashed.saturating_add(rows) < self.size {
+                return None;
+            }
+        }
+        Some(self.hashes.get_or_init(|| compute().into_boxed_slice()))
     }
 }
 
@@ -87,8 +120,25 @@ pub struct StringHeap {
     chunks: Vec<Box<[u8]>>,
     used: usize,
     /// Memory owned elsewhere that strings may point into (see [`Vector::add_keep_alive`]).
-    #[expect(dead_code, reason = "held only to keep foreign string memory alive")]
-    keep_alive: Option<access::KeepAlive>,
+    keep_alive: Option<KeepAlive>,
+}
+
+/// Copies a string between slices of its length: a short one with two copies of a fixed size, which
+/// may overlap, instead of a call for a copy of any size.
+#[inline]
+pub fn copy_string(target: &mut [u8], source: &[u8]) {
+    if (16..=32).contains(&source.len())
+        && let (Some(first), Some(last)) = (source.first_chunk::<16>(), source.last_chunk::<16>())
+    {
+        if let Some(target) = target.first_chunk_mut() {
+            *target = *first;
+        }
+        if let Some(target) = target.last_chunk_mut() {
+            *target = *last;
+        }
+        return;
+    }
+    target.copy_from_slice(source);
 }
 
 impl StringHeap {
@@ -107,6 +157,7 @@ impl StringHeap {
 
     /// The string of `len` bytes at `offset` of the heap's last chunk (built with
     /// [`StringHeap::from_bytes`]).
+    #[inline]
     pub fn string_at(&self, offset: usize, len: usize) -> StringT {
         let Some(chunk) = self.chunks.last() else {
             return StringT::inline(&[]);
@@ -120,31 +171,45 @@ impl StringHeap {
         unsafe { StringT::from_raw(bytes) }
     }
 
+    fn growth_for(&self, len: usize) -> usize {
+        if len <= StringT::INLINE_LENGTH
+            || self
+                .chunks
+                .last()
+                .is_some_and(|chunk| chunk.len() - self.used >= len)
+        {
+            return 0;
+        }
+        let grown = self.chunks.last().map_or(0, |chunk| chunk.len() * 2);
+        len.max(Self::MIN_CHUNK).max(grown)
+    }
+
     /// Copies `bytes` into the heap and returns a `StringT` referencing them.
     pub fn add(&mut self, bytes: &[u8]) -> StringT {
         if bytes.len() <= StringT::INLINE_LENGTH {
             return StringT::inline(bytes);
         }
-        let fits = self
-            .chunks
-            .last()
-            .is_some_and(|chunk| chunk.len() - self.used >= bytes.len());
-        if !fits {
-            let grown = self.chunks.last().map_or(0, |chunk| chunk.len() * 2);
-            let size = bytes.len().max(Self::MIN_CHUNK).max(grown);
-            self.chunks.push(vec![0; size].into_boxed_slice());
-            self.used = 0;
-        }
         let used = self.used;
-        let Some(chunk) = self.chunks.last_mut() else {
-            unreachable!("a chunk was just ensured")
+        let end = used + bytes.len();
+        if self.chunks.last().is_none_or(|chunk| chunk.len() < end) {
+            return self.add_to_new_chunk(bytes);
+        }
+        let Some(target) = self.chunks.last_mut().and_then(|chunk| chunk.get_mut(used..end)) else {
+            unreachable!("the chunk has the room")
         };
-        let target = &mut chunk[used..used + bytes.len()];
-        target.copy_from_slice(bytes);
-        self.used += bytes.len();
+        copy_string(target, bytes);
+        self.used = end;
         // SAFETY: `target` lives in a boxed chunk owned by this heap; it never moves and is
         // only freed when the heap is dropped. Vectors keep the heap alive while referenced.
         unsafe { StringT::from_raw(target) }
+    }
+
+    #[cold]
+    fn add_to_new_chunk(&mut self, bytes: &[u8]) -> StringT {
+        let size = self.growth_for(bytes.len());
+        self.chunks.push(vec![0; size].into_boxed_slice());
+        self.used = 0;
+        self.add(bytes)
     }
 
     /// Copies the string of the first `len` (at most 16) bytes of `bytes` into the heap,
@@ -197,6 +262,9 @@ impl StringHeap {
 enum Aux {
     #[default]
     None,
+    /// A fixed-width column imported from a producer whose release callback
+    /// must wait for the last vector reference. No cost for ordinary buffers.
+    External { _owner: KeepAlive },
     /// Heaps that `StringT` values may point into. New strings are appended to the last
     /// heap while this vector is its only owner.
     Strings(Vec<Arc<StringHeap>>),
@@ -221,6 +289,7 @@ struct Flat {
 #[derive(Clone, Debug)]
 enum Repr {
     Flat(Flat),
+    Shredded(Arc<dyn ShreddedVariant>),
     Constant(Flat),
     /// Invariant: `child` is always flat (slicing a dictionary composes selections).
     Dictionary {
@@ -233,6 +302,10 @@ enum Repr {
     Sequence {
         start: i64,
         increment: i64,
+        count: usize,
+        // Immutable consumers of the unified format share one expansion.
+        // Single-value reads still compute the value directly.
+        slots: Arc<std::sync::OnceLock<Flat>>,
     },
 }
 
@@ -286,6 +359,21 @@ impl Vector {
     /// A flat vector with room for `capacity` rows, all zero/valid.
     pub fn flat(ty: LogicalType, capacity: usize) -> Self {
         Self::flat_with(ty, capacity, RawBuffer::zeroed)
+    }
+
+    /// Keep a shredded VARIANT immutable until a consumer requests a write.
+    pub fn shredded(data: Arc<dyn ShreddedVariant>) -> Self {
+        Self {
+            ty: LogicalType::variant(),
+            repr: Repr::Shredded(data),
+        }
+    }
+
+    pub fn shredded_data(&self) -> Option<&dyn ShreddedVariant> {
+        match &self.repr {
+            Repr::Shredded(data) => Some(data.as_ref()),
+            _ => None,
+        }
     }
 
     /// A dictionary vector over a whole storage dictionary (DuckDB's
@@ -392,6 +480,9 @@ impl Vector {
     /// `ConstantVector::Reference`). Values of nested types are referenced through a
     /// selection rather than copied out, so a large LIST or MAP costs nothing per call.
     pub fn reference_row(&self, row: usize, count: usize) -> Result<Self> {
+        if self.is_null(row) {
+            return Ok(Self::constant_null(self.ty.clone()));
+        }
         if self.ty.is_nested() {
             return Ok(self.slice(&SelectionVector::new(vec![row as u32; count])));
         }
@@ -409,6 +500,9 @@ impl Vector {
 
     /// Turns a flat vector into a constant vector whose value is slot 0.
     pub fn make_constant(&mut self) {
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
         if let Repr::Flat(flat) = &self.repr {
             self.repr = Repr::Constant(flat.clone());
         }
@@ -426,6 +520,7 @@ impl Vector {
             && flat.capacity >= capacity
             && matches!(flat.aux, Aux::None | Aux::Strings(_))
             && let Some(data) = Arc::get_mut(&mut flat.data)
+            && !data.is_borrowed()
         {
             if let Aux::Strings(heaps) = &mut flat.aux {
                 // SAFETY: the buffer is uniquely owned (`get_mut`) and `len` bytes long; all
@@ -441,10 +536,49 @@ impl Vector {
 
     /// A sequence vector: row `i` is `start + i * increment`.
     pub fn sequence(ty: LogicalType, start: i64, increment: i64) -> Self {
+        Self::sequence_with_count(ty, start, increment, crate::STANDARD_VECTOR_SIZE)
+    }
+
+    /// A sequence with a known cardinality, e.g. the final chunk of `range()`.
+    pub fn sequence_with_count(ty: LogicalType, start: i64, increment: i64, count: usize) -> Self {
         Self {
             ty,
-            repr: Repr::Sequence { start, increment },
+            repr: Repr::Sequence {
+                start,
+                increment,
+                count,
+                slots: Arc::default(),
+            },
         }
+    }
+
+    /// The first value and the increment of a sequence vector.
+    pub fn sequence_parts(&self) -> Option<(i64, i64)> {
+        match self.repr {
+            Repr::Sequence { start, increment, .. } => Some((start, increment)),
+            _ => None,
+        }
+    }
+
+    fn sequence_slots(&self, start: i64, increment: i64, count: usize) -> Flat {
+        let mut flat = Self::flat(self.ty.clone(), count.max(1));
+        if self.ty.physical_type() == PhysicalType::Int64 {
+            let mut value = start;
+            for slot in &mut flat.values_mut::<i64>()[..count] {
+                *slot = value;
+                value = value.wrapping_add(increment);
+            }
+        } else {
+            for row in 0..count {
+                let value = start.wrapping_add(increment.wrapping_mul(row as i64));
+                // Writing a value of the vector's own type cannot fail.
+                let _ = flat.set_value(row, &Value::from_i64_as(&self.ty, value));
+            }
+        }
+        let Repr::Flat(storage) = flat.repr else {
+            unreachable!("created flat")
+        };
+        storage
     }
 
     /// The same data seen as type `ty`, which must have the same physical layout
@@ -462,11 +596,13 @@ impl Vector {
         })
     }
 
-    /// A vector whose row `i` is row `sel[i]` of `self`, without copying data.
+    /// A vector whose row `i` is row `sel[i]` of `self`. Plain columns share
+    /// their data. Struct slots and shredded components are gathered.
     #[must_use]
     pub fn slice(&self, sel: &SelectionVector) -> Self {
         let repr = match &self.repr {
             Repr::Constant(_) => return self.clone(),
+            Repr::Shredded(data) => return data.slice(sel),
             Repr::Sequence { .. } => {
                 let mut flat = self.clone();
                 flat.flatten(sel.as_slice().iter().map(|&i| i as usize + 1).max().unwrap_or(0));
@@ -481,6 +617,9 @@ impl Vector {
                 child: Arc::clone(child),
                 info: info.clone(),
             },
+            // A STRUCT owns its sliced validity and selects the fields.
+            // Keep the parent flat as in VectorStructBuffer::SliceInternal.
+            Repr::Flat(flat) if matches!(flat.aux, Aux::Struct(_)) => return self.gather(sel),
             Repr::Flat(_) => Repr::Dictionary {
                 sel: sel.clone(),
                 child: Arc::new(self.clone()),
@@ -532,10 +671,68 @@ impl Vector {
         &self.ty
     }
 
-    /// The bytes `cardinality` rows of this vector occupy, nested children included
-    /// (DuckDB's `Vector::GetAllocationSize`).
+    /// Size of the slot buffers allocated by `flat_with`, including children.
+    /// Used to reserve memory before creating a large flat vector.
+    pub fn flat_buffer_bytes(ty: &LogicalType, capacity: usize) -> usize {
+        let children = match (ty.physical_type(), ty.info()) {
+            (PhysicalType::List, Some(TypeInfo::List(info))) => {
+                Self::flat_buffer_bytes(&info.child_type, capacity)
+            }
+            (PhysicalType::Struct, Some(TypeInfo::Struct(info))) => info
+                .child_types
+                .iter()
+                .map(|(_, child)| Self::flat_buffer_bytes(child, capacity))
+                .fold(0, usize::saturating_add),
+            (PhysicalType::Array, Some(TypeInfo::Array(info))) => {
+                Self::flat_buffer_bytes(&info.child_type, capacity.saturating_mul(info.size as usize))
+            }
+            _ => 0,
+        };
+        children.saturating_add(slot_width(ty).saturating_mul(capacity))
+    }
+
+    /// Extra heap storage needed by the next string write to this flat vector.
+    pub fn string_heap_growth(&self, len: usize) -> usize {
+        let Aux::Strings(heaps) = &self.storage().aux else {
+            return 0;
+        };
+        match heaps.last() {
+            Some(heap) if Arc::strong_count(heap) == 1 => heap.growth_for(len),
+            _ => StringHeap::default().growth_for(len),
+        }
+    }
+
+    /// Backing buffers of a materialized vector, including out-of-line strings,
+    /// validity and spare list capacity. Shared buffers are counted in full.
+    pub fn retained_buffer_bytes(&self) -> usize {
+        let flat = match &self.repr {
+            Repr::Flat(flat) | Repr::Constant(flat) => flat,
+            Repr::Dictionary { child, .. } => return child.retained_buffer_bytes(),
+            Repr::Sequence { slots, .. } => return slots.get().map_or(0, |flat| flat.data.len()),
+            Repr::Shredded(data) => return data.retained_buffer_bytes(),
+        };
+        let extra = match &flat.aux {
+            Aux::None | Aux::External { .. } => 0,
+            Aux::Strings(heaps) => heaps
+                .iter()
+                .flat_map(|heap| &heap.chunks)
+                .map(|chunk| chunk.len())
+                .sum(),
+            Aux::Struct(children) => children.iter().map(Self::retained_buffer_bytes).sum(),
+            Aux::Array(child) | Aux::List { child, .. } => child.retained_buffer_bytes(),
+        };
+        flat.data.len() + flat.validity.words().map_or(0, std::mem::size_of_val) + extra
+    }
+
+    /// The bytes `cardinality` rows of this vector occupy, validity masks and nested children
+    /// included (DuckDB's `Vector::GetAllocationSize`).
     pub fn allocation_size(&self, cardinality: usize) -> usize {
-        match self.ty.physical_type() {
+        let validity = match &self.repr {
+            Repr::Flat(flat) => flat.validity.words().map_or(0, std::mem::size_of_val),
+            Repr::Dictionary { child, .. } => return child.allocation_size(cardinality),
+            Repr::Constant(_) | Repr::Shredded(_) | Repr::Sequence { .. } => 0,
+        };
+        let data = match self.ty.physical_type() {
             PhysicalType::List => {
                 let child = self
                     .list_child()
@@ -554,12 +751,14 @@ impl Vector {
                     .sum()
             }),
             physical => physical.size() * cardinality,
-        }
+        };
+        validity + data
     }
 
     pub fn kind(&self) -> VectorKind {
         match self.repr {
             Repr::Flat(_) => VectorKind::Flat,
+            Repr::Shredded(_) => VectorKind::Shredded,
             Repr::Constant(_) => VectorKind::Constant,
             Repr::Dictionary { .. } => VectorKind::Dictionary,
             Repr::Sequence { .. } => VectorKind::Sequence,
@@ -575,22 +774,34 @@ impl Vector {
         match &self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => child.storage(),
-            Repr::Sequence { .. } => unreachable!("sequence vectors have no storage; flatten first"),
+            Repr::Shredded(data) => data.resolved().storage(),
+            Repr::Sequence {
+                start,
+                increment,
+                count,
+                slots,
+            } => slots.get_or_init(|| self.sequence_slots(*start, *increment, *count)),
         }
     }
 
     /// Mutable storage; dictionaries and sequences are flattened first.
     fn storage_mut(&mut self) -> &mut Flat {
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
         if matches!(self.repr, Repr::Dictionary { .. } | Repr::Sequence { .. }) {
             let count = match &self.repr {
                 Repr::Dictionary { sel, .. } => sel.len(),
-                _ => crate::STANDARD_VECTOR_SIZE,
+                Repr::Sequence { count, .. } => *count,
+                _ => unreachable!("dictionary or sequence"),
             };
             self.flatten(count);
         }
         match &mut self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
-            Repr::Dictionary { .. } | Repr::Sequence { .. } => unreachable!("flattened above"),
+            Repr::Dictionary { .. } | Repr::Sequence { .. } | Repr::Shredded(_) => {
+                unreachable!("flattened above")
+            }
         }
     }
 
@@ -640,7 +851,7 @@ impl Vector {
         match &mut storage.aux {
             Aux::Struct(children) => children.iter_mut().for_each(|child| child.resize(capacity)),
             Aux::Array(child) => child.resize(capacity * array_size),
-            Aux::None | Aux::Strings(_) | Aux::List { .. } => {}
+            Aux::None | Aux::External { .. } | Aux::Strings(_) | Aux::List { .. } => {}
         }
     }
 
@@ -648,13 +859,13 @@ impl Vector {
     #[inline]
     pub fn sel(&self) -> Sel<'_> {
         match &self.repr {
-            Repr::Flat(_) => Sel::Identity,
+            Repr::Flat(_) | Repr::Shredded(_) | Repr::Sequence { .. } => Sel::Identity,
             Repr::Constant(_) => Sel::Constant,
             Repr::Dictionary { sel, .. } => Sel::Indices(sel.as_slice()),
-            Repr::Sequence { .. } => unreachable!("sequence vectors must be flattened before access"),
         }
     }
 
+    #[inline]
     pub fn is_null(&self, row: usize) -> bool {
         match self.repr {
             Repr::Sequence { .. } => false,
@@ -689,9 +900,19 @@ impl Vector {
         unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<T>(), len) }
     }
 
+    /// The bytes of the data slots (16-byte aligned), copying the buffer first if it is
+    /// shared: for writers that keep where a vector's values are while filling it (DuckDB's
+    /// `FlatVector::GetDataMutable`).
+    pub fn values_bytes_mut(&mut self) -> &mut [u8] {
+        let buffer = Arc::make_mut(&mut self.storage_mut().data);
+        let len = buffer.len();
+        // SAFETY: `make_mut` guarantees unique access, and the bytes are always initialised.
+        unsafe { std::slice::from_raw_parts_mut(buffer.as_mut_ptr(), len) }
+    }
+
     /// Values, selection and validity in one view (DuckDB's `ToUnifiedFormat`).
     ///
-    /// Sequence vectors must be flattened before calling this.
+    /// Sequence vectors expand once when a consumer needs contiguous slots.
     pub fn unified<T: NativeType>(&self) -> Unified<'_, T> {
         Unified {
             values: self.values::<T>(),
@@ -709,6 +930,7 @@ impl Vector {
     }
 
     /// Bytes of a `StringT` taken from this vector's values.
+    #[inline]
     pub fn string_value<'a>(&'a self, value: &'a StringT) -> &'a [u8] {
         // SAFETY: see `string_bytes`; the borrow ties the bytes to `self`.
         unsafe { value.as_bytes() }
@@ -768,12 +990,33 @@ impl Vector {
         let Aux::Strings(source) = &other.storage().aux else {
             return;
         };
-        let source = source.clone();
+        if source.is_empty() {
+            return;
+        }
         if let Aux::Strings(heaps) = &mut self.storage_mut().aux {
-            // Keep our own appendable heap last.
-            let own = heaps.pop();
-            heaps.extend(source);
-            heaps.extend(own);
+            // Nested LIST copies revisit the same source once per row. Repeating
+            // its entire reference list at each level grows exponentially even
+            // when all the strings live in a single allocation.
+            let old_len = heaps.len();
+            if source.len() <= 8 {
+                for heap in source {
+                    if !heaps.iter().rev().any(|held| Arc::ptr_eq(held, heap)) {
+                        heaps.push(Arc::clone(heap));
+                    }
+                }
+            } else {
+                let mut seen: std::collections::HashSet<_> = heaps.iter().map(Arc::as_ptr).collect();
+                heaps.extend(
+                    source
+                        .iter()
+                        .filter(|heap| seen.insert(Arc::as_ptr(heap)))
+                        .cloned(),
+                );
+            }
+            if old_len != 0 && old_len < heaps.len() {
+                // Keep our own appendable heap last.
+                heaps[old_len - 1..].rotate_left(1);
+            }
         }
     }
 
@@ -844,31 +1087,63 @@ impl Vector {
     /// elements of an ARRAY (DuckDB's `FlatVector::SetNull`), so a NULL nested value never
     /// carries child data that hashing or comparisons would see.
     pub fn set_null(&mut self, row: usize) {
-        let capacity = self.capacity().max(row + 1);
-        self.validity_mut().set_invalid(row, capacity);
+        self.set_rows_null(&[row]);
+    }
+
+    /// [`Vector::set_null`] of several rows.
+    pub fn set_rows_null(&mut self, rows: &[usize]) {
+        let Some(last) = rows.iter().max() else {
+            return;
+        };
+        let capacity = self.capacity().max(last + 1);
+        self.validity_mut()
+            .set_all_invalid(rows.iter().copied(), capacity);
         match self.ty.physical_type() {
             PhysicalType::Struct => {
                 if let Some(children) = self.struct_children_mut() {
                     for child in children {
-                        child.set_null(row);
+                        child.set_rows_null(rows);
                     }
                 }
             }
             PhysicalType::Array => {
                 let size = array_size(&self.ty);
                 if let Some(child) = self.array_child_mut() {
-                    for element in row * size..(row + 1) * size {
-                        child.set_null(element);
-                    }
+                    let elements: Vec<_> = rows.iter().flat_map(|row| row * size..(row + 1) * size).collect();
+                    child.set_rows_null(&elements);
                 }
             }
             _ => {}
         }
     }
 
+    /// Marks the fields of the NULL rows of a flat STRUCT vector NULL. A field may be read
+    /// without its struct, as from storage, so it has to know. Nested structs are not entered.
+    pub fn propagate_nulls(&mut self, count: usize) {
+        let validity = self.validity().clone();
+        if validity.count_valid(0..count) == count {
+            return;
+        }
+        let Some(children) = self.struct_children() else {
+            return;
+        };
+        let lacks_null = |child: &Self| (0..count).any(|row| !validity.is_valid(row) && !child.is_null(row));
+        if !children.iter().any(lacks_null) {
+            return;
+        }
+        for child in self.struct_children_mut().into_iter().flatten() {
+            if lacks_null(child) {
+                child.flatten(count);
+                for row in (0..count).filter(|&row| !validity.is_valid(row)) {
+                    child.set_null(row);
+                }
+            }
+        }
+    }
+
     /// Reads row `row` as a `Value`.
     pub fn get_value(&self, row: usize) -> Value {
-        if let Repr::Sequence { start, increment } = self.repr {
+        if let Repr::Sequence { start, increment, .. } = self.repr {
             let value = start.wrapping_add(increment.wrapping_mul(row as i64));
             return Value::from_i64_as(&self.ty, value);
         }
@@ -894,7 +1169,7 @@ impl Vector {
                     .collect();
                 Value::from_children(self.ty.clone(), items)
             }
-            Aux::None | Aux::Strings(_) => Value::from_vector_slot(self, slot),
+            Aux::None | Aux::External { .. } | Aux::Strings(_) => Value::from_vector_slot(self, slot),
         }
     }
 
@@ -924,7 +1199,7 @@ impl Vector {
                         child.set_value(i, &null)?;
                     }
                 }
-                Aux::None | Aux::Strings(_) | Aux::List { .. } => {}
+                Aux::None | Aux::External { .. } | Aux::Strings(_) | Aux::List { .. } => {}
             }
             return Ok(());
         }
@@ -965,7 +1240,7 @@ impl Vector {
                 }
                 Ok(())
             }
-            Aux::None | Aux::Strings(_) => value.write_to_vector(self, slot),
+            Aux::None | Aux::External { .. } | Aux::Strings(_) => value.write_to_vector(self, slot),
         }
     }
 
@@ -973,6 +1248,7 @@ impl Vector {
     pub fn flatten(&mut self, count: usize) {
         match &self.repr {
             Repr::Flat(_) => {}
+            Repr::Shredded(data) => self.repr = data.resolved().repr.clone(),
             Repr::Constant(_) => {
                 let sel = SelectionVector::new(vec![0; count]);
                 *self = self.gather(&sel);
@@ -984,15 +1260,18 @@ impl Vector {
                 flat.ty = self.ty.clone();
                 *self = flat;
             }
-            Repr::Sequence { start, increment } => {
-                let (start, increment) = (*start, *increment);
-                let mut flat = Self::flat(self.ty.clone(), count.max(1));
-                for row in 0..count {
-                    let value = start.wrapping_add(increment.wrapping_mul(row as i64));
-                    // Writing a value of the vector's own type cannot fail.
-                    let _ = flat.set_value(row, &Value::from_i64_as(&self.ty, value));
-                }
-                *self = flat;
+            Repr::Sequence {
+                start,
+                increment,
+                slots,
+                ..
+            } => {
+                let flat = slots
+                    .get()
+                    .filter(|flat| flat.capacity == count)
+                    .cloned()
+                    .unwrap_or_else(|| self.sequence_slots(*start, *increment, count));
+                self.repr = Repr::Flat(flat);
             }
         }
     }
@@ -1000,18 +1279,23 @@ impl Vector {
     /// The first `count` rows in a vector that holds nothing else, for operators that keep
     /// rows for long (DuckDB copies them into a `ColumnDataCollection`): a selection of a
     /// few rows of a large vector would otherwise keep the whole vector and its string
-    /// heaps alive. Full flat vectors are shared, not copied; LIST, STRUCT
-    /// and ARRAY rows are gathered but share their children's storage.
+    /// heaps alive, and values read in place would keep the blocks of a table in memory.
+    /// Full flat vectors with memory of their own are shared, not copied; LIST, STRUCT
+    /// and ARRAY rows are gathered but share their children's storage in that case.
     #[must_use]
     pub fn compacted(&self, count: usize) -> Self {
-        match &self.repr {
-            Repr::Constant(_) | Repr::Sequence { .. } => return self.clone(),
-            Repr::Flat(flat) if flat.capacity <= count => return self.clone(),
-            _ => {}
-        }
-        if self.ty.physical_type() != PhysicalType::Varchar {
-            return self.slice(&SelectionVector::incremental(count)).flattened(count);
-        }
+        let mut result = match &self.repr {
+            Repr::Constant(_) | Repr::Sequence { .. } => self.clone(),
+            Repr::Flat(flat) if flat.capacity <= count => self.clone(),
+            _ if self.ty.physical_type() == PhysicalType::Varchar => return self.with_copied_strings(count),
+            _ => self.slice(&SelectionVector::incremental(count)).flattened(count),
+        };
+        result.own_memory(count);
+        result
+    }
+
+    /// The first `count` strings, copied into a heap of the new vector.
+    fn with_copied_strings(&self, count: usize) -> Self {
         let mut result = Self::flat(self.ty.clone(), count.max(1));
         let mut values = Vec::with_capacity(count);
         for row in 0..count {
@@ -1026,12 +1310,142 @@ impl Vector {
         result
     }
 
+    /// Copies whatever the first `count` rows read from memory that belongs to somebody else,
+    /// such as a block pinned in the buffer manager, which this vector would keep there.
+    fn own_memory(&mut self, count: usize) {
+        if !self.reads_foreign_memory() {
+            return;
+        }
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
+        let constant = matches!(self.repr, Repr::Constant(_));
+        let count = if constant { 1 } else { count };
+        if self.ty.physical_type() == PhysicalType::Varchar {
+            let mut copy = self.with_copied_strings(count);
+            if constant {
+                copy.make_constant();
+            }
+            *self = copy;
+            return;
+        }
+        let array_size = self.ty.array_child().map_or(0, |(_, size)| size as usize);
+        // Flattens other representations; their values are then copies.
+        let storage = self.storage_mut();
+        if storage.data.is_borrowed() {
+            storage.data = Arc::new((*storage.data).clone());
+        }
+        match &mut storage.aux {
+            Aux::List { child, size } => child.own_memory(*size),
+            Aux::Struct(children) => children.iter_mut().for_each(|child| child.own_memory(count)),
+            Aux::Array(child) => child.own_memory(count * array_size),
+            Aux::Strings(_) | Aux::External { .. } | Aux::None => {}
+        }
+    }
+
+    /// Whether values of this vector are in memory it only keeps alive.
+    fn reads_foreign_memory(&self) -> bool {
+        match &self.repr {
+            Repr::Flat(flat) | Repr::Constant(flat) => {
+                flat.data.is_borrowed()
+                    || match &flat.aux {
+                        Aux::Strings(heaps) => heaps.iter().any(|heap| heap.keep_alive.is_some()),
+                        Aux::List { child, .. } | Aux::Array(child) => child.reads_foreign_memory(),
+                        Aux::Struct(children) => children.iter().any(Self::reads_foreign_memory),
+                        Aux::External { .. } | Aux::None => false,
+                    }
+            }
+            Repr::Dictionary { child, .. } => child.reads_foreign_memory(),
+            Repr::Shredded(_) => true,
+            Repr::Sequence { .. } => false,
+        }
+    }
+
     /// A flat copy of the first `count` rows (DuckDB's `Vector::Flatten` on a copy).
     #[must_use]
     pub fn flattened(&self, count: usize) -> Self {
         let mut copy = self.clone();
         copy.flatten(count);
         copy
+    }
+
+    /// Turns a flat vector of `count` rows into a dictionary vector of the same values
+    /// (DuckDB's `Vector::DebugTransformToDictionary`, for `debug_verify_vector`). Its
+    /// dictionary holds the rows in reverse order with a NULL before each
+    /// (`[1, 2, 3]` becomes `[NULL, 3, NULL, 2, NULL, 1]` selected by `[5, 3, 1]`), so code
+    /// that reads a vector's slots as rows, or assumes a flat vector, sees wrong values.
+    /// Other vectors are left as they are.
+    pub fn debug_transform_to_dictionary(&mut self, count: usize) {
+        if count == 0 || !matches!(self.repr, Repr::Flat(_)) {
+            return;
+        }
+        let verify_count = count * 2;
+        let inverted: Vec<u32> = (0..count)
+            .flat_map(|i| {
+                let row = (count - i - 1) as u32;
+                [row, row]
+            })
+            .collect();
+        let mut dictionary = self
+            .slice(&SelectionVector::new(inverted))
+            .flattened(verify_count);
+        for i in 0..count {
+            dictionary.set_null(i * 2);
+        }
+        let original: Vec<u32> = (0..count).map(|i| (verify_count - 1 - i * 2) as u32).collect();
+        *self = dictionary.slice(&SelectionVector::new(original));
+    }
+
+    /// Reverses the order in which the lists of a flat LIST vector of `count` rows keep
+    /// their elements in the child vector, recursing into STRUCT fields and list elements
+    /// (DuckDB's `Vector::DebugShuffleNestedVector`): `[[1, 2], [3, 4]]` keeps its values
+    /// with the child `[3, 4, 1, 2]`, so code that assumes contiguous list offsets fails.
+    pub fn debug_shuffle_nested(&mut self, count: usize) {
+        if !matches!(self.repr, Repr::Flat(_)) {
+            return;
+        }
+        match self.ty.physical_type() {
+            PhysicalType::Struct => {
+                if let Some(children) = self.struct_children_mut() {
+                    for child in children {
+                        child.debug_shuffle_nested(count);
+                    }
+                }
+            }
+            PhysicalType::List => {
+                let valid: Vec<bool> = (0..count).map(|row| self.validity().is_valid(row)).collect();
+                let entries = &mut self.values_mut::<ListEntry>()[..count];
+                let child_count: usize = entries
+                    .iter()
+                    .zip(&valid)
+                    .filter(|&(_, &valid)| valid)
+                    .map(|(entry, _)| entry.length as usize)
+                    .sum();
+                if child_count == 0 {
+                    return;
+                }
+                // Each list moves to the back of the lists before it.
+                let mut child_sel = vec![0u32; child_count];
+                let mut position = child_count;
+                for (entry, _) in entries.iter_mut().zip(&valid).filter(|&(_, &valid)| valid) {
+                    let length = entry.length as usize;
+                    position -= length;
+                    for k in 0..length {
+                        child_sel[position + k] = (entry.offset as usize + k) as u32;
+                    }
+                    entry.offset = position as u64;
+                }
+                let Some((child, _)) = self.list_child() else {
+                    return;
+                };
+                let mut child = child
+                    .slice(&SelectionVector::new(child_sel))
+                    .flattened(child_count);
+                child.debug_shuffle_nested(child_count);
+                self.set_list_child(child, child_count);
+            }
+            _ => {}
+        }
     }
 
     /// A flat vector whose row `i` is slot `sel[i]` of this flat or constant vector's
@@ -1068,7 +1482,7 @@ impl Vector {
             }
         }
         let aux = match &storage.aux {
-            Aux::None => Aux::None,
+            Aux::None | Aux::External { .. } => Aux::None,
             Aux::Strings(heaps) => Aux::Strings(heaps.clone()),
             Aux::List { child, size } => Aux::List {
                 child: child.clone(),
@@ -1104,10 +1518,8 @@ impl Vector {
     pub fn select_rows(&self, rows: &[Option<u32>]) -> Self {
         let sel = SelectionVector::new(rows.iter().map(|row| row.unwrap_or(0)).collect::<Vec<_>>());
         let mut selected = self.gather_rows(&sel);
-        if let Repr::Flat(flat) = &mut selected.repr {
-            for (row, _) in rows.iter().enumerate().filter(|(_, row)| row.is_none()) {
-                flat.validity.set_invalid(row, rows.len());
-            }
+        for (row, _) in rows.iter().enumerate().filter(|(_, row)| row.is_none()) {
+            selected.set_null(row);
         }
         selected
     }
@@ -1115,7 +1527,7 @@ impl Vector {
     /// Like `gather`, but `sel` selects logical rows of any representation.
     fn gather_rows(&self, sel: &SelectionVector) -> Self {
         match &self.repr {
-            Repr::Flat(_) => self.gather(sel),
+            Repr::Flat(_) | Repr::Shredded(_) => self.gather(sel),
             Repr::Constant(_) => self.gather(&SelectionVector::new(vec![0; sel.len()])),
             Repr::Dictionary {
                 sel: inner, child, ..
@@ -1145,6 +1557,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compacted_vectors_own_their_memory() {
+        let numbers: Arc<Vec<u64>> = Arc::new((0..16).collect());
+        let text: Arc<Vec<u8>> = Arc::new(b"a string that is definitely not inlined".to_vec());
+        let borrowed = |ty: LogicalType, count: usize| {
+            let mut vector = Vector::flat(ty, count);
+            if vector.ty.physical_type() == PhysicalType::Varchar {
+                // SAFETY: the vector keeps the text alive.
+                let string = unsafe { StringT::from_raw(&text[..]) };
+                vector.values_mut::<StringT>().fill(string);
+                vector.add_keep_alive(text.clone());
+            } else {
+                let values = std::ptr::NonNull::from(&numbers[0]).cast();
+                // SAFETY: at most 16 aligned values, which the vector keeps alive unchanged.
+                unsafe { vector.borrow_values(values, numbers.clone()) };
+            }
+            vector
+        };
+        let fields = vec![
+            ("a".into(), LogicalType::UBIGINT),
+            ("b".into(), LogicalType::VARCHAR),
+        ];
+        let mut list = Vector::flat(LogicalType::list(LogicalType::UBIGINT), 4);
+        let entries: Vec<_> = (0..4).map(|row| ListEntry::new(row * 2, 2)).collect();
+        list.values_mut::<ListEntry>().copy_from_slice(&entries);
+        list.set_list_child(borrowed(LogicalType::UBIGINT, 8), 8);
+        let mut structs = Vector::flat(LogicalType::struct_type(fields), 4);
+        for child in structs.struct_children_mut().unwrap() {
+            *child = borrowed(child.ty.clone(), 4);
+        }
+        let mut constant = borrowed(LogicalType::VARCHAR, 1);
+        constant.make_constant();
+        let vectors = [
+            borrowed(LogicalType::UBIGINT, 4),
+            borrowed(LogicalType::VARCHAR, 4),
+            borrowed(LogicalType::VARCHAR, 8).slice(&SelectionVector::new(vec![3, 1, 0, 5])),
+            constant,
+            list,
+            structs,
+        ];
+        let kept: Vec<_> = vectors.iter().map(|vector| vector.compacted(4)).collect();
+        for (vector, kept) in vectors.iter().zip(&kept) {
+            for row in 0..4 {
+                assert_eq!(vector.get_value(row), kept.get_value(row));
+            }
+        }
+        drop(vectors);
+        assert_eq!((Arc::strong_count(&numbers), Arc::strong_count(&text)), (1, 1));
+    }
+
+    #[test]
+    fn nested_copies_retain_each_string_heap_once() {
+        for count in [1, 12] {
+            let mut source = Vector::flat(LogicalType::VARCHAR, count);
+            for row in 0..count {
+                let mut heap = StringHeap::default();
+                let text = format!("long non-inline string {row}");
+                source.values_mut::<StringT>()[row] = heap.add(text.as_bytes());
+                source.add_heap(heap);
+            }
+            for _ in 0..32 {
+                let mut next = Vector::flat(LogicalType::VARCHAR, count);
+                for row in 0..count {
+                    crate::vector_ops::copy_rows(&source, row, 1, &mut next, row).unwrap();
+                }
+                next.add_heap_references(&source);
+                source = next;
+                let Aux::Strings(heaps) = &source.storage().aux else {
+                    unreachable!()
+                };
+                assert_eq!(heaps.len(), count);
+            }
+            for row in 0..count {
+                assert_eq!(
+                    source.string_bytes(row),
+                    format!("long non-inline string {row}").as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dictionary_slices_compose() {
         let mut base = Vector::flat(LogicalType::INTEGER, 4);
         base.values_mut::<i32>().copy_from_slice(&[10, 20, 30, 40]);
@@ -1163,6 +1656,24 @@ mod tests {
         assert_eq!(flat.values::<i32>()[0], 40);
         assert_eq!(flat.values::<i32>()[2], 20);
         assert!(flat.is_null(1));
+    }
+
+    #[test]
+    fn sequence_expansion_is_shared_until_modified() {
+        let seq = Vector::sequence_with_count(LogicalType::BIGINT, 8, -3, 4);
+        let mut copy = seq.clone();
+        assert_eq!(seq.retained_buffer_bytes(), 0);
+        assert_eq!(seq.get_value(2), Value::bigint(2));
+        assert_eq!(seq.retained_buffer_bytes(), 0);
+        assert_eq!(seq.unified::<i64>().get(3), Some(-1));
+        assert_eq!(copy.data_bytes().as_ptr(), seq.data_bytes().as_ptr());
+        assert_eq!(seq.retained_buffer_bytes(), 32);
+        assert_eq!(copy.kind(), VectorKind::Sequence);
+        copy.values_mut::<i64>()[2] = 77;
+        assert_eq!(copy.kind(), VectorKind::Flat);
+        assert_eq!(copy.values::<i64>(), &[8, 5, 77, -1]);
+        assert_eq!(seq.values::<i64>(), &[8, 5, 2, -1]);
+        assert_eq!(seq.flattened(2).values::<i64>(), &[8, 5]);
     }
 
     #[test]

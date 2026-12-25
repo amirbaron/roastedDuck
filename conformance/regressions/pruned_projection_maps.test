@@ -1,0 +1,60 @@
+# name: conformance/regressions/pruned_projection_maps.test
+# description: Keep filter outputs aligned when unused columns are removed or split into fields
+# group: [regressions]
+
+statement ok
+SET debug_verify_column_bindings = true
+
+statement ok
+CREATE TABLE items AS SELECT {'key': i, 'value': 10 * i, 'name': 't' || i::VARCHAR} c FROM range(10) t(i)
+
+# The IN rewrite projects away its mark column. The scan then expands c into
+# three columns, all of which must remain available to the filter and its parent.
+query TI
+SELECT c.name, c.value FROM items WHERE c.key IN (1,3,5,7,9,11) ORDER BY 1
+----
+t1	10
+t3	30
+t5	50
+t7	70
+t9	90
+
+# The CTE reader drops an unused leading column. Its old slot gets reused.
+query TI
+WITH data AS MATERIALIZED (
+    SELECT 100 AS unused, c.key AS id, c.name AS label, c.value AS amount FROM items
+)
+SELECT label, amount FROM data WHERE id IN (0,2,4,6,8,10) ORDER BY 1
+----
+t0	0
+t2	20
+t4	40
+t6	60
+t8	80
+
+# Preserve the row count even if none of the projected fields are read.
+query I
+SELECT count(*) FROM items WHERE c.key IN (1,3,5,7,9,11)
+----
+5
+
+# The right side of an outer join that never matches is a row of NULLs, of which the join above
+# may read any column.
+statement ok
+CREATE TABLE few AS SELECT i::INTEGER id, 1 a, i % 3 b, 's' || i s FROM range(3) r(i);
+
+statement ok
+CREATE TABLE many AS SELECT i::INTEGER id, 1 a, i % 3 b, 's' || i s FROM range(500) r(i);
+
+query II
+SELECT l.j0, r.c1
+FROM (SELECT l.c0 j0
+      FROM (SELECT id + a c0, s c1 FROM many WHERE id > 0) l
+      FULL JOIN (SELECT l.s j0 FROM many l LEFT JOIN few r ON l.id = r.b WHERE coalesce(r.a, -1) < 7) r
+      ON l.c1 = r.j0 AND 42 < 4) l
+JOIN (SELECT c3 c0, c1
+      FROM (SELECT NULL::INTEGER c1, s c2, coalesce(id, -1) c3 FROM few WHERE regexp_replace(s, 'x+', 'y') > 's') q
+      WHERE md5(c2) <> 's') r
+ON l.j0 = r.c0;
+----
+2	NULL

@@ -206,6 +206,11 @@ scalar_values! {
         |input| Value::timestamp_ns(input.nanos),
         |value| value.as_i64().map(|nanos| DuckdbTimestampNs { nanos }),
         DuckdbTimestampNs::default();
+    /// `duckdb_create_timestamp_tz_ns` / `duckdb_get_timestamp_tz_ns` (capi/duckdb_value-c.cpp, 2.0.1)
+    duckdb_create_timestamp_tz_ns, duckdb_get_timestamp_tz_ns: DuckdbTimestampNs, LogicalType::TIMESTAMP_TZ_NS,
+        |input| Value::timestamp_tz_ns(input.nanos),
+        |value| value.as_i64().map(|nanos| DuckdbTimestampNs { nanos }),
+        DuckdbTimestampNs::default();
     /// `duckdb_create_interval` / `duckdb_get_interval` (capi/duckdb_value-c.cpp)
     duckdb_create_interval, duckdb_get_interval: DuckdbInterval, LogicalType::INTERVAL,
         |input| Value::interval(Interval { months: input.months, days: input.days, micros: input.micros }),
@@ -339,7 +344,7 @@ pub unsafe extern "C" fn duckdb_create_struct_value(
     let Some(ty) = (unsafe { type_ref(ty) }) else {
         return std::ptr::null_mut();
     };
-    if values.is_null() || ty.id() != LogicalTypeId::Struct || is_unresolved(ty) {
+    if values.is_null() || !ty.is_struct() || is_unresolved(ty) {
         return std::ptr::null_mut();
     }
     let fields = ty.struct_children().unwrap_or_default();
@@ -587,7 +592,9 @@ pub unsafe extern "C" fn duckdb_get_enum_value(value: DuckdbValue) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duckdb_get_struct_child(value: DuckdbValue, index: Idx) -> DuckdbValue {
     // SAFETY: `value` is NULL or a live handle.
-    unsafe { nested_children(value, LogicalTypeId::Struct) }
+    unsafe { value_ref(value) }
+        .filter(|value| value.logical_type().is_struct() && !value.is_null())
+        .and_then(Value::children)
         .and_then(|children| children.get(index as usize))
         .map_or(std::ptr::null_mut(), |child| wrap_value(child.clone()))
 }

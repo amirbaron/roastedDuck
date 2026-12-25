@@ -1,0 +1,56 @@
+# name: conformance/regressions/flush_invalidation_reopen.test
+# description: An interrupted flush must prevent other connections from checkpointing a partial transaction.
+# group: [regressions]
+
+require no_alternative_verify
+
+require skip_reload
+
+load {TEST_DIR}/flush_invalidation_reopen.db
+
+statement ok
+CREATE TABLE t (k INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 'before');
+
+statement ok
+CHECKPOINT;
+
+query I reader
+SELECT count(*) FROM t;
+----
+1
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES (2, 'during');
+
+statement ok
+SET debug_force_flush_append_failure=true;
+
+statement error
+COMMIT;
+----
+Forced flush append failure
+
+statement error reader
+CHECKPOINT;
+----
+invalidated
+
+restart
+
+statement ok
+RESET debug_force_flush_append_failure;
+
+statement ok
+INSERT INTO t VALUES (2, 'after');
+
+query IT
+SELECT * FROM t ORDER BY k;
+----
+1	before
+2	after

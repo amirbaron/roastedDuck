@@ -7,12 +7,23 @@
 //! The statistics callbacks DuckDB attaches to functions live in [`function`], keyed by
 //! the function name.
 
+mod arithmetic;
 mod compressed_materialization;
 mod execute_aggregates;
 mod expression;
+mod filter_statistics;
 mod function;
+mod geometry;
+mod nested;
+mod scalar_bounds;
+mod scan;
+mod string_functions;
 
-pub(crate) use expression::pushdown_extract_statistics;
+pub use arithmetic::DivisionSettings;
+pub use scan::check_scan_filter;
+
+pub(crate) use filter_statistics::needs_filter_statistics;
+
 pub use function::WithoutStatistics;
 mod operator;
 
@@ -43,11 +54,25 @@ impl NodeStatistics {
     }
 }
 
+struct CteStatistics {
+    columns: Vec<Option<BaseStatistics>>,
+    rows: Option<NodeStatistics>,
+}
+
 /// Propagates statistics through a plan (DuckDB's `StatisticsPropagator`).
 pub struct StatisticsPropagator<'a> {
     optimizer: &'a Optimizer,
+    simplify_filters: bool,
+    filter_bindings_changed: bool,
+    /// A removed predicate or aggregate argument can leave its scan column unused.
+    pub(crate) removed_expressions: bool,
     /// The statistics of every column binding seen so far.
     statistics_map: HashMap<ColumnBinding, BaseStatistics>,
+    /// Each reference gets its own copy so filters on one read never narrow another.
+    cte_stats: HashMap<u64, CteStatistics>,
+    /// Whether propagated statistics are attached to their expressions under
+    /// `debug_verify_stats` (2.0.1 suspends it where statistics only narrow a join).
+    attach_verification_stats: bool,
     /// The cardinality statistics of the current node.
     node_stats: Option<NodeStatistics>,
     /// The binding rewrites of compressed materialization, in order; every operator
@@ -67,12 +92,45 @@ impl<'a> StatisticsPropagator<'a> {
     /// A propagator for `root`, whose types are resolved first.
     pub fn new(optimizer: &'a Optimizer, root: &mut LogicalOperator) -> Result<Self> {
         root.resolve_operator_types()?;
-        Ok(Self {
+        Ok(Self::empty(optimizer))
+    }
+
+    fn empty(optimizer: &'a Optimizer) -> Self {
+        Self {
             optimizer,
             statistics_map: HashMap::new(),
+            cte_stats: HashMap::new(),
+            simplify_filters: false,
+            filter_bindings_changed: false,
+            removed_expressions: false,
+            attach_verification_stats: true,
             node_stats: None,
             replacements: Vec::new(),
-        })
+        }
+    }
+
+    /// Test a copy using only base-column bounds. A predicate above the
+    /// scan may remove precisely the values that could cause an error.
+    pub(crate) fn argument_can_throw(
+        optimizer: &'a Optimizer,
+        mut argument: roastedduck_planner::Expression,
+        columns: HashMap<ColumnBinding, BaseStatistics>,
+    ) -> Result<bool> {
+        if columns.is_empty() {
+            return Ok(true);
+        }
+        let mut propagator = Self::empty(optimizer);
+        propagator.statistics_map = columns;
+        propagator.attach_verification_stats = false;
+        propagator.propagate_expression(&mut argument)?;
+        Ok(roastedduck_planner::expression::can_throw(&argument))
+    }
+
+    /// Run the early pass without inserting compression projections or join filters.
+    pub(crate) fn simplify_filters(mut self, plan: &mut LogicalOperator) -> Result<bool> {
+        self.simplify_filters = true;
+        self.propagate_statistics(plan)?;
+        Ok(self.filter_bindings_changed)
     }
 
     /// Propagates statistics through child `index` of `node`, then rewrites the bindings
@@ -95,6 +153,16 @@ impl<'a> StatisticsPropagator<'a> {
     }
 
     /// The statistics of the column bindings (DuckDB's `GetStatisticsMap`).
+    /// `StatisticsPropagator::ResetAdditiveStatistics`: an operator that can emit an input
+    /// row more than once invalidates the additive statistics of its pass-through columns.
+    pub(super) fn reset_additive_statistics(&mut self, bindings: &[ColumnBinding]) {
+        for binding in bindings {
+            if let Some(stats) = self.statistics_map.get_mut(binding) {
+                stats.reset_additive_statistics();
+            }
+        }
+    }
+
     pub fn into_statistics_map(self) -> HashMap<ColumnBinding, BaseStatistics> {
         self.statistics_map
     }
@@ -135,11 +203,6 @@ fn set_max(stats: &mut BaseStatistics, value: Option<NumericValue>) {
 /// `left > right` for two bounds of the same type.
 fn greater(left: NumericValue, right: NumericValue) -> bool {
     left.compare(right) == Some(Ordering::Greater)
-}
-
-/// `left >= right` for two bounds of the same type.
-fn greater_equal(left: NumericValue, right: NumericValue) -> bool {
-    matches!(left.compare(right), Some(Ordering::Greater | Ordering::Equal))
 }
 
 /// The bound of a constant for statistics of its type.

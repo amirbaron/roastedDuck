@@ -126,6 +126,7 @@ pub(crate) fn bind_histogram(
     if ty.id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
+    function.frequency = Some(roastedduck_function::aggregate::FrequencyAggregate::Histogram);
     function.ops = histogram_ops(&ty);
     function.clear_catalog_entry();
     function.arguments = vec![ty.clone()];

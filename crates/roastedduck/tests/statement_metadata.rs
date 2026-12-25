@@ -1,5 +1,5 @@
 //! Metadata/client statement operations must preserve native execution and transactions.
-use roastedduck::{Database, Error, ErrorKind, QueryResult, Result};
+use roastedduck::{Database, Error, ErrorKind, QueryResult, Result, Streaming};
 use roastedduck_ast::StatementType;
 use roastedduck_common::ByteString;
 
@@ -8,7 +8,7 @@ fn table_names_and_loading_preserve_active_stream() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
     let sql = "SELECT i FROM range(10001) t(i)";
     let statement = connection.extract_statements(sql)?.remove(0);
-    let pending = connection.pending_query(sql, statement, true)?;
+    let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = connection.execute_pending(&pending)? else {
         return Err(Error::internal("Expected stream"));
     };
@@ -59,11 +59,13 @@ fn owned_pragma_statement_uses_native_preprocessor() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
     let parsed = connection.extract_statements("PRAGMA version")?;
     assert_eq!(parsed[0].statement_type(), StatementType::PragmaStatement);
-    let processed = connection.preprocess_statements("PRAGMA version", parsed)?;
-    assert_eq!(processed.len(), 1);
-    assert_eq!(processed[0].statement_type(), StatementType::SelectStatement);
-    let result = connection.execute_statements(processed)?;
-    assert_eq!(result.value(0, 0).as_str(), Some("v1.5.6"));
+    let written = parsed
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::internal("no statement"))?;
+    let result = connection.execute_statement("PRAGMA version", written)?;
+    assert_eq!(result.statement_type(), StatementType::SelectStatement);
+    assert_eq!(result.value(0, 0).as_str(), Some("v2.0.1"));
     Ok(())
 }
 #[test]
@@ -77,5 +79,53 @@ fn direct_load_obeys_external_access_setting() -> Result<()> {
         .err()
         .ok_or_else(|| Error::internal("Loading a file must be denied"))?;
     assert_eq!(error.kind(), ErrorKind::Permission);
+    Ok(())
+}
+
+#[test]
+fn query_parser_settings_apply_to_subsequent_statements() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let result = connection.query(
+        "SET integer_division=true; SET preserve_identifier_case=false;
+         SELECT 2/4 AS MyColumn, ';' AS Semi;",
+    )?;
+    assert_eq!(result.names()[0].as_bytes(), b"mycolumn");
+    assert_eq!(result.value(0, 0).to_varchar()?, "0");
+    assert_eq!(result.value(1, 0).to_varchar()?, ";");
+    let result = connection.query("RESET integer_division; SELECT 2/4")?;
+    assert_eq!(result.value(0, 0).to_varchar()?, "0.5");
+    Ok(())
+}
+
+#[test]
+fn parse_failure_belongs_to_the_transaction_at_the_cursor() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let mut batch = connection.iterate_statements(b"BEGIN; SELECT FROM;")?;
+    let begin = batch.next_statement(&mut connection)?.unwrap();
+    connection.execute_statement(begin.query.clone(), begin)?;
+    assert!(batch.next_statement(&mut connection).is_err());
+    assert!(connection.query("SELECT 1").is_err());
+    connection.query("ROLLBACK")?;
+    connection.query("BEGIN")?;
+    assert!(batch.next_statement(&mut connection)?.is_none());
+    connection.query("SELECT 1")?;
+    connection.query("ROLLBACK")?;
+    Ok(())
+}
+
+#[test]
+fn submitted_stream_exposes_schema_before_a_runtime_error() -> Result<()> {
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let sql = "SELECT CAST('bad' AS INTEGER) AS v";
+    let statement = connection.extract_statements(sql)?.remove(0);
+    let pending = connection.pending_query(sql, statement, Streaming::ReadOnly)?;
+    let QueryResult::Stream(stream) = connection.submit_pending(&pending)? else {
+        return Err(Error::internal("Expected a read-only stream"));
+    };
+    assert_eq!(stream.names()[0].as_bytes(), b"v");
+    let failure = connection.fetch(&stream).unwrap_err();
+    assert_eq!(failure.kind(), ErrorKind::Conversion);
+    assert!(!connection.stream_is_open(&stream));
+    assert_eq!(connection.query("SELECT 1")?.row_count(), 1);
     Ok(())
 }

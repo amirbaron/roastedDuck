@@ -1,0 +1,149 @@
+# name: conformance/regressions/join_order_conflicts.test
+# description: Reordered INNER, LEFT, SEMI and ANTI joins give what the original order gives.
+# group: [regressions]
+
+statement ok
+CREATE TABLE a AS SELECT i AS id, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END AS k, i % 3 AS g FROM range(40) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i % 9 AS id, CASE WHEN i % 4 = 0 THEN NULL ELSE i % 6 END AS k, i % 2 AS g FROM range(30) r(i);
+
+statement ok
+CREATE TABLE c AS SELECT i AS id, i % 8 AS k, CASE WHEN i % 6 = 0 THEN NULL ELSE i % 3 END AS g FROM range(24) r(i);
+
+statement ok
+CREATE TABLE d AS SELECT i * 2 AS id, i % 4 AS k, i AS g FROM range(10) r(i);
+
+statement ok
+CREATE TABLE none(id BIGINT, k BIGINT, g BIGINT);
+
+statement ok
+ANALYZE;
+
+# Threshold 2 orders every join greedily; without join ordering, the joins stay as written.
+foreach setting approximate_join_order_threshold=2 approximate_join_order_threshold=12 disabled_optimizers='join_order'
+
+statement ok
+SET {setting};
+
+# An inner join above a LEFT join on its nullable side.
+query III
+SELECT count(*), sum(a.id), sum(c.id) FROM a LEFT JOIN b ON a.k = b.k JOIN c ON c.id = b.id;
+----
+103	2104	372
+
+# An inner join on the preserved side can go below the LEFT join.
+query III
+SELECT count(*), count(b.id), sum(c.id) FROM a LEFT JOIN b ON a.k = b.k AND b.g = 1 JOIN c ON c.id = a.id;
+----
+52	35	604
+
+# Two LEFT joins, the second on the first one's nullable side.
+query III
+SELECT count(*), count(b.id), count(c.id) FROM a LEFT JOIN b ON a.id = b.id LEFT JOIN c ON b.k = c.k;
+----
+105	74	66
+
+# A LEFT join whose condition needs two relations of its left side.
+query III
+SELECT count(*), count(c.id), sum(a.id) FROM a JOIN b ON a.k = b.k LEFT JOIN c ON c.id = a.id + b.id AND c.g = b.g;
+----
+103	3	2104
+
+# A filter that sees the NULLs of the LEFT join stays above it.
+query II
+SELECT count(*), sum(a.id) FROM a LEFT JOIN b ON a.k = b.k JOIN d ON d.g = a.g WHERE coalesce(b.g, 0) = 0;
+----
+45	829
+
+# SEMI and ANTI joins between inner joins.
+query III
+SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.k = b.k SEMI JOIN c ON c.id = a.id ANTI JOIN d ON d.id = b.id;
+----
+27	309	103
+
+# An ANTI join above a LEFT join that removes the rows it extended.
+query II
+SELECT count(*), sum(a.id) FROM a LEFT JOIN b ON a.k = b.k ANTI JOIN c ON c.id = b.id;
+----
+12	220
+
+# An ANTI join against the preserved side.
+query II
+SELECT count(*), count(b.id) FROM a LEFT JOIN b ON a.k = b.k ANTI JOIN c ON c.id = a.id JOIN d ON d.k = a.g;
+----
+129	115
+
+# Residual conditions, which are no comparison of two sides.
+query II
+SELECT count(*), sum(a.id) FROM a JOIN b ON a.k = b.k AND (a.g = 1 OR b.g = 0) JOIN c ON c.id = a.id AND a.id + b.id + c.k > 20;
+----
+20	398
+
+# A residual over three relations.
+query II
+SELECT count(*), sum(a.id) FROM a, b, c WHERE a.k = b.k AND b.id = c.id AND (a.id + b.id + c.id) % 2 = 0;
+----
+51	1076
+
+# Conditions that are constant or refer to one side.
+query III
+SELECT count(*), count(b.id), count(c.id) FROM a LEFT JOIN b ON a.g = 1 AND a.k = b.k LEFT JOIN c ON c.id = 3 AND a.id = 4 JOIN d ON d.id = 2;
+----
+63	32	2
+
+# An empty right side keeps the rows of LEFT and ANTI joins.
+query II
+SELECT count(*), count(none.id) FROM a LEFT JOIN none ON none.id = a.id JOIN c ON c.id = a.id ANTI JOIN none n2 ON n2.k = c.k;
+----
+24	0
+
+# Joins that are not reordered are relations.
+query III
+SELECT count(*), count(a.id), count(c.id) FROM a FULL JOIN b ON a.id = b.k JOIN c ON c.id = b.id LEFT JOIN d ON d.id = a.id;
+----
+30	22	30
+
+# USING over a LEFT join.
+query II
+SELECT count(*), sum(k) FROM a LEFT JOIN b USING (k) JOIN c USING (k);
+----
+321	882
+
+# Correlated subqueries become joins of the tree.
+query II
+SELECT count(*), sum(a.id) FROM a JOIN b ON a.k = b.k WHERE EXISTS (SELECT 1 FROM c WHERE c.id = a.id AND c.g = b.g) AND NOT EXISTS (SELECT 1 FROM d WHERE d.k = b.id);
+----
+12	165
+
+# NOT IN with NULLs on both sides.
+query II
+SELECT (SELECT count(*) FROM a JOIN c ON a.id = c.id WHERE a.k NOT IN (SELECT id FROM d)), (SELECT count(*) FROM a JOIN c ON a.id = c.id WHERE a.k NOT IN (SELECT k FROM b));
+----
+7	0
+
+# A lateral join and a scalar subquery.
+query II
+SELECT count(*), sum(l.m) FROM a JOIN c ON a.id = c.id LEFT JOIN LATERAL (SELECT max(b.id) m FROM b WHERE b.k = a.k) l ON true WHERE a.g <= (SELECT count(*) FROM d WHERE d.k = c.k);
+----
+16	80
+
+# A LIMIT below a join is not dissolved into the join tree.
+query I
+SELECT count(*) FROM c JOIN (SELECT b.id FROM b JOIN d ON b.k = d.k LIMIT 5) l ON true;
+----
+120
+
+# The join keeps a LIMIT and the filter above it apart.
+query I
+SELECT count(*) FROM c JOIN (SELECT * FROM (SELECT a.id, d.k FROM a JOIN d ON a.g = d.k ORDER BY a.id, d.id LIMIT 7) WHERE id > 1) l ON l.k = c.k;
+----
+3
+
+# Eight relations.
+query III
+SELECT count(*), count(b.id), count(d2.id) FROM a JOIN c c1 ON c1.id = a.id LEFT JOIN b ON b.id = c1.k AND b.k = a.k JOIN c c2 ON c2.id = a.id LEFT JOIN d d2 ON d2.id = c2.k JOIN a a2 ON a2.id = c2.id SEMI JOIN d d3 ON d3.g = a2.g ANTI JOIN d d4 ON d4.id = a.id AND d4.g > 6;
+----
+23	6	9
+
+endloop

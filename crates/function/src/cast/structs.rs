@@ -1,10 +1,11 @@
-//! Casts from STRUCT and UNION and to UNION (DuckDB's `struct_cast.cpp` and
-//! `union_casts.cpp`).
+//! Casts from STRUCT, TUPLE and UNION and to UNION (DuckDB's `struct_cast.cpp`,
+//! `tuple_cast.cpp` and `union_casts.cpp`).
 
 use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format as format};
 use roastedduck_types::format::{NestedQuoting, write_nested_string};
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, ValidityMask, Vector};
 
 use super::executor::{StringColumn, cast_rows_to_string};
@@ -29,24 +30,37 @@ pub(super) struct StructCastPlan {
 }
 
 impl StructCastPlan {
-    /// DuckDB's `BindStructToStructCast`: fields match by name (case-insensitively) unless
-    /// either side is unnamed, in which case they match by position.
+    /// DuckDB's `BindStructToStructCast` over `GetFieldMapping`: fields match by position
+    /// when either side is unnamed (a TUPLE or empty), by name (case-insensitively) otherwise;
+    /// a source name after its first match is skipped.
     pub(super) fn bind(set: &CastFunctionSet, source: &LogicalType, target: &LogicalType) -> Result<Self> {
+        Self::bind_with(source, target, |source, target| set.get_cast_function(source, target))
+    }
+
+    /// [`Self::bind`] with `bind_child` binding the cast of each field pair.
+    pub(super) fn bind_with(
+        source: &LogicalType,
+        target: &LogicalType,
+        bind_child: impl Fn(&LogicalType, &LogicalType) -> Result<BoundCastInfo>,
+    ) -> Result<Self> {
         let source_fields = source.struct_children().ok_or_else(|| missing_child(source))?;
         let target_fields = target.struct_children().ok_or_else(|| missing_child(target))?;
         let unnamed = target_fields.is_empty()
             || target.is_unnamed_struct()
             || source_fields.is_empty()
             || source.is_unnamed_struct();
-        if unnamed && source_fields.len() != target_fields.len() {
-            return Err(type_mismatch(
-                source,
-                target,
-                "Cannot cast STRUCTs of different size",
-            ));
-        }
-        let mut unmatched: Vec<Option<usize>> = (0..target_fields.len()).map(Some).collect();
-        if !unnamed {
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut null_targets = Vec::new();
+        if unnamed {
+            if source_fields.len() != target_fields.len() {
+                return Err(type_mismatch(
+                    source,
+                    target,
+                    "Cannot cast STRUCTs of different size",
+                ));
+            }
+            pairs.extend((0..source_fields.len()).map(|index| (index, index)));
+        } else {
             for (i, (name, _)) in target_fields.iter().enumerate() {
                 if target_fields[..i]
                     .iter()
@@ -58,35 +72,63 @@ impl StructCastPlan {
                     ));
                 }
             }
-        }
-        let mut children = Vec::new();
-        for (source_index, (name, source_type)) in source_fields.iter().enumerate() {
-            let target_index = if unnamed {
-                source_index
-            } else {
-                let found = unmatched
-                    .iter_mut()
-                    .find(|slot| slot.is_some_and(|index| target_fields[index].0.eq_ignore_ascii_case(name)));
-                match found.and_then(Option::take) {
-                    Some(index) => index,
-                    None => continue,
+            let mut target_matched = vec![false; target_fields.len()];
+            for (source_index, (name, _)) in source_fields.iter().enumerate() {
+                let Some(target_index) = target_fields
+                    .iter()
+                    .position(|(target_name, _)| target_name.eq_ignore_ascii_case(name))
+                else {
+                    // A source field without a target.
+                    continue;
+                };
+                if std::mem::replace(&mut target_matched[target_index], true) {
+                    // A duplicate source name beyond the first match.
+                    continue;
                 }
-            };
-            if unnamed {
-                unmatched[target_index] = None;
+                pairs.push((source_index, target_index));
             }
-            let cast = set.get_cast_function(source_type, &target_fields[target_index].1)?;
-            children.push((source_index, target_index, cast));
+            if pairs.is_empty() {
+                return Err(Error::binder(format!(
+                    "STRUCT to STRUCT cast must have at least one matching member, inputs are ({source}) and \
+                     ({target})"
+                )));
+            }
+            null_targets.extend(
+                target_matched
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, matched)| !**matched)
+                    .map(|(index, _)| index),
+            );
         }
-        if !unnamed && children.is_empty() {
-            return Err(Error::binder(
-                "STRUCT to STRUCT cast must have at least one matching member",
-            ));
-        }
+        let children = pairs
+            .into_iter()
+            .map(|(source_index, target_index)| {
+                let cast = bind_child(&source_fields[source_index].1, &target_fields[target_index].1)?;
+                Ok((source_index, target_index, cast))
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             children,
-            null_targets: unmatched.into_iter().flatten().collect(),
+            null_targets,
         })
+    }
+
+    /// Wraps the casts of the VARIANT fields of `source` for a cast to text (2.0.1
+    /// `NestedToVarcharCast::WrapChildCast`, called by the STRUCT and MAP to VARCHAR binds).
+    pub(super) fn wrap_child_casts_for_varchar(mut self, source: &LogicalType) -> Self {
+        let fields = source.struct_children().unwrap_or_default();
+        self.children = std::mem::take(&mut self.children)
+            .into_iter()
+            .map(|(source_index, target_index, cast)| {
+                let cast = match fields.get(source_index) {
+                    Some((_, field_type)) => super::nested::wrap_child_cast(cast, field_type),
+                    None => cast,
+                };
+                (source_index, target_index, cast)
+            })
+            .collect();
+        self
     }
 
     /// DuckDB's `StructToStructCast`.
@@ -129,7 +171,9 @@ impl StructCastPlan {
     }
 }
 
-/// STRUCT -> VARCHAR: `{'name': value, ...}`, or `(v1, v2)` for unnamed structs.
+/// STRUCT -> VARCHAR: `{'name': value, ...}` (`StructToVarcharCast`); TUPLE -> VARCHAR:
+/// `(v1, v2)`, with a trailing comma for a single element, `(v,)`, so it round-trips
+/// (`TupleToVarcharCast`).
 fn struct_to_varchar(
     plan: &StructCastPlan,
     text_type: &LogicalType,
@@ -159,6 +203,9 @@ fn struct_to_varchar(
             }
             write_element(child, slot, quoting[i], out);
         }
+        if unnamed && fields.len() == 1 {
+            out.push(b',');
+        }
         out.push(if unnamed { b')' } else { b'}' });
         Ok(())
     })
@@ -176,6 +223,12 @@ fn struct_to_map(
 ) -> Result<bool> {
     let input = NestedInput::new(source, count);
     let target = result.logical_type().clone();
+    // The keys do not depend on the rows, so a cast without any row to convert must not fail on
+    // a field name.
+    if (0..input.rows).all(|row| input.vector.is_null(row)) {
+        *result = Vector::constant_null(target);
+        return Ok(true);
+    }
     let (key_type, value_type) = target.map_key_value().ok_or_else(|| missing_child(&target))?;
     let source_type = source.logical_type().clone();
     let fields = source_type
@@ -237,9 +290,7 @@ fn struct_to_map(
 fn concat_vectors(parts: &[Vector], rows: usize, ty: &LogicalType) -> Result<Vector> {
     let mut out = Vector::flat(ty.clone(), parts.len() * rows);
     for (index, part) in parts.iter().enumerate() {
-        for row in 0..rows {
-            out.set_value(index * rows + row, &part.get_value(row))?;
-        }
+        copy_rows(part, 0, rows, &mut out, index * rows)?;
     }
     Ok(out)
 }
@@ -251,7 +302,7 @@ fn from_struct(
     target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     Ok(Some(match target.id() {
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let plan = StructCastPlan::bind(set, source, target)?;
             BoundCastInfo::new(move |source, result, count, params| {
                 plan.execute(source, result, count, params)
@@ -265,12 +316,14 @@ fn from_struct(
                     .map(|(name, _)| (name.clone(), LogicalType::VARCHAR))
                     .collect(),
             );
-            let plan = StructCastPlan::bind(set, source, &text_type)?;
+            let plan = StructCastPlan::bind(set, source, &text_type)?.wrap_child_casts_for_varchar(source);
             BoundCastInfo::new(move |source, result, count, params| {
                 struct_to_varchar(&plan, &text_type, source, result, count, params)
             })
         }
         LogicalTypeId::Map => {
+            // A TUPLE is unnamed, so (unlike a named STRUCT) it cannot be cast to a MAP
+            // (`TupleCastSwitch`).
             if source.is_unnamed_struct() {
                 return Err(type_mismatch(
                     source,
@@ -314,7 +367,7 @@ impl UnionCastPlan {
                 .position(|(target_name, _)| target_name.eq_ignore_ascii_case(name))
             else {
                 return Err(Error::new_bytes(ErrorKind::Conversion, format!(
-                    "Type {source} can't be cast as {target}. The member '{name}' is not present in target union"
+                    "Type {source} can't be cast as {target}. The member \"{name}\" is not present in target union"
                 ).into_bytes()));
             };
             tag_map.push(index);
@@ -343,6 +396,7 @@ impl UnionCastPlan {
             .ok_or_else(|| missing_child(&target))?;
         let mut out = Vector::flat(target.clone(), input.rows);
         let mut all_converted = true;
+        let mut failed_rows = Vec::new();
         {
             let out_children = out.struct_children_mut().ok_or_else(|| missing_child(&target))?;
             let mut mapped = vec![false; target_fields.len()];
@@ -355,6 +409,13 @@ impl UnionCastPlan {
                     input.rows,
                     params,
                 )?;
+                if !converted {
+                    // A valid member that became NULL failed its cast. A
+                    // member already NULL must retain its original tag.
+                    let from = &source_children[member + 1];
+                    failed_rows
+                        .extend((0..input.rows).filter(|&row| !from.is_null(row) && child.is_null(row)));
+                }
                 out_children[target_member + 1] = child;
                 mapped[target_member + 1] = true;
                 all_converted &= converted;
@@ -389,6 +450,9 @@ impl UnionCastPlan {
             }
         }
         out.set_validity(validity);
+        for row in failed_rows {
+            out.set_null(row);
+        }
         *result = input.finish(out);
         Ok(all_converted)
     }
@@ -424,7 +488,23 @@ fn from_union(
 ) -> Result<Option<BoundCastInfo>> {
     Ok(Some(match target.id() {
         LogicalTypeId::Union => {
-            let plan = UnionCastPlan::bind(set, source, target)?;
+            let plan = match UnionCastPlan::bind(set, source, target) {
+                Ok(plan) => plan,
+                Err(error) if error.kind() == ErrorKind::Conversion => {
+                    // A missing tag can still be represented by wrapping the
+                    // entire source UNION in one target member. Preserve the
+                    // original diagnostic if the fallback cannot bind either.
+                    match bind_union_member(set, source, target) {
+                        Ok(cast) => return Ok(Some(cast)),
+                        Err(nested) if nested.kind() != ErrorKind::Conversion => return Err(nested),
+                        Err(_) => {}
+                    }
+                    return Ok(Some(BoundCastInfo::impossible(
+                        error.raw_message_bytes().to_vec(),
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             BoundCastInfo::new(move |source, result, count, params| {
                 plan.execute(source, result, count, params)
             })
@@ -473,6 +553,29 @@ fn struct_matches_union(source: &LogicalType, target: &LogicalType) -> bool {
         })
 }
 
+/// A tag may select a NULL member. Other members must all be NULL.
+fn invalid_union_row(tag: usize, members: &[Vector], row: usize) -> Option<&'static str> {
+    if tag >= members.len() {
+        return Some("One or more of the tags do not point to a valid union member");
+    }
+    let mut found = false;
+    for (member, child) in members.iter().enumerate() {
+        if child.is_null(row) {
+            continue;
+        }
+        if found {
+            return Some("One or more rows in the produced UNION have validity set for more than 1 member");
+        }
+        if tag != member {
+            return Some(
+                "One or more rows in the produced UNION have tags that don't point to the valid member",
+            );
+        }
+        found = true;
+    }
+    None
+}
+
 /// `StructToUnionCast::Cast`: the fields cast one by one, then the union checked
 /// (`UnionVector::CheckUnionValidity`).
 fn struct_to_union(
@@ -489,63 +592,37 @@ fn struct_to_union(
         .map(|((_, from), (_, to))| set.get_cast_function(from, to))
         .collect::<Result<Vec<_>>>()?;
     Ok(BoundCastInfo::new(move |source, result, count, params| {
+        let input = NestedInput::new(source, count);
         let target = result.logical_type().clone();
-        let source = source.flattened(count);
-        let target_fields = target
+        let target_fields = target.struct_children().ok_or_else(|| missing_child(&target))?;
+        let source_children = input
+            .vector
             .struct_children()
-            .ok_or_else(|| missing_child(&target))?
-            .to_vec();
-        let source_children = source.struct_children().ok_or_else(|| missing_child(&target))?;
-        let mut children = Vec::with_capacity(child_casts.len());
-        for ((cast, child), (_, ty)) in child_casts.iter().zip(source_children).zip(&target_fields) {
-            let (converted, _) = cast_child(cast, child, ty, count, params)?;
-            children.push(converted.flattened(count));
+            .ok_or_else(|| missing_child(&target))?;
+        let mut out = Vector::flat(target.clone(), input.rows.max(1));
+        let slots = out.struct_children_mut().ok_or_else(|| missing_child(&target))?;
+        let mut all_converted = true;
+        for (i, cast) in child_casts.iter().enumerate() {
+            let (child, converted) =
+                cast_child(cast, &source_children[i], &target_fields[i].1, input.rows, params)?;
+            slots[i] = child.flattened(input.rows);
+            all_converted &= converted;
         }
-        let null_rows: Vec<usize> = (0..count)
-            .filter(|&row| source.is_null(row) || children[0].is_null(row))
-            .collect();
-        let mut out = Vector::flat(target.clone(), count.max(1));
-        if let Some(slots) = out.struct_children_mut() {
-            for (slot, child) in slots.iter_mut().zip(&children) {
-                *slot = child.clone();
-            }
-        }
-        // `FlatVector::SetNull`: the members of a NULL union row are NULL too.
-        for row in null_rows {
-            out.set_null(row);
-        }
-        // `CheckUnionValidity`.
-        let members = children.len() - 1;
-        for row in 0..count {
-            if out.is_null(row) {
+        for row in 0..input.rows {
+            let children = out.struct_children().ok_or_else(|| missing_child(&target))?;
+            if input.vector.is_null(row) || children[0].is_null(row) {
+                out.set_null(row);
                 continue;
             }
-            let tag = children[0].get_value(row).as_i128().unwrap_or(-1);
-            if tag < 0 || tag as usize >= members {
-                return Err(Error::conversion(
-                    "One or more of the tags do not point to a valid union member",
-                ));
-            }
-            let mut found = false;
-            for (member, child) in children.iter().enumerate().skip(1) {
-                if child.is_null(row) {
-                    continue;
-                }
-                if found {
-                    return Err(Error::conversion(
-                        "One or more rows in the produced UNION have validity set for more than 1 member",
-                    ));
-                }
-                found = true;
-                if tag as usize != member - 1 {
-                    return Err(Error::conversion(
-                        "One or more rows in the produced UNION have tags that don't point to the valid member",
-                    ));
-                }
+            let tag = usize::from(children[0].values::<u8>()[row]);
+            if let Some(reason) = invalid_union_row(tag, &children[1..], row) {
+                params.assign_error(reason.to_owned())?;
+                out.set_null(row);
+                all_converted = false;
             }
         }
-        *result = out;
-        Ok(true)
+        *result = input.finish(out);
+        Ok(all_converted)
     }))
 }
 
@@ -557,6 +634,19 @@ pub(super) fn to_union(
     if struct_matches_union(source, target) {
         return struct_to_union(set, source, target);
     }
+    match bind_union_member(set, source, target) {
+        Err(error) if error.kind() == ErrorKind::Conversion => {
+            Ok(BoundCastInfo::impossible(error.raw_message_bytes().to_vec()))
+        }
+        result => result,
+    }
+}
+
+fn bind_union_member(
+    set: &CastFunctionSet,
+    source: &LogicalType,
+    target: &LogicalType,
+) -> Result<BoundCastInfo> {
     let members = target.union_members().ok_or_else(|| missing_child(target))?;
     let mut candidates: Vec<(i64, usize)> = members
         .iter()
@@ -630,7 +720,9 @@ pub(super) fn cast_switch(
     target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     match source.id() {
-        LogicalTypeId::Struct => from_struct(set, source, target),
+        // `StructCastSwitch` and `TupleCastSwitch` (a TUPLE casts positionally through the
+        // same operators).
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => from_struct(set, source, target),
         LogicalTypeId::Union => from_union(set, source, target),
         _ => Ok(None),
     }

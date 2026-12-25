@@ -40,16 +40,28 @@ impl DeserializeObject for EnumTypeInfo {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let count: u64 = deserializer.read_property(200, "values_count")?;
         if count > u64::from(u32::MAX) {
-            return Err(Error::internal(format!(
-                "Enum size must be lower than {}",
+            return Err(Error::serialization(format!(
+                "Corrupted enum: enum size {count} exceeds maximum {}",
                 u32::MAX
             )));
         }
         let mut values = Vec::with_capacity(count.min(4096) as usize);
         deserializer.read_list_property(201, "values", |deserializer, _| {
+            if values.len() as u64 >= count {
+                return Err(Error::serialization(format!(
+                    "Corrupted enum: string value index {} exceeds enum size {count}",
+                    values.len()
+                )));
+            }
             values.push(deserializer.read_string_bytes()?.into());
             Ok(())
         })?;
+        if values.len() as u64 != count {
+            return Err(Error::serialization(format!(
+                "Corrupted enum: expected {count} values, but found {}",
+                values.len()
+            )));
+        }
         Ok(Self { values })
     }
 }
@@ -82,7 +94,7 @@ roastedduck_serde::impl_object_serde!(CoordinateReferenceSystem);
 
 /// The version from which GEOMETRY is written as itself rather than as the spatial
 /// extension's `BLOB` alias.
-const GEOMETRY_VERSION: u64 = 7;
+const GEOMETRY_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The spatial extension's legacy geometry type (`Geometry::GetSpatialGeometryType`).
 fn legacy_geometry_type() -> LogicalType {
@@ -107,7 +119,16 @@ impl SerializeObject for LogicalType {
                 return bound.serialize_fields(serializer);
             }
         }
-        serializer.write_property(100, "id", &self.id())?;
+        // TUPLE is new in v2.0.0: older formats get an unnamed STRUCT (its children carry empty
+        // names), which reads back as a TUPLE.
+        let id = if self.id() == LogicalTypeId::Tuple
+            && !serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0)
+        {
+            LogicalTypeId::Struct
+        } else {
+            self.id()
+        };
+        serializer.write_property(100, "id", &id)?;
         let info = self.extra_info();
         serializer.write_optional_with(101, "type_info", info.is_none(), |serializer| {
             serializer.on_nullable_begin(info.is_some());
@@ -144,6 +165,57 @@ impl DeserializeObject for LogicalType {
         let info = deserializer
             .read_optional::<TypeInfoProperty>(101, "type_info")?
             .and_then(|property| property.0);
+        if id == LogicalTypeId::LegacyAggregateState {
+            // DuckDB 2.0.1's `LogicalType::Deserialize`: a `LEGACY_AGGREGATE_STATE` (the
+            // pre-2.0 exported state, its raw bytes) reads as a BLOB.
+            return Ok(Self::BLOB);
+        }
+        // Unnamed (non-empty) STRUCTs are TUPLEs.
+        let id = match &info {
+            Some(ExtraTypeInfo {
+                kind: TypeInfo::Struct(struct_info),
+                ..
+            }) if id == LogicalTypeId::Struct && crate::logical_type::all_unnamed(&struct_info.child_types) => {
+                LogicalTypeId::Tuple
+            }
+            _ => id,
+        };
+        if let Some(extra) = &info {
+            use LogicalTypeId as Id;
+            if let TypeInfo::Decimal(decimal) = &extra.kind
+                && (!(1..=Self::MAX_DECIMAL_WIDTH).contains(&decimal.width)
+                    || decimal.scale > decimal.width)
+            {
+                return Err(Error::serialization(format!(
+                    "Failed to deserialize type: invalid DECIMAL({}, {})",
+                    decimal.width, decimal.scale
+                )));
+            }
+            // LogicalType::HasParameters. Generic metadata carries aliases
+            // independently of the type-specific payload.
+            let compatible = matches!(
+                (id, &extra.kind),
+                (_, TypeInfo::Generic)
+                    | (Id::List | Id::Map, TypeInfo::List(_))
+                    | (Id::Struct | Id::Tuple | Id::Union | Id::Variant, TypeInfo::Struct(_))
+                    | (Id::Array, TypeInfo::Array(_))
+                    | (Id::Decimal, TypeInfo::Decimal(_))
+                    | (Id::Enum, TypeInfo::Enum(_))
+                    | (Id::Varchar, TypeInfo::String(_))
+                    | (Id::Any, TypeInfo::Any(_))
+                    | (Id::IntegerLiteral, TypeInfo::IntegerLiteral(_))
+                    | (Id::Template, TypeInfo::Template(_))
+                    | (Id::Geometry, TypeInfo::Geo(_))
+                    | (Id::Unbound, TypeInfo::Unbound(_))
+            );
+            if !compatible {
+                return Err(Error::serialization(format!(
+                    "Failed to deserialize type {}: type info {} does not match the type",
+                    id.name(),
+                    extra.extra_type_info_type().name()
+                )));
+            }
+        }
         let ty = Self::from_parts(id, info);
         if ty.id() == LogicalTypeId::Blob && ty.alias().is_some_and(|alias| alias == "GEOMETRY") {
             return Ok(Self::GEOMETRY);
@@ -185,6 +257,48 @@ mod tests {
             enum_type,
         ] {
             assert_eq!(round_trip(&ty, SerializationOptions::default()), ty);
+        }
+    }
+
+    #[test]
+    fn types_of_a_peer_nest_only_so_deep() {
+        let nested = |depth, wrap: fn(LogicalType) -> LogicalType| {
+            let ty = (0..depth).fold(LogicalType::INTEGER, |ty, _| wrap(ty));
+            let bytes = BinarySerializer::serialize(&ty, SerializationOptions::default()).unwrap();
+            (ty, bytes)
+        };
+        let read = |bytes: &[u8]| -> Result<LogicalType> {
+            (&mut BinaryDeserializer::from_peer(bytes) as &mut dyn Deserializer).read_object()
+        };
+        // As deep as DuckDB's parser goes, in the type with the most objects per level.
+        let (ty, bytes) = nested(1000, |ty| LogicalType::map(LogicalType::VARCHAR, ty));
+        assert_eq!(read(&bytes).unwrap(), ty);
+        let (ty, bytes) = nested(2900, LogicalType::list);
+        assert_eq!(read(&bytes).unwrap(), ty);
+        // Only the bytes are deep here: to drop such a type overflows the stack.
+        let inner = [0x64, 0x00, 13, 0xFF, 0xFF];
+        let (_, single) = nested(1, LogicalType::list);
+        let start = single.windows(5).position(|bytes| bytes == inner).unwrap();
+        let (before, after) = (&single[..start], &single[start + 5..]);
+        for depth in [3001, 1_000_000] {
+            let bytes = [&before.repeat(depth), &inner[..], &after.repeat(depth)].concat();
+            let error = read(&bytes).unwrap_err();
+            assert!(error.raw_message().contains("levels deep"), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_logical_type_payloads() {
+        for (id, width, scale, expected) in [
+            (LogicalTypeId::Integer, 10, 2, "does not match the type"),
+            (LogicalTypeId::Decimal, 0, 0, "invalid DECIMAL(0, 0)"),
+            (LogicalTypeId::Decimal, 39, 2, "invalid DECIMAL(39, 2)"),
+            (LogicalTypeId::Decimal, 3, 4, "invalid DECIMAL(3, 4)"),
+        ] {
+            let ty = LogicalType::with_info(id, TypeInfo::Decimal(crate::DecimalTypeInfo { width, scale }));
+            let bytes = BinarySerializer::serialize(&ty, SerializationOptions::default()).unwrap();
+            let error = BinaryDeserializer::deserialize::<LogicalType>(&bytes).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 

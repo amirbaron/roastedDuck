@@ -19,6 +19,7 @@ use crate::expression_binder::{
     BindError, BindResult, BoundColumnReferenceInfo, ExpressionBinder, for_each_child, is_potential_alias,
     is_unnest_function, parameter_not_resolved, peek_bound, take_bound, unsupported,
 };
+use crate::expression_binder::scope_resolution::bind_in_enclosing_scope;
 use crate::function_binder::{add_cast_to_type, try_bind_comparison};
 
 pub use bind_function::bind_function_expression;
@@ -35,10 +36,10 @@ pub fn bind_unsupported_expression<B: ExpressionBinder + ?Sized>(
     message: impl Into<roastedduck_common::ByteString>,
 ) -> Result<BindResult> {
     let mut error = None;
-    let location = expr.query_location;
+    let location = expr.location();
     for_each_child(expr, &mut |child| binder.bind_child(child, depth, &mut error))?;
     Ok(BindResult::Unbound(error.unwrap_or_else(|| {
-        Error::binder(message).with_position(location).into()
+        Error::binder(message).with_location(location).into()
     })))
 }
 
@@ -50,17 +51,38 @@ pub fn bind_expression_base<B: ExpressionBinder + ?Sized>(
     depth: u64,
     root_expression: bool,
 ) -> Result<BindResult> {
-    // DuckDB's `StackCheck`.
+    // A macro's body and a lambda's are bound in place of the call, so the depth of the
+    // bound expression is not the parsed one: grow the stack here when it runs low.
+    roastedduck_common::stack::grow(|| {
+        with_stack_check(binder, 1, |binder| {
+            if let Some(group) =
+                crate::expression_binder::scope_resolution::bind_outer_group(binder, expr, depth)?
+            {
+                return Ok(group);
+            }
+            bind_expression_kind(binder, expr, depth, root_expression)
+        })
+    })
+}
+
+/// Runs `bind` as `extra` more levels of the expression binder's depth (DuckDB's
+/// `ExpressionBinder::StackCheck` and the `StackChecker` it returns): fails with the depth
+/// error when the binder would reach `max_expression_depth`.
+pub fn with_stack_check<B: ExpressionBinder + ?Sized, T>(
+    binder: &mut B,
+    extra: u64,
+    bind: impl FnOnce(&mut B) -> Result<T>,
+) -> Result<T> {
     let max_depth = binder.binder_ref().context.config.max_expression_depth;
-    if binder.state_ref().stack_depth + 1 >= max_depth {
+    if binder.state_ref().stack_depth + extra >= max_depth {
         return Err(Error::binder(format!(
             "Max expression depth limit of {max_depth} exceeded. Use \"SET max_expression_depth TO x\" to \
              increase the maximum expression depth."
         )));
     }
-    binder.state().stack_depth += 1;
-    let result = bind_expression_kind(binder, expr, depth, root_expression);
-    binder.state().stack_depth -= 1;
+    binder.state().stack_depth += extra;
+    let result = bind(binder);
+    binder.state().stack_depth -= extra;
     result
 }
 
@@ -80,10 +102,12 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
         ParsedExpressionKind::LambdaRef(_) => bind_lambda_ref(binder, expr, depth),
         ParsedExpressionKind::Comparison(_) => bind_comparison(binder, expr, depth),
         ParsedExpressionKind::Conjunction(_) => bind_conjunction(binder, expr, depth),
-        ParsedExpressionKind::Constant(constant) => Ok(Expression::constant(constant.value.clone()).into()),
+        ParsedExpressionKind::Constant(constant) => {
+            Ok(Expression::constant(constant.value()?.clone()).into())
+        }
         ParsedExpressionKind::Type(_) => Err(Error::not_implemented("binding of type expressions")),
         ParsedExpressionKind::Function(function) => {
-            if is_unnest_function(&function.function_name) {
+            if is_unnest_function(function.function_name().clone()) {
                 binder.bind_unnest(expr, depth, root_expression)
             } else {
                 bind_function_expression(binder, expr, depth)
@@ -95,13 +119,9 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
             if lambda.syntax_type == roastedduck_ast::LambdaSyntaxType::LambdaKeyword {
                 return Ok(BindResult::error("invalid lambda expression"));
             }
-            // The PEG parser produces `A -> (B ->> C)` where the Postgres parser
-            // left-associates to `(A -> B) ->> C`: restructure before binding.
-            if is_double_arrow_rhs(&lambda.expr) {
-                restructure_arrow_chain(expr)?;
-                return binder.bind_expression(expr, depth, false);
-            }
-            let location = expr.query_location;
+            // The 2.0 PEG parser already associates arrow chains. A
+            // double arrow still on the right was explicitly grouped.
+            let location = expr.location();
             let ParsedExpressionKind::Lambda(lambda) = &mut expr.kind else {
                 return Err(Error::internal("expected a lambda expression"));
             };
@@ -118,22 +138,8 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
                     children: vec![*lhs, *body],
                 }),
             );
-            arrow.query_location = location;
+            arrow.set_location(location);
             let result = bind_operator(binder, &mut arrow, depth)?;
-            // The arrow's operands may now be bound: keep them for a retry (e.g. with
-            // correlated columns), like DuckDB restores the original expression.
-            if let BindResult::Unbound(_) = &result
-                && let ParsedExpressionKind::Operator(operator) = &mut arrow.kind
-                && operator.children.len() == 2
-                && let ParsedExpressionKind::Lambda(lambda) = &mut expr.kind
-            {
-                let body = operator.children.pop();
-                let lhs = operator.children.pop();
-                if let (Some(lhs), Some(body)) = (lhs, body) {
-                    *lambda.lhs = lhs;
-                    *lambda.expr = body;
-                }
-            }
             Ok(result)
         }
         ParsedExpressionKind::Operator(_) => bind_operator(binder, expr, depth),
@@ -147,9 +153,6 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
             "STAR expression is not supported here",
         ))),
         ParsedExpressionKind::Window(_) => binder.bind_window(expr, depth),
-        ParsedExpressionKind::Bound(bound) if bound.payload.is::<bind_subquery::PendingSubquery>() => {
-            bind_subquery_expression(binder, expr, depth)
-        }
         ParsedExpressionKind::Default | ParsedExpressionKind::Bound(_) => {
             Err(Error::not_implemented(format!(
                 "Unimplemented expression class in ExpressionBinder::BindExpression: {}",
@@ -160,58 +163,6 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
 }
 
 /// Binds the children named by `select`, in order, keeping the first error.
-/// DuckDB's `IsDoubleArrowRHS`: whether a lambda body is a `->>` operator call.
-fn is_double_arrow_rhs(expr: &ParsedExpression) -> bool {
-    matches!(
-        &expr.kind,
-        ParsedExpressionKind::Function(function)
-            if function.is_operator && function.function_name == "->>" && function.children.len() == 2
-    )
-}
-
-/// DuckDB's `RestructureArrowChain`: `A -> (B ->> C)` becomes `(A -> B) ->> C`.
-fn restructure_arrow_chain(expr: &mut ParsedExpression) -> Result<()> {
-    let placeholder = ParsedExpression::constant(roastedduck_types::Value::null(LogicalType::SQLNULL));
-    let ParsedExpressionKind::Lambda(lambda) = std::mem::replace(&mut expr.kind, placeholder.kind) else {
-        return Err(Error::internal("expected a lambda expression"));
-    };
-    let roastedduck_ast::LambdaExpression {
-        lhs,
-        expr: body,
-        syntax_type,
-    } = lambda;
-    let ParsedExpressionKind::Function(function) = body.kind else {
-        return Err(Error::internal("expected a ->> operator"));
-    };
-    let mut operands = function.children.into_iter();
-    let (Some(middle), Some(right)) = (operands.next(), operands.next()) else {
-        return Err(Error::internal("expected a ->> operator with two operands"));
-    };
-    let inner_lambda = ParsedExpression::new(
-        ExpressionType::Lambda,
-        ParsedExpressionKind::Lambda(roastedduck_ast::LambdaExpression {
-            lhs,
-            expr: Box::new(middle),
-            syntax_type,
-        }),
-    );
-    *expr = ParsedExpression::new(
-        ExpressionType::Function,
-        ParsedExpressionKind::Function(Box::new(roastedduck_ast::FunctionExpression {
-            function_name: "->>".to_owned().into(),
-            schema: String::new().into(),
-            children: vec![inner_lambda, right],
-            filter: None,
-            order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-            distinct: false,
-            is_operator: true,
-            export_state: false,
-            catalog: String::new().into(),
-        })),
-    );
-    Ok(())
-}
-
 fn bind_children<B: ExpressionBinder + ?Sized>(
     binder: &mut B,
     children: Vec<&mut ParsedExpression>,
@@ -238,7 +189,7 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
         return Err(Error::internal("expected a column reference"));
     };
     let names = column.column_names.clone();
-    let location = expr.query_location;
+    let location = expr.location();
     let qualified = binder.qualify_column_name(&names, location)?;
     let mut qualified = match qualified {
         Ok(qualified) => qualified,
@@ -251,18 +202,20 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
                     return binder.bind_expression(&mut function, depth, false);
                 }
             }
-            return Ok(BindResult::Unbound(error.with_position(location)));
+            // The name does not resolve at this level: look for it in the enclosing ones.
+            return bind_in_enclosing_scope(binder, expr, depth, error);
         }
     };
-    qualified.query_location = location;
+    qualified.set_location(location);
     let ParsedExpressionKind::ColumnRef(qualified_column) = &qualified.kind else {
         // A struct extract, struct pack, lambda reference or generated column.
         let alias = qualified.alias.clone();
-        let result = binder.bind_expression(&mut qualified, depth, false)?;
-        return Ok(match result {
-            BindResult::Bound(bound) => BindResult::Bound(bound.with_alias(alias)),
-            unbound @ BindResult::Unbound(_) => unbound,
-        });
+        return match binder.bind_expression(&mut qualified, depth, false)? {
+            BindResult::Bound(bound) => Ok(BindResult::Bound(bound.with_alias(alias))),
+            // An enclosing level may still read the name as a column, as in `z.z` where this
+            // level has a column `z` and `z` is also a table further out.
+            BindResult::Unbound(error) => bind_in_enclosing_scope(binder, expr, depth, error),
+        };
     };
     let qualified_names = qualified_column.column_names.clone();
     let column_name = qualified_names.last().cloned().unwrap_or_default();
@@ -285,11 +238,11 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
         Ok(bound) => {
             binder.state().bound_columns.push(BoundColumnReferenceInfo {
                 name: column_name,
-                query_location: location,
+                location,
             });
             Ok(bound.into())
         }
-        Err(error) => Ok(BindResult::Unbound(error.with_position(location))),
+        Err(error) => Ok(BindResult::Unbound(error.with_location(location))),
     }
 }
 
@@ -342,7 +295,7 @@ fn bind_comparison<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let comparison_type = expr.expression_type;
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Comparison(comparison) = &mut expr.kind else {
         return Err(Error::internal("expected a comparison"));
     };
@@ -364,7 +317,7 @@ fn bind_comparison<B: ExpressionBinder + ?Sized>(
             Error::binder(format!(
                 "Cannot compare values of type {left_type} and type {right_type} - an explicit cast is required"
             ))
-            .with_position(location)
+            .with_location(location)
             .into(),
         ));
     };
@@ -420,7 +373,11 @@ fn bind_cast<B: ExpressionBinder + ?Sized>(
         return Ok(BindResult::Unbound(error));
     }
     let context = binder.binder_ref().context.clone();
-    let target = bind_logical_type(&context, &cast.cast_type)?;
+    let target = bind_type::bind_logical_type_from(
+        &context,
+        &cast.target_logical_type()?,
+        binder.state_ref().initial_stack_depth,
+    )?;
     let child = take_bound(&mut cast.child)?;
     if cast.try_cast && crate::expression_binder::expression_return_type(&child) == target {
         return Ok(child.into());
@@ -434,7 +391,7 @@ fn bind_case<B: ExpressionBinder + ?Sized>(
     expr: &mut ParsedExpression,
     depth: u64,
 ) -> Result<BindResult> {
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Case(case) = &mut expr.kind else {
         return Err(Error::internal("expected a CASE"));
     };
@@ -464,7 +421,7 @@ fn bind_case<B: ExpressionBinder + ?Sized>(
                 "Cannot mix values of type {return_type} and {then_type} in CASE expression - an explicit cast is \
                  required"
             ))
-            .with_position(location)
+            .with_location(location)
         })?;
     }
     let context = binder.binder_ref().context.clone();
@@ -494,7 +451,7 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let between_type = expr.expression_type;
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Between(between) = &mut expr.kind else {
         return Err(Error::internal("expected BETWEEN"));
     };
@@ -512,7 +469,7 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
         Error::binder(format!(
             "Cannot mix values of type {left} and {right} in BETWEEN clause - an explicit cast is required"
         ))
-        .with_position(location)
+        .with_location(location)
     };
     let context = binder.binder_ref().context.clone();
     let common = try_bind_comparison(&context, &input_type, &lower_type, between_type)?
@@ -534,8 +491,9 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
         add_cast_to_type(&context, upper, &common, false)?,
         &common,
     )?;
-    if !input.is_volatile() && !input.has_parameter() && !input.has_subquery() {
-        // Two comparisons are easier on the optimizer; it folds them back into a BETWEEN.
+    // Only duplicate a column reference. Copying a computed input at each
+    // level of nested BETWEEN expressions doubles the tree at every level.
+    if matches!(input.kind, ExpressionKind::ColumnRef(_)) {
         let left = Expression::comparison(ExpressionType::CompareGreaterthanorequalto, input.clone(), lower);
         let right = Expression::comparison(ExpressionType::CompareLessthanorequalto, input, upper);
         return Ok(Expression::conjunction(ExpressionType::ConjunctionAnd, vec![left, right]).into());
@@ -570,9 +528,9 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
     if child.has_parameter() {
         return Err(parameter_not_resolved());
     }
-    if child.return_type.id() != LogicalTypeId::Varchar {
+    if child.return_type.id() != LogicalTypeId::Varchar || child.return_type.is_json_type() {
         return Err(Error::binder("collations are only supported for type varchar")
-            .with_position(child.query_location));
+            .with_location(child.location()));
     }
     let collation_type = LogicalType::with_info(
         LogicalTypeId::Varchar,
@@ -587,12 +545,12 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
         Expression::constant(roastedduck_types::Value::varchar("")),
         &collation_type,
     )?;
-    child.return_type = collation_type;
+    child.set_return_type(collation_type);
     Ok(child.into())
 }
 
 /// The path argument of `variant[...]` / `variant.field` (DuckDB's
-/// `BindExpression(OperatorExpression &)`): a numeric constant index becomes UINTEGER,
+/// `BindExpression(OperatorExpression &)`): an integral constant index becomes UINTEGER,
 /// a constant field name its VARCHAR text.
 fn variant_path_constant(path: &mut ParsedExpression, index: bool) -> Result<()> {
     use roastedduck_function::cast::ValueCast;
@@ -605,7 +563,7 @@ fn variant_path_constant(path: &mut ParsedExpression, index: bool) -> Result<()>
     };
     let value = if index {
         let ty = value.logical_type();
-        if !(ty.is_numeric() || ty.id() == LogicalTypeId::IntegerLiteral) {
+        if !(ty.is_integral() || ty.id() == LogicalTypeId::IntegerLiteral) {
             return Ok(());
         }
         value.default_cast_as(&LogicalType::UINTEGER)?
@@ -664,9 +622,9 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
 ) -> Result<BindResult> {
     let operator_type = expr.expression_type;
     if operator_type == ExpressionType::GroupingFunction {
-        return binder.bind_grouping_function(expr, depth);
+        return crate::expression_binder::scope_resolution::bind_grouping(binder, expr, depth);
     }
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Operator(operator) = &mut expr.kind else {
         return Err(Error::internal("expected an operator"));
     };
@@ -736,10 +694,12 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
                         Some("variant_extract")
                     }
                     LogicalTypeId::Struct | LogicalTypeId::SqlNull => Some("struct_extract"),
+                    // DuckDB 2.0.1: `geom.x` extracts a coordinate.
+                    LogicalTypeId::Geometry => Some("vertex_extract"),
                     _ => {
                         return Ok(BindResult::error(format!(
                             "Cannot extract field {name} from expression \"{base}\" because it is not a struct, union, \
-                         map, or json"
+                         map, json or geometry"
                         )));
                     }
                 }
@@ -771,8 +731,8 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
     if let Some(name) = function_name {
         let children = std::mem::take(&mut operator.children);
         let mut function = crate::expression_binder::function_call(name, children);
-        function.query_location = location;
-        return binder.bind_expression(&mut function, depth, false);
+        function.set_location(location);
+        return bind_function::bind_operator_as_function(binder, &mut function, depth);
     }
     let mut children = Vec::with_capacity(operator.children.len());
     for child in &mut operator.children {
@@ -824,7 +784,7 @@ fn resolve_coalesce_type(
     context: &crate::context::ClientContext,
     operator_type: ExpressionType,
     children: &mut Vec<Expression>,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<LogicalType> {
     let Some(first) = children.first() else {
         return Err(Error::internal("IN requires at least a single child node"));
@@ -854,7 +814,7 @@ fn resolve_coalesce_type(
                      required"
                 )
             };
-            Error::binder(message).with_position(location)
+            Error::binder(message).with_location(location)
         })?;
     }
     let mut cast_children = Vec::with_capacity(children.len());
@@ -868,6 +828,12 @@ fn resolve_coalesce_type(
     }
     *children = cast_children;
     Ok(max_type)
+}
+
+/// `PreparedStatement::AllowsUserVariableFallback`: a parameter without a value reads the
+/// user variable of its name unless it is positional (`?`, `$1`).
+pub fn allows_user_variable_fallback(identifier: &[u8]) -> bool {
+    identifier.first().is_some_and(|first| !first.is_ascii_digit())
 }
 
 /// DuckDB's `BindExpression(ParameterExpression &)`.
@@ -887,6 +853,15 @@ fn bind_parameter<B: ExpressionBinder + ?Sized>(
             .get(&identifier)
             .map(|data| (data.value.clone(), parameters.return_type(&identifier)))
     });
+    // No value: outside `PREPARE`, a named parameter reads the user variable of its name
+    // (`SET VARIABLE`, DuckDB 2.0's `$name`).
+    if !matches!(supplied, Some(Some(_)))
+        && inner.binding_mode() != crate::binder::BindingMode::Prepare
+        && allows_user_variable_fallback(&identifier)
+        && let Some(value) = inner.context.user_variables.get(&identifier)
+    {
+        return Ok(Expression::constant(value.clone()).with_alias(alias).into());
+    }
     let Some(supplied) = supplied else {
         return Err(Error::binder(
             "Unexpected prepared parameter. This type of statement can't be prepared!",
@@ -919,14 +894,11 @@ fn bind_positional_reference<B: ExpressionBinder + ?Sized>(
     let ParsedExpressionKind::PositionalReference(reference) = &expr.kind else {
         return Err(Error::internal("expected a positional reference"));
     };
-    if depth != 0 {
-        return Err(Error::internal(
-            "Positional reference expression could not be bound",
-        ));
-    }
+    // Alias expansion can copy an outer position into a correlated subquery.
+    // Resolve it here, in the scope that owns the position.
     let mut column = binder.binder_ref().bind_context.position_to_column(reference)?;
     column.alias = std::mem::take(&mut expr.alias);
-    column.query_location = expr.query_location;
+    column.set_location(expr.location());
     *expr = column;
     binder.bind_expression(expr, depth, root_expression)
 }

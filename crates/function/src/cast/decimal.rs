@@ -13,9 +13,21 @@ use super::executor::{RowError, RowResult, addressable, cast_rows, try_map_strin
 use super::numeric::CastNumber;
 use super::parse::parse_decimal;
 
+/// A table, because casts need a power or two for every row.
+const POWERS_OF_TEN: [i128; 39] = {
+    let mut powers = [1; 39];
+    let mut exponent = 1;
+    while exponent < powers.len() {
+        powers[exponent] = powers[exponent - 1] * 10;
+        exponent += 1;
+    }
+    powers
+};
+
 /// `10^exponent` for DECIMAL arithmetic (`exponent <= 38`).
+#[inline]
 fn pow10(exponent: u8) -> i128 {
-    10i128.pow(u32::from(exponent))
+    POWERS_OF_TEN[usize::from(exponent)]
 }
 
 /// `NumericHelper::DOUBLE_POWERS_OF_TEN`: correctly rounded `1e0` .. `1e39`.
@@ -83,6 +95,7 @@ fn printf_f(value: f64) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cold]
 fn could_not_cast(value: &str, width: u8, scale: u8) -> RowError {
     RowError::Invalid(format!(
         "Could not cast value {value} to DECIMAL({width},{scale})"
@@ -97,17 +110,18 @@ pub(super) trait ToDecimal: Copy {
 
 impl ToDecimal for bool {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        Ok(match (self, width > scale) {
-            (true, true) => pow10(scale),
-            (true, false) => 1,
-            (false, _) => 0,
-        })
+        match (self, width > scale) {
+            (true, true) => Ok(pow10(scale)),
+            (true, false) => Err(could_not_cast("true", width, scale)),
+            (false, _) => Ok(0),
+        }
     }
 }
 
 macro_rules! integer_to_decimal {
     ($($ty:ty),*) => {$(
         impl ToDecimal for $ty {
+            #[inline]
             #[allow(unused_comparisons, clippy::cast_lossless)]
             fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
                 let value = self as i128;
@@ -134,25 +148,24 @@ impl ToDecimal for u128 {
 }
 
 /// DuckDB's `DoubleToDecimalCast`: scale, round half away from zero, range check.
-fn float_to_decimal(input: f64, narrow: impl Fn(f64) -> f64, width: u8, scale: u8) -> RowResult<i128> {
+fn float_to_decimal(input: f64, width: u8, scale: u8) -> RowResult<i128> {
     let rounded = (input * double_pow10(scale)).round();
     let limit = double_pow10(width);
     if rounded <= -limit || rounded >= limit || !rounded.is_finite() {
         return Err(could_not_cast(&printf_f(input), width, scale));
     }
-    // The rounded value goes back through the source type before the integer cast.
-    Ok(narrow(rounded) as i128)
+    Ok(rounded as i128)
 }
 
 impl ToDecimal for f32 {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        float_to_decimal(self.into(), |v| f64::from(v as f32), width, scale)
+        float_to_decimal(self.into(), width, scale)
     }
 }
 
 impl ToDecimal for f64 {
     fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
-        float_to_decimal(self, |v| v, width, scale)
+        float_to_decimal(self, width, scale)
     }
 }
 
@@ -233,45 +246,43 @@ fn representable_exactly(
     }
 }
 
-/// DuckDB's `Cast::Operation<SRC, DOUBLE>` for a DECIMAL storage value.
-fn storage_to_f64(value: i128, storage: PhysicalType) -> f64 {
-    if storage == PhysicalType::Int128 {
-        super::numeric::i128_to_f64(value)
-    } else {
-        value as f64
-    }
-}
-
-/// DuckDB's `Cast::Operation<SRC, FLOAT>` for a DECIMAL storage value.
-fn storage_to_f32(value: i128, storage: PhysicalType) -> f32 {
-    if storage == PhysicalType::Int128 {
-        super::numeric::i128_to_f64(value) as f32
-    } else {
-        value as f32
-    }
+/// The slow path of DuckDB 2.0.1's `TryCastDecimalToFloatingPoint`: the decimal's digits
+/// rounded correctly to the nearest float (`compute_float` of `fast_float`; Rust's parser
+/// rounds correctly too).
+fn correctly_rounded<T: std::str::FromStr>(unscaled: i128, scale: u8, fallback: impl FnOnce() -> T) -> T {
+    format!("{unscaled}e-{scale}").parse().unwrap_or_else(|_| fallback())
 }
 
 impl FromDecimal for f64 {
+    /// DuckDB 2.0.1's `TryCastDecimalToFloatingPoint<SRC, double>`: a value that is exact
+    /// in a double with a scale of at most 22 is divided by the exact power of ten; any
+    /// other is rounded correctly from its digits.
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale);
-        if scale == 0 || representable_exactly(unscaled, storage, 1 << 53, PhysicalType::Int32) {
-            return Ok(storage_to_f64(unscaled, storage) / power);
+        if scale == 0 || (scale <= 22 && representable_exactly(unscaled, storage, 1 << 53, PhysicalType::Int32)) {
+            return Ok(unscaled as f64 / power);
         }
-        let divisor = pow10(scale);
-        let (div, rem) = (unscaled / divisor, unscaled % divisor);
-        Ok(storage_to_f64(div, storage) + storage_to_f64(rem, storage) / power)
+        Ok(correctly_rounded(unscaled, scale, || {
+            let divisor = pow10(scale);
+            let (div, rem) = (unscaled / divisor, unscaled % divisor);
+            div as f64 + rem as f64 / power
+        }))
     }
 }
 
 impl FromDecimal for f32 {
+    /// DuckDB 2.0.1's `TryCastDecimalToFloatingPoint<SRC, float>` (fast path up to a scale
+    /// of 10).
     fn from_decimal(unscaled: i128, storage: PhysicalType, scale: u8) -> RowResult<Self> {
         let power = double_pow10(scale) as f32;
-        if scale == 0 || representable_exactly(unscaled, storage, 1 << 24, PhysicalType::Int16) {
-            return Ok(storage_to_f32(unscaled, storage) / power);
+        if scale == 0 || (scale <= 10 && representable_exactly(unscaled, storage, 1 << 24, PhysicalType::Int16)) {
+            return Ok(unscaled as f32 / power);
         }
-        let divisor = pow10(scale);
-        let (div, rem) = (unscaled / divisor, unscaled % divisor);
-        Ok(storage_to_f32(div, storage) + storage_to_f32(rem, storage) / power)
+        Ok(correctly_rounded(unscaled, scale, || {
+            let divisor = pow10(scale);
+            let (div, rem) = (unscaled / divisor, unscaled % divisor);
+            div as f32 + rem as f32 / power
+        }))
     }
 }
 
@@ -288,6 +299,7 @@ fn from_decimal_kernel<D: FromDecimal>(source_type: &LogicalType) -> Option<Boun
 }
 
 /// `Casting value "1.5" to type DECIMAL(1,0) failed: value is out of range!`
+#[cold]
 fn rescale_error(value: i128, width: u8, scale: u8, target: &LogicalType) -> RowError {
     let mut text = Vec::new();
     format::write_decimal(value, width, scale, &mut text);
@@ -299,6 +311,7 @@ fn rescale_error(value: i128, width: u8, scale: u8, target: &LogicalType) -> Row
 
 /// DECIMAL -> DECIMAL (DuckDB's `DecimalDecimalCastSwitch`): scale up with a range check
 /// or scale down rounding half away from zero.
+#[inline]
 fn rescale(
     value: i128,
     (source_width, source_scale): (u8, u8),
@@ -404,7 +417,7 @@ mod tests {
         assert!(
             matches!(1e30f64.to_decimal(18, 3), Err(RowError::Invalid(m)) if m == "Could not cast value 1000000000000000019884624838656.000000 to DECIMAL(18,3)")
         );
-        assert_eq!(true.to_decimal(1, 1), Ok(1));
+        assert!(true.to_decimal(1, 1).is_err());
         assert_eq!(true.to_decimal(3, 1), Ok(10));
     }
 

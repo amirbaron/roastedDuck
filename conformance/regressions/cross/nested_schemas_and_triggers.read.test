@@ -1,0 +1,108 @@
+# name: conformance/regressions/cross/nested_schemas_and_triggers.read.test
+# description: Opens the file nested_schemas_and_triggers.write.test wrote (with either engine): the
+#              checkpoint loads the nested schemas and the trigger, the WAL replays the rest, the
+#              stored triggers fire on new statements, and the database checkpoints and reopens.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/nested_schemas_and_triggers.db' AS db;
+
+query TT
+SELECT schema_name, parent_schema FROM duckdb_schemas() WHERE database_name = 'db' AND NOT internal ORDER BY ALL;
+----
+a	NULL
+b	a
+c	b
+
+query TTTTT
+SELECT schema_name, trigger_name, table_name, columns, sql FROM duckdb_triggers() WHERE database_name = 'db' ORDER BY ALL;
+----
+b	audit_ins	people	[]	CREATE TRIGGER audit_ins AFTER INSERT ON a.b.people REFERENCING NEW TABLE AS new_people FOR EACH STATEMENT INSERT INTO a.b.audit SELECT 'insert', count_star() FROM new_people;
+b	stats_upd	people	[]	CREATE TRIGGER stats_upd AFTER UPDATE ON a.b.people REFERENCING NEW TABLE AS n OLD TABLE AS o FOR EACH STATEMENT UPDATE a.b.age_statistics SET total_age = ((total_age - (SELECT COALESCE(sum(age), 0) FROM o)) + (SELECT COALESCE(sum(age), 0) FROM n));
+b	upd_of	t2	[full_name]	CREATE TRIGGER upd_of AFTER UPDATE OF full_name ON a.b.t2 FOR EACH STATEMENT INSERT INTO a.b.audit (VALUES ('rename', NULL));
+
+query ITI
+SELECT * FROM db.a.b.people ORDER BY id;
+----
+1	a	31
+2	b	41
+3	c	51
+
+query IT
+SELECT * FROM db.a.b.t2;
+----
+1	y
+
+query TI
+SELECT * FROM db.a.b.audit ORDER BY ALL;
+----
+insert	1
+insert	2
+rename	NULL
+
+query II
+SELECT * FROM db.a.b.age_statistics;
+----
+2	73
+
+query IT
+SELECT * FROM db.a.b.c.t ORDER BY i;
+----
+10	one
+11	two
+
+query I
+SELECT twice FROM db.a.b.c.v ORDER BY ALL;
+----
+20
+22
+
+# The stored triggers fire; their bodies resolve names in the current database.
+statement ok
+USE db;
+
+statement ok
+INSERT INTO db.a.b.people VALUES (4, 'd', 60);
+
+statement ok
+UPDATE db.a.b.people SET age = age + 1 WHERE id = 4;
+
+query TI
+SELECT * FROM db.a.b.audit ORDER BY ALL;
+----
+insert	1
+insert	1
+insert	2
+rename	NULL
+
+query II
+SELECT * FROM db.a.b.age_statistics;
+----
+2	74
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/nested_schemas_and_triggers.db' AS db;
+
+query I
+SELECT count(*) FROM duckdb_triggers() WHERE database_name = 'db';
+----
+3
+
+query I
+SELECT nextval('db.a.b.c.s');
+----
+12

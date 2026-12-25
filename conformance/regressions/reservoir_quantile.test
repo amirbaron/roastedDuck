@@ -1,0 +1,34 @@
+# Independent streams per group, NULLs consume no draws. Check exact rows across chunks.
+query ITIR
+WITH vals AS (SELECT i%3 AS g, i, CASE WHEN i%7<>0 THEN i END AS x FROM range(10000) t(i))
+SELECT g, reservoir_quantile(x, [0,.25,.5,.75,1], 13 ORDER BY i) AS sampled,
+reservoir_quantile(x, .5, 1 ORDER BY i) AS singleton,
+reservoir_quantile(x::DECIMAL(20,2), .5, 13 ORDER BY i) AS dec_sample FROM vals GROUP BY g ORDER BY g
+----
+0	[948, 2640, 5190, 7440, 8685]	4842	5190.00
+1	[946, 2641, 5188, 7438, 8686]	4843	5188.00
+2	[947, 2642, 5189, 7439, 8684]	4841	5189.00
+
+# Named parameters can skip the median, and calls also work as window and list aggregates.
+query IITITT
+SELECT reservoir_quantile(i), reservoir_quantile(i, sample_size := 8),
+       reservoir_quantile(i, sample_size := 8, quantile := [0.25,0.75]),
+       list_aggr([1,2,NULL], 'reservoir_quantile'),
+       typeof(sum(arg := 1)), typeof(sum(1)) FROM range(20) t(i)
+----
+9	6	[2, 13]	1	DECIMAL(38,0)	HUGEINT
+
+query I
+SELECT reservoir_quantile(i, sample_size := 8) OVER () FROM range(20) t(i) LIMIT 1
+----
+6
+
+statement error
+SELECT reservoir_quantile(x := i, sample_size := 8) FROM range(20) t(i)
+----
+No function matches
+
+statement error
+SELECT reservoir_quantile(i, NULL::DOUBLE[]) FROM range(20) t(i)
+----
+QUANTILE parameter cannot be NULL

@@ -1,0 +1,74 @@
+# name: conformance/regressions/string_functions_without_unicode.test
+# description: length, ILIKE and trim take short cuts for strings without unicode
+# group: [regressions]
+
+load __TEST_DIR__/string_functions_without_unicode.db
+
+statement ok
+CREATE TABLE t(i INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 'abc'), (2, '  Quick FOX  '), (3, NULL), (4, '')
+
+query IIIII
+SELECT i, length(s), length_grapheme(s), s ILIKE '%fox%', '[' || trim(s) || ']' FROM t ORDER BY i
+----
+1	3	3	false	[abc]
+2	13	13	true	[Quick FOX]
+3	NULL	NULL	NULL	NULL
+4	0	0	false	[]
+
+query II
+SELECT i, s NOT ILIKE 'A_C' FROM t ORDER BY i
+----
+1	false
+2	true
+3	NULL
+4	true
+
+query III
+SELECT i, '[' || rtrim(s, 'c X') || ']', '[' || ltrim(s, left(s, 1)) || ']' FROM t ORDER BY i
+----
+1	[ab]	[bc]
+2	[  Quick FO]	[Quick FOX  ]
+3	NULL	NULL
+4	[]	[]
+
+# unicode that arrives later: in the same transaction, by an update and after a checkpoint
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t VALUES (5, 'שלום'), (6, chr(12288) || 'É fóx' || chr(160))
+
+query IIIII
+SELECT i, length(s), strlen(s), s ILIKE '%é%', '[' || trim(s) || ']' FROM t WHERE i > 4 ORDER BY i
+----
+5	4	8	false	[שלום]
+6	7	12	true	[É fóx]
+
+statement ok
+ROLLBACK
+
+statement ok
+CHECKPOINT
+
+statement ok
+UPDATE t SET s = 'aé' WHERE i = 1
+
+query III
+SELECT i, length(s), rtrim(s, 'é') FROM t WHERE i = 1
+----
+1	2	a
+
+statement ok
+CHECKPOINT
+
+query III
+SELECT i, length(s), length(s || 'ß') FROM t ORDER BY i
+----
+1	2	3
+2	13	14
+3	NULL	NULL
+4	0	1

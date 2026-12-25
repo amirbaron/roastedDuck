@@ -67,7 +67,7 @@ fn function_cost(name: impl AsRef<[u8]>) -> u64 {
 }
 
 /// The estimated cost of evaluating `expression` (DuckDB's `ExpressionHeuristics::Cost`).
-fn cost(expression: &Expression) -> u64 {
+pub(crate) fn cost(expression: &Expression) -> u64 {
     match &expression.kind {
         ExpressionKind::Case(case) => {
             case.case_checks

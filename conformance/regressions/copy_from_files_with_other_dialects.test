@@ -1,0 +1,118 @@
+# name: conformance/regressions/copy_from_files_with_other_dialects.test
+# description: COPY from several CSV files finds the dialect of each file
+# group: [regressions]
+
+statement ok
+CREATE TABLE first AS SELECT * FROM (VALUES (1, 'x'), (2, 'y')) v(a, b);
+
+statement ok
+CREATE TABLE second AS SELECT * FROM (VALUES (3, 'z'), (4, 'w')) v(a, b);
+
+statement ok
+CREATE TABLE target(a INTEGER, b VARCHAR);
+
+# other line endings
+statement ok
+COPY first TO '__TEST_DIR__/dialects_0_1.csv' (FORMAT csv);
+
+statement ok
+COPY second TO '__TEST_DIR__/dialects_0_2.csv' (FORMAT csv, NEW_LINE '\r\n');
+
+statement ok
+COPY target FROM '__TEST_DIR__/dialects_0_*.csv';
+
+query II
+SELECT * FROM target ORDER BY a;
+----
+1	x
+2	y
+3	z
+4	w
+
+statement ok
+DELETE FROM target;
+
+# no header
+statement ok
+COPY first TO '__TEST_DIR__/dialects_1_1.csv' (FORMAT csv);
+
+statement ok
+COPY second TO '__TEST_DIR__/dialects_1_2.csv' (FORMAT csv, HEADER false);
+
+statement ok
+COPY target FROM '__TEST_DIR__/dialects_1_*.csv';
+
+query II
+SELECT * FROM target ORDER BY a;
+----
+1	x
+2	y
+3	z
+4	w
+
+statement ok
+DELETE FROM target;
+
+# another delimiter
+statement ok
+COPY first TO '__TEST_DIR__/dialects_2_1.csv' (FORMAT csv);
+
+statement ok
+COPY second TO '__TEST_DIR__/dialects_2_2.csv' (FORMAT csv, DELIMITER ';');
+
+statement ok
+COPY target FROM '__TEST_DIR__/dialects_2_*.csv';
+
+query II
+SELECT * FROM target ORDER BY a;
+----
+1	x
+2	y
+3	z
+4	w
+
+statement ok
+DELETE FROM target;
+
+# all of them
+statement ok
+COPY first TO '__TEST_DIR__/dialects_3_1.csv' (FORMAT csv);
+
+statement ok
+COPY second TO '__TEST_DIR__/dialects_3_2.csv' (FORMAT csv, DELIMITER '|', HEADER false, NEW_LINE '\r\n');
+
+statement ok
+COPY target FROM '__TEST_DIR__/dialects_3_*.csv';
+
+query II
+SELECT * FROM target ORDER BY a;
+----
+1	x
+2	y
+3	z
+4	w
+
+statement ok
+DELETE FROM target;
+
+# a file with another number of columns is an error, also with "ignore_errors"
+statement ok
+COPY first TO '__TEST_DIR__/dialects_columns_1.csv' (FORMAT csv);
+
+statement ok
+COPY (SELECT a, b, 5 AS c FROM second) TO '__TEST_DIR__/dialects_columns_2.csv' (FORMAT csv, NEW_LINE '\r\n');
+
+statement error
+COPY target FROM '__TEST_DIR__/dialects_columns_*.csv';
+----
+dialects_columns_2.csv
+
+statement error
+COPY target FROM '__TEST_DIR__/dialects_columns_*.csv' (IGNORE_ERRORS);
+----
+dialects_columns_2.csv
+
+query I
+SELECT count(*) FROM target;
+----
+0

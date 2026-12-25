@@ -3,15 +3,17 @@
 //! `ICUCalendarDiff`) over TIMESTAMPTZ.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, FunctionState, Monotonicity, ScalarFunction, ScalarFunctionSet, Stability,
+};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, binary, str_at, ternary};
+use roastedduck_functions::temporal::difference_in_units;
 use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, MONDAY, field};
 use crate::icu_datefunc::{self, BindData, CalendarPtr, get_time_unsafe, set_time, subtract_field};
 use crate::icu_datetrunc::{PartTrunc, truncation_factory};
-use crate::icu4c::calendar::{Calendar, field};
-use crate::icu4c::grego::MONDAY;
 
 /// `ICUDateFunc::part_sub_t`: the number of parts between two instants.
 pub(crate) type PartSub = fn(&mut Calendar, Timestamp, Timestamp) -> Result<i64>;
@@ -19,21 +21,25 @@ pub(crate) type PartSub = fn(&mut Calendar, Timestamp, Timestamp) -> Result<i64>
 // ICU only has 32 bit precision for date parts, so it can overflow a high resolution.
 // Since there is no difference between ICU and the obvious calculations, we make these
 // using the DuckDB internal type.
-#[allow(clippy::unnecessary_wraps)] // the signature of the function pointer it is used as
 fn subtract_microsecond(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(end_date.0.wrapping_sub(start_date.0))
+    end_date.0.checked_sub(start_date.0).ok_or_else(|| {
+        Error::out_of_range(format!(
+            "Overflow in subtraction of INT64 ({} - {})!",
+            end_date.0, start_date.0
+        ))
+    })
 }
 
-fn subtract_millisecond(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_MSEC)
+fn subtract_millisecond(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_MSEC)
 }
 
-fn subtract_second(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_SEC)
+fn subtract_second(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_SEC)
 }
 
-fn subtract_minute(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_MINUTE)
+fn subtract_minute(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_MINUTE)
 }
 
 fn subtract_hour(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
@@ -204,10 +210,43 @@ fn date_sub_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vecto
 /// `ICUCalendarDiff::ICUDateDiffFunction`.
 fn date_diff_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     part_rows(args, state, result, |calendar, part, start_date, end_date| {
+        // date_diff counts boundaries, while date_sub requires a full era.
+        if part == Part::Era {
+            set_time(calendar, start_date);
+            let start = icu_datefunc::extract_field(calendar, field::ERA)?;
+            set_time(calendar, end_date);
+            let end = icu_datefunc::extract_field(calendar, field::ERA)?;
+            return Ok(i64::from(end) - i64::from(start));
+        }
         let trunc_func = diff_truncation_factory(part)?;
         let sub_func = subtract_factory(part)?;
         difference(calendar, start_date, end_date, trunc_func, sub_func)
     })
+}
+
+/// A later start decreases the difference and a later end increases it.
+fn bind_difference(
+    function: &mut ScalarFunction,
+    input: &BindInput<'_>,
+) -> Result<Option<std::sync::Arc<dyn FunctionData>>> {
+    if let Some(Some(value)) = input.constants.first()
+        && !value.is_null()
+        && let Ok(part) = Part::parse(&value.to_varchar()?)
+    {
+        // ICU skips year zero. Whole eras can also start within a year.
+        let monotone = match function.name.as_bytes() {
+            b"date_diff" | b"datediff" => !matches!(part, Part::Decade | Part::Century | Part::Millennium),
+            _ => !matches!(part, Part::Era),
+        };
+        if monotone {
+            function.argument_monotonicity = &[
+                None,
+                Some(Monotonicity::NonIncreasing),
+                Some(Monotonicity::NonDecreasing),
+            ];
+        }
+    }
+    icu_datefunc::bind(function, input)
 }
 
 /// One `(VARCHAR, TIMESTAMPTZ, TIMESTAMPTZ) -> BIGINT` set.
@@ -227,9 +266,30 @@ fn part_set(
             LogicalType::BIGINT,
             kernel,
         )
-        .with_bind(icu_datefunc::bind),
+        .with_bind(bind_difference),
     );
-    set
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
+}
+
+icu_datefunc::ns_kernel!(date_diff_rows_ns, date_diff_rows, [1, 2]);
+
+/// The `date_diff` set: 2.0.1 adds the `TIMESTAMPTZ_NS` overload (`ICUCalendarDiff::AddFunctions`).
+fn diff_set(name: &str) -> ScalarFunctionSet {
+    let mut set = part_set(name, date_diff_rows);
+    set.add(
+        ScalarFunction::new(
+            name,
+            vec![
+                LogicalType::VARCHAR,
+                LogicalType::TIMESTAMP_TZ_NS,
+                LogicalType::TIMESTAMP_TZ_NS,
+            ],
+            LogicalType::BIGINT,
+            date_diff_rows_ns,
+        )
+        .with_bind(bind_difference),
+    );
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// `RegisterICUDateSubFunctions`.
@@ -237,7 +297,7 @@ pub(crate) fn date_sub_functions() -> Vec<ScalarFunctionSet> {
     vec![
         part_set("date_sub", date_sub_rows),
         part_set("datesub", date_sub_rows),
-        part_set("date_diff", date_diff_rows),
-        part_set("datediff", date_diff_rows),
+        diff_set("date_diff"),
+        diff_set("datediff"),
     ]
 }

@@ -6,9 +6,9 @@ improvements are useful contributions. Start with the
 
 ## Branches
 
-`main` is the integration branch. The current maintenance/release branch is
-`v1.5-variegata`, matching DuckDB's branch name for the 1.5 series. Release tags
-and package versions follow the compatibility target, beginning with `v1.5.6`.
+`main` is the integration branch. The release branch is `v2.0-cyanoptera`, matching
+DuckDB's branch name for the 2.0 series; `v1.5-variegata` keeps the 1.5.6 releases.
+Release tags and package versions follow the compatibility target, such as `v2.0.1`.
 Preview status and known exceptions are recorded separately from the version.
 Historical upstream version branches are added when a corresponding port is
 maintained; their names alone would not establish compatibility.

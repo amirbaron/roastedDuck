@@ -1,6 +1,5 @@
-//! Extraction of the join relations (DuckDB's `RelationManager`): the inputs of a tree of
-//! inner joins and cross products, with their statistics, and the filters and join
-//! conditions that connect them.
+//! Extraction of the relations of a join tree (DuckDB's `RelationManager`): the inputs of
+//! its reorderable joins, optimized on their own, with their statistics.
 //!
 //! DuckDB keeps pointers to the relations and filter operators inside the plan; here they
 //! are addressed by their path of child indexes from the root of the plan being
@@ -9,627 +8,625 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use roastedduck_ast::{ExpressionType, JoinType};
-use roastedduck_common::Result;
+use roastedduck_ast::JoinType;
+use roastedduck_common::{Error, Result};
+use roastedduck_planner::operator::{GroupingSet, LogicalAggregate, LogicalComparisonJoin};
 use roastedduck_planner::{
-    BoundLimitNode, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
+    ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
 
-use super::JoinOrderOptimizer;
-use super::cardinality_estimator::DEFAULT_SEMI_ANTI_SELECTIVITY;
-use super::query_graph_manager::FilterInfo;
-use super::relation_set::RelationSet;
-use super::relation_statistics::{
-    DEFAULT_SELECTIVITY, RelationStats, combine_stats_of_non_reorderable_operator, extract_aggregation_stats,
-    extract_get_stats, extract_projection_stats, extract_window_stats, uniform_stats,
+use super::predicate::{RelationColumn, is_equality};
+use super::reorderable::{
+    is_non_reorderable, is_projected_recursive_reference, join_is_reorderable, needs_relation,
 };
-use crate::expression_util::visit_column_refs;
+use super::{CteScope, JoinOrderOptimizer};
+use crate::filter_pushdown::table_references;
+use crate::relation_statistics::{
+    ColumnLookup, ColumnStats, DistinctCount, DomainEvidence, RelationStats,
+    estimate_semi_anti_join_operator, extract_aggregation_stats, extract_operator_stats,
+};
 
 /// The path of child indexes from the root to an operator.
 pub type OpPath = Vec<usize>;
 
 /// The operator at `path` below `root`.
+pub fn node<'a>(root: &'a LogicalOperator, path: &[usize]) -> &'a LogicalOperator {
+    path.iter().fold(root, |op, &index| &op.children[index])
+}
+
 pub fn node_mut<'a>(root: &'a mut LogicalOperator, path: &[usize]) -> &'a mut LogicalOperator {
     path.iter().fold(root, |op, &index| &mut op.children[index])
 }
 
-/// A join input (DuckDB's `SingleJoinRelation`).
-#[derive(Debug)]
-pub struct SingleJoinRelation {
-    pub path: OpPath,
-    pub stats: RelationStats,
-}
-
-/// Collects the relations of a join tree (DuckDB's `RelationManager`).
-#[derive(Debug, Default)]
-pub struct RelationManager {
-    pub relations: Vec<SingleJoinRelation>,
-    /// The relation each table index belongs to.
-    pub relation_mapping: HashMap<u64, usize>,
-    /// Relations that forced cross products may not combine (right sides of SEMI/ANTI).
-    pub no_cross_product_relations: BTreeSet<usize>,
-}
-
-/// Operators that start a relation (DuckDB's `OperatorNeedsRelation`).
-const fn operator_needs_relation(op_type: LogicalOperatorType) -> bool {
-    matches!(
-        op_type,
-        LogicalOperatorType::LogicalProjection
-            | LogicalOperatorType::LogicalExpressionGet
-            | LogicalOperatorType::LogicalGet
-            | LogicalOperatorType::LogicalUnnest
-            | LogicalOperatorType::LogicalDelimGet
-            | LogicalOperatorType::LogicalAggregateAndGroupBy
-            | LogicalOperatorType::LogicalWindow
-            | LogicalOperatorType::LogicalSample
-    )
-}
-
-/// Operators whose inputs are optimized separately (DuckDB's `OperatorIsNonReorderable`).
-const fn operator_is_non_reorderable(op_type: LogicalOperatorType) -> bool {
-    matches!(
-        op_type,
-        LogicalOperatorType::LogicalUnion
-            | LogicalOperatorType::LogicalExcept
-            | LogicalOperatorType::LogicalIntersect
-            | LogicalOperatorType::LogicalAnyJoin
-            | LogicalOperatorType::LogicalAsofJoin
-    )
-}
-
-fn contains_column_ref(expression: &Expression) -> bool {
-    let mut found = false;
-    visit_column_refs(expression, &mut |_| found = true);
-    found
-}
-
-/// Whether a join may be reordered: cross products, and inner/semi/anti comparison
-/// joins with a condition between columns of both sides (DuckDB's `JoinIsReorderable`).
-fn join_is_reorderable(op: &LogicalOperator) -> bool {
-    match &op.kind {
-        LogicalKind::CrossProduct => true,
-        LogicalKind::ComparisonJoin(join)
-            if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin =>
-        {
-            matches!(join.join_type, JoinType::Inner | JoinType::Semi | JoinType::Anti)
-                && join.conditions.iter().any(|condition| {
-                    contains_column_ref(&condition.left) && contains_column_ref(&condition.right)
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Whether a chain of single-child operators ends in a non-reorderable operator or a
-/// leaf (DuckDB's `HasNonReorderableChild`).
-fn has_non_reorderable_child(op: &LogicalOperator) -> bool {
-    let mut current = op;
-    while current.children.len() == 1 {
-        let op_type = current.operator_type();
-        if operator_needs_relation(op_type) || operator_is_non_reorderable(op_type) {
-            return true;
-        }
-        current = &current.children[0];
-        if current.operator_type() == LogicalOperatorType::LogicalComparisonJoin
-            && !join_is_reorderable(current)
-        {
-            return true;
-        }
-    }
-    current.children.is_empty()
-}
-
-/// Caps the stats by a constant LIMIT above the relation (DuckDB's `ModifyStatsIfLimit`).
-fn modify_stats_if_limit(limit: Option<u64>, stats: &mut RelationStats) {
-    if let Some(limit) = limit {
-        stats.cardinality = stats.cardinality.min(limit);
-    }
-}
-
-/// Replaces a child with a placeholder and returns it.
-fn take_child(op: &mut LogicalOperator, index: usize) -> LogicalOperator {
+/// Takes an operator out of the plan, leaving one without columns.
+pub fn take_operator(op: &mut LogicalOperator) -> LogicalOperator {
     std::mem::replace(
-        &mut op.children[index],
+        op,
         LogicalOperator::new(LogicalKind::DummyScan {
             table_index: u64::MAX,
         }),
     )
 }
 
+/// An input of the join tree (DuckDB's `SingleJoinRelation`).
+#[derive(Debug)]
+pub struct Relation {
+    pub path: OpPath,
+    /// A column for each binding of the operator, in the same order.
+    pub stats: RelationStats,
+}
+
+/// Where [`RelationManager::extract`] is in the plan.
+#[derive(Clone, Copy)]
+struct Position<'a> {
+    path: &'a [usize],
+    /// Whether the parent is a join with an equality.
+    is_below_equality: bool,
+}
+
+/// The relations of a join tree.
+#[derive(Debug)]
+pub struct RelationManager {
+    pub relations: Vec<Relation>,
+    /// The filters and joins whose predicates can be moved, those evaluated first last.
+    pub filter_operators: Vec<OpPath>,
+    /// The relation each table index belongs to.
+    relation_of_table: HashMap<u64, usize>,
+    columns: HashMap<ColumnBinding, RelationColumn>,
+    /// The relation of each operator that is one, by its node id.
+    relation_of_operator: HashMap<u64, usize>,
+    /// Whether all relations have statistics; without, their joins keep their order.
+    has_complete_stats: bool,
+}
+
 impl RelationManager {
-    pub fn relation_stats(&self) -> Vec<RelationStats> {
-        self.relations
-            .iter()
-            .map(|relation| relation.stats.clone())
-            .collect()
-    }
-
-    /// DuckDB's `AddAggregateOrWindowRelation`: every table index of the operator maps to
-    /// the new relation.
-    fn add_aggregate_or_window_relation(
-        &mut self,
-        root: &mut LogicalOperator,
-        path: &[usize],
-        stats: RelationStats,
-    ) {
-        let relation_id = self.relations.len();
-        let op = node_mut(root, path);
-        for binding in op.column_bindings() {
-            self.relation_mapping
-                .entry(binding.table_index)
-                .or_insert(relation_id);
-        }
-        op.estimated_cardinality = Some(stats.cardinality);
-        self.relations.push(SingleJoinRelation {
-            path: path.to_vec(),
-            stats,
-        });
-    }
-
-    /// DuckDB's `AddRelation`.
-    fn add_relation(&mut self, root: &mut LogicalOperator, path: &[usize], stats: RelationStats) {
-        let relation_id = self.relations.len();
-        let op = node_mut(root, path);
-        let table_indexes = op.table_indexes();
-        let is_mark = matches!(&op.kind, LogicalKind::ComparisonJoin(join)
-            if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin && join.join_type == JoinType::Mark);
-        let get_all_child_bindings = match op.operator_type() {
-            LogicalOperatorType::LogicalUnnest => true,
-            LogicalOperatorType::LogicalGet => !op.children.is_empty(),
-            _ => false,
+    /// Collects the relations of `plan`, and whether they can be reordered.
+    pub fn extract_from(
+        optimizer: &JoinOrderOptimizer<'_>,
+        plan: &mut LogicalOperator,
+    ) -> Result<(Self, bool)> {
+        let mut manager = Self {
+            relations: Vec::new(),
+            filter_operators: Vec::new(),
+            relation_of_table: HashMap::new(),
+            columns: HashMap::new(),
+            relation_of_operator: HashMap::new(),
+            has_complete_stats: true,
         };
-        if table_indexes.is_empty() || is_mark {
-            for reference in crate::filter_pushdown::table_references(op) {
-                self.relation_mapping.insert(reference, relation_id);
+        let position = Position {
+            path: &[],
+            is_below_equality: false,
+        };
+        let can_reorder = manager.extract(optimizer, plan, position)?;
+        let can_reorder = can_reorder && manager.relations.len() > 1;
+        Ok((manager, can_reorder))
+    }
+
+    pub fn len(&self) -> usize {
+        self.relations.len()
+    }
+
+    pub const fn has_complete_stats(&self) -> bool {
+        self.has_complete_stats
+    }
+
+    pub fn stats(&self) -> Vec<&RelationStats> {
+        self.relations.iter().map(|relation| &relation.stats).collect()
+    }
+
+    /// The relation's column with this binding (`TryNormalizeBinding`).
+    pub fn column(&self, binding: ColumnBinding) -> Option<RelationColumn> {
+        self.columns.get(&binding).copied()
+    }
+
+    /// The relation an operator is the root of.
+    pub fn relation_of(&self, op: &LogicalOperator) -> Option<usize> {
+        self.relation_of_operator.get(&op.node_id()).copied()
+    }
+
+    fn incomplete(&mut self) -> bool {
+        self.has_complete_stats = false;
+        false
+    }
+
+    /// Adds `op`, the top of a relation with statistics that describe it or an operator
+    /// below it. Returns whether they could be derived (`AddRelation`).
+    fn add_relation(
+        &mut self,
+        optimizer: &JoinOrderOptimizer<'_>,
+        op: &mut LogicalOperator,
+        path: &[usize],
+        stats: Option<RelationStats>,
+    ) -> bool {
+        let Some(stats) = stats.and_then(|stats| align_stats(op, &stats, optimizer)) else {
+            return self.incomplete();
+        };
+        let relation = self.relations.len();
+        let table_indexes = op.table_indexes();
+        let is_mark_join = matches!(&op.kind, LogicalKind::ComparisonJoin(join)
+            if join.operator_type == LogicalOperatorType::LogicalComparisonJoin
+                && join.join_type == JoinType::Mark);
+        if table_indexes.is_empty() || is_mark_join {
+            for table in table_references(op) {
+                self.relation_of_table.entry(table).or_insert(relation);
             }
-        } else if get_all_child_bindings {
-            for binding in op.column_bindings() {
-                self.relation_mapping.insert(binding.table_index, relation_id);
+        } else {
+            for table in table_indexes {
+                self.relation_of_table.entry(table).or_insert(relation);
             }
-        } else if let Some(&table_index) = table_indexes.first() {
-            self.relation_mapping.insert(table_index, relation_id);
         }
+        for (column, stats) in stats.columns.iter().enumerate() {
+            self.relation_of_table
+                .entry(stats.binding.table_index)
+                .or_insert(relation);
+            self.columns
+                .entry(stats.binding)
+                .or_insert(RelationColumn { relation, column });
+        }
+        self.relation_of_operator.insert(op.node_id(), relation);
         op.estimated_cardinality = Some(stats.cardinality);
-        self.relations.push(SingleJoinRelation {
+        self.relations.push(Relation {
             path: path.to_vec(),
             stats,
         });
+        true
     }
 
-    /// Optimizes one child of the operator at `path` with a child optimizer.
-    fn optimize_child(
-        optimizer: &JoinOrderOptimizer<'_>,
-        root: &mut LogicalOperator,
-        path: &[usize],
-        child_index: usize,
-        stats: &mut RelationStats,
-    ) -> Result<()> {
-        let op = node_mut(root, path);
-        let child = take_child(op, child_index);
-        let child = optimizer.create_child_optimizer().optimize(child, Some(stats))?;
-        node_mut(root, path).children[child_index] = child;
-        Ok(())
-    }
-
-    /// DuckDB's `AddRelationWithChildren`.
-    #[allow(clippy::too_many_arguments)]
-    fn add_relation_with_children(
+    /// Collects the relations at and below `input`; returns whether they can be reordered
+    /// (`ExtractJoinRelations`).
+    fn extract(
         &mut self,
         optimizer: &JoinOrderOptimizer<'_>,
-        root: &mut LogicalOperator,
-        op_path: &[usize],
-        input_path: &[usize],
-        limit: Option<u64>,
-        has_datasource_filters: bool,
-    ) -> Result<()> {
-        let mut child_stats = RelationStats::default();
-        Self::optimize_child(optimizer, root, op_path, 0, &mut child_stats)?;
-        if has_datasource_filters {
-            child_stats.cardinality = (child_stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-        }
-        modify_stats_if_limit(limit, &mut child_stats);
-        self.add_relation(root, input_path, child_stats);
-        Ok(())
-    }
-
-    /// Collects the relations below `input_path` (DuckDB's `ExtractJoinRelations`);
-    /// returns whether the tree can be reordered.
-    pub fn extract_join_relations(
-        &mut self,
-        optimizer: &JoinOrderOptimizer<'_>,
-        root: &mut LogicalOperator,
-        input_path: &[usize],
-        filter_operators: &mut Vec<OpPath>,
+        input: &mut LogicalOperator,
+        position: Position<'_>,
     ) -> Result<bool> {
-        let mut path = input_path.to_vec();
-        let mut has_datasource_filters = false;
-        let mut limit: Option<u64> = None;
-        loop {
-            let op = node_mut(root, &path);
-            if op.children.len() != 1 || operator_needs_relation(op.operator_type()) {
+        // Operators with one input that neither create columns nor have side effects are part
+        // of what is below them.
+        let first_filter = self.filter_operators.len();
+        let mut path = position.path.to_vec();
+        let mut row_changing = None;
+        let mut op = &*input;
+        while let [child] = op.children.as_slice() {
+            if needs_relation(op.operator_type()) || is_non_reorderable(op) {
                 break;
             }
-            if matches!(op.kind, LogicalKind::Filter { .. }) {
-                if has_non_reorderable_child(op) {
-                    has_datasource_filters = true;
+            match op.kind {
+                LogicalKind::Filter { .. } => self.filter_operators.push(path.clone()),
+                LogicalKind::Order { .. } => {}
+                // The filters above a LIMIT must not see other rows than it outputs.
+                _ => {
+                    self.filter_operators.truncate(first_filter);
+                    row_changing.get_or_insert_with(|| path.clone());
                 }
-                filter_operators.push(path.clone());
-            }
-            if let LogicalKind::Limit { limit: node, .. } = &op.kind {
-                limit = match node {
-                    BoundLimitNode::ConstantValue(value) => Some(*value),
-                    _ => None,
-                };
             }
             path.push(0);
+            op = child;
         }
-        let op = node_mut(root, &path);
-        let op_type = op.operator_type();
-        let mut non_reorderable_operation = operator_is_non_reorderable(op_type);
-        if op_type == LogicalOperatorType::LogicalComparisonJoin {
-            if join_is_reorderable(op) {
-                filter_operators.push(path.clone());
-            } else {
-                non_reorderable_operation = true;
-            }
+        if let Some(limit) = row_changing
+            && !position.path.is_empty()
+            && (is_join_tree(op) || self.filter_operators.len() > first_filter)
+        {
+            // Relations and filters below a LIMIT that is itself inside the join tree cannot
+            // leave it: DuckDB drops the LIMIT, or evaluates the filter after it.
+            self.filter_operators.truncate(first_filter);
+            let limit = node_mut(input, &limit[position.path.len()..]);
+            let stats = single_input_stats(optimizer, limit)?;
+            return Ok(self.add_relation(optimizer, input, position.path, stats));
         }
-        if non_reorderable_operation {
-            let child_count = node_mut(root, &path).children.len();
-            let mut children_stats = Vec::with_capacity(child_count);
-            for child_index in 0..child_count {
-                let mut stats = RelationStats::default();
-                Self::optimize_child(optimizer, root, &path, child_index, &mut stats)?;
-                children_stats.push(stats);
-            }
-            let op = node_mut(root, &path);
-            let mut combined = combine_stats_of_non_reorderable_operator(op, &children_stats);
-            op.estimated_cardinality = Some(combined.cardinality);
-            if has_datasource_filters {
-                combined.cardinality = (combined.cardinality as f64 * DEFAULT_SELECTIVITY).max(1.0) as u64;
-            }
-            self.add_relation(root, input_path, combined);
-            return Ok(true);
+        // The filters that were evaluated first are to be so again.
+        self.filter_operators[first_filter..].reverse();
+        let is_join = op.operator_type() == LogicalOperatorType::LogicalComparisonJoin;
+        let is_reorderable_join = is_join && join_is_reorderable(op);
+        let is_separate = is_non_reorderable(op) || is_join && !is_reorderable_join;
+        if is_reorderable_join {
+            self.filter_operators.push(path.clone());
         }
-        match op_type {
-            LogicalOperatorType::LogicalAggregateAndGroupBy => {
-                let mut child_stats = RelationStats::default();
-                Self::optimize_child(optimizer, root, &path, 0, &mut child_stats)?;
-                let op = node_mut(root, &path);
-                let bindings = op.column_bindings();
-                let LogicalKind::Aggregate(aggregate) = &op.kind else {
-                    return Ok(false);
-                };
-                let mut stats = extract_aggregation_stats(aggregate, &bindings, &child_stats);
-                op.estimated_cardinality = Some(stats.cardinality);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-                }
-                modify_stats_if_limit(limit, &mut child_stats);
-                self.add_aggregate_or_window_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalWindow => {
-                let mut child_stats = RelationStats::default();
-                Self::optimize_child(optimizer, root, &path, 0, &mut child_stats)?;
-                let op = node_mut(root, &path);
-                let mut stats = extract_window_stats(op, &child_stats);
-                op.estimated_cardinality = Some(stats.cardinality);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY) as u64;
-                }
-                modify_stats_if_limit(limit, &mut child_stats);
-                self.add_aggregate_or_window_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalUnnest => {
-                self.add_relation_with_children(
-                    optimizer,
-                    root,
-                    &path,
-                    input_path,
-                    limit,
-                    has_datasource_filters,
-                )?;
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalComparisonJoin => {
-                let join_type = op.join_type();
-                let mut left_path = path.clone();
-                left_path.push(0);
-                let can_reorder_left =
-                    self.extract_join_relations(optimizer, root, &left_path, filter_operators)?;
-                let mut right_path = path.clone();
-                right_path.push(1);
-                let can_reorder_right = if matches!(join_type, Some(JoinType::Semi | JoinType::Anti)) {
-                    let mut child_stats = RelationStats::default();
-                    Self::optimize_child(optimizer, root, &path, 1, &mut child_stats)?;
-                    self.add_relation(root, &right_path, child_stats);
-                    let relation_id = self.relations.len() - 1;
-                    self.no_cross_product_relations.insert(relation_id);
-                    for binding in node_mut(root, &right_path).column_bindings() {
-                        self.relation_mapping.insert(binding.table_index, relation_id);
-                    }
-                    true
-                } else {
-                    self.extract_join_relations(optimizer, root, &right_path, filter_operators)?
-                };
-                Ok(can_reorder_left && can_reorder_right)
-            }
-            LogicalOperatorType::LogicalCrossProduct => {
-                let mut left_path = path.clone();
-                left_path.push(0);
-                let can_reorder_left =
-                    self.extract_join_relations(optimizer, root, &left_path, filter_operators)?;
-                let mut right_path = path.clone();
-                right_path.push(1);
-                let can_reorder_right =
-                    self.extract_join_relations(optimizer, root, &right_path, filter_operators)?;
-                Ok(can_reorder_left && can_reorder_right)
-            }
-            LogicalOperatorType::LogicalDummyScan => {
-                let stats = uniform_stats(op, 1, 1, "dummy_scan_column", "dummy scan");
-                self.add_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalExpressionGet => {
-                let cardinality = op.estimate_cardinality();
-                let stats = uniform_stats(
-                    op,
-                    cardinality,
-                    cardinality,
-                    "expression_get_column",
-                    "expression_get",
-                );
-                self.add_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalGet => {
-                if !op.children.is_empty() {
-                    self.add_relation_with_children(
-                        optimizer,
-                        root,
-                        &path,
-                        input_path,
-                        limit,
-                        has_datasource_filters,
-                    )?;
-                    return Ok(true);
-                }
-                let mut stats = extract_get_stats(op, optimizer.context);
-                if has_datasource_filters {
-                    stats.cardinality = (stats.cardinality as f64 * DEFAULT_SELECTIVITY).max(1.0) as u64;
-                }
-                modify_stats_if_limit(limit, &mut stats);
-                self.add_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalProjection => {
-                let mut child_stats = RelationStats::default();
-                Self::optimize_child(optimizer, root, &path, 0, &mut child_stats)?;
-                let op = node_mut(root, &path);
-                let mut stats = extract_projection_stats(op, &child_stats);
-                op.estimated_cardinality = Some(stats.cardinality);
-                modify_stats_if_limit(limit, &mut stats);
-                self.add_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalEmptyResult => {
-                let mut stats = uniform_stats(op, 1, 0, "empty_result_column", "");
-                stats.cardinality = RelationStats::default().cardinality;
-                op.estimated_cardinality = Some(stats.cardinality);
-                self.add_relation(root, input_path, stats);
-                Ok(true)
-            }
-            LogicalOperatorType::LogicalMaterializedCte | LogicalOperatorType::LogicalRecursiveCte => {
-                let table_index = op.table_indexes().first().copied().unwrap_or(0);
-                let mut lhs_stats = RelationStats::default();
-                Self::optimize_child(optimizer, root, &path, 0, &mut lhs_stats)?;
-                let child_1_card = if lhs_stats.stats_initialized {
-                    lhs_stats.cardinality
-                } else {
-                    0
-                };
-                let mut rhs_optimizer = optimizer.create_child_optimizer();
-                rhs_optimizer
-                    .materialized_cte_stats
-                    .insert(table_index, lhs_stats);
-                if op_type == LogicalOperatorType::LogicalRecursiveCte {
-                    rhs_optimizer.recursive_cte_indexes.insert(table_index);
-                }
-                let mut rhs_stats = RelationStats::default();
-                let op = node_mut(root, &path);
-                let child = take_child(op, 1);
-                let child = rhs_optimizer.optimize(child, Some(&mut rhs_stats))?;
-                let op = node_mut(root, &path);
-                op.children[1] = child;
-                let child_2_card = if rhs_stats.stats_initialized {
-                    rhs_stats.cardinality
-                } else {
-                    0
-                };
-                op.estimated_cardinality = Some(if op_type == LogicalOperatorType::LogicalRecursiveCte {
-                    child_1_card + child_2_card * 1000
-                } else {
-                    child_2_card
-                });
-                Ok(false)
-            }
-            LogicalOperatorType::LogicalCteRef => {
-                let LogicalKind::CteRef { cte_index, .. } = op.kind else {
-                    return Ok(false);
-                };
-                let Some(stats) = optimizer.materialized_cte_stats.get(&cte_index).cloned() else {
-                    return Err(roastedduck_common::Error::internal(format!(
-                        "Unable to find materialized CTE stats with index {cte_index}"
-                    )));
-                };
-                op.estimated_cardinality = Some(stats.cardinality);
-                self.add_relation(root, input_path, stats);
-                Ok(!optimizer.recursive_cte_indexes.contains(&cte_index))
-            }
-            LogicalOperatorType::LogicalDelimJoin => {
-                self.extract_delim_join(optimizer, root, &path, input_path)?;
-                Ok(false)
-            }
-            LogicalOperatorType::LogicalDelimGet => {
-                let stats = optimizer
-                    .delim_scan_stats
-                    .clone()
-                    .ok_or_else(|| roastedduck_common::Error::internal("Unable to find delim scan stats!"))?;
-                op.estimated_cardinality = Some(stats.cardinality);
-                self.add_aggregate_or_window_relation(root, input_path, stats);
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
 
-    /// The delim join case of `ExtractJoinRelations`: its inputs are optimized with the
-    /// duplicate-eliminated columns' stats available to the delim scans.
-    fn extract_delim_join(
-        &mut self,
-        optimizer: &JoinOrderOptimizer<'_>,
-        root: &mut LogicalOperator,
-        path: &[usize],
-        input_path: &[usize],
-    ) -> Result<()> {
-        let mut lhs_stats = RelationStats::default();
-        Self::optimize_child(optimizer, root, path, 0, &mut lhs_stats)?;
-        let op = node_mut(root, path);
-        let LogicalKind::ComparisonJoin(join) = &op.kind else {
-            return Ok(());
-        };
-        let join_type = join.join_type;
-        let groups = join.duplicate_eliminated_columns.clone();
-        let grouping_set: roastedduck_planner::operator::GroupingSet = (0..groups.len() as u64).collect();
-        let dummy_aggregate = roastedduck_planner::operator::LogicalAggregate {
-            group_index: u64::MAX - 1,
-            aggregate_index: u64::MAX,
-            groupings_index: u64::MAX,
-            groups,
-            grouping_sets: vec![grouping_set],
-            grouping_functions: Vec::new(),
-            group_stats: Vec::new(),
-            distinct_validity: roastedduck_planner::TupleDataValidityType::default(),
-        };
-        let dummy = LogicalOperator::new(LogicalKind::Aggregate(Box::new(dummy_aggregate)));
-        let bindings = dummy.column_bindings();
-        let LogicalKind::Aggregate(dummy_aggregate) = &dummy.kind else {
-            return Ok(());
-        };
-        let lhs_delim_stats = extract_aggregation_stats(dummy_aggregate, &bindings, &lhs_stats);
-        let mut rhs_optimizer = optimizer.create_child_optimizer();
-        rhs_optimizer.delim_scan_stats = Some(lhs_delim_stats);
-        let mut rhs_stats = RelationStats::default();
-        let child = take_child(node_mut(root, path), 1);
-        let child = rhs_optimizer.optimize(child, Some(&mut rhs_stats))?;
-        node_mut(root, path).children[1] = child;
-        let mut stats = match join_type {
-            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => rhs_stats,
-            _ => lhs_stats,
-        };
-        if matches!(
-            join_type,
-            JoinType::Semi | JoinType::Anti | JoinType::RightSemi | JoinType::RightAnti
-        ) {
-            stats.cardinality = ((stats.cardinality as f64 / DEFAULT_SEMI_ANTI_SELECTIVITY) as u64).max(1);
-        }
-        self.add_aggregate_or_window_relation(root, input_path, stats);
-        Ok(())
-    }
-
-    /// The relations an expression references (DuckDB's `ExtractBindings`); false if it
-    /// cannot be reordered.
-    pub fn extract_bindings(&self, expression: &Expression, bindings: &mut BTreeSet<usize>) -> bool {
-        if let ExpressionKind::ColumnRef(column) = &expression.kind {
-            let mapped = self.relation_mapping.get(&column.binding.table_index);
-            if expression.alias == "SUBQUERY" && mapped.is_none() {
-                return true;
-            }
-            if let Some(&relation) = mapped {
-                bindings.insert(relation);
-            }
-        }
-        if expression.expression_type == ExpressionType::BoundRef {
-            bindings.clear();
-            return false;
+        let depth = position.path.len();
+        let op = node_mut(input, &path[depth..]);
+        if is_reorderable_join || matches!(op.kind, LogicalKind::CrossProduct) {
+            return self.extract_join(optimizer, op, &path);
         }
         let mut can_reorder = true;
-        for child in expression.children() {
-            if !self.extract_bindings(child, bindings) {
-                can_reorder = false;
+        let stats = if is_separate {
+            separate_inputs_stats(optimizer, op)?
+        } else {
+            match &op.kind {
+                LogicalKind::Projection { .. } => {
+                    can_reorder = position.is_below_equality
+                        || !is_projected_recursive_reference(op, |cte| optimizer.is_recursive_cte(cte));
+                    single_input_stats(optimizer, op)?
+                }
+                LogicalKind::Aggregate(_) | LogicalKind::Window { .. } | LogicalKind::Unnest { .. } => {
+                    single_input_stats(optimizer, op)?
+                }
+                LogicalKind::Get(_) if !op.children.is_empty() => single_input_stats(optimizer, op)?,
+                LogicalKind::Get(_)
+                | LogicalKind::DummyScan { .. }
+                | LogicalKind::ExpressionGet { .. }
+                | LogicalKind::ChunkGet { .. }
+                | LogicalKind::EmptyResult { .. } => extract_operator_stats(op, &[], optimizer.context),
+                LogicalKind::SecureView(_) => secure_view_stats(optimizer, op)?,
+                LogicalKind::CteRef { cte_index, .. } => {
+                    let scope = optimizer.cte(*cte_index)?;
+                    can_reorder = !scope.is_recursive || position.is_below_equality;
+                    let stats = scope.stats.as_ref();
+                    stats.and_then(|stats| stats.rebind(&op.column_bindings()))
+                }
+                // DuckDB reorders these since it has statistics of them: without, it ran
+                // into terrible join orders.
+                LogicalKind::DelimGet { .. } => {
+                    let stats = optimizer
+                        .delim_scan_stats
+                        .ok_or_else(|| Error::internal("Unable to find delim scan stats!"))?;
+                    stats.rebind(&op.column_bindings())
+                }
+                LogicalKind::ComparisonJoin(_) => {
+                    can_reorder = false;
+                    delim_join_stats(optimizer, op)?
+                }
+                LogicalKind::MaterializedCte { .. } | LogicalKind::RecursiveCte { .. } => {
+                    can_reorder = false;
+                    cte_stats(optimizer, op)?
+                }
+                _ => return Ok(false),
             }
+        };
+        if let Some(stats) = &stats {
+            op.estimated_cardinality = Some(stats.cardinality);
         }
-        can_reorder
+        Ok(self.add_relation(optimizer, input, position.path, stats) && can_reorder)
     }
 
-    /// Takes the filters and join conditions out of the filter operators, removing
-    /// duplicates (DuckDB's `ExtractEdges`).
-    pub fn extract_edges(&self, root: &mut LogicalOperator, filter_operators: &[OpPath]) -> Vec<FilterInfo> {
-        let mut filters: Vec<FilterInfo> = Vec::new();
-        let mut filter_set: Vec<Expression> = Vec::new();
-        for path in filter_operators {
-            let op = node_mut(root, path);
-            if let LogicalKind::ComparisonJoin(join) = &mut op.kind {
-                let join_type = join.join_type;
-                let conditions = std::mem::take(&mut join.conditions);
-                if matches!(join_type, JoinType::Semi | JoinType::Anti) {
-                    let comparisons: Vec<Expression> = conditions
-                        .into_iter()
-                        .map(roastedduck_planner::operator::JoinCondition::into_expression)
-                        .collect();
-                    let mut left_set = RelationSet::default();
-                    let mut right_set = RelationSet::default();
-                    for comparison in &comparisons {
-                        if let ExpressionKind::Comparison(comparison) = &comparison.kind {
-                            let mut right_bindings = BTreeSet::new();
-                            let mut left_bindings = BTreeSet::new();
-                            self.extract_bindings(&comparison.right, &mut right_bindings);
-                            self.extract_bindings(&comparison.left, &mut left_bindings);
-                            left_set = left_set.union(&RelationSet::new(left_bindings));
-                            right_set = right_set.union(&RelationSet::new(right_bindings));
-                        }
-                    }
-                    let full_set = left_set.union(&right_set);
-                    let conjunction = Expression::conjunction(ExpressionType::ConjunctionAnd, comparisons);
-                    let mut info = FilterInfo::new(conjunction, full_set, join_type);
-                    info.left_set = Some(left_set);
-                    info.right_set = Some(right_set);
-                    filters.push(info);
-                } else {
-                    for condition in conditions {
-                        let comparison = condition.into_expression();
-                        if filter_set.iter().any(|existing| existing.equals(&comparison)) {
-                            continue;
-                        }
-                        filter_set.push(comparison.clone());
-                        let mut bindings = BTreeSet::new();
-                        self.extract_bindings(&comparison, &mut bindings);
-                        filters.push(FilterInfo::new(comparison, RelationSet::new(bindings), join_type));
-                    }
+    /// Collects the relations of both inputs of a join.
+    fn extract_join(
+        &mut self,
+        optimizer: &JoinOrderOptimizer<'_>,
+        op: &mut LogicalOperator,
+        path: &[usize],
+    ) -> Result<bool> {
+        let (is_below_equality, join_type) = match &op.kind {
+            LogicalKind::ComparisonJoin(join) => (
+                join.conditions
+                    .iter()
+                    .any(|condition| is_equality(Some(condition.comparison))),
+                join.join_type,
+            ),
+            _ => (false, JoinType::Inner),
+        };
+        let [left, right] = op.children.as_mut_slice() else {
+            return Err(Error::internal("join without two inputs"));
+        };
+        let child_path = |index| [path, &[index]].concat();
+        let (left_path, right_path) = (child_path(0), child_path(1));
+        let can_reorder_left = self.extract(
+            optimizer,
+            left,
+            Position {
+                path: &left_path,
+                is_below_equality,
+            },
+        )?;
+        let can_reorder_right = if join_type == JoinType::Inner {
+            self.extract(
+                optimizer,
+                right,
+                Position {
+                    path: &right_path,
+                    is_below_equality,
+                },
+            )?
+        } else {
+            // The right side of the others is one relation. What it consists of cannot leave
+            // it, nor can other relations enter it: the join does not output its columns, or
+            // NULLs in their place.
+            let stats = optimize_child(&optimizer.child(), right)?;
+            if !self.add_relation(optimizer, right, &right_path, stats) {
+                return Ok(false);
+            }
+            let relation = self.relations.len() - 1;
+            for binding in right.column_bindings() {
+                self.relation_of_table.insert(binding.table_index, relation);
+            }
+            true
+        };
+        Ok(can_reorder_left && can_reorder_right)
+    }
+
+    /// Adds the relations an expression refers to; returns whether it can be moved
+    /// (`ExtractBindings`).
+    fn collect_relations(&self, expression: &Expression, relations: &mut BTreeSet<usize>) -> bool {
+        match &expression.kind {
+            ExpressionKind::ColumnRef(column) => {
+                // A column of no relation is the result of an uncorrelated subquery ("SUBQUERY"),
+                // or of an operator that is not part of the join tree.
+                relations.extend(self.relation_of_table.get(&column.binding.table_index));
+                true
+            }
+            ExpressionKind::Reference(_) => {
+                relations.clear();
+                false
+            }
+            _ => {
+                let mut can_move = true;
+                for child in expression.children() {
+                    can_move &= self.collect_relations(child, relations);
                 }
-            } else {
-                let mut leftover = Vec::new();
-                for expression in std::mem::take(&mut op.expressions) {
-                    if filter_set.iter().any(|existing| existing.equals(&expression)) {
-                        continue;
-                    }
-                    filter_set.push(expression.clone());
-                    let mut bindings = BTreeSet::new();
-                    self.extract_bindings(&expression, &mut bindings);
-                    if bindings.is_empty() {
-                        leftover.push(expression);
-                        continue;
-                    }
-                    filters.push(FilterInfo::new(
-                        expression,
-                        RelationSet::new(bindings),
-                        JoinType::Inner,
-                    ));
-                }
-                op.expressions = leftover;
+                can_move
             }
         }
-        filters
     }
+
+    /// The relations an expression refers to.
+    pub fn referenced_relations(&self, expression: &Expression) -> BTreeSet<usize> {
+        let mut relations = BTreeSet::new();
+        self.collect_relations(expression, &mut relations);
+        relations
+    }
+
+    /// The relations a filter refers to, `None` if it has to stay where it is
+    /// (`ExtractFilterBindings`).
+    pub fn filter_relations(&self, expression: &Expression) -> Option<BTreeSet<usize>> {
+        let mut relations = BTreeSet::new();
+        let can_move = self.collect_relations(expression, &mut relations);
+        // Without relations it can only move if it does not refer to any column.
+        let is_constant = || {
+            let mut is_constant = true;
+            crate::expression_util::visit_column_refs(expression, &mut |_| is_constant = false);
+            is_constant
+        };
+        (!relations.is_empty() || can_move && is_constant()).then_some(relations)
+    }
+}
+
+/// Whether the relations below `op` would become relations of the join tree above it.
+fn is_join_tree(op: &LogicalOperator) -> bool {
+    matches!(op.kind, LogicalKind::CrossProduct)
+        || op.operator_type() == LogicalOperatorType::LogicalComparisonJoin && join_is_reorderable(op)
+}
+
+/// The statistics of `op` from those of an operator at or below it, derived through the
+/// operators in between (`AlignStatsWithRelationRoot`).
+fn align_stats(
+    op: &LogicalOperator,
+    stats: &RelationStats,
+    optimizer: &JoinOrderOptimizer<'_>,
+) -> Option<RelationStats> {
+    let keeps_rows = || {
+        needs_relation(op.operator_type())
+            || is_non_reorderable(op)
+            || matches!(
+                op.kind,
+                LogicalKind::Order { .. } | LogicalKind::EmptyResult { .. }
+            )
+    };
+    let projected = stats.project(&op.column_bindings());
+    match op.children.as_slice() {
+        [child] if projected.is_none() || !keeps_rows() => {
+            let child_stats = align_stats(child, stats, optimizer)?;
+            extract_operator_stats(op, &[&child_stats], optimizer.context)
+        }
+        _ => projected,
+    }
+}
+
+/// Optimizes an input of an operator on its own and returns its statistics.
+fn optimize_child(
+    optimizer: &JoinOrderOptimizer<'_>,
+    child: &mut LogicalOperator,
+) -> Result<Option<RelationStats>> {
+    let (plan, stats) = optimizer.optimize_with_stats(take_operator(child))?;
+    *child = plan;
+    Ok(stats)
+}
+
+/// Optimizes the only input of `op`.
+fn single_input_stats(
+    optimizer: &JoinOrderOptimizer<'_>,
+    op: &mut LogicalOperator,
+) -> Result<Option<RelationStats>> {
+    let child = optimize_child(&optimizer.child(), &mut op.children[0])?;
+    Ok(child.and_then(|child| extract_operator_stats(op, &[&child], optimizer.context)))
+}
+
+/// Optimizes the inputs of an operator whose place in the plan is fixed
+/// (`CombineNonReorderableStats`).
+fn separate_inputs_stats(
+    optimizer: &JoinOrderOptimizer<'_>,
+    op: &mut LogicalOperator,
+) -> Result<Option<RelationStats>> {
+    let mut children = Vec::with_capacity(op.children.len());
+    for child in &mut op.children {
+        children.push(optimize_child(&optimizer.child(), child)?);
+    }
+    let Some(children) = children.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    if let Some(stats) = extract_operator_stats(op, &children, optimizer.context) {
+        return Ok(Some(stats));
+    }
+    let rows = match (&op.kind, children.as_slice()) {
+        (LogicalKind::ComparisonJoin(join), [left, right])
+            if join.operator_type == LogicalOperatorType::LogicalAsofJoin =>
+        {
+            if matches!(join.join_type, JoinType::Right | JoinType::Outer) {
+                right.cardinality
+            } else {
+                left.cardinality
+            }
+        }
+        _ => children.iter().map(|child| child.cardinality).max().unwrap_or(0),
+    };
+    Ok(combine_children(op, &children, rows))
+}
+
+/// What a secure view reveals: how many rows it is estimated to have, and the domains of its
+/// columns only if its statistics may be seen outside.
+fn secure_view_stats(
+    optimizer: &JoinOrderOptimizer<'_>,
+    op: &mut LogicalOperator,
+) -> Result<Option<RelationStats>> {
+    let child = optimize_child(&optimizer.child(), &mut op.children[0])?;
+    let rows = op.estimate_cardinality();
+    let LogicalKind::SecureView(view) = &op.kind else {
+        return Err(Error::internal("expected a secure view"));
+    };
+    let child = child.filter(|_| view.propagate_statistics);
+    let mut stats = RelationStats::new(rows);
+    stats.row_retention = child.as_ref().map_or(1.0, |child| child.row_retention);
+    for binding in op.column_bindings() {
+        let column = child.as_ref().and_then(|child| child.column(binding)).copied();
+        stats
+            .columns
+            .push(column.unwrap_or_else(|| ColumnStats::new(binding, DistinctCount::fallback(rows.max(1)))));
+    }
+    stats.cap_current_domains();
+    Ok(Some(stats))
+}
+
+/// Whether `op` outputs the rows that an INSERT, UPDATE, DELETE or MERGE returns.
+fn returns_written_rows(op: &LogicalOperator) -> bool {
+    match &op.kind {
+        LogicalKind::Insert(_)
+        | LogicalKind::Update(_)
+        | LogicalKind::Delete(_)
+        | LogicalKind::MergeInto(_) => true,
+        LogicalKind::Projection { .. } => returns_written_rows(&op.children[0]),
+        _ => false,
+    }
+}
+
+/// Optimizes the inputs of a CTE, the second one with the statistics of the first, which its
+/// references read.
+fn cte_stats(optimizer: &JoinOrderOptimizer<'_>, op: &mut LogicalOperator) -> Result<Option<RelationStats>> {
+    /// How often the recursive part is assumed to run.
+    const ITERATIONS: u64 = 1000;
+
+    let (index, is_recursive) = match op.kind {
+        LogicalKind::RecursiveCte { table_index, .. } => (table_index, true),
+        LogicalKind::MaterializedCte { table_index, .. } => (table_index, false),
+        _ => return Err(Error::internal("expected a CTE")),
+    };
+    let mut definition = optimize_child(&optimizer.child(), &mut op.children[0])?;
+    let input = &mut op.children[0];
+    if definition.is_none() && returns_written_rows(input) {
+        // The triggers of a table read them as such a CTE. DuckDB takes them for none and then
+        // builds its hash tables on them.
+        let rows = input.estimate_cardinality();
+        definition = Some(RelationStats::uniform(input.column_bindings(), rows, rows));
+    }
+    let definition_rows = definition.as_ref().map_or(0, |stats| stats.cardinality);
+    let scope = CteScope {
+        index,
+        is_recursive,
+        stats: definition,
+        outer: optimizer.ctes,
+    };
+    let consumer = JoinOrderOptimizer {
+        ctes: Some(&scope),
+        ..optimizer.child()
+    };
+    let result = optimize_child(&consumer, &mut op.children[1])?;
+    let mut rows = result.as_ref().map_or(0, |stats| stats.cardinality);
+    if is_recursive {
+        rows = definition_rows.saturating_add(rows.saturating_mul(ITERATIONS));
+    }
+    op.estimated_cardinality = Some(rows);
+    let bindings = op.column_bindings();
+    let mut stats = result.and_then(|stats| stats.project(&bindings).or_else(|| stats.rebind(&bindings)));
+    if is_recursive && let Some(stats) = &mut stats {
+        // One step does not tell the values of all of them.
+        stats.cardinality = rows;
+        stats.row_retention = 1.0;
+        for column in &mut stats.columns {
+            *column = ColumnStats::new(column.binding, DistinctCount::fallback(rows));
+        }
+    }
+    Ok(stats)
+}
+
+/// Optimizes the inputs of a delim join, the second one with the statistics of the distinct
+/// values of the first that its delim scans read.
+fn delim_join_stats(
+    optimizer: &JoinOrderOptimizer<'_>,
+    op: &mut LogicalOperator,
+) -> Result<Option<RelationStats>> {
+    let left = optimize_child(&optimizer.child(), &mut op.children[0])?;
+    let LogicalKind::ComparisonJoin(join) = &op.kind else {
+        return Err(Error::internal("expected a delim join"));
+    };
+    let Some(left) = left else { return Ok(None) };
+    let Some(distinct) = delim_scan_stats(optimizer, join, &left) else {
+        return Ok(None);
+    };
+    let consumer = JoinOrderOptimizer {
+        delim_scan_stats: Some(&distinct),
+        ..optimizer.child()
+    };
+    let right = optimize_child(&consumer, &mut op.children[1])?;
+    let LogicalKind::ComparisonJoin(join) = &op.kind else {
+        return Err(Error::internal("expected a delim join"));
+    };
+    let preserves_right = matches!(
+        join.join_type,
+        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti
+    );
+    let is_semi_or_anti = matches!(
+        join.join_type,
+        JoinType::Semi | JoinType::Anti | JoinType::RightSemi | JoinType::RightAnti
+    );
+    if is_semi_or_anti {
+        let unknown = RelationStats::default();
+        let estimate = estimate_semi_anti_join_operator(join, &left, right.as_ref().unwrap_or(&unknown));
+        let mut stats = if preserves_right { right } else { Some(left) };
+        if let Some(stats) = &mut stats {
+            stats.apply_cardinality(estimate.cardinality as u64);
+        }
+        return Ok(stats);
+    }
+    let mut stats = if preserves_right { right } else { Some(left) };
+    for column in stats.iter_mut().flat_map(|stats| &mut stats.columns) {
+        column.evidence = DomainEvidence::default();
+    }
+    Ok(stats)
+}
+
+/// The statistics of the duplicate-free columns a delim join passes to its right side.
+fn delim_scan_stats(
+    optimizer: &JoinOrderOptimizer<'_>,
+    join: &LogicalComparisonJoin,
+    left: &RelationStats,
+) -> Option<RelationStats> {
+    let groups = join.duplicate_eliminated_columns.clone();
+    let all_groups: GroupingSet = (0..groups.len() as u64).collect();
+    let aggregate = LogicalAggregate {
+        group_index: u64::MAX - 1,
+        aggregate_index: u64::MAX,
+        groupings_index: u64::MAX,
+        groups,
+        grouping_sets: vec![all_groups],
+        grouping_functions: Vec::new(),
+        group_stats: Vec::new(),
+        distinct_validity: roastedduck_planner::TupleDataValidityType::default(),
+    };
+    let op = LogicalOperator::new(LogicalKind::Aggregate(Box::new(aggregate)));
+    let LogicalKind::Aggregate(aggregate) = &op.kind else {
+        return None;
+    };
+    extract_aggregation_stats(&op, aggregate, left, optimizer.context)
+}
+
+/// The statistics of an operator that outputs columns of its inputs, `rows` rows.
+fn combine_children(op: &LogicalOperator, children: &[&RelationStats], rows: u64) -> Option<RelationStats> {
+    let lookup = ColumnLookup::new(children);
+    let mut result = RelationStats::new(rows);
+    for binding in op.column_bindings() {
+        let column = lookup.find(binding)?;
+        result.columns.push(ColumnStats {
+            evidence: DomainEvidence::default(),
+            ..*column
+        });
+    }
+    result.cap_current_domains();
+    Some(result)
 }

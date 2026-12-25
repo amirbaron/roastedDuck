@@ -436,7 +436,7 @@ impl ChunkVectorInfo {
 
     /// Collapses per-row ids that behave identically for every transaction starting at or
     /// after `lowest_active_start` (`CompressVersionIds`).
-    pub fn compress_version_ids(&mut self, lowest_active_start: u64) -> VersionCompression {
+    pub fn compress_version_ids(&mut self, lowest_active_start: u64, row_count: usize) -> VersionCompression {
         if !self.recheck_compression {
             return if self.has_constant_ids() {
                 VersionCompression::FullyCompressed
@@ -497,7 +497,7 @@ impl ChunkVectorInfo {
             }
         }
         if let InsertIds::PerRow(inserted) = &self.inserted {
-            if inserted.iter().all(|&id| id < lowest_active_start) {
+            if inserted[..row_count].iter().all(|&id| id < lowest_active_start) {
                 self.inserted = InsertIds::Constant(0);
             } else {
                 pending = true;
@@ -519,7 +519,7 @@ impl ChunkVectorInfo {
 
     /// Whether the vector must be written with delete information when checkpointing
     /// as of `transaction_id` (`HasDeletes`).
-    pub fn has_deletes(&self, transaction_id: u64) -> bool {
+    pub fn has_deletes(&self, transaction_id: u64, row_count: usize) -> bool {
         if let InsertIds::Constant(id) = self.inserted
             && id >= TRANSACTION_ID_START
         {
@@ -530,7 +530,7 @@ impl ChunkVectorInfo {
         }
         match &self.deleted {
             DeleteIds::Constant(id) | DeleteIds::Masked { id, .. } => *id <= transaction_id,
-            DeleteIds::PerRow(ids) => ids.iter().any(|&id| id <= transaction_id),
+            DeleteIds::PerRow(ids) => ids[..row_count].iter().any(|&id| id <= transaction_id),
         }
     }
 
@@ -542,10 +542,27 @@ impl ChunkVectorInfo {
         }
     }
 
+    /// Whether a transaction that has not committed inserted or deleted a row
+    /// (`HasUncommittedChanges`).
+    pub fn has_uncommitted_changes(&self) -> bool {
+        let uncommitted = |id: u64| id >= TRANSACTION_ID_START;
+        let inserted = match &self.inserted {
+            InsertIds::Constant(id) => uncommitted(*id),
+            InsertIds::PerRow(ids) => ids.iter().any(|&id| uncommitted(id)),
+        };
+        inserted
+            || match &self.deleted {
+                DeleteIds::Constant(id) => *id != NOT_DELETED_ID && uncommitted(*id),
+                // Only committed deletes are folded into a mask.
+                DeleteIds::Masked { .. } => false,
+                DeleteIds::PerRow(ids) => ids.iter().any(|&id| id != NOT_DELETED_ID && uncommitted(id)),
+            }
+    }
+
     /// The rows visible to a checkpoint as of `checkpoint_id`, as a deleted-rows mask
     /// (`Write`): `None` if no row is deleted, `Some(None)` if all are, otherwise the mask
     /// words with a set bit per deleted row.
-    pub fn checkpoint_deletes(&self, checkpoint_id: u64) -> Option<Option<Vec<u64>>> {
+    pub fn checkpoint_deletes(&self, checkpoint_id: u64, row_count: usize) -> Option<Option<Vec<u64>>> {
         let start_time = if checkpoint_id == u64::MAX {
             TRANSACTION_ID_START - 1
         } else {
@@ -553,14 +570,21 @@ impl ChunkVectorInfo {
         };
         let mut sel = Vec::new();
         let options = ScanOptions::new(TransactionData::new(u64::MAX, start_time));
-        let count = self.sel_vector(options, &mut sel, STANDARD_VECTOR_SIZE);
-        if count == STANDARD_VECTOR_SIZE {
+        let count = self.sel_vector(options, &mut sel, row_count);
+        if count == row_count {
             return None;
         }
-        if count == 0 {
+        // The all-deleted encoding covers the *entire* vector. A partial
+        // tail must leave space for later inserts, even after a failed flush
+        // left stale insert IDs beyond the published row count.
+        if count == 0 && row_count == STANDARD_VECTOR_SIZE {
             return Some(None);
         }
-        let mut mask = vec![u64::MAX; STANDARD_VECTOR_SIZE / 64];
+        let mut mask = vec![0u64; STANDARD_VECTOR_SIZE / 64];
+        mask[..row_count / 64].fill(u64::MAX);
+        if !row_count.is_multiple_of(64) {
+            mask[row_count / 64] = (1u64 << (row_count % 64)) - 1;
+        }
         for row in sel {
             mask[row as usize / 64] &= !(1 << (row % 64));
         }
@@ -579,6 +603,19 @@ mod tests {
         let mut sel = Vec::new();
         info.sel_vector(ScanOptions::new(transaction), &mut sel, max_count);
         sel
+    }
+
+    #[test]
+    fn partial_vectors_never_persist_unused_slots_as_deleted() {
+        let info = ChunkVectorInfo::with_ids(0, 0, 1);
+        for count in [1, 63, 64, 65, STANDARD_VECTOR_SIZE - 1] {
+            let mask = info.checkpoint_deletes(2, count).unwrap().unwrap();
+            for row in 0..STANDARD_VECTOR_SIZE {
+                assert_eq!(mask[row / 64] >> (row % 64) & 1, u64::from(row < count));
+            }
+        }
+        assert_eq!(info.checkpoint_deletes(2, STANDARD_VECTOR_SIZE), Some(None));
+        assert_eq!(info.checkpoint_deletes(2, 0), None);
     }
 
     #[test]
@@ -620,7 +657,10 @@ mod tests {
         let mut rows = vec![5];
         info.delete(T1, &mut rows).unwrap();
         info.commit_delete(9, &DeletedRows::Rows(vec![5]));
-        assert_eq!(info.compress_version_ids(5), VersionCompression::Settled);
+        assert_eq!(
+            info.compress_version_ids(5, STANDARD_VECTOR_SIZE),
+            VersionCompression::Settled
+        );
         assert!(matches!(info.deleted, DeleteIds::Masked { id: 9, .. }));
         assert!(!info.fetch(TransactionData::new(T2, 10), 5));
         assert!(
@@ -629,6 +669,9 @@ mod tests {
         );
         let mut expected = vec![0u64; 32];
         expected[0] = 1 << 5;
-        assert_eq!(info.checkpoint_deletes(u64::MAX), Some(Some(expected)));
+        assert_eq!(
+            info.checkpoint_deletes(u64::MAX, STANDARD_VECTOR_SIZE),
+            Some(Some(expected))
+        );
     }
 }

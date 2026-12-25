@@ -1,0 +1,75 @@
+# name: conformance/regressions/scalar_invoke_index.test
+# description: Scalar lambda arguments, captures, catalog keys and rebind after index changes.
+# group: [regressions]
+
+# Lambda arguments must be evaluated once even when the body references them twice.
+statement ok
+CREATE SEQUENCE call_counter START 1;
+
+query II
+SELECT invoke(lambda x: x * 10 + x, nextval('call_counter')), invoke(lambda x: x IS NULL, NULL);
+----
+11	true
+
+query II
+SELECT i, invoke(lambda a,b: invoke(lambda c: a * 100 + b * 10 + c + i, 3), 1, 2)
+FROM range(3) t(i) ORDER BY i;
+----
+0	123
+1	124
+2	125
+
+query I
+SELECT count(DISTINCT invoke(lambda x: nextval('call_counter'), 1)) FROM range(4097);
+----
+4097
+
+query I
+SELECT get_type(lower(NULL::VARCHAR COLLATE NOCASE))=get_type(NULL::VARCHAR COLLATE NOCASE);
+----
+true
+
+statement error
+SELECT invoke(lambda a,b: a + b, 1);
+----
+expected at least 2, got 1
+
+statement ok
+CREATE TABLE records (id INTEGER, tag VARCHAR);
+
+statement ok
+CREATE INDEX by_id_tag ON records(id, tag);
+
+query I
+SELECT hex(index_key({'table':'records'}, 'by_id_tag', 1::SMALLINT, 'a'));
+----
+800000016100
+
+query I
+SELECT index_key({'table':'records'}, 'by_id_tag', 1, NULL::VARCHAR);
+----
+NULL
+
+statement ok
+PREPARE key_probe AS SELECT hex(index_key({'table':'records'}, 'by_id_tag', 1, 'a'));
+
+query I
+EXECUTE key_probe;
+----
+800000016100
+
+statement ok
+DROP INDEX by_id_tag;
+
+statement error
+EXECUTE key_probe;
+----
+was not found on table records
+
+statement ok
+CREATE INDEX by_id_tag ON records(tag);
+
+query I
+SELECT hex(index_key({'table':'records'}, 'by_id_tag', 'b'));
+----
+6200

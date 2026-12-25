@@ -1,0 +1,43 @@
+# name: conformance/regressions/csv_single_path.test
+# description: Single-file CSV accepts a literal file path or file descriptor without glob expansion.
+# group: [regressions]
+
+statement ok
+COPY (SELECT i, 'r'||i AS s FROM range(4096) t(i)) TO '{TEST_DIR}/single.csv' (FORMAT CSV, HEADER);
+
+query II
+SELECT count(*),sum(i) FROM read_single_csv_file({'filename':'{TEST_DIR}/single.csv'});
+----
+4096	8386560
+
+query II
+SELECT s,i FROM read_single_csv_file({'filename':'{TEST_DIR}/single.csv'}::VARIANT)
+WHERE i IN (0,4095) ORDER BY i;
+----
+r0	0
+r4095	4095
+
+query I
+SELECT count(*) FROM read_csv([{'filename':'{TEST_DIR}/single.csv'}]);
+----
+4096
+
+statement error
+FROM read_single_csv_file('{TEST_DIR}/*.csv');
+----
+IO Error
+
+statement error
+FROM read_single_csv_file(['{TEST_DIR}/single.csv']);
+----
+reads a single file
+
+statement error
+FROM read_single_csv_file({'filename': NULL});
+----
+non-NULL VARCHAR
+
+statement error
+FROM read_csv_auto([]::INTEGER[]);
+----
+at least one file

@@ -15,7 +15,7 @@ mod read;
 mod write;
 
 pub use mutable::{MutVal, merge_patch};
-pub use pointer::ptr_get;
+pub use pointer::{mut_ptr_get, mut_ptr_put, mut_ptr_remove, mut_ptr_replace, obj_put, ptr_get};
 pub use read::{JsonArena, ReadError, ReadErrorCode, ReadResult, read_insitu};
 pub use write::{
     write_f64, write_i64, write_mut_pretty, write_raw, write_string, write_u64, write_val, write_val_pretty,
@@ -142,7 +142,30 @@ impl<'a> Doc<'a> {
     /// The length of a string, or the number of elements / pairs of a container.
     #[inline]
     pub fn len(&self, v: ValId) -> usize {
-        (self.val(v).tag >> TAG_BIT) as usize
+        let tag = self.val(v).tag;
+        if tag & TYPE_MASK == TYPE_NUM {
+            0
+        } else {
+            (tag >> TAG_BIT) as usize
+        }
+    }
+
+    /// Exact spelling of a number in the input. The parser has already
+    /// validated the token, so delimiters and whitespace end the scan.
+    pub(crate) fn number_text(&self, v: ValId) -> Option<&'a [u8]> {
+        match self.get_type(v) {
+            ValType::Raw => Some(self.str(v)),
+            ValType::Num => {
+                let start = (self.val(v).tag >> TAG_BIT) as usize;
+                let tail = self.bytes.get(start..)?;
+                let len = tail
+                    .iter()
+                    .take_while(|&&b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
+                    .count();
+                (len > 0).then_some(&tail[..len])
+            }
+            _ => None,
+        }
     }
 
     #[inline]

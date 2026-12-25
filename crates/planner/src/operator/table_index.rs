@@ -17,6 +17,7 @@ impl LogicalOperator {
                 result
             }
             LogicalKind::Get(get) => vec![get.table_index],
+            LogicalKind::CopyToFile(copy) => vec![copy.table_index],
             LogicalKind::Projection { table_index }
             | LogicalKind::ChunkGet { table_index, .. }
             | LogicalKind::DelimGet { table_index, .. }

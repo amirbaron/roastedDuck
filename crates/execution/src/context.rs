@@ -52,11 +52,31 @@ pub struct QueryClient {
     /// `debug_force_external`: operators that can work out of core start out of core
     /// (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism`: parallel work is split as finely as it can be
+    /// (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
+    /// `debug_force_fetch_row`: table scans fetch every row on its own
+    /// (`TableScanOptions::force_fetch_row`).
+    pub force_fetch_row: bool,
+    /// `debug_enable_caching_operators`: filters and joins combine chunks of a few rows.
+    pub combine_small_chunks: bool,
+    /// The `preserve_insertion_order` setting.
+    pub preserve_insertion_order: bool,
     /// The connection's loggers (`Logger::Get(context)`).
     pub logger: Option<Arc<dyn roastedduck_function::logging::ClientLogger>>,
     /// The estimated cardinality of the plan's operators.
     pub estimates: crate::CardinalityEstimates,
+    /// When the query runs out of time (`max_execution_time`).
+    pub deadline: Option<std::time::Instant>,
+    /// `debug_verify_vector`: with `dictionary_expression`, the query's expression
+    /// executors turn their flat results into dictionary vectors.
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
+    /// Session casts for expression verification through VARIANT.
+    pub verification_casts: Option<Arc<roastedduck_function::cast::CastFunctionSet>>,
 }
+
+/// `ClientContext::QUERY_DEADLINE_ERROR`.
+pub const QUERY_DEADLINE_ERROR: &str = "Query exceeded maximum execution time";
 
 /// Per-thread execution context handed to every operator call (DuckDB's
 /// `ExecutionContext` with its `ThreadContext`).
@@ -81,6 +101,8 @@ pub struct ExecutionContext {
     /// The batch of the sink's input and the lowest batch still in progress, for sinks
     /// that require batch indices (the local sink state's `partition_info`).
     pub partition_info: crate::operator::PartitionInfo,
+    /// Preferred rows in an ordered source batch, negotiated with the sink.
+    pub(crate) source_batch_size: Option<u64>,
 }
 
 impl ExecutionContext {
@@ -94,6 +116,7 @@ impl ExecutionContext {
             client_interrupted: None,
             interrupt_state: crate::parallel::InterruptState::default(),
             partition_info: crate::operator::PartitionInfo::default(),
+            source_batch_size: None,
         }
     }
 
@@ -116,6 +139,7 @@ impl ExecutionContext {
             client_interrupted,
             interrupt_state: crate::parallel::InterruptState::default(),
             partition_info: crate::operator::PartitionInfo::default(),
+            source_batch_size: None,
         }
     }
 
@@ -128,10 +152,18 @@ impl ExecutionContext {
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
-    /// Fails with DuckDB's `InterruptException` once the query was interrupted.
+    /// Fails with DuckDB's `InterruptException` once the query was interrupted or ran past
+    /// its deadline (`ClientContext::InterruptCheck`).
     pub fn check_interrupted(&self) -> Result<()> {
         if self.is_interrupted() {
             return Err(Error::new(ErrorKind::Interrupt, "Interrupted!"));
+        }
+        if self
+            .client
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(Error::new(ErrorKind::Interrupt, QUERY_DEADLINE_ERROR));
         }
         Ok(())
     }
@@ -139,6 +171,16 @@ impl ExecutionContext {
     /// `ClientConfig::force_external` (`debug_force_external`).
     pub fn force_external(&self) -> bool {
         self.client.force_external
+    }
+
+    /// `ClientConfig::verify_parallelism` (`PRAGMA verify_parallelism`).
+    pub fn verify_parallelism(&self) -> bool {
+        self.client.verify_parallelism
+    }
+
+    /// `debug_force_fetch_row` (`TableScanOptions::force_fetch_row`).
+    pub fn force_fetch_row(&self) -> bool {
+        self.client.force_fetch_row
     }
 
     /// The logger of `PhysicalOperator` entries about `op`, if the query writes them

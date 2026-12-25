@@ -2,13 +2,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::{SetScope, SqlStatement, TransactionType};
 use roastedduck_catalog::{Catalog, Transaction, TransactionManager};
+use roastedduck_common::profiling::{self, metric};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
-use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
+use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType, SinkOrder};
 use roastedduck_execution::{
     PhysicalRef, PlanContext, QueryExecution, ScalarEvaluator, create_physical_plan_with,
 };
 use roastedduck_function::cast::{CastFunctionSet, ValueCast};
-use roastedduck_optimizer::Optimizer;
+use roastedduck_optimizer::{Optimizer, OptimizerConfig};
 use roastedduck_planner::{
     ClientContext, ColumnBindingResolver, LogicalKind, LogicalOperator, PlannedStatement, Planner,
     PreparedStatementData,
@@ -22,18 +23,27 @@ use crate::{Config, MaterializedResult};
 
 mod active_query;
 mod appender;
+mod attach_aws;
+mod casts;
+mod connect;
 mod prepared_statement;
 mod registration;
 mod statement_preprocessor;
-mod verification;
+mod statement_signature;
+pub(crate) mod verification;
 
 pub use active_query::{
-    ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
-    StreamQueryResult,
+    ClientHandle, FetchStep, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
+    StreamQueryResult, Streaming,
 };
-pub(crate) use active_query::{PlanExecution, RunMode, StatementRun};
+pub(crate) use active_query::{PlanExecution, ResultCollector, RunMode, StatementRun};
 pub use appender::{Appender, ColumnDescription, TableDescription};
+pub use casts::ConnectionCasts;
 pub use prepared_statement::PreparedStatement;
+pub use statement_signature::{StatementParameter, StatementSignature};
+
+/// The values a client gives a statement's parameters, by identifier.
+pub type ParameterValues = CaseInsensitiveMap<Value, roastedduck_common::ByteString>;
 
 /// Outcome of loading an extension by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +65,10 @@ pub(crate) struct DatabaseInstance {
     pub(crate) system_catalog: Arc<Catalog>,
     /// The database opened at start-up and every attached one.
     pub(crate) databases: DatabaseManager,
+    /// The servers `quack_serve` started.
+    pub(crate) quack_servers: crate::quack::Servers,
+    /// The files `read_duckdb` reads.
+    pub(crate) reader_databases: crate::read_duckdb::ReaderDatabases,
     /// The name of the database opened at start-up (the default database), which
     /// `ALTER DATABASE ... SET ALIAS TO` renames.
     default_database: std::sync::RwLock<Option<roastedduck_common::ByteString>>,
@@ -103,8 +117,8 @@ pub(crate) struct DatabaseInstance {
     variant_shredding: std::sync::Mutex<roastedduck_storage::table::VariantShreddingConfig>,
     /// The secrets (DuckDB's `DBConfig::secret_manager`).
     pub(crate) secrets: Arc<crate::secrets::SecretManager>,
-    /// The number of open connections (DuckDB's `ConnectionManager`).
-    connections: Arc<std::sync::atomic::AtomicU64>,
+    /// The open connections (DuckDB's `ConnectionManager`).
+    connections: Arc<roastedduck_function::client::ConnectionRegistry>,
     /// The object cache (DuckDB's `DatabaseInstance::object_cache`).
     object_cache: Arc<roastedduck_function::ObjectCache>,
     /// The cache of external files' ranges (DuckDB's `DatabaseInstance::external_file_cache`).
@@ -125,6 +139,12 @@ pub(crate) struct DatabaseInstance {
     /// The replacement scans clients added (DuckDB's `DBConfig::replacement_scans` after
     /// the built-in ones).
     replacement_scans: std::sync::RwLock<Vec<roastedduck_planner::ReplacementScan>>,
+    /// The external resource types (DuckDB 2.0.1's `ExternalResourceTypeRegistry`).
+    pub(crate) external_resource_types: crate::external_resources::ExternalResourceTypeRegistry,
+    /// The registered external resources (DuckDB 2.0.1's `ExternalResourcesManager`).
+    pub(crate) external_resources: crate::external_resources::ExternalResourcesManager,
+    /// Dropped last, which tells the instance cache that the database is closed.
+    open_marker: Arc<()>,
 }
 
 /// What the database's own functions reach through the client context (DuckDB's
@@ -135,6 +155,25 @@ pub(crate) struct DatabaseInstance {
 pub(crate) struct InstanceState {
     pub(crate) secrets: Arc<crate::secrets::SecretManager>,
     instance: std::sync::Weak<DatabaseInstance>,
+    /// The connection's transaction state its catalog lookups use (none for the
+    /// instance's own extension loader).
+    transaction: Option<TransactionDatabases>,
+}
+
+/// The databases of the connection's transaction a client context resolves names with.
+#[derive(Debug)]
+struct TransactionDatabases {
+    /// The databases the transaction uses, which binding adds to.
+    used: Arc<crate::attached::UsedDatabases>,
+    /// The catalogs their names found when the context was made.
+    referenced: Vec<Arc<Catalog>>,
+    /// The catalogs of the databases attached when the context was made.
+    attached: Vec<Arc<Catalog>>,
+    /// Whether the connection replays a WAL, and so finds the database still loading.
+    replaying: bool,
+    /// The catalogs of databases attached under a listed catalog's name since the list
+    /// was made, which names find instead (append-only, so lookups can lend them out).
+    renamed: [std::sync::OnceLock<Arc<Catalog>>; 8],
 }
 
 impl InstanceState {
@@ -158,6 +197,62 @@ impl roastedduck_planner::DatabaseState for InstanceState {
             .ok_or_else(|| Error::internal("Extension autoload after database shutdown"))?
             .load_static_extension(extension)?;
         Ok(true)
+    }
+
+    fn referenced_catalogs(&self) -> &[Arc<Catalog>] {
+        self.transaction
+            .as_ref()
+            .map_or(&[], |transaction| &transaction.referenced)
+    }
+
+    fn use_catalog<'a>(&'a self, catalog: &'a Arc<Catalog>) -> Option<&'a Arc<Catalog>> {
+        // Names find the database the transaction uses first, so they meet no other
+        // database of the name.
+        if self.transaction_uses(catalog).unwrap_or(false) {
+            return Some(catalog);
+        }
+        // The listed database was detached or replaced since: the name finds what is
+        // attached under it now, as DuckDB looks it up when binding.
+        let transaction = self.transaction.as_ref()?;
+        let instance = self.instance.upgrade()?;
+        let (used, replaying) = (&transaction.used, transaction.replaying);
+        let current = instance.databases.get_used(catalog.name(), used, replaying)?;
+        for slot in &transaction.renamed {
+            let stored = slot.get_or_init(|| Arc::clone(&current.catalog));
+            if Arc::ptr_eq(stored, &current.catalog) {
+                return Some(stored);
+            }
+        }
+        None
+    }
+
+    fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<bool> {
+        self.transaction_uses(catalog)
+    }
+}
+
+impl InstanceState {
+    /// Makes the transaction use the attached database of `catalog`: `Ok(true)` if it does
+    /// (or `catalog` is no attached database), `Ok(false)` if the database was detached since
+    /// the context was made, an error if its name finds another database in the transaction.
+    fn transaction_uses(&self, catalog: &Arc<Catalog>) -> Result<bool> {
+        let Some(transaction) = &self.transaction else {
+            return Ok(true);
+        };
+        // The system and temporary catalogs are no attached databases.
+        if transaction.used.uses_catalog(catalog)
+            || !transaction
+                .attached
+                .iter()
+                .any(|attached| Arc::ptr_eq(attached, catalog))
+        {
+            return Ok(true);
+        }
+        let (used, replaying) = (&transaction.used, transaction.replaying);
+        match self.instance.upgrade() {
+            Some(instance) => instance.databases.use_catalog(catalog, used, replaying),
+            None => Ok(false),
+        }
     }
 }
 
@@ -205,7 +300,7 @@ pub(crate) fn bind_extension_overload(
         .get_entry(
             &Transaction::system(),
             roastedduck_catalog::CatalogType::ScalarFunction,
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             &function.name,
         )
         .ok_or_else(|| Error::internal("Extension scalar entry disappeared during loading"))?;
@@ -283,12 +378,16 @@ enum StaticExtension {
     Fts,
     Excel,
     Vss,
+    Quack,
     Parquet,
     Json,
     Tpch,
     Tpcds,
     Autocomplete,
     Icu,
+    /// The `legacy_parser` extension: the 1.5 Postgres grammar and transformer as a parser
+    /// override (`enable_legacy_parser`).
+    LegacyParser,
 }
 
 impl StaticExtension {
@@ -313,13 +412,37 @@ impl StaticExtension {
             "avro" => Some(Self::Avro),
             "excel" => Some(Self::Excel),
             crate::vss::EXTENSION_NAME => Some(Self::Vss),
+            crate::quack::EXTENSION_NAME => Some(Self::Quack),
             "parquet" => Some(Self::Parquet),
             "json" => Some(Self::Json),
             roastedduck_tpch::EXTENSION_NAME => Some(Self::Tpch),
             roastedduck_tpcds::EXTENSION_NAME => Some(Self::Tpcds),
             roastedduck_autocomplete::EXTENSION_NAME => Some(Self::Autocomplete),
             roastedduck_icu::EXTENSION_NAME => Some(Self::Icu),
+            LEGACY_PARSER_EXTENSION => Some(Self::LegacyParser),
             _ => None,
+        }
+    }
+
+    /// The name the catalog lists the extension's entries under.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres_scanner",
+            Self::Azure => "azure",
+            Self::Aws => "aws",
+            Self::Httpfs => "httpfs",
+            Self::Fts => "fts",
+            Self::Avro => "avro",
+            Self::Excel => "excel",
+            Self::Vss => crate::vss::EXTENSION_NAME,
+            Self::Quack => crate::quack::EXTENSION_NAME,
+            Self::Parquet => "parquet",
+            Self::Json => "json",
+            Self::Tpch => roastedduck_tpch::EXTENSION_NAME,
+            Self::Tpcds => roastedduck_tpcds::EXTENSION_NAME,
+            Self::Autocomplete => roastedduck_autocomplete::EXTENSION_NAME,
+            Self::Icu => roastedduck_icu::EXTENSION_NAME,
+            Self::LegacyParser => LEGACY_PARSER_EXTENSION,
         }
     }
 
@@ -346,7 +469,9 @@ impl StaticExtension {
             | Self::Httpfs
             | Self::Autocomplete
             | Self::Icu
-            | Self::Excel => {
+            | Self::LegacyParser
+            | Self::Excel
+            | Self::Quack => {
                 return Vec::new();
             }
         };
@@ -367,10 +492,12 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
-            | Self::Icu => false,
+            | Self::Icu
+            | Self::LegacyParser => false,
         }
     }
 
@@ -388,10 +515,12 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
-            | Self::Icu => Err(Error::internal(roastedduck_common::byte_format!(
+            | Self::Icu
+            | Self::LegacyParser => Err(Error::internal(roastedduck_common::byte_format!(
                 "no pragma {name}"
             ))),
         }
@@ -404,32 +533,21 @@ impl StaticExtension {
             system.register_pragma_functions(set)?;
         }
         match self {
-            Self::Postgres => {
-                system.register_table_functions(crate::postgres::pool::function())?;
-                system.register_copy_function(crate::postgres::binary_file::copy_function())?;
-                system.register_table_functions(crate::postgres::binary_file::table_function())?;
-                for set in crate::postgres::hstore::functions() {
-                    system.register_scalar_functions(set)?;
-                }
-                system.register_table_functions(crate::postgres::attach_function())?;
-                for set in crate::postgres::query_functions() {
-                    system.register_table_functions(set)?;
-                }
-                for set in crate::postgres::scan_functions() {
-                    system.register_table_functions(set)?;
-                }
-            }
-            Self::Aws => {
-                system.register_table_functions(crate::aws::legacy_function())?;
-            }
-            Self::Httpfs | Self::Azure => {}
+            Self::Postgres => crate::postgres::register(system)?,
+            Self::Aws => crate::aws::register(system)?,
+            // legacy_parser: the parser override and its option are registered by the database
+            Self::Httpfs | Self::Azure | Self::LegacyParser => {}
             Self::Avro => crate::avro::register(system)?,
             Self::Fts => {
-                system.register_scalar_functions(crate::fts::stem_function())?;
+                for set in crate::fts::scalar_functions() {
+                    system.register_scalar_functions(set)?;
+                }
             }
             Self::Vss => crate::vss::register_catalog(system)?,
+            Self::Quack => crate::quack::register(system)?,
             Self::Excel => crate::excel::register(system)?,
             Self::Parquet => {
+                system.register_logical_type(roastedduck_parquet::variant::parquet_variant_type())?;
                 system.register_copy_function(roastedduck_parquet::copy::parquet_copy_function())?;
                 for set in roastedduck_parquet::parquet_table_functions() {
                     system.register_table_functions(set)?;
@@ -466,6 +584,9 @@ impl StaticExtension {
                 for set in roastedduck_autocomplete::autocomplete_table_functions(pragma_names) {
                     system.register_table_functions(set)?;
                 }
+                for set in roastedduck_autocomplete::autocomplete_scalar_functions() {
+                    system.register_scalar_functions(set)?;
+                }
             }
             Self::Icu => {
                 use roastedduck_icu::IcuExtension;
@@ -494,6 +615,24 @@ impl StaticExtension {
     }
 }
 
+/// The name of the `legacy_parser` extension.
+const LEGACY_PARSER_EXTENSION: &str = "legacy_parser";
+
+/// The option of the `legacy_parser` extension that makes the 1.5 grammar the parser.
+const LEGACY_PARSER_OPTION: &str = "enable_legacy_parser";
+
+/// The `enable_legacy_parser` option (`config.AddExtensionOption` in the extension's
+/// `LoadInternal`): a global boolean, off by default.
+fn legacy_parser_option() -> roastedduck_function::ExtensionOption {
+    roastedduck_function::ExtensionOption::new(
+        LEGACY_PARSER_OPTION,
+        "Makes the 1.5 grammar the parser; when unset every query goes to the built-in parser",
+        LogicalType::BOOLEAN,
+        Value::boolean(false),
+    )
+    .global_by_default()
+}
+
 /// The names of the pragma functions: the builtin ones and those of the `loaded`
 /// extensions (DuckDB's `PRAGMA_FUNCTION_ENTRY` catalog entries).
 fn pragma_function_names(loaded: &Mutex<Vec<StaticExtension>>) -> Vec<String> {
@@ -513,6 +652,48 @@ struct GlobalSettings {
     values: Vec<(&'static str, Option<Value>)>,
 }
 
+/// A connection's [`Connection::settings_snapshot`], with the inputs it was built from.
+#[derive(Debug)]
+struct CachedSnapshot {
+    /// The connection's settings as they were: a change since gave them a new allocation.
+    settings: Arc<Settings>,
+    global_version: u64,
+    synced_version: u64,
+    local_overrides: std::collections::HashSet<&'static str>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
+    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
+    extension_session: Vec<(String, Value)>,
+    snapshot: Arc<crate::settings::SettingsSnapshot>,
+}
+
+impl CachedSnapshot {
+    /// Whether `connection` would build the same snapshot now.
+    fn is_current(&self, connection: &Connection, global_version: u64) -> bool {
+        connection.settings.is(&self.settings)
+            && self.global_version == global_version
+            && self.synced_version == connection.synced_globals.version
+            && self.local_overrides == connection.local_overrides
+            && self.search_path == connection.search_path
+            && self.search_path_set == connection.search_path_set
+            && self.extension_session.len() == connection.extension_session.len()
+            && self
+                .extension_session
+                .iter()
+                .zip(connection.extension_session.iter())
+                .all(|((name, value), (current_name, current_value))| {
+                    name == current_name && value == current_value
+                })
+    }
+}
+
+/// The session values of extension options, in order.
+fn extension_session_values(session: &CaseInsensitiveMap<Value>) -> Vec<(String, Value)> {
+    session
+        .iter()
+        .map(|(name, value)| (name.to_owned(), value.clone()))
+        .collect()
+}
+
 /// The default of `checkpoint_threshold` (16 MiB).
 const DEFAULT_CHECKPOINT_WAL_SIZE: u64 = 16 * 1024 * 1024;
 
@@ -529,6 +710,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
     }
     let text = value.to_varchar()?;
     // `UnboundType::TryParseAndDefaultBind`.
+    let not_a_type = |_: Error| Error::invalid_input(format!("Could not parse type string '{text}'"));
     let parsed = if text.is_empty() {
         None
     } else {
@@ -536,7 +718,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
             &format!("dummy {text}"),
             &roastedduck_parser::ParserOptions::default(),
         )
-        .map_err(|_| Error::invalid_input(format!("Could not parse type string '{text}'")))?;
+        .map_err(not_a_type)?;
         columns
             .columns
             .into_iter()
@@ -545,7 +727,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
     };
     let bound = match parsed {
         Some(ty) => match ty.info() {
-            Some(roastedduck_types::TypeInfo::Unbound(unbound)) => unbound.default_bind()?,
+            Some(roastedduck_types::TypeInfo::Unbound(unbound)) => unbound.default_bind().map_err(not_a_type)?,
             _ => ty,
         },
         None => LogicalType::INVALID,
@@ -568,11 +750,6 @@ fn check_shredding_type(ty: &LogicalType) -> Result<()> {
                 "Shredding can consist of the nested types LIST (for ARRAY Variant values) or STRUCT (for OBJECT \
                  Variant values), not {ty}"
             )));
-        }
-        if ty.id() == L::Struct && ty.is_unnamed_struct() {
-            return Err(Error::invalid_input(
-                "STRUCT types in the shredding can not be empty",
-            ));
         }
         if let Some(child) = ty.child_type() {
             check_shredding_type(child)?;
@@ -601,6 +778,7 @@ fn check_shredding_type(ty: &LogicalType) -> Result<()> {
         | L::Time
         | L::TimeTz
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::Timestamp
         | L::TimestampSec
         | L::TimestampMs
@@ -668,13 +846,24 @@ fn is_secret_setting(name: impl AsRef<[u8]>) -> bool {
     .any(|setting| setting.as_bytes().eq_ignore_ascii_case(name))
 }
 
+/// The file `log_query_path` names (`LogQueryPathSetting::OnSet`): a file that exists is
+/// written from its start, not emptied.
+fn open_query_log(path: &str) -> Result<roastedduck_storage::file_system::StorageFile> {
+    use roastedduck_function::registered_files::{ExistingFile, Output};
+    use roastedduck_storage::file_system::StorageFile;
+    Ok(match Output::open(path.as_bytes(), ExistingFile::Overwrite)? {
+        Output::Local(file) => StorageFile::Local(file.into()),
+        Output::Registered(cursor) => StorageFile::Registered(cursor),
+    })
+}
+
 /// DuckDB's default `temp_directory`: `<database>.tmp`, or `.tmp` in memory.
 fn default_temp_directory(path: impl AsRef<[u8]>) -> roastedduck_common::ByteString {
     let path = path.as_ref();
     if path.is_empty() {
         ".tmp".into()
     } else {
-        roastedduck_common::byte_format!("{path}.tmp")
+        roastedduck_common::path::with_suffix(path, ".tmp")
     }
 }
 
@@ -694,14 +883,7 @@ fn add_startup_access_paths(config: &mut Config, path: &[u8]) -> Result<()> {
     if external || path.is_empty() {
         return Ok(());
     }
-    let paths = ["", ".wal", ".wal.checkpoint", ".wal.recovery"]
-        .into_iter()
-        .map(|suffix| {
-            roastedduck_function::file_system::sanitize_allowed_path_bytes(&roastedduck_common::byte_format!(
-                "{path}{suffix}"
-            ))
-        })
-        .collect();
+    let paths = database_file_paths(path).collect();
     let temp = config
         .options
         .iter()
@@ -726,6 +908,17 @@ fn add_startup_access_paths(config: &mut Config, path: &[u8]) -> Result<()> {
         add_allowed_config_paths(config, "allowed_directories", vec![temp]);
     }
     Ok(())
+}
+
+/// The files of the database at `path` (`DBConfig::AddAllowedDatabasePath`).
+fn database_file_paths(path: &[u8]) -> impl Iterator<Item = roastedduck_common::ByteString> {
+    ["", ".wal", ".wal.checkpoint", ".wal.recovery"]
+        .into_iter()
+        .map(move |suffix| {
+            roastedduck_function::file_system::sanitize_allowed_path_bytes(&roastedduck_common::byte_format!(
+                "{path}{suffix}"
+            ))
+        })
 }
 
 fn add_allowed_config_paths(config: &mut Config, name: &str, paths: Vec<roastedduck_common::ByteString>) {
@@ -775,7 +968,7 @@ fn contains_type(ty: &LogicalType, id: roastedduck_types::LogicalTypeId) -> bool
         L::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_type(key, id) || contains_type(value, id)),
-        L::Struct => ty
+        L::Struct | L::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_type(child, id))),
         L::Union => ty
@@ -805,10 +998,47 @@ impl Drop for DatabaseInstance {
         for database in self.databases.all() {
             let _ = database.close(checkpoint, crate::attached::CloseAction::TryCheckpoint);
         }
+        // Detached databases whose close waited for a reference that is gone by now.
+        self.databases.close_detached();
     }
 }
 
 impl DatabaseInstance {
+    /// The opener of files the database opens for itself (`DatabaseFileOpener`): it sees the
+    /// global settings.
+    pub(crate) fn file_opener(self: &Arc<Self>) -> Result<Arc<roastedduck_function::FunctionClient>> {
+        let mut settings = Settings::default();
+        for (name, value) in &self.config.options {
+            if !is_extension_setting(name) {
+                settings.set(name, value)?;
+            }
+        }
+        {
+            let globals = self
+                .global_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (name, value) in &globals.values {
+                match value {
+                    Some(value) => settings.set(name, value)?,
+                    None => settings.reset(name)?,
+                }
+            }
+        }
+        let client = roastedduck_function::FunctionClient::database_opener();
+        client.set_object_cache(Arc::clone(&self.object_cache));
+        client.set_external_file_cache(Arc::clone(&self.external_file_cache));
+        client.set_settings(Arc::new(crate::settings::SettingsSnapshot {
+            instance: Arc::downgrade(self),
+            settings: Arc::new(settings),
+            session_options: Vec::new(),
+            search_path: roastedduck_common::ByteString::new(),
+            schema: roastedduck_catalog::DEFAULT_SCHEMA.into(),
+            extension_session: Vec::new(),
+        }));
+        Ok(Arc::new(client))
+    }
+
     /// Registers a statically linked extension's catalog entries once.
     /// `DisabledFilesystemsSetting::SetGlobal` / `ResetGlobal`.
     fn set_disabled_file_systems(&self, names: &[&str]) -> Result<()> {
@@ -826,7 +1056,9 @@ impl DatabaseInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !loaded.contains(&extension) {
-            extension.register(&self.system_catalog, &self.loaded_extensions)?;
+            self.system_catalog.register_extension(extension.name(), || {
+                extension.register(&self.system_catalog, &self.loaded_extensions)
+            })?;
             if extension == StaticExtension::Azure {
                 roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
                     .register(Arc::new(roastedduck_httpfs::azure::AzureBlobFileSystem))?;
@@ -840,23 +1072,35 @@ impl DatabaseInstance {
                     ))),
                 );
                 for option in roastedduck_httpfs::azure::options() {
-                    self.add_extension_option(option);
+                    self.add_extension_option(option)?;
                 }
             }
             if extension == StaticExtension::Postgres {
                 self.secrets.register_postgres_type();
-                for option in crate::postgres::options() {
-                    self.add_extension_option(option);
+                for option in crate::postgres::settings::options() {
+                    self.add_extension_option(option)?;
                 }
             }
             if extension == StaticExtension::Aws {
                 self.secrets.register_aws_provider();
+                for option in crate::aws::options() {
+                    self.add_extension_option(option)?;
+                }
+                for resource in crate::aws::resource_types() {
+                    self.external_resource_types.add(resource)?;
+                }
             }
             if extension == StaticExtension::Httpfs {
                 self.register_http_file_system()?;
             }
             if extension == StaticExtension::Icu {
-                self.load_icu_config();
+                self.load_icu_config()?;
+            }
+            if extension == StaticExtension::Json {
+                self.add_extension_option(roastedduck_json::geometry_format_option())?;
+            }
+            if extension == StaticExtension::LegacyParser {
+                self.add_extension_option(legacy_parser_option())?;
             }
             if extension == StaticExtension::Parquet {
                 self.load_parquet_config()?;
@@ -870,7 +1114,16 @@ impl DatabaseInstance {
                 self.log_manager
                     .register_type(crate::postgres::logging::log_type());
                 self.optimizer_rules
-                    .register(Arc::new(crate::postgres::catalog::scan::Rule))?;
+                    .register(Arc::new(crate::postgres::optimizer::Rule))?;
+            }
+            if extension == StaticExtension::Quack {
+                self.secrets.register_quack_type();
+                self.log_manager.register_type(crate::quack::log_type());
+                self.optimizer_rules
+                    .register(Arc::new(crate::quack::optimizer::Rule))?;
+                for option in crate::quack::settings::options()? {
+                    self.add_extension_option(option)?;
+                }
             }
             if extension == StaticExtension::Vss {
                 self.index_types
@@ -879,7 +1132,7 @@ impl DatabaseInstance {
                     self.optimizer_rules.register(rule)?;
                 }
                 for option in crate::vss::options() {
-                    self.add_extension_option(option);
+                    self.add_extension_option(option)?;
                 }
             }
             loaded.push(extension);
@@ -888,57 +1141,38 @@ impl DatabaseInstance {
     }
 
     fn register_http_file_system(&self) -> Result<()> {
-        self.log_manager
-            .register_type(roastedduck_httpfs::client_cache::log_type());
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
-            .register(Arc::new(roastedduck_httpfs::HttpFileSystem))?;
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
-            .register(Arc::new(roastedduck_httpfs::huggingface::HuggingFaceFileSystem))?;
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache).register(
-            Arc::new(roastedduck_httpfs::s3::S3FileSystem::new(
-                self.env.buffer_manager.clone(),
-            )),
-        )?;
+        use roastedduck_httpfs::{HttpFileSystem, HttpSecretResolver, huggingface, s3};
+
+        self.log_manager.register_type(roastedduck_httpfs::log_type());
+        let shared = Arc::new(s3::Shared::default());
+        self.object_cache.put(s3::Shared::KEY, Arc::clone(&shared));
+        let files = roastedduck_function::registered_files::Registry::initialize(&self.object_cache);
+        files.register(Arc::new(HttpFileSystem))?;
+        files.register(Arc::new(huggingface::HuggingFaceFileSystem))?;
+        files.register(Arc::new(s3::S3FileSystem::new(
+            self.env.buffer_manager.clone(),
+            Arc::clone(&shared),
+        )))?;
         self.secrets.register_s3_types();
+        let secrets = || Arc::clone(&self.secrets);
         self.object_cache.put(
             roastedduck_httpfs::HTTP_SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::HttpSecretResolver(Arc::new(
-                crate::secrets::HttpSecretLookup(Arc::clone(&self.secrets)),
-            ))),
+            Arc::new(HttpSecretResolver(Arc::new(crate::secrets::HttpSecretLookup(secrets())))),
         );
         self.object_cache.put(
-            roastedduck_httpfs::s3::SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::s3::SecretResolver(Arc::new(
-                crate::secrets::S3SecretLookup(Arc::clone(&self.secrets)),
-            ))),
+            s3::SECRET_RESOLVER_KEY,
+            Arc::new(s3::SecretResolver(Arc::new(crate::secrets::S3SecretLookup(secrets())))),
         );
         self.object_cache.put(
-            roastedduck_httpfs::huggingface::SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::huggingface::SecretResolver(Arc::new(
-                crate::secrets::HuggingFaceSecretLookup(Arc::clone(&self.secrets)),
+            huggingface::SECRET_RESOLVER_KEY,
+            Arc::new(huggingface::SecretResolver(Arc::new(
+                crate::secrets::HuggingFaceSecretLookup(secrets()),
             ))),
         );
-        for option in roastedduck_httpfs::options()
-            .into_iter()
-            .chain(roastedduck_httpfs::s3::options())
-        {
-            if self.extension_option(&option.name).is_none() {
-                self.add_extension_option(option);
-            }
+        for option in roastedduck_httpfs::options().into_iter().chain(s3::options(&shared)) {
+            self.add_extension_option(option)?;
         }
-        // The pinned extension snapshots these environment settings at LOAD.
-        // These are global values; keep the reported option defaults intact.
-        for (name, variable) in [
-            ("s3_region", "AWS_DEFAULT_REGION"),
-            ("s3_region", "AWS_REGION"),
-            ("s3_access_key_id", "AWS_ACCESS_KEY_ID"),
-            ("s3_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
-            ("s3_session_token", "AWS_SESSION_TOKEN"),
-            ("s3_endpoint", "DUCKDB_S3_ENDPOINT"),
-            ("s3_use_ssl", "DUCKDB_S3_USE_SSL"),
-            ("s3_kms_key_id", "DUCKDB_S3_KMS_KEY_ID"),
-            ("s3_requester_pays", "DUCKDB_S3_REQUESTER_PAYS"),
-        ] {
+        for (name, variable) in s3::ENVIRONMENT {
             if let Ok(text) = std::env::var(variable)
                 && let Some(option) = self.extension_option(name)
             {
@@ -952,34 +1186,34 @@ impl DatabaseInstance {
     /// `ParquetExtension::LoadInternal`: real boolean extension settings, with
     /// session defaults for SET and global initial/default values.
     fn load_parquet_config(&self) -> Result<()> {
-        for name in crate::settings::PARQUET_OPTION_NAMES {
-            let definition = crate::default_settings::SETTINGS
-                .iter()
-                .find(|definition| definition.name == name)
-                .ok_or_else(|| Error::internal(format!("Missing Parquet setting metadata: {name}")))?;
-            self.add_extension_option(roastedduck_function::ExtensionOption {
-                name: name.to_owned(),
-                description: definition.description.to_owned(),
-                input_type: LogicalType::BOOLEAN,
-                default_value: Value::boolean(name == "enable_geoparquet_conversion"),
-                set_function: None,
-                global_by_default: false,
-            });
+        for (name, description, boolean, default) in crate::settings::PARQUET_OPTIONS {
+            let (input_type, default_value) = if boolean {
+                (LogicalType::BOOLEAN, Value::boolean(default.unwrap_or(false)))
+            } else {
+                (LogicalType::UBIGINT, Value::null(LogicalType::UBIGINT))
+            };
+            self.add_extension_option(roastedduck_function::ExtensionOption::new(
+                name,
+                description,
+                input_type,
+                default_value,
+            ))?;
         }
         Ok(())
     }
 
     /// The configuration parts of `IcuExtension::Load`: the casts and the `TimeZone` and
     /// `Calendar` options.
-    fn load_icu_config(&self) {
+    fn load_icu_config(&self) -> Result<()> {
         let mut casts = (*self.casts()).clone();
         roastedduck_icu::IcuExtension::register_casts(&mut casts);
         *self.casts.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(casts);
         self.client_casts
             .store(true, std::sync::atomic::Ordering::Release);
         for option in roastedduck_icu::IcuExtension::options() {
-            self.add_extension_option(option);
+            self.add_extension_option(option)?;
         }
+        Ok(())
     }
 
     /// The collations extensions registered in the system catalog, with whether they are
@@ -987,7 +1221,7 @@ impl DatabaseInstance {
     pub(crate) fn extension_collations(&self) -> Vec<(roastedduck_common::ByteString, bool)> {
         let Some(schema) = self.system_catalog.schema(
             &roastedduck_catalog::Transaction::system(),
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
         ) else {
             return Vec::new();
         };
@@ -1013,32 +1247,40 @@ impl DatabaseInstance {
     }
 
     /// `DBConfig::AddExtensionOption`: a start-up value given under the option's name, or
-    /// else its default, becomes its global value.
-    fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) {
+    /// else its default, becomes its global value. DuckDB does not check start-up values; ours
+    /// go through the option's callback, because some callbacks keep what they are told.
+    fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> Result<()> {
+        let given = {
+            let mut unrecognized = self
+                .unrecognized_options
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let position = unrecognized
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case(&option.name));
+            position.map(|position| unrecognized.remove(position).1)
+        };
         let mut globals = self
             .extension_globals
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut unrecognized = self
-            .unrecognized_options
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(position) = unrecognized
-            .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case(&option.name))
-        {
-            let (_, value) = unrecognized.remove(position);
+        let mut value = given.or_else(|| globals.get(&option.name).cloned());
+        if let (Some(value), Some(check)) = (&mut value, &option.set_function) {
+            *value = value.default_cast_as(&option.input_type)?;
+            check(value, SetScope::Global)?;
+        }
+        let value = value.unwrap_or_else(|| option.default_value.clone());
+        if !value.is_null() {
             globals.insert(&option.name, value);
         }
-        if !option.default_value.is_null() && globals.get(&option.name).is_none() {
-            globals.insert(&option.name, option.default_value.clone());
-        }
+        drop(globals);
         let mut options = self
             .extension_options
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         options.retain(|existing| !existing.name.eq_ignore_ascii_case(&option.name));
         options.push(option);
+        Ok(())
     }
 
     /// The extension option called `name` (case-insensitive), if an extension added it
@@ -1053,6 +1295,59 @@ impl DatabaseInstance {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|option| option.name.as_bytes().eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    /// `access_mode`, fixed when the database opened.
+    pub(crate) fn access_mode(&self) -> crate::config::AccessMode {
+        self.config.access_mode
+    }
+
+    /// The current value of global boolean option `name` (`DBConfig::options`): as last
+    /// set globally, else as configured at start-up, else `false`.
+    pub(crate) fn global_flag(&self, name: &str) -> bool {
+        self.global_flag_or(name, false)
+    }
+
+    /// [`Self::global_flag`] of an option with another default.
+    fn global_flag_or(&self, name: &str, default: bool) -> bool {
+        let flag = |value: &Value| {
+            value
+                .default_cast_as(&LogicalType::BOOLEAN)
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false)
+        };
+        let globals = self.global_settings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, value)) = globals.values.iter().find(|(option, _)| *option == name) {
+            return value.as_ref().map_or(default, flag);
+        }
+        drop(globals);
+        self.config
+            .options
+            .iter()
+            .find(|(option, _)| option.eq_ignore_ascii_case(name))
+            .map_or(default, |(_, value)| flag(value))
+    }
+
+    /// `HTTPUtil::Request`'s check that the file access settings of the database allow a request to
+    /// `url`. For requests that may belong to no query.
+    pub(crate) fn verify_can_request(self: &Arc<Self>, url: &str) -> Result<()> {
+        if self.global_flag_or("enable_external_access", true) {
+            return Ok(());
+        }
+        let _opener = roastedduck_function::file_system::activate_opener(self.file_opener()?);
+        roastedduck_function::file_system::verify_can_request(url)
+    }
+
+    /// The global value of the extension option `name`, if it is not NULL
+    /// (`DBConfig::TryGetCurrentSetting`).
+    pub(crate) fn extension_global(&self, name: &str) -> Option<Value> {
+        self.extension_globals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .filter(|value| !value.is_null())
             .cloned()
     }
 
@@ -1074,6 +1369,23 @@ impl DatabaseInstance {
                 (option.clone(), value)
             })
             .collect()
+    }
+
+    /// The global value of extension option `name`, if an extension added it.
+    pub(crate) fn extension_option_value(&self, name: &str) -> Option<Value> {
+        let globals = self
+            .extension_globals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let options = self
+            .extension_options
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let option = options
+            .iter()
+            .find(|option| option.name.eq_ignore_ascii_case(name))?;
+        let value = globals.get(&option.name).unwrap_or(&option.default_value);
+        Some(value.clone())
     }
 
     /// Sets (`Some`) or resets (`None`, to the default) the global value of extension
@@ -1114,13 +1426,17 @@ impl DatabaseInstance {
         unrecognized.push((name.to_owned(), value));
     }
 
-    /// Whether a loaded extension registers a parser override (DuckDB's
-    /// `ParserExtension::Register`; the autocomplete extension's PEG parser).
-    fn has_parser_extension(&self) -> bool {
+    fn is_loaded(&self, extension: StaticExtension) -> bool {
         self.loaded_extensions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&StaticExtension::Autocomplete)
+            .contains(&extension)
+    }
+
+    /// Whether a loaded extension registers a parser override (DuckDB's
+    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
+    fn has_parser_extension(&self) -> bool {
+        self.is_loaded(StaticExtension::LegacyParser)
     }
 
     /// The extension providing pragma `name`, if one is loaded.
@@ -1180,6 +1496,72 @@ impl DatabaseInstance {
         let buffer_manager = &self.env.buffer_manager;
         let name = name.to_ascii_lowercase();
         match name.as_str() {
+            "initial_column_segment_size" => {
+                // Validated by `InitialColumnSegmentSizeSetting::OnSet`; read by every append
+                // (`ColumnData::AppendTransientSegment`).
+                let size = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::UBIGINT)?
+                        .as_u64()
+                        .unwrap_or(roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
+                    None => roastedduck_buffer::DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE,
+                };
+                buffer_manager.set_initial_column_segment_size(size);
+                Ok(())
+            }
+            "enable_fsst_vectors" => {
+                // `EnableFSSTVectorsSetting`, read by FSST scans.
+                let enable = match value {
+                    Some(value) => ValueCast::default_cast_as(value, &LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                buffer_manager.set_enable_fsst_vectors(enable);
+                Ok(())
+            }
+            "external_file_cache_local_max_block_size"
+            | "external_file_cache_remote_max_block_size"
+            | "external_file_cache_remote_min_block_size" => {
+                let bytes = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::UBIGINT))
+                    .transpose()?
+                    .and_then(|value| value.as_u64());
+                match name.as_str() {
+                    "external_file_cache_local_max_block_size" => self
+                        .external_file_cache
+                        .set_max_block_size(false, bytes.unwrap_or(16 << 10)),
+                    "external_file_cache_remote_max_block_size" => self
+                        .external_file_cache
+                        .set_max_block_size(true, bytes.unwrap_or(2 << 20)),
+                    _ => self
+                        .external_file_cache
+                        .set_remote_min_block_size(bytes.unwrap_or(4096)),
+                }
+                Ok(())
+            }
+            "external_file_cache_request_sizing" => {
+                self.external_file_cache
+                    .set_request_sizing(value.and_then(Value::as_str).unwrap_or("AUTO"));
+                Ok(())
+            }
+            "external_file_cache_spill" => {
+                let enable = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::BOOLEAN))
+                    .transpose()?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                self.external_file_cache.set_spill(enable);
+                Ok(())
+            }
+            "cache_local_files" => {
+                let enable = value
+                    .map(|value| ValueCast::default_cast_as(value, &LogicalType::BOOLEAN))
+                    .transpose()?
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                self.external_file_cache.set_cache_local_files(enable);
+                Ok(())
+            }
             "enable_external_file_cache" => {
                 // `EnableExternalFileCacheSetting::OnSet`.
                 let enable = match value {
@@ -1192,8 +1574,12 @@ impl DatabaseInstance {
                 Ok(())
             }
             "memory_limit" | "max_memory" => {
+                // A percentage is of the system's memory (`MaxMemorySetting::SetGlobal`).
                 let limit = match value {
-                    Some(value) => roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?,
+                    Some(value) => roastedduck_buffer::parse_memory_limit_or_percentage(
+                        &value.to_varchar()?,
+                        roastedduck_buffer::system_available_memory,
+                    )?,
                     None => roastedduck_buffer::default_memory_limit(),
                 };
                 buffer_manager.set_memory_limit(limit)
@@ -1214,6 +1600,7 @@ impl DatabaseInstance {
             }
             "max_temp_directory_size" => {
                 let limit = value
+                    .filter(|value| value.as_str() != Some(crate::settings::DEFAULT_MAX_TEMP_DIRECTORY_SIZE))
                     .map(|value| roastedduck_buffer::parse_memory_limit(&value.to_varchar()?))
                     .transpose()?;
                 buffer_manager.set_swap_limit(limit)
@@ -1266,7 +1653,9 @@ impl DatabaseInstance {
                     None => VariantShreddingConfig::default().minimum_size,
                 };
                 Box::new(move |config| config.minimum_size = rows)
-            } else if name.eq_ignore_ascii_case("force_variant_shredding") {
+            } else if name.eq_ignore_ascii_case("debug_force_variant_shredding")
+                || name.eq_ignore_ascii_case("force_variant_shredding")
+            {
                 let forced = value.map(parse_force_variant_shredding).transpose()?;
                 Box::new(move |config| config.forced_type = forced)
             } else {
@@ -1356,7 +1745,15 @@ impl DatabaseInstance {
         value: Option<&roastedduck_types::Value>,
     ) -> Result<()> {
         use roastedduck_storage::compression::{CompressionConfig, CompressionType};
-        if name.eq_ignore_ascii_case("force_bitpacking_mode") {
+        if name.eq_ignore_ascii_case("debug_verification_mode") {
+            let verify = match value {
+                Some(value) => value.to_varchar()?.eq_ignore_ascii_case("VERIFY_FUNCTIONS"),
+                None => false,
+            };
+            roastedduck_function::verification::set_verify_functions(verify);
+        } else if name.eq_ignore_ascii_case("debug_force_bitpacking_mode")
+            || name.eq_ignore_ascii_case("force_bitpacking_mode")
+        {
             let mode = match value {
                 Some(value) => {
                     let text = value.to_varchar()?;
@@ -1500,6 +1897,48 @@ impl DatabaseInstance {
                 };
                 Box::new(move |config| config.geometry_minimum_shredding_size = rows)
             }
+            // `DebugForceCommitFailureSetting` / `DebugForceCommitRevertFailureSetting`.
+            (
+                "debug_force_commit_failure"
+                | "debug_force_commit_revert_failure"
+                | "debug_force_flush_append_failure",
+                value,
+            ) => {
+                let enabled = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                if lower == "debug_force_flush_append_failure" {
+                    self.transactions.set_flush_append_failure(enabled);
+                    return Ok(());
+                }
+                let (commit, revert) = if lower == "debug_force_commit_failure" {
+                    (Some(enabled), None)
+                } else {
+                    (None, Some(enabled))
+                };
+                self.transactions.set_commit_failure_injection(commit, revert);
+                return Ok(());
+            }
+            // `DebugVerifyBlocksSetting`.
+            ("debug_verify_blocks", value) => {
+                let verify = match value {
+                    Some(value) => value
+                        .default_cast_as(&roastedduck_types::LogicalType::BOOLEAN)?
+                        .as_bool()
+                        .unwrap_or(false),
+                    None => false,
+                };
+                Box::new(move |config| config.verify_blocks = verify)
+            }
+            // `PRAGMA force_checkpoint` (`DBConfigOptions::force_checkpoint`).
+            ("force_checkpoint", value) => {
+                let force = value.and_then(roastedduck_types::Value::as_bool).unwrap_or(false);
+                Box::new(move |config| config.force = force)
+            }
             // `DebugCheckpointAbortSetting::OnSet`.
             ("debug_checkpoint_abort", Some(value)) => {
                 if value.is_null() {
@@ -1617,7 +2056,7 @@ impl DatabaseInstance {
     }
 
     /// The compression settings checkpoints use.
-    fn compression_config(&self) -> roastedduck_storage::compression::CompressionConfig {
+    pub(crate) fn compression_config(&self) -> roastedduck_storage::compression::CompressionConfig {
         *self
             .compression
             .lock()
@@ -1664,31 +2103,24 @@ impl DatabaseInstance {
             .unwrap_or_else(|| "memory".into())
     }
 
-    /// The attached database called `name`.
+    /// The attached database called `name` (not one still loading).
     pub(crate) fn database(&self, name: impl AsRef<[u8]>) -> Result<Arc<AttachedDatabase>> {
         let name = name.as_ref();
-        self.databases.get(name).ok_or_else(|| {
-            Error::binder(roastedduck_common::byte_format!(
-                "Catalog \"{name}\" does not exist!"
-            ))
-        })
+        self.databases
+            .get(name)
+            .filter(|database| !database.is_loading())
+            .ok_or_else(|| {
+                Error::binder(roastedduck_common::byte_format!(
+                    "Catalog \"{name}\" does not exist!"
+                ))
+            })
     }
 
     /// The catalogs the binder sees: `default` first, the other attached databases,
-    /// then `system`.
-    pub(crate) fn catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
-        let databases = self.databases.all();
-        let mut catalogs: Vec<Arc<Catalog>> = databases
-            .iter()
-            .filter(|database| database.name().eq_ignore_ascii_case(default))
-            .map(|database| Arc::clone(&database.catalog))
-            .collect();
-        catalogs.extend(
-            databases
-                .iter()
-                .filter(|database| !database.name().eq_ignore_ascii_case(default))
-                .map(|database| Arc::clone(&database.catalog)),
-        );
+    /// then `system`. Databases still loading are seen only with `loading` (the
+    /// connection replaying a WAL).
+    pub(crate) fn catalogs(&self, default: &[u8], loading: bool) -> Vec<Arc<Catalog>> {
+        let mut catalogs = self.databases.catalogs(default, loading);
         catalogs.push(Arc::clone(&self.system_catalog));
         catalogs
     }
@@ -1710,7 +2142,7 @@ impl DatabaseInstance {
     /// either).
     fn auto_checkpoint(
         &self,
-        name: &[u8],
+        database: &Arc<AttachedDatabase>,
         blocks_concurrent: bool,
         estimated_size: u64,
         skip_checkpoint: bool,
@@ -1718,15 +2150,16 @@ impl DatabaseInstance {
         let threshold = self
             .checkpoint_wal_size
             .load(std::sync::atomic::Ordering::Relaxed);
-        let Some(database) = self.databases.get(name) else {
-            return Ok(());
-        };
         let storage = match &database.storage {
-            crate::attached::DatabaseStorage::Postgres(_) => return Ok(()),
+            crate::attached::DatabaseStorage::Postgres(_) | crate::attached::DatabaseStorage::Quack(_) => {
+                return Ok(());
+            }
             crate::attached::DatabaseStorage::File(storage) => storage,
             crate::attached::DatabaseStorage::InMemory(storage) => {
                 storage.add_wal_size(estimated_size);
-                if storage.wal_size() <= threshold || skip_checkpoint || self.transactions.active_count() > 0
+                if storage.wal_size() <= threshold
+                    || skip_checkpoint
+                    || self.transactions.is_active_in(database.catalog.locks().database)
                 {
                     return Ok(());
                 }
@@ -1765,12 +2198,14 @@ impl DatabaseInstance {
             return Ok(());
         }
         let no_wal_writes = wal.lock().no_writes();
-        if self.transactions.active_count() > 0 {
+        if self.transactions.is_active_in(database.catalog.locks().database) {
             // Other transactions may need older data: a concurrent checkpoint, unless this
             // transaction made changes they must not see; the checkpoint lock must be free,
             // also of committed changes older transactions still need.
             if blocks_concurrent
-                || self.transactions.retains_changes(u64::MAX, database.name())
+                || self
+                    .transactions
+                    .retains_changes(u64::MAX, database.catalog.locks().database)
                 || database.catalog.locks().checkpoint.try_exclusive().is_none()
             {
                 return Ok(());
@@ -1814,6 +2249,7 @@ impl DatabaseInstance {
     fn skip_wal_checkpoint(
         &self,
         transaction: &Transaction,
+        database: Arc<AttachedDatabase>,
         changes: &CommittedChanges,
         skip_checkpoint: bool,
         skip_wal_threshold: u64,
@@ -1821,7 +2257,6 @@ impl DatabaseInstance {
         if skip_checkpoint || changes.properties.estimated_size < skip_wal_threshold {
             return None;
         }
-        let database = self.databases.get(&changes.database)?;
         if roastedduck_catalog::checkpoint::has_pending_index_replays(&database.catalog) {
             return None;
         }
@@ -1852,7 +2287,7 @@ impl DatabaseInstance {
         // (`recently_committed_transactions`).
         if self
             .transactions
-            .retains_changes(transaction.transaction_id, database.name())
+            .retains_changes(transaction.transaction_id, database.catalog.locks().database)
         {
             return None;
         }
@@ -1882,7 +2317,51 @@ pub(crate) struct QueryScope {
 /// A database instance (DuckDB's `DuckDB`). Cheap to clone; clones share the instance.
 #[derive(Clone, Debug)]
 pub struct Database {
+    /// Dropped before the instance.
+    open: Option<Arc<OpenHandle>>,
     instance: Arc<DatabaseInstance>,
+}
+
+/// What the handles of the user share, but not those the database makes for itself. The
+/// sessions of a quack server keep the instance alive, so they have to end when the last
+/// handle goes, not when the instance does.
+#[derive(Debug)]
+struct OpenHandle(std::sync::Weak<DatabaseInstance>);
+
+/// A database as the instance cache remembers it, without keeping it open.
+#[derive(Debug)]
+pub(crate) struct OpenDatabase {
+    open: std::sync::Weak<OpenHandle>,
+    instance: std::sync::Weak<DatabaseInstance>,
+    open_marker: std::sync::Weak<()>,
+}
+
+impl OpenDatabase {
+    pub(crate) fn upgrade(&self) -> Option<Database> {
+        let instance = self.instance.upgrade()?;
+        // A connection can outlive the handles of the user.
+        let open = self
+            .open
+            .upgrade()
+            .unwrap_or_else(|| Arc::new(OpenHandle(Arc::downgrade(&instance))));
+        Some(Database {
+            open: Some(open),
+            instance,
+        })
+    }
+
+    /// Whether the database is gone with all it held, its files included.
+    pub(crate) fn has_closed(&self) -> bool {
+        self.open_marker.strong_count() == 0
+    }
+}
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        if let Some(instance) = self.0.upgrade() {
+            instance.quack_servers.close();
+        }
+    }
 }
 
 /// DuckDB's default casts plus those of the statically loaded json extension.
@@ -1896,6 +2375,14 @@ impl Database {
     /// Opens (or creates) the database at `path`; `""` or `":memory:"` is in-memory.
     pub fn open(path: impl AsRef<[u8]>, config: &Config) -> Result<Self> {
         Self::open_configured(path.as_ref(), config, &[], &[])
+    }
+
+    pub(crate) fn open_handle(&self) -> OpenDatabase {
+        OpenDatabase {
+            open: self.open.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            instance: Arc::downgrade(&self.instance),
+            open_marker: Arc::downgrade(&self.instance.open_marker),
+        }
     }
 
     /// Reopens using the configuration and registered extension options retained
@@ -1952,6 +2439,10 @@ impl Database {
         for set in crate::read_file::read_file_functions() {
             system_catalog.register_table_functions(set)?;
         }
+        for set in crate::external_resources::table_functions() {
+            system_catalog.register_table_functions(set)?;
+        }
+        system_catalog.register_table_functions(crate::extension_repositories::table_function())?;
         for set in crate::system_functions::builtin_pragma_functions() {
             system_catalog.register_pragma_functions(set)?;
         }
@@ -1972,6 +2463,9 @@ impl Database {
         system_catalog.register_table_functions(crate::read_duckdb::read_duckdb_functions())?;
         crate::function_registration::register_builtin_collations(&system_catalog)?;
         crate::function_registration::register_extension_overloads(&system_catalog)?;
+        for function in roastedduck_catalog::WINDOW_FUNCTIONS {
+            system_catalog.register_window_function(function)?;
+        }
         let core_functions = functions.register_builtin(&system_catalog)?;
         crate::system_functions::register_default_views(&system_catalog)?;
         crate::system_functions::register_default_macros(&system_catalog)?;
@@ -1992,12 +2486,15 @@ impl Database {
                 true,
             ));
         let oid_allocator = system_catalog.oid_allocator();
+        let transactions = Arc::new(TransactionManager::default());
         let instance = DatabaseInstance {
             path: path.clone(),
             config: config.clone(),
-            transactions: Arc::default(),
+            transactions: Arc::clone(&transactions),
             system_catalog: Arc::new(system_catalog),
             databases: DatabaseManager::new(Arc::clone(&log_manager), oid_allocator),
+            quack_servers: crate::quack::Servers::default(),
+            reader_databases: Mutex::default(),
             default_database: std::sync::RwLock::default(),
             casts: std::sync::RwLock::new(Arc::new(json_casts())),
             client_casts: std::sync::atomic::AtomicBool::new(false),
@@ -2014,7 +2511,7 @@ impl Database {
                 ..roastedduck_storage::OptimisticWriteConfig::default()
             }),
             variant_shredding: std::sync::Mutex::default(),
-            validity: Arc::default(),
+            validity: transactions.validity(),
             wal_autocheckpoint_entries: std::sync::atomic::AtomicU64::new(0),
             secrets: Arc::default(),
             connections: Arc::default(),
@@ -2027,9 +2524,12 @@ impl Database {
             index_types: Arc::default(),
             external_extensions: Arc::default(),
             replacement_scans: std::sync::RwLock::default(),
+            external_resource_types: crate::external_resources::ExternalResourceTypeRegistry::default(),
+            external_resources: crate::external_resources::ExternalResourcesManager::default(),
+            open_marker: Arc::default(),
         };
         for (option, value) in extensions {
-            instance.add_extension_option(option.clone());
+            instance.add_extension_option(option.clone())?;
             instance.set_extension_global(option, Some(value.clone()));
         }
         instance.object_cache.put(
@@ -2040,10 +2540,15 @@ impl Database {
             LOADED_EXTENSIONS_KEY.to_owned(),
             Arc::clone(&instance.loaded_extensions),
         );
+        let disabled = Arc::new(roastedduck_function::file_system::DisabledFileSystems::default());
         instance.object_cache.put(
             roastedduck_function::file_system::DISABLED_FILE_SYSTEMS_KEY.to_owned(),
-            Arc::new(roastedduck_function::file_system::DisabledFileSystems::default()),
+            Arc::clone(&disabled),
         );
+        instance
+            .env
+            .buffer_manager
+            .set_temporary_file_access(Box::new(move || disabled.verify_enabled("LocalFileSystem")));
         for (name, value) in &config.options {
             if is_secret_setting(name) {
                 instance.secrets.set_option(name, Some(value))?;
@@ -2069,15 +2574,22 @@ impl Database {
                 instance.add_unrecognized_option(name, value.clone());
             }
         }
+        let instance = Arc::new(instance);
         let database = Self {
-            instance: Arc::new(instance),
+            open: Some(Arc::new(OpenHandle(Arc::downgrade(&instance)))),
+            instance,
         };
+        database
+            .instance
+            .log_manager
+            .set_database(Arc::downgrade(&database.instance));
         database.instance.object_cache.put(
             roastedduck_function::file_system::EXTENSION_LOADER_KEY,
             Arc::new(roastedduck_function::file_system::ExtensionLoader(Arc::new(
                 InstanceState {
                     secrets: Arc::clone(&database.instance.secrets),
                     instance: Arc::downgrade(&database.instance),
+                    transaction: None,
                 },
             ))),
         );
@@ -2094,7 +2606,7 @@ impl Database {
             let mut connection = database.connect()?;
             connection.transactions.begin(false)?;
             let _scope = connection.query_scope();
-            let options = crate::storage::startup_options(config);
+            let options = crate::storage::startup_options(config, &path);
             // A data file opens as an in-memory database with views on it, as with `ATTACH`
             // (`DatabaseManager::GetDatabaseType` resolving to `__open_file__`).
             let main = if crate::attached::is_open_file(&path)? {
@@ -2203,13 +2715,12 @@ impl Database {
                 roastedduck_function::extension_entries::EXTENSION_SETTINGS,
             )
             .ok_or_else(|| Error::internal(format!("Missing extension setting provider: {name}")))?;
-            let loaded = StaticExtension::from_name(extension)
-                .is_some_and(|extension| self.instance.load_static_extension(extension).is_ok());
-            if !loaded {
-                return Err(Error::invalid_input(format!(
-                    "To set the {name} setting, the {extension} extension needs to be loaded. But it could not be autoloaded."
-                )));
-            }
+            let extension = StaticExtension::from_name(extension).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "To set the \"{name}\" setting, the {extension} extension needs to be loaded. But it could not be autoloaded."
+                ))
+            })?;
+            self.instance.load_static_extension(extension)?;
             connection.set_extension_variable(name, value, SetScope::Global)?;
         }
         connection.transactions.commit(None)?;
@@ -2256,8 +2767,8 @@ impl Database {
             && path != b":memory:"
             && !roastedduck_storage::file_system::DatabaseFileSystem::for_path(path).exists(path)?
         {
-            if options.storage_version.is_none() {
-                options.storage_version = self.global_setting("storage_compatibility_version");
+            if options.default_storage_version.is_none() {
+                options.default_storage_version = self.global_setting("storage_compatibility_version");
             }
             if options.block_size.is_none() {
                 options.block_size = self.global_setting("default_block_size");
@@ -2269,15 +2780,31 @@ impl Database {
             path,
             options,
             on_conflict,
-            &self.instance.env.buffer_manager,
-            &self.instance.validity,
+            self,
         )?
         else {
             return Ok(None);
         };
+        // `AttachedDatabase::Initialize`: other connections find the database once it is
+        // loaded, or never if loading fails.
+        match self.initialize_attached(&attached, options) {
+            Ok(()) => {
+                self.instance.databases.finish_attach(&attached);
+                Ok(Some(attached))
+            }
+            Err(error) => {
+                self.instance.databases.remove_loading(&attached);
+                Err(error)
+            }
+        }
+    }
+
+    /// Configures a newly attached database's storage and replays its WAL.
+    fn initialize_attached(&self, attached: &Arc<AttachedDatabase>, options: &AttachOptions) -> Result<()> {
         attached
             .storage
             .set_compression_config(self.instance.compression_config());
+        attached.storage.set_scheduler(Arc::clone(&self.instance.env) as _);
         attached
             .storage
             .set_checkpoint_config(self.instance.checkpoint_config());
@@ -2295,17 +2822,14 @@ impl Database {
         attached
             .storage
             .set_variant_shredding_config(self.instance.variant_shredding_config());
-        if let Err(error) = crate::wal::replay(self, &attached) {
-            self.instance.databases.remove(attached.name());
-            return Err(error);
-        }
+        crate::wal::replay(self, attached)?;
         // `RecoveryMode::NO_WAL_WRITES`: the WAL is replayed, but not written to again.
         if options.no_wal_writes
             && let Some(wal) = attached.storage.file().and_then(|storage| storage.wal())
         {
             wal.lock().set_no_writes();
         }
-        Ok(Some(attached))
+        Ok(())
     }
 
     /// Attaches the Parquet, CSV or JSON file at `path` as an in-memory database whose
@@ -2344,8 +2868,7 @@ impl Database {
             b"",
             options,
             on_conflict,
-            &self.instance.env.buffer_manager,
-            &self.instance.validity,
+            self,
         )?
         else {
             return Ok(None);
@@ -2369,12 +2892,15 @@ impl Database {
             let view = roastedduck_catalog::ViewEntry {
                 query,
                 aliases: Vec::new(),
-                types: Vec::new(),
-                names: Vec::new(),
+                columns: roastedduck_catalog::ViewColumns::default(),
                 column_comments: roastedduck_common::OrderedMap::default(),
-            };
+                sql: roastedduck_common::ByteString::new(),
+                depth: roastedduck_ast::StatementDepth::default(),
+                security_type: roastedduck_ast::ViewSecurityType::RegularView,
+            }
+            .measured();
             attached.catalog.create_entry_committed(
-                roastedduck_catalog::DEFAULT_SCHEMA,
+                &roastedduck_ast::SchemaKey::main(),
                 attached
                     .catalog
                     .new_entry(view_name, roastedduck_catalog::EntryKind::View(view)),
@@ -2495,12 +3021,15 @@ impl Database {
             Arc::clone(&function_client),
         );
         function_client.set_database(self.instance.default_database_name());
+        let profiler = crate::query_profiler::QueryProfiler::default();
         self.instance
             .connections
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        function_client.set_connection_counter(Arc::clone(&self.instance.connections));
+            .add(function_client.connection_id(), Arc::clone(profiler.metrics()));
+        function_client.set_connections(Arc::clone(&self.instance.connections));
         function_client.set_object_cache(Arc::clone(&self.instance.object_cache));
         function_client.set_external_file_cache(Arc::clone(&self.instance.external_file_cache));
+        function_client
+            .set_scheduler(Arc::clone(&self.instance.env) as Arc<dyn roastedduck_function::FunctionScheduler>);
         // `ClientContext::ClientContext`: a connection-scoped logger.
         let logger = Arc::new(crate::logging::ConnectionLogger::new(
             Arc::clone(&self.instance.log_manager),
@@ -2526,33 +3055,46 @@ impl Database {
             roastedduck_catalog::TEMP_CATALOG,
             self.instance.system_catalog.oid_allocator(),
         )?);
-        temp_catalog.set_io(Arc::new(roastedduck_storage::TableIoManager::new(
+        let temp_storage = roastedduck_storage::storage_manager::InMemoryStorageManager::temporary(
             self.instance.env.buffer_manager.clone(),
-            Arc::new(roastedduck_buffer::InMemoryBlockManager::default()),
-        )))?;
+        );
+        temp_catalog.set_io(Arc::clone(temp_storage.io()))?;
         let mut connection = Connection {
+            query_deadline: None,
+            planner_hook: None,
+            base_deadline: None,
+            shares_interrupt: false,
+            progress_bar_displays: crate::progress_bar::ProgressBarDisplays::default(),
             synced_globals: GlobalSettings::default(),
             local_overrides: std::collections::HashSet::new(),
             temp_catalog,
+            temp_storage,
             logger,
             database: self.clone(),
             transactions,
-            settings,
+            settings: crate::settings::SharedSettings::new(settings),
+            snapshot_cache: Mutex::default(),
             search_path: Vec::new(),
             search_path_set: Vec::new(),
             transaction_attaches: Vec::new(),
-            used_databases: Vec::new(),
+            used_databases: Arc::default(),
             prepared_statements: CaseInsensitiveMap::default(),
+            casts: Arc::new(ConnectionCasts::new(self.clone(), Arc::clone(&function_client))),
             function_client,
             user_variables: CaseInsensitiveMap::default(),
-            profiler: crate::query_profiler::QueryProfiler::default(),
+            profiler,
             log_query_writer: None,
             extension_session: CaseInsensitiveMap::default(),
-            bound_casts: Mutex::default(),
             explicit_commit: None,
             verification_running: false,
+            expansion_wrote: false,
+            remote: None,
+            outside_local_transaction: false,
             active_query: None,
+            result_collector: None,
+            result_format: None,
             next_query_id: 0,
+            statement_stack: 0,
             client: Arc::default(),
         };
         connection
@@ -2562,24 +3104,107 @@ impl Database {
         Ok(connection)
     }
 
+    /// An internal connection (DuckDB 2.0.1's `Connection::CreateInternal`): with a `caller`,
+    /// one level deeper than it, interrupted with it and bound by its query's deadline
+    /// (`CreateInternal(ClientContext &caller)`).
+    pub(crate) fn connect_internal(
+        &self,
+        caller: Option<&roastedduck_function::FunctionClient>,
+    ) -> Result<Connection> {
+        let mut connection = self.connect()?;
+        if let Some(caller) = caller {
+            connection
+                .function_client
+                .set_internal_depth(caller.internal_depth() + 1);
+            connection.base_deadline = caller.query_deadline();
+            if let Some(flag) = caller.interrupt_flag() {
+                connection.client = Arc::new(ClientHandle::sharing(flag));
+                connection
+                    .function_client
+                    .set_interrupt_flag(connection.client.interrupt_flag());
+                connection.shares_interrupt = true;
+            }
+        }
+        Ok(connection)
+    }
+
     /// Adds a configuration option (`DBConfig::AddExtensionOption`, as
     /// `duckdb_register_config_option` does): returns `false`, adding nothing, if an option
     /// of that name exists (`HasExtensionOption`).
-    pub fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> bool {
+    pub fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> Result<bool> {
         if self.instance.extension_option(&option.name).is_some() {
-            return false;
+            return Ok(false);
         }
-        self.instance.add_extension_option(option);
-        true
+        self.instance.add_extension_option(option)?;
+        Ok(true)
     }
 
-    pub(crate) fn set_extension_global_value(&self, name: &str, value: &Value) -> Result<()> {
-        let option = self
+    /// Resolve the effective database-wide flag even while the initial
+    /// database is being opened, when there is no connection yet.
+    fn global_flag(&self, name: &str, default: bool) -> Result<bool> {
+        let globals = self
             .instance
-            .extension_option(name)
-            .ok_or_else(|| Error::internal(format!("Missing extension option {name}")))?;
-        let value = value.default_cast_as(&option.input_type)?;
-        self.instance.set_extension_global(&option, Some(value));
+            .global_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let value = match globals.values.iter().find(|(option, _)| *option == name) {
+            Some((_, value)) => value.as_ref(), // RESET overrides the startup option.
+            None => self
+                .instance
+                .config
+                .options
+                .iter()
+                .rev()
+                .find(|(key, _)| crate::settings::canonical_option(key) == Some(name))
+                .map(|(_, value)| value),
+        };
+        match value {
+            Some(value) => Ok(value
+                .default_cast_as(&LogicalType::BOOLEAN)?
+                .as_bool()
+                .unwrap_or(default)),
+            None => Ok(default),
+        }
+    }
+
+    /// HTTPFS is bundled, so this can load an available provider without
+    /// installing anything, including for a read-only database.
+    pub(crate) fn try_load_httpfs(&self) -> Result<bool> {
+        Ok(self.httpfs_loaded()
+            || (self.global_flag("autoload_known_extensions", true)?
+                && self.register_http_file_system().is_ok()))
+    }
+
+    /// Mirror DuckDB's provider availability rules. Both compatibility
+    /// modes keep the existing Rust encryption implementation.
+    pub(crate) fn check_encrypted_attach(&self, read_only: bool) -> Result<()> {
+        if self.global_flag("debug_force_mbedtls_unsafe", false)? || self.try_load_httpfs()? || read_only {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::InvalidConfiguration,
+            " DuckDB currently has a read-only crypto module loaded. Please ensure httpfs is loaded using `LOAD httpfs`, \
+             or for DuckDB database files consider READONLY mode.",
+        ))
+    }
+
+    fn check_provider_switch(&self, name: &str, value: Option<&Value>) -> Result<()> {
+        if name == "debug_force_mbedtls_unsafe"
+            && !value.and_then(Value::as_bool).unwrap_or(false)
+            && self.instance.databases.all().iter().any(|db| {
+                !db.read_only
+                    && db
+                        .storage
+                        .file()
+                        .is_some_and(|file| file.block_manager().encryption().is_some())
+            })
+            && !self.try_load_httpfs()?
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                "Failed to autoload HTTPFS. Cannot disable MbedTLS, HTTPFS extension is required to write encrypted databases.",
+            ));
+        }
         Ok(())
     }
 
@@ -2588,9 +3213,11 @@ impl Database {
             || self.external_extensions().contains(b"httpfs")
     }
 
-    /// Register roastedDuck's compatible HTTPFS transports and secret providers.
+    /// Register roastedDuck's compatible HTTPFS transports and secret providers: loads the
+    /// bundled httpfs extension, as `LOAD httpfs` does, so that loading it again (autoloading
+    /// a secret type or a URL scheme of it, for example) does nothing.
     pub fn register_http_file_system(&self) -> Result<()> {
-        self.instance.register_http_file_system()
+        self.instance.load_static_extension(StaticExtension::Httpfs)
     }
 
     /// Runs queued tasks of the database's queries on the calling thread (DuckDB's
@@ -2636,30 +3263,17 @@ impl Database {
 
     /// The version of the library (`DuckDB::LibraryVersion`).
     pub fn library_version() -> &'static str {
-        roastedduck_storage::storage_info::LIBRARY_VERSION
+        roastedduck_common::LIBRARY_VERSION
     }
 
     /// The commit the library was built from (`DuckDB::SourceID`).
     pub fn source_id() -> &'static str {
-        roastedduck_storage::storage_info::SOURCE_ID
+        roastedduck_common::SOURCE_ID
     }
 
     /// The codename of the library's release (`DuckDB::ReleaseCodename`).
     pub fn release_codename() -> &'static str {
-        let version = Self::library_version();
-        if version.contains("-dev") {
-            "Development Version"
-        } else if version.starts_with("v1.2.") {
-            "Histrionicus"
-        } else if version.starts_with("v1.3.") {
-            "Ossivalis"
-        } else if version.starts_with("v1.4.") {
-            "Andium"
-        } else if version.starts_with("v1.5.") {
-            "Variegata"
-        } else {
-            "Unknown Version"
-        }
+        roastedduck_common::release_codename()
     }
 
     /// Records an extension the client linked and loaded itself, such as the shell's
@@ -2671,6 +3285,12 @@ impl Database {
         if !extensions.iter().any(|(existing, _)| existing == name) {
             extensions.push((name.to_owned(), description.to_owned()));
         }
+    }
+
+    /// Runs `register`, which registers the functions of the extension `name` the client
+    /// linked: the catalog lists them as that extension's.
+    pub fn register_extension<T>(&self, name: &str, register: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.instance.system_catalog.register_extension(name, register)
     }
 
     /// The extensions the client loaded, as [`Database::set_extension_loaded`] records them.
@@ -2720,6 +3340,14 @@ impl Database {
 
     /// Loads a (statically linked) extension, like `LOAD name`.
     pub fn load_extension(&self, name: &str) -> Result<ExtensionLoad> {
+        #[cfg(feature = "debug-fs")]
+        if name.eq_ignore_ascii_case("debug_fs") {
+            for option in roastedduck_function::debug_fs::options(&self.instance.object_cache) {
+                self.add_extension_option(option)?;
+            }
+            self.set_extension_loaded("debug_fs", "Simulate latency for filesystem operations");
+            return Ok(ExtensionLoad::Loaded);
+        }
         if let Some(extension) = StaticExtension::from_name(name) {
             self.instance.load_static_extension(extension)?;
             return Ok(ExtensionLoad::Loaded);
@@ -2739,9 +3367,130 @@ impl Database {
         &self.instance
     }
 
+    /// A weak reference to the instance, which does not keep it open.
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<DatabaseInstance> {
+        Arc::downgrade(&self.instance)
+    }
+
+    pub(crate) fn extension_is_loaded(&self, name: &str) -> bool {
+        self.external_extensions().contains(name.as_bytes())
+            || (StaticExtension::from_name(name).is_some()
+                && static_extension_loaded(&self.instance.object_cache, name))
+    }
+
+    /// `ExtensionHelper::AutoLoadExtension` of a bundled extension: loads it, unless it is
+    /// not compiled in.
+    pub(crate) fn autoload_extension(&self, name: &str) -> Result<()> {
+        if let Some(extension) = StaticExtension::from_name(name) {
+            self.instance.load_static_extension(extension)?;
+        }
+        Ok(())
+    }
+
     /// The database of an instance still open.
     pub(crate) fn from_instance(instance: &std::sync::Weak<DatabaseInstance>) -> Option<Self> {
-        instance.upgrade().map(|instance| Self { instance })
+        instance.upgrade().map(|instance| Self {
+            open: None,
+            instance,
+        })
+    }
+}
+
+/// What a database is attached for.
+#[derive(Clone, Copy, Debug)]
+enum AttachPurpose {
+    /// `ATTACH`
+    Statement,
+    /// `CONNECT`, which makes up a name for the database.
+    Connect,
+}
+
+/// The legacy parser can claim the entire input. Otherwise the PEG parser
+/// consumes a single top-level statement at a time.
+#[derive(Debug)]
+enum ParseSource<'a> {
+    Peg(roastedduck_parser::peg::StatementCursor<'a>),
+    Override(std::vec::IntoIter<SqlStatement>),
+}
+
+impl ParseSource<'_> {
+    fn next(&mut self, connection: &Connection) -> Result<Option<SqlStatement>> {
+        match self {
+            Self::Peg(cursor) => {
+                let options = connection.settings.parser_options();
+                if connection.is_connected() {
+                    cursor.next_passthrough_statement(&options)
+                } else {
+                    cursor.next_statement(&options)
+                }
+            }
+            Self::Override(statements) => Ok(statements.next()),
+        }
+    }
+
+    fn has_more(&self) -> bool {
+        match self {
+            Self::Peg(cursor) => cursor.has_more_statements(),
+            Self::Override(statements) => statements.len() > 0,
+        }
+    }
+}
+
+/// A batch whose next statement is parsed after the caller executes the previous
+/// one. The cursor borrows only SQL text so the connection is free between calls.
+#[derive(Debug)]
+pub struct StatementIterator<'a> {
+    source: ParseSource<'a>,
+    /// Whether an error aborts the active transaction, as one of a statement that runs does.
+    aborts_transaction: bool,
+}
+
+impl StatementIterator<'_> {
+    /// The next statement as written; submitting it expands it. Pass the same connection
+    /// that created the iterator.
+    pub fn next_statement(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
+        self.source.next(connection).inspect_err(|error| {
+            if self.aborts_transaction {
+                connection.apply_invalidation_policy(error);
+            }
+        })
+    }
+
+    /// [`Self::next_statement`] for a caller that runs it at once: the time it took to parse
+    /// is part of its profile (`StatementIterator::GetStatementForExecution`).
+    pub fn next_statement_to_run(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
+        let started = (std::time::Instant::now(), profiling::current_timestamp());
+        let statement = self.next_statement(connection)?;
+        connection.profiler.statement_parsed(started);
+        Ok(statement)
+    }
+
+    /// Whether another statement follows, without parsing it: a statement may change how the
+    /// text after it parses (`StatementIterator::HasMore`).
+    pub fn has_more(&self) -> bool {
+        self.source.has_more()
+    }
+
+    /// The iterator with its own copy of the text.
+    pub fn into_owned(self) -> StatementIterator<'static> {
+        StatementIterator {
+            source: match self.source {
+                ParseSource::Peg(cursor) => ParseSource::Peg(cursor.into_owned()),
+                ParseSource::Override(statements) => ParseSource::Override(statements),
+            },
+            aborts_transaction: self.aborts_transaction,
+        }
+    }
+}
+
+/// What a client does whenever its connection has bound a statement (DuckDB's
+/// `post_bind_function` of a `PlannerExtension`).
+#[derive(Clone)]
+pub struct PlannerHook(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for PlannerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlannerHook")
     }
 }
 
@@ -2751,6 +3500,26 @@ impl Database {
 #[derive(Debug)]
 pub struct Connection {
     verification_running: bool,
+    /// Whether a step of the running query, a statement that expands into several, may have
+    /// written (`ActiveQueryContext::ExpandsIntoSeveral` and `Wrote`).
+    expansion_wrote: bool,
+    /// The database that runs the statements, after `CONNECT` (`connected_to_database`).
+    remote: Option<connect::ConnectedDatabase>,
+    /// Whether the running statement runs there, and not in the transaction of this
+    /// connection, which its failure then leaves alone.
+    outside_local_transaction: bool,
+    /// When the running query runs out of time (`max_execution_time`, DuckDB's
+    /// `ClientContext::query_deadline`).
+    query_deadline: Option<std::time::Instant>,
+    /// Runs when a statement is bound, before it is optimized (`PlannerExtension`).
+    planner_hook: Option<PlannerHook>,
+    /// For an internal connection, the deadline of the query it runs for: its queries end
+    /// there too (DuckDB 2.0.1's `QueryDeadlinePassed` through `base_context`).
+    base_deadline: Option<std::time::Instant>,
+    /// Whether the interrupt flag is the client's this internal connection runs for.
+    shares_interrupt: bool,
+    /// Where the progress of the connection's queries is printed (`ClientConfig::display_create_func`).
+    progress_bar_displays: crate::progress_bar::ProgressBarDisplays,
     database: Database,
     /// The global options as last applied to `settings`.
     synced_globals: GlobalSettings,
@@ -2760,14 +3529,17 @@ pub struct Connection {
     /// The connection's temporary objects (DuckDB's `ClientData::temporary_objects`, the
     /// `temp` catalog).
     temp_catalog: Arc<Catalog>,
+    temp_storage: roastedduck_storage::storage_manager::InMemoryStorageManager,
     transactions: TransactionContext,
-    settings: Settings,
+    settings: crate::settings::SharedSettings,
+    /// The latest [`Connection::settings_snapshot`], reused while its inputs are unchanged.
+    snapshot_cache: Mutex<Option<CachedSnapshot>>,
     /// The `(catalog, schema)` entries set by `USE` / `SET search_path` (DuckDB's
     /// `ClientData::catalog_search_path`).
-    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     /// The entries as `CatalogSearchPath::GetSetPaths` keeps them for display: the
     /// catalog as given (or taken from the previous default), empty if none.
-    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path_set: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     prepared_statements: CaseInsensitiveMap<Arc<PreparedStatementData>, roastedduck_common::ByteString>,
     /// Connection state functions use (DuckDB keeps it in the `ClientContext`).
     function_client: Arc<roastedduck_function::FunctionClient>,
@@ -2775,8 +3547,9 @@ pub struct Connection {
     /// them (the `ATTACHED_DATABASE` undo entries).
     transaction_attaches: Vec<Arc<AttachedDatabase>>,
     /// The databases the current transaction uses (`MetaTransaction::UseDatabase`): a
-    /// database detached meanwhile is closed when the transaction ends.
-    used_databases: Vec<Arc<AttachedDatabase>>,
+    /// database detached meanwhile is closed when the transaction ends. Binding adds the
+    /// databases its names find (`DatabaseManager::GetDatabase(context, name)`).
+    used_databases: Arc<crate::attached::UsedDatabases>,
     /// `SET VARIABLE` values (DuckDB's `ClientConfig::user_variables`).
     user_variables: CaseInsensitiveMap<roastedduck_types::Value, roastedduck_common::ByteString>,
     /// The connection's loggers.
@@ -2785,17 +3558,24 @@ pub struct Connection {
     profiler: crate::query_profiler::QueryProfiler,
     /// The file `log_query_path` names, which every statement is written to (DuckDB's
     /// `ClientData::log_query_writer`).
-    log_query_writer: Option<std::fs::File>,
+    log_query_writer: Option<roastedduck_storage::file_system::StorageFile>,
     /// The session values of extension options (DuckDB's `ClientConfig::user_settings`
     /// for extension parameters).
     extension_session: CaseInsensitiveMap<Value>,
-    /// The database's casts bound for this connection, with the set they were made from
-    /// (only when extension casts depend on the connection's settings).
-    bound_casts: Mutex<Option<(Arc<CastFunctionSet>, Arc<CastFunctionSet>)>>,
+    casts: Arc<ConnectionCasts>,
     /// The query a pending or streaming result belongs to (DuckDB's `active_query`).
     active_query: Option<active_query::ActiveQuery>,
+    /// Takes the rows of the next statement that returns any
+    /// (`ClientConfig::get_result_collector`).
+    result_collector: Option<Arc<dyn ResultCollector>>,
+    /// See [`Connection::with_result_format`].
+    result_format: Option<Arc<dyn roastedduck_execution::operators::result_unit::ResultFormat>>,
     /// The id of the last query made active.
     next_query_id: u64,
+    /// The stack the statement being started needs, the most any of its steps measured
+    /// ([`Connection::on_stack`]); its executor keeps it for every later step of the plan,
+    /// on whichever thread runs it.
+    statement_stack: usize,
     /// The interrupt flag and progress other threads may use (DuckDB's
     /// `ClientContext::interrupted` and `query_progress`).
     client: Arc<ClientHandle>,
@@ -2811,7 +3591,7 @@ pub struct Connection {
 pub struct ClientSessionSnapshot {
     settings: Settings,
     local_overrides: std::collections::HashSet<&'static str>,
-    search_path: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    search_path: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     extension_session: CaseInsensitiveMap<Value>,
     query_log_path: Option<String>,
 }
@@ -2820,18 +3600,28 @@ pub struct ClientSessionSnapshot {
 /// commit.
 #[derive(Debug)]
 struct CommittedChanges {
-    /// The database it wrote to.
-    database: roastedduck_common::ByteString,
+    /// A persistent or attached in-memory target. The same transaction
+    /// can also have modified the connection's temporary tables.
+    database: Option<roastedduck_common::ByteString>,
     properties: roastedduck_storage::transaction::UndoProperties,
 }
 
 impl CommittedChanges {
-    /// The changes of `transaction`, if it wrote to a database.
     fn of(transaction: &Transaction) -> Option<Self> {
-        transaction.modified_database().map(|database| Self {
-            database,
-            properties: transaction.undo_properties(),
-        })
+        let database = transaction.modified_database();
+        if database.is_none() && !transaction.changes_made() {
+            return None;
+        }
+        Some(Self { database, properties: transaction.undo_properties() })
+    }
+
+    /// A commit checkpoint already covers the attached database. The
+    /// private catalog still needs to account for its own changes.
+    fn after_checkpoint(mut self, checkpoint: bool) -> Self {
+        if checkpoint {
+            self.database = None;
+        }
+        self
     }
 }
 
@@ -2839,10 +3629,19 @@ impl Drop for Connection {
     fn drop(&mut self) {
         // `ClientContext::Destroy`: a query still running is ended first.
         self.cleanup_active_query();
+        if self.is_connected() {
+            // What `CONNECT` attached for itself, nobody else can detach.
+            let _ = self.run_disconnect();
+        }
+        // Without an open transaction (which rolls back when its context drops), the
+        // databases it used are let go of now (`MetaTransaction::Finalize`).
+        if !self.transactions.has_current() {
+            let _ = self.release_databases();
+        }
         self.database
             .instance
             .connections
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .remove(self.function_client.connection_id());
     }
 }
 
@@ -2852,7 +3651,7 @@ impl Connection {
     pub fn cast_value(&self, value: &Value, target: &roastedduck_types::LogicalType) -> Result<Value> {
         use roastedduck_function::cast::ValueCast;
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let mut params = roastedduck_function::cast::CastParameters::new();
         value.cast_with(&self.casts(), target, &mut params)
     }
@@ -2867,15 +3666,52 @@ impl Connection {
         count: usize,
     ) -> Result<roastedduck_types::Vector> {
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let mut params = roastedduck_function::cast::CastParameters::new();
-        roastedduck_function::cast::cast_vector(&self.casts(), source, target, count, &mut params)
+        // A nested value is cast level by level (a client renders results of any type): on
+        // the stack its type takes, as in a plan.
+        let stack = roastedduck_planner::PlanDepth::nested_types_stack([source.logical_type(), target]);
+        roastedduck_common::stack::grow_to(stack, || {
+            roastedduck_function::cast::cast_vector(&self.casts(), source, target, count, &mut params)
+        })
     }
 
     /// Whether the connection commits every statement, being outside an explicit
     /// transaction (DuckDB's `Connection::IsAutoCommit`).
     pub fn is_auto_commit(&self) -> bool {
         self.transactions.is_auto_commit()
+    }
+
+    /// Whether this connection currently has a transaction, including an
+    /// automatic one during a query (`Connection::HasActiveTransaction`).
+    pub fn has_active_transaction(&self) -> bool {
+        self.transactions.has_current()
+    }
+
+    /// The error that invalidated the open transaction, if one did: its `COMMIT` rolls back
+    /// and reports success (`ValidChecker::InvalidatedMessage` of the active transaction).
+    pub fn invalidated_transaction_message(&self) -> Option<roastedduck_common::ByteString> {
+        self.transactions.invalidated_message().map(Into::into)
+    }
+
+    /// Tracks the progress of this connection's queries without printing it, as a client
+    /// that reports the progress itself asks for (`ClientConfig::enable_progress_bar`).
+    pub fn track_query_progress(&mut self) -> Result<()> {
+        self.settings.set("enable_progress_bar", &Value::boolean(true))?;
+        self.settings
+            .set("enable_progress_bar_print", &Value::boolean(false))
+    }
+
+    /// Shows the progress of this connection's queries, as in an interactive session: on `displays`
+    /// or, without them, on standard output.
+    pub fn show_query_progress(&mut self, displays: Option<crate::progress_bar::ProgressBarDisplays>) -> Result<()> {
+        self.progress_bar_displays = displays.unwrap_or_default();
+        self.settings.set("enable_progress_bar", &Value::boolean(true))
+    }
+
+    /// Refuses to show progress, which `reason` rules out, also when an option asks for it.
+    pub fn disable_query_progress(&mut self, reason: &'static str) {
+        self.settings.disable_progress_bar(reason);
     }
 
     /// The current value of option `name` for this connection, or DuckDB's error for an
@@ -2886,59 +3722,63 @@ impl Connection {
     }
 
     /// The default database and schema of the connection
-    /// (`DatabaseManager::GetDefaultDatabase` and the default of its catalog search path).
+    /// (`DatabaseManager::GetDefaultDatabase` and the schema of the default entry of its
+    /// catalog search path, `CatalogSearchEntry::GetSchema`: a nested schema's own name).
     pub fn current_database_and_schema(
         &self,
     ) -> (roastedduck_common::ByteString, roastedduck_common::ByteString) {
         let schema = self.search_path.first().map_or_else(
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
-            |(_, schema)| schema.clone(),
+            |(_, schema)| schema.leaf(),
         );
         (self.default_catalog(), schema)
     }
 
-    /// The bytes the latest profiled query read from database files
+    /// The bytes the latest query read from files
     /// (`QueryProfiler::GetBytesRead`).
     pub fn bytes_read(&self) -> u64 {
-        self.profiler
-            .bytes(roastedduck_common::profiling::MetricType::TotalBytesRead)
+        self.profiler.metrics().live().bytes_read
     }
 
-    /// The bytes the latest profiled query wrote to database files
+    /// The bytes the latest query wrote to files
     /// (`QueryProfiler::GetBytesWritten`).
     pub fn bytes_written(&self) -> u64 {
-        self.profiler
-            .bytes(roastedduck_common::profiling::MetricType::TotalBytesWritten)
+        self.profiler.metrics().live().bytes_written
+    }
+
+    /// An empty collection of rows whose blocks count against the database's memory limit and spill
+    /// (`ColumnDataCollection(ClientContext &, types)`).
+    pub fn column_data_collection(&self, types: Vec<LogicalType>) -> Result<roastedduck_row::ColumnDataCollection> {
+        roastedduck_row::ColumnDataCollection::new(
+            self.database.instance().env.buffer_manager.clone(),
+            types,
+            roastedduck_buffer::MemoryTag::ColumnData,
+        )
     }
 
     /// The database's casts as this connection binds them (DuckDB's
     /// `CastFunctionSet::Get(context)` with the context in `BindCastInput`): when
     /// extension casts read the connection's settings, they are bound for it.
-    fn casts(&self) -> Arc<CastFunctionSet> {
-        let instance = self.database.instance();
-        let casts = instance.casts();
-        if !instance.client_casts.load(std::sync::atomic::Ordering::Acquire) {
-            return casts;
-        }
-        let mut bound = self.bound_casts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((base, bound)) = bound.as_ref()
-            && Arc::ptr_eq(base, &casts)
-        {
-            return Arc::clone(bound);
-        }
-        let client_casts = Arc::new(casts.with_client(Arc::clone(&self.function_client)));
-        *bound = Some((casts, Arc::clone(&client_casts)));
-        client_casts
+    pub fn casts(&self) -> Arc<CastFunctionSet> {
+        self.casts.get()
+    }
+
+    /// [`Self::casts`] for other threads.
+    pub fn shared_casts(&self) -> Arc<ConnectionCasts> {
+        Arc::clone(&self.casts)
     }
 
     /// Whether the cast of `ty` to VARCHAR depends on the connection (an extension
-    /// registered casts for it): TIMESTAMP WITH TIME ZONE with ICU loaded.
+    /// registered casts for it): TIMESTAMP WITH TIME ZONE and `TIMESTAMPTZ_NS` with ICU loaded,
+    /// and VARIANT, whose values of those types cast with the connection's casts.
     pub fn has_extension_cast(&self, ty: &roastedduck_types::LogicalType) -> bool {
         self.database
             .instance()
             .client_casts
             .load(std::sync::atomic::Ordering::Acquire)
-            && contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTz)
+            && (contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTz)
+                || contains_type(ty, roastedduck_types::LogicalTypeId::TimestampTzNs)
+                || contains_type(ty, roastedduck_types::LogicalTypeId::Variant))
     }
 
     /// The options set on this connection (and not reset since), by canonical name,
@@ -2963,7 +3803,7 @@ impl Connection {
 
     pub fn session_snapshot(&self) -> ClientSessionSnapshot {
         ClientSessionSnapshot {
-            settings: self.settings.clone(),
+            settings: (*self.settings).clone(),
             local_overrides: self.local_overrides.clone(),
             search_path: self.search_path_set.clone(),
             extension_session: self.extension_session.clone(),
@@ -2979,7 +3819,7 @@ impl Connection {
     pub fn restore_session(&mut self, snapshot: ClientSessionSnapshot) -> Result<()> {
         self.cleanup_active_query();
         let inherited = self.settings.clone();
-        self.settings = snapshot.settings;
+        self.settings = crate::settings::SharedSettings::new(snapshot.settings);
         self.local_overrides = snapshot.local_overrides;
         self.extension_session = snapshot.extension_session;
         self.settings.extension_collations = self.database.instance.extension_collations();
@@ -3010,21 +3850,12 @@ impl Connection {
             return Err(error);
         }
         self.transactions.commit(None)?;
+        self.function_client.set_settings(self.settings_snapshot());
+        let _opener = roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client));
         self.log_query_writer = snapshot
             .query_log_path
-            .map(|path| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                    .map_err(|error| {
-                        Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}"))
-                    })
-            })
+            .map(|path| open_query_log(&path))
             .transpose()?;
-        self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
         Ok(())
     }
 
@@ -3043,39 +3874,63 @@ impl Connection {
         self.profiler.information(&self.settings.profiler, format)
     }
 
-    /// The profile of the latest query (`Connection::GetProfilingTree`): `None` if
-    /// profiling is off or the query was not profiled.
-    pub fn profiling_tree(&self) -> Option<Arc<crate::query_profiler::ProfilingTree>> {
-        if !self.settings.profiler.enable_profiler {
-            return None;
-        }
-        self.profiler.tree().cloned()
+    /// The profile of the latest query in DuckDB's typed result format, shared by JSON and
+    /// C: `None` if profiling is off or the query was not profiled.
+    pub fn profiling_result(&self) -> Option<Arc<crate::ProfileResult>> {
+        self.profiler.result(&self.settings.profiler)
+    }
+
+    pub fn set_planner_hook(&mut self, hook: PlannerHook) {
+        self.planner_hook = Some(hook);
+    }
+
+    /// Lets the client show plans in formats of its own: `EXPLAIN (FORMAT WEB)`,
+    /// `shell_explain_printer`, and colors in the profiles `enable_profiling` prints.
+    pub fn set_plan_presenter(&mut self, presenter: Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>) {
+        self.settings.profiler.presenter = Some(presenter);
+    }
+
+    /// Has profiles leave out cheap operators (`expand_all` of `profiling_renderer_settings`).
+    pub fn fold_plans(&mut self) {
+        self.settings
+            .profiler
+            .renderer_settings
+            .insert("expand_all".to_owned(), Value::boolean(false));
+    }
+
+    /// The format `enable_profiling` has profiles written in.
+    pub fn profiler_print_format(&self) -> roastedduck_ast::ExplainFormat {
+        self.settings.profiler.print_format
+    }
+
+    /// Whether the latest query was profiled, by `EXPLAIN ANALYZE` or by `enable_profiling`.
+    pub fn profiled_latest_query(&self) -> bool {
+        self.profiler.profiled_latest()
+    }
+
+    /// The latest profile as a tree with every operator in full, if there is one.
+    pub fn last_profile_tree(&self) -> Option<roastedduck_common::tree_renderer::RenderedText> {
+        let mut config = self.settings.profiler.text_renderer();
+        config.expand_all = true;
+        Some(self.profiler.last_profile()?.query_tree(&config))
+    }
+
+    /// Opens the page of the latest profile through the client's presenter; false if there
+    /// is no profile.
+    pub fn open_last_profile(&self) -> Result<bool> {
+        let Some(profile) = self.profiler.last_profile() else {
+            return Ok(false);
+        };
+        let format = roastedduck_ast::ExplainFormat::Web;
+        format.check_presenter(self.settings.profiler.presenter.is_some())?;
+        profile.to_string(format, &self.settings.profiler.profile_options())?;
+        Ok(true)
     }
 
     /// The settings results are converted for clients with, such as their Arrow form
     /// (DuckDB's `ClientContext::GetClientProperties`).
     pub fn client_properties(&self) -> roastedduck_arrow::ClientProperties {
-        let settings = self.settings_snapshot();
-        let setting =
-            |name: &str| roastedduck_function::SettingsSource::current_setting(&settings, name).ok();
-        let enabled = |name: &str| setting(name).and_then(|value| value.as_bool()).unwrap_or(false);
-        let mut properties = roastedduck_arrow::ClientProperties::default();
-        if let Some(time_zone) = setting("TimeZone").and_then(|value| value.to_varchar().ok()) {
-            properties.time_zone = time_zone;
-        }
-        if enabled("arrow_large_buffer_size") {
-            properties.arrow_offset_size = roastedduck_arrow::ArrowOffsetSize::Large;
-        }
-        properties.arrow_use_list_view = enabled("arrow_output_list_view");
-        properties.arrow_lossless_conversion = enabled("arrow_lossless_conversion");
-        properties.produce_arrow_string_view = enabled("produce_arrow_string_view");
-        if let Some(version) = setting("arrow_output_version")
-            .and_then(|value| value.to_varchar().ok())
-            .and_then(|version| roastedduck_arrow::ArrowFormatVersion::from_setting(&version))
-        {
-            properties.arrow_output_version = version;
-        }
-        properties
+        roastedduck_arrow::ClientProperties::of(&*self.settings_snapshot())
     }
 
     /// The connection's id (DuckDB's `ClientContext::GetConnectionId`).
@@ -3088,8 +3943,9 @@ impl Connection {
     }
 
     /// Parses `sql` into its statements (DuckDB's `ClientContext::ExtractStatements` and
-    /// `Parser::ParseQuery`): with `allow_parser_override_extension` set and the
-    /// autocomplete extension loaded, its PEG parser goes first.
+    /// `Parser::ParseQuery`): the built-in PEG parser, unless `allow_parser_override_extension`
+    /// is set and the `legacy_parser` extension (enabled with `enable_legacy_parser`)
+    /// parses the query with the 1.5 grammar first.
     ///
     /// A failure is processed (`ProcessError`: JSON under `errors_as_json`, else the
     /// location in the query) and thrown again, as `ClientContext::ParseStatementsInternal`
@@ -3100,107 +3956,138 @@ impl Connection {
     }
 
     fn extract_statements_internal(&self, sql: &str) -> Result<Vec<SqlStatement>> {
+        self.parse_query(sql.as_bytes())
+    }
+
+    /// `Parser::ParseQuery` with the connection's parser options and extensions. An error does
+    /// not show its place in the text, which a client may not have written.
+    pub fn parse_query(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+        let mut source = self.parse_source(sql)?;
+        let mut statements = Vec::new();
+        while let Some(statement) = source.next(self)? {
+            statements.push(statement);
+        }
+        Ok(statements)
+    }
+
+    /// `ClientContext::IterateStatements` for callers that execute as they go.
+    /// Errors retain raw source ranges so callers can choose JSON or text rendering.
+    pub fn iterate_statements<'a>(&mut self, sql: &'a [u8]) -> Result<StatementIterator<'a>> {
+        self.verify_no_open_result()?;
+        self.parse_statements(sql, true)
+    }
+
+    /// [`Connection::iterate_statements`] for a client that parses while a result is open.
+    /// Unless `aborts_transaction`, an error leaves the active transaction as it was: the
+    /// client only looks at the statements.
+    pub fn parse_statements<'a>(
+        &mut self,
+        sql: &'a [u8],
+        aborts_transaction: bool,
+    ) -> Result<StatementIterator<'a>> {
+        let source = self.parse_source(sql).inspect_err(|error| {
+            if aborts_transaction {
+                self.apply_invalidation_policy(error);
+            }
+        })?;
+        Ok(StatementIterator {
+            source,
+            aborts_transaction,
+        })
+    }
+
+    /// `error`, which a client reports for a statement of `query` that did not run, as the
+    /// connection reports its own (`ClientContext::ProcessError`). It aborts an explicit
+    /// transaction as they do, if `aborts_transaction`.
+    pub fn statement_error(&mut self, error: Error, query: &[u8], aborts_transaction: bool) -> Error {
+        if aborts_transaction && !self.is_auto_commit() {
+            self.apply_invalidation_policy(&error);
+        }
+        self.process_error(error, query)
+    }
+
+    fn parse_source<'a>(&self, sql: &'a [u8]) -> Result<ParseSource<'a>> {
         use crate::settings::ParserOverride;
-        let options = self.settings.parser_options();
+        let query = roastedduck_parser::normalize_sql_string(sql)?;
         let mode = self.settings.parser_override();
-        if mode != ParserOverride::Default && self.database.instance().has_parser_extension() {
-            let stripped = roastedduck_parser::strip_unicode_spaces(sql);
-            let query = stripped.as_deref().unwrap_or(sql);
-            match roastedduck_autocomplete::parse_query(query, options) {
-                Ok(statements) => return Ok(statements),
-                Err(error) if mode == ParserOverride::Strict => return Err(error),
-                // `FALLBACK`: the Postgres parser takes over.
-                Err(_) => {}
+        if !self.is_connected()
+            && mode != ParserOverride::Default
+            && self.database.instance().has_parser_extension()
+            && self.legacy_parser_enabled()
+        {
+            // `LegacyParse`: the 1.5 grammar; its grammar errors are final in STRICT mode
+            // and hand the query to the built-in parser in FALLBACK mode.
+            let options = self.settings.parser_options();
+            match roastedduck_parser::legacy::parse_bytes_with_options(query.as_bytes(), &options) {
+                Ok(statements) => return Ok(ParseSource::Override(statements.into_iter())),
+                Err(error)
+                    if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
+                        && mode == ParserOverride::Fallback => {}
+                Err(error) => return Err(error),
             }
         }
-        let error = match roastedduck_parser::parse_with_options(sql, &options) {
-            Err(error)
-                if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
-                    && self.database.instance().has_parser_extension() =>
-            {
-                error
-            }
-            parsed => return parsed,
-        };
-        // With a parser extension loaded, a query that does not parse is parsed again a
-        // statement at a time, for the extension to parse the one the grammar cannot. None
-        // does here, so that statement fails with the error of the whole query; but a
-        // statement before it is transformed, and fails with its own error if it cannot be.
-        for statement in roastedduck_parser::split_queries(sql) {
-            match roastedduck_parser::parse_bytes_with_options(&statement, &options) {
-                Ok(_) => {}
-                Err(failure) if failure.subtype() == Some(roastedduck_parser::SYNTAX_ERROR) => break,
-                Err(failure) => return Err(failure),
-            }
-        }
-        Err(error)
+        roastedduck_parser::peg::StatementCursor::new(query).map(ParseSource::Peg)
+    }
+
+    /// `LegacyParserEnabled`: the `enable_legacy_parser` option of the `legacy_parser`
+    /// extension.
+    fn legacy_parser_enabled(&self) -> bool {
+        self.current_setting(LEGACY_PARSER_OPTION)
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
     }
 
     /// Native SQL ingress through the standard parser, with processed native errors.
     pub fn extract_statements_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        // The PEG override currently has a text ingress; preserve its behavior for
-        // representable input and fail explicitly in strict mode until its byte port.
-        if self.settings.parser_override() != crate::settings::ParserOverride::Default
-            && self.database.instance().has_parser_extension()
-        {
-            if let Ok(text) = std::str::from_utf8(sql) {
-                return self.extract_statements(text);
-            }
-            if self.settings.parser_override() == crate::settings::ParserOverride::Strict {
-                return Err(Error::not_implemented(
-                    "Native-byte PEG parser ingress is not implemented",
-                ));
-            }
+        self.parse_query(sql)
+            .map_err(|error| self.process_error(error, sql).rethrown())
+    }
+
+    /// Parse statements for preparation or C API extraction, retaining each
+    /// statement as written. A parse error applies the invalidation policy.
+    pub fn extract_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+        self.verify_no_open_result()?;
+        // The policy sees the error without its place in the query (`ErrorResult`).
+        self.parse_query(sql).map_err(|error| {
+            self.apply_invalidation_policy(&error);
+            self.process_error(error, sql).rethrown()
+        })
+    }
+
+    /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
+    /// statement runs (parsing) invalidates the active transaction as the policy says.
+    fn apply_invalidation_policy(&mut self, error: &Error) {
+        if self.is_connected() {
+            return;
         }
-        let options = self.settings.parser_options();
-        let parsed = roastedduck_parser::parse_bytes_with_options(sql, &options);
-        let parsed = match parsed {
-            Err(error)
-                if error.subtype() == Some(roastedduck_parser::SYNTAX_ERROR)
-                    && self.database.instance().has_parser_extension() =>
-            {
-                for statement in roastedduck_parser::split_queries_bytes(sql) {
-                    match roastedduck_parser::parse_bytes_with_options(&statement, &options) {
-                        Ok(_) => {}
-                        Err(failure) if failure.subtype() == Some(roastedduck_parser::SYNTAX_ERROR) => break,
-                        Err(failure) => return Err(self.process_error(failure, sql).rethrown()),
-                    }
-                }
-                Err(error)
-            }
-            outcome => outcome,
-        };
-        parsed.map_err(|error| self.process_error(error, sql).rethrown())
+        self.transactions
+            .apply_invalidation_policy(invalidates_transaction(error.kind()));
+        self.transactions
+            .set_invalidated_message(error.raw_message_bytes());
     }
 
-    /// Native equivalent of `ParseStatements`, preserving query bytes through pragmas.
-    pub fn parse_statements_bytes(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements_bytes(sql)?;
-        self.preprocess_statements(sql, statements)
+    /// The policy a transaction gets (`TransactionContext::SetInvalidationPolicy`): the
+    /// standard policy is the `default_transaction_invalidation_policy` setting.
+    fn resolve_invalidation_policy(
+        &self,
+        policy: roastedduck_ast::TransactionInvalidationPolicy,
+    ) -> roastedduck_ast::TransactionInvalidationPolicy {
+        if policy != roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy {
+            return policy;
+        }
+        self.settings
+            .assigned()
+            .find(|(name, _)| *name == "default_transaction_invalidation_policy")
+            .and_then(|(_, value)| value.to_varchar().ok())
+            .and_then(|text| roastedduck_ast::TransactionInvalidationPolicy::from_name(&text))
+            .unwrap_or(roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
     }
 
-    /// Preprocess owned statements through DuckDB's transaction-aware expansion.
-    pub fn preprocess_statements(
-        &mut self,
-        sql: impl AsRef<[u8]>,
-        statements: Vec<SqlStatement>,
-    ) -> Result<Vec<SqlStatement>> {
-        self.preprocess_parsed_statements(statements)
-            .map_err(|error| self.process_error(error, sql.as_ref()).rethrown())
-    }
-
-    /// Parsed and preprocessed statements, including expanded PRAGMA bodies.
-    pub fn parse_statements(&mut self, sql: &str) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements(sql)?;
-        self.preprocess_statements(sql, statements)
-    }
-
-    /// Runs every statement in `sql` and returns the result of the last one (DuckDB's
-    /// `ClientContext::Query`).
+    /// Runs every statement in `sql` and returns the first result with rows of a query, or
+    /// that of the last statement if there is none (DuckDB's `ClientContext::Query`).
     pub fn query(&mut self, sql: impl AsRef<[u8]>) -> Result<MaterializedResult> {
-        self.sync_global_settings();
-        let statements = self.parse_statements_bytes(sql.as_ref())?;
-        self.execute_statements(statements)
+        self.query_bytes_with(sql.as_ref(), QueryResultMemoryType::InMemory)
     }
 
     /// [`Connection::query`] with the results' rows kept as `memory_type` says
@@ -3211,14 +4098,47 @@ impl Connection {
         sql: &str,
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
+        self.query_bytes_with(sql.as_bytes(), memory_type)
+    }
+
+    /// Runs every statement in `sql` as [`Connection::query`] does, but hands the rows of the
+    /// first one that returns any to `collector` as they are made; its result then has none.
+    ///
+    /// The collector takes only what runs in the executor. The result of a statement that the
+    /// connection runs itself (`EXPLAIN`) is returned here, as are the changed rows of a
+    /// query without a result.
+    pub(crate) fn query_into(
+        &mut self,
+        sql: &[u8],
+        collector: Arc<dyn ResultCollector>,
+    ) -> Result<MaterializedResult> {
+        self.result_collector = Some(collector);
+        let result = self.query_bytes_with(sql, QueryResultMemoryType::InMemory);
+        self.result_collector = None;
+        result
+    }
+
+    fn query_bytes_with(&mut self, sql: &[u8], memory_type: QueryResultMemoryType) -> Result<MaterializedResult> {
         self.sync_global_settings();
-        let statements = self.parse_statements(sql)?;
-        let mut result = MaterializedResult::default();
-        for statement in statements {
+        let mut statements = self.iterate_statements(sql)
+            .map_err(|error| self.process_error(error, sql).rethrown())?;
+        let mut result: Option<MaterializedResult> = None;
+        while let Some(statement) = statements.next_statement_to_run(self)
+            .map_err(|error| self.process_error(error, sql).rethrown())?
+        {
             let query = statement.query.clone();
-            result = self.execute_statement_with(&query, statement, memory_type)?;
+            let next = self.execute_statement_with(&query, statement, memory_type)?;
+            let has_rows = |result: &MaterializedResult| {
+                result.return_type() == roastedduck_planner::StatementReturnType::QueryResult
+            };
+            if has_rows(&next) {
+                self.result_collector = None;
+            }
+            if !result.as_ref().is_some_and(has_rows) {
+                result = Some(next);
+            }
         }
-        Ok(result)
+        Ok(result.unwrap_or_default())
     }
 
     /// Runs parsed statements and returns the result of the last one; errors are put in
@@ -3253,18 +4173,11 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
-        self.initial_cleanup();
-        self.verify_statement(&statement)?;
-        let statement_type = statement.statement_type();
-        self.begin_query(query, &statement)?;
-        let outcome = self.in_query_scope(|connection| {
-            connection.begin_query_logging(query);
-            connection
-                .start_statement(statement, RunMode::Materialize(memory_type))
-                .and_then(StatementRun::into_materialized)
-        });
-        self.end_query(query, outcome)
-            .map(|result| result.with_statement_type(statement_type))
+        let submitted =
+            self.submit_statement(query, statement, ParameterValues::default(), RunMode::Materialize(memory_type))?;
+        let outcome = submitted.started.and_then(StatementRun::into_materialized);
+        self.end_query(&submitted.query, outcome)
+            .map(|result| result.with_statement_type(submitted.statement_type))
     }
 
     /// `ClientContext::BeginQueryInternal` up to the logging: nothing runs on an invalidated
@@ -3277,15 +4190,63 @@ impl Connection {
         self.sync_global_settings();
         self.function_client.set_query(query);
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
+        self.expansion_wrote = false;
+        // `BeginQueryInternal`: `max_execution_time` milliseconds from now, if set.
+        let max_execution_time = self.settings.max_execution_time();
+        self.query_deadline = u64::try_from(max_execution_time)
+            .ok()
+            .filter(|milliseconds| *milliseconds > 0)
+            .and_then(|milliseconds| {
+                std::time::Instant::now().checked_add(std::time::Duration::from_millis(milliseconds))
+            });
+        // An internal connection is also out of time when the query it runs for is.
+        self.query_deadline = match (self.query_deadline, self.base_deadline) {
+            (Some(own), Some(base)) => Some(own.min(base)),
+            (own, base) => own.or(base),
+        };
+        self.function_client.set_query_deadline(self.query_deadline);
         // `PendingStatementOrPreparedStatement` starts the profiler first.
-        let is_explain_analyze = matches!(
-            &statement.kind,
-            roastedduck_ast::SqlStatementKind::Explain(explain)
-                if explain.explain_type == roastedduck_ast::ExplainType::ExplainAnalyze
+        self.start_profiler(query, statement);
+        Ok(())
+    }
+
+    /// Whether `statement` is, or executes, an `EXPLAIN ANALYZE`.
+    fn is_explain_analyze(&self, statement: &SqlStatement) -> bool {
+        use roastedduck_ast::SqlStatementKind as K;
+        match &statement.kind {
+            K::Explain(explain) => explain.explain_type == roastedduck_ast::ExplainType::ExplainAnalyze,
+            K::Execute(execute) => self
+                .prepared_statements
+                .get(&execute.name)
+                .is_some_and(|prepared| self.is_explain_analyze(&prepared.unbound_statement)),
+            _ => false,
+        }
+    }
+
+    fn start_profiler(&mut self, query: &[u8], statement: &SqlStatement) {
+        let is_explain_analyze = self.is_explain_analyze(statement);
+        self.profiler.start_query(
+            &self.settings.profiler,
+            query,
+            is_explain_analyze,
+            &self.database.instance().env.buffer_manager,
         );
-        self.profiler
-            .start_query(&self.settings.profiler, query, is_explain_analyze);
+    }
+
+    /// `ClientContext::AdvanceStatementInternal`: ends the profile of the step that ran and
+    /// starts the next one's: a step has its own profile, query number and log entries.
+    pub(crate) fn begin_expansion_step(&mut self, statement: &SqlStatement) -> Result<()> {
+        self.profiler.end_query(
+            &self.settings.profiler,
+            self.logger.as_ref(),
+            self.function_client.http_stats(),
+        )?;
+        self.function_client.set_query(&statement.query);
+        self.function_client
+            .set_settings(self.settings_snapshot());
+        self.start_profiler(&statement.query, statement);
+        self.begin_query_logging(&statement.query)?;
         Ok(())
     }
 
@@ -3302,9 +4263,8 @@ impl Connection {
             self.function_client
                 .set_transaction_context(Some(Arc::downgrade(&context)));
         }
-        let metrics = self.profiler.active_metrics().cloned();
         QueryScope {
-            _metrics: roastedduck_common::profiling::activate(metrics.as_ref()),
+            _metrics: roastedduck_common::profiling::activate(Some(self.profiler.metrics())),
             _opener: roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client)),
         }
     }
@@ -3318,7 +4278,14 @@ impl Connection {
     /// Binding outside query execution leaves an aborted synthetic transaction for
     /// its query owner to roll back, matching the client-context transaction helper.
     fn end_client_statement(&mut self, success: bool, invalidates: bool) -> Result<()> {
-        self.transactions.end_statement(success, invalidates)
+        let ended = self.transactions.end_statement(success, invalidates);
+        // `MetaTransaction::Finalize`: an ended transaction lets go of its databases.
+        let released = if self.transactions.has_current() {
+            Ok(())
+        } else {
+            self.release_databases()
+        };
+        ended.and(released)
     }
 
     /// `ClientContext::EndQueryInternal`: applies the configuration changes functions made,
@@ -3343,8 +4310,12 @@ impl Connection {
         invalidate_transaction: bool,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
-        let metrics = self.profiler.active_metrics().cloned();
-        let metrics_guard = roastedduck_common::profiling::activate(metrics.as_ref());
+        let invalidate_transaction =
+            invalidate_transaction && !std::mem::take(&mut self.outside_local_transaction);
+        // `EndQueryInternal`: the query's deadline ends with it.
+        self.query_deadline = None;
+        self.function_client.set_query_deadline(None);
+        let metrics_guard = roastedduck_common::profiling::activate(Some(self.profiler.metrics()));
         let _opener_guard =
             roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client));
         // Functions that changed the connection's configuration did so while running.
@@ -3353,20 +4324,29 @@ impl Connection {
         let invalidates = invalidate_transaction
             && outcome
                 .as_ref()
-                .is_err_and(|error| invalidates_transaction(error.kind()));
-        // The database the transaction wrote to, which its commit may checkpoint.
+                // `ErrorInvalidatesQueryTransaction`: a statement that expands into several and
+                // fails after one of them wrote has applied part of its effect, which only
+                // ending the transaction undoes.
+                .is_err_and(|error| self.expansion_wrote || invalidates_transaction(error.kind()));
+        // The database the transaction wrote to, which its commit may checkpoint. Only a
+        // commit takes the undo properties (`DuckTransactionManager::CommitTransaction`): the
+        // auto-commit transaction this statement ends, or the explicit one its `COMMIT`
+        // ended. They walk the whole undo log, so a statement inside an explicit transaction
+        // must not take them.
         let committed = if self.transactions.has_current() {
-            let current = self.transactions.current();
-            CommittedChanges::of(&current)
+            if self.transactions.is_auto_commit() {
+                let current = self.transactions.current();
+                CommittedChanges::of(&current)
+            } else {
+                None
+            }
         } else {
             self.explicit_commit.take()
         };
         // A transaction that used an invalidated database cannot commit
         // (`MetaTransaction::Commit`); it is rolled back.
         let invalid_use = if self.transactions.is_auto_commit() && outcome.is_ok() {
-            self.used_databases
-                .iter()
-                .find_map(|database| database.validity.invalidated())
+            self.used_databases.invalidated()
         } else {
             None
         };
@@ -3382,7 +4362,7 @@ impl Connection {
             } else {
                 None
             };
-        let committed = committed.filter(|_| checkpoint.is_none());
+        let committed = committed.map(|changes| changes.after_checkpoint(checkpoint.is_some()));
         let was_explicit = !self.transactions.is_auto_commit();
         let ended = self.transactions.end_statement_checkpointing(
             outcome.is_ok(),
@@ -3392,13 +4372,27 @@ impl Connection {
             },
             checkpoint,
         );
+        if outcome.is_err() {
+            self.transactions
+                .set_invalidated_message(TransactionContext::QUERY_FAILED);
+        }
         if was_explicit && self.transactions.is_auto_commit() {
             self.finish_transaction_attaches(outcome.is_err());
         }
         // Between statements, the connection's functions (and C API clients reading its
         // options) see the settings the statement left.
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
+        // Keep the query metrics active for the automatic checkpoint
+        // triggered by this commit, including its block writes.
+        let mut result = outcome.and_then(|result| ended.map(|()| result));
+        if result.is_ok()
+            && !self.transactions.has_current()
+            && let Some(committed) = committed
+            && let Err(error) = self.checkpoint_committed_changes(&committed)
+        {
+            result = Err(error);
+        }
         // `EndQueryInternal`: the profile is written before the logger is refreshed.
         drop(metrics_guard);
         let profiled = self.profiler.end_query(
@@ -3406,32 +4400,62 @@ impl Connection {
             self.logger.as_ref(),
             self.function_client.http_stats(),
         );
-        self.end_query_logging();
-        let mut result = outcome.and_then(|result| ended.map(|()| result));
-        if result.is_ok()
-            && let Err(error) = profiled
-        {
-            result = Err(error);
-        }
-        if result.is_ok()
-            && !self.transactions.has_current()
-            && let Some(committed) = committed
-            && let Err(error) = self.database.instance().auto_checkpoint(
-                &committed.database,
-                committed.properties.has_updates || committed.properties.has_dropped_entries,
-                committed.properties.estimated_size,
-                self.settings.skip_checkpoint_on_commit(),
-            )
-        {
-            result = Err(error);
-        }
+        let logged = self.end_query_logging();
+        result = result.and_then(|result| profiled.and(logged).map(|()| result));
         if !self.transactions.has_current()
             && let Err(error) = self.release_databases()
             && result.is_ok()
         {
             result = Err(error);
         }
+        // `ApplyInvalidationPolicy`: a fatal error invalidates the database
+        // (`Exception::InvalidatesDatabase`), which must be restarted before it is used
+        // again; a database already invalidated keeps its first reason.
+        if let Err(error) = &result
+            && error.kind() == ErrorKind::Fatal
+            && self.database.instance().validity.invalidated().is_none()
+        {
+            self.database
+                .instance()
+                .validity
+                .invalidate(error.raw_message_bytes());
+        }
         result.map_err(|error| self.process_error(error, query))
+    }
+
+    fn checkpoint_committed_changes(&self, committed: &CommittedChanges) -> Result<()> {
+        let instance = self.database.instance();
+        let skip = self.settings.skip_checkpoint_on_commit();
+        if let Some(database) = committed
+            .database
+            .as_ref()
+            .and_then(|name| self.transaction_database(name))
+        {
+            instance.auto_checkpoint(
+                &database,
+                committed.properties.has_updates || committed.properties.has_dropped_entries,
+                committed.properties.estimated_size,
+                skip,
+            )?;
+        }
+        if committed.properties.temporary_size > 0 {
+            self.temp_storage
+                .add_wal_size(committed.properties.temporary_size);
+            let threshold = instance
+                .checkpoint_wal_size
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if !skip && self.temp_storage.wal_size() > threshold {
+                // No other connection can hold a snapshot of these tables.
+                crate::storage::create_in_memory_checkpoint(
+                    &self.temp_catalog,
+                    &self.temp_storage,
+                    crate::storage::CheckpointMode::Automatic,
+                    None,
+                    &|error| error,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// The checkpoint the commit of the open transaction, which made `changes`, runs
@@ -3441,18 +4465,20 @@ impl Connection {
         changes: Option<&CommittedChanges>,
     ) -> Option<roastedduck_storage::transaction::CommitCheckpoint<'static>> {
         let changes = changes?;
+        let database = self.transaction_database(changes.database.as_ref()?)?;
         let current = self.transactions.current();
         self.database.instance().skip_wal_checkpoint(
             &current,
+            database,
             changes,
             self.settings.skip_checkpoint_on_commit(),
             self.settings.auto_checkpoint_skip_wal_threshold(),
         )
     }
 
-    /// Binds an ADD PRIMARY KEY WAL entry while restoring its native tree. Its
+    /// Binds an ADD PRIMARY KEY or ADD UNIQUE WAL entry while restoring its native tree. Its
     /// index stays staged until the creating replay transaction commits.
-    pub(crate) fn replay_primary_key(
+    pub(crate) fn replay_unique_constraint(
         &mut self,
         info: roastedduck_ast::AlterInfo,
         stored: &roastedduck_storage::index::art::ArtStorageInfo,
@@ -3467,23 +4493,27 @@ impl Connection {
         ))?;
         let roastedduck_planner::operator::LogicalKind::Alter(alter) = planned
             .plan
-            .ok_or_else(|| Error::internal("primary-key WAL replay without logical plan"))?
+            .ok_or_else(|| Error::internal("unique constraint WAL replay without logical plan"))?
             .kind
         else {
-            return Err(Error::internal("primary-key WAL replay produced another plan"));
+            return Err(Error::internal(
+                "unique constraint WAL replay produced another plan",
+            ));
         };
         roastedduck_execution::operators::AlterEntryAction {
             catalog: client
                 .catalog(&alter.catalog)
                 .cloned()
-                .ok_or_else(|| Error::internal("primary-key WAL replay catalog is missing"))?,
+                .ok_or_else(|| Error::internal("unique constraint WAL replay catalog is missing"))?,
             schema: alter.schema,
             entry: alter.entry,
             action: alter.action,
+            build: roastedduck_storage::index::BuildOptions::default(),
             dependents_allowed: alter.dependents_allowed,
             info: alter.info,
+            dependencies: alter.dependencies,
         }
-        .execute_replayed_primary_key(&transaction, stored)
+        .execute_replayed_unique_constraint(&transaction, stored)
     }
 
     /// Executes a checkpoint table function's request while its query metrics and
@@ -3495,17 +4525,15 @@ impl Connection {
     ) -> Result<()> {
         let instance = self.database.instance();
         let name = database.unwrap_or_else(|| self.default_catalog());
-        let attached = instance.database(&name)?;
-        let started = !self.transactions.is_auto_commit()
-            && self
-                .used_databases
-                .iter()
-                .any(|database| Arc::ptr_eq(database, &attached));
+        let attached = match self.used_databases.get(&name) {
+            Some(used) => used,
+            None => instance.database(&name)?,
+        };
+        let started = !self.transactions.is_auto_commit() && self.used_databases.is_started(&attached);
+        self.use_database(&attached)?;
         let transaction = self.transactions.current();
         if let crate::attached::DatabaseStorage::Postgres(catalog) = &attached.storage {
-            return catalog
-                .transaction(&self.function_client, &transaction)?
-                .execute("CHECKPOINT", true);
+            return catalog.checkpoint(&self.function_client, &transaction);
         }
         // Explicit checkpoints bind the indexes first, so the written indexes hold
         // the changes replayed from the WAL (`SingleFileCheckpointWriter::WriteTable`
@@ -3518,11 +4546,32 @@ impl Connection {
                     continue;
                 };
                 for table in schema_entry.tables.scan(&system) {
-                    roastedduck_execution::operators::bind_table_indexes_with_intent(
+                    if let Err(error) = roastedduck_execution::operators::bind_table_indexes_with_intent(
                         &client,
                         &table,
                         roastedduck_execution::operators::IndexBindIntent::Checkpoint,
-                    )?;
+                    ) {
+                        if matches!(error.kind(), ErrorKind::Fatal | ErrorKind::Internal) {
+                            return Err(error);
+                        }
+                        // An unbound tree can be copied verbatim if there are
+                        // no buffered mutations left to lose at checkpoint.
+                        if let roastedduck_catalog::EntryKind::Table(data) = &table.kind
+                            && data
+                                .storage
+                                .as_ref()
+                                .is_some_and(|storage| storage.indexes().has_buffered_replays())
+                        {
+                            return Err(Error::new_bytes(
+                                error.kind(),
+                                roastedduck_common::byte_format!(
+                                    "Cannot CHECKPOINT: an index on table \"{}\" has buffered operations and cannot be bound: {}",
+                                    table.name(),
+                                    error.raw_message_bytes()
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -3558,7 +4607,18 @@ impl Connection {
                     mode,
                     metrics,
                 } => {
-                    let disabled = self.settings.optimizer_config().disabled;
+                    // `BindEnableProfiling`'s `DBConfig::CheckLock` calls.
+                    self.settings.check_lock("enable_profiling")?;
+                    for (given, option) in [
+                        (coverage.is_some(), "profiling_coverage"),
+                        (save_location.is_some(), "profiling_output"),
+                        (mode.is_some(), "profiling_mode"),
+                        (metrics.as_ref().is_some_and(|metrics| !metrics.is_null()), "tracked_metrics"),
+                    ] {
+                        if given {
+                            self.settings.check_lock(option)?;
+                        }
+                    }
                     let options = crate::query_profiler::ProfilingOptions {
                         format: format.as_deref(),
                         coverage: coverage.as_deref(),
@@ -3566,11 +4626,19 @@ impl Connection {
                         mode: mode.as_deref(),
                         metrics: metrics.as_ref(),
                     };
-                    self.settings
-                        .profiler
-                        .apply_enable_profiling(&options, &disabled)?;
+                    self.settings.profiler.apply_enable_profiling(&options)?;
                 }
-                ClientRequest::DisableProfiling => self.settings.profiler.apply_disable_profiling(),
+                ClientRequest::DisableProfiling => {
+                    self.settings.check_lock("enable_profiling")?;
+                    self.settings.profiler.apply_disable_profiling();
+                }
+                ClientRequest::SetShellGrammar { active } => {
+                    self.settings.check_lock("active_grammar_extensions")?;
+                    let extensions = if active { vec![Value::varchar("shell")] } else { Vec::new() };
+                    let value = Value::list(LogicalType::VARCHAR, extensions);
+                    self.settings.set("active_grammar_extensions", &value)?;
+                    self.record_setting("active_grammar_extensions", Some(&value), SetScope::Session);
+                }
                 ClientRequest::SetGlobalOption { name, value } => {
                     self.settings.set(&name, &value)?;
                     self.record_setting(&name, Some(&value), SetScope::Global);
@@ -3587,16 +4655,18 @@ impl Connection {
     /// (DuckDB reads them from the shared `DBConfig`); options this connection set itself
     /// keep their value.
     fn sync_global_settings(&mut self) {
-        let current = self
-            .database
-            .instance()
-            .global_settings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if current.version == self.synced_globals.version {
-            return;
-        }
+        let current = {
+            let globals = self
+                .database
+                .instance()
+                .global_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if globals.version == self.synced_globals.version {
+                return;
+            }
+            globals.clone()
+        };
         for (name, value) in &current.values {
             let unchanged = self
                 .synced_globals
@@ -3645,17 +4715,40 @@ impl Connection {
         let mut target_value = self.cast_value(value, &option.input_type).map_err(|error| {
             Error::invalid_input(format!("Failed to cast value: {}", error.raw_message()))
         })?;
+        let resolved = option.resolve_scope(scope)?;
         if let Some(set_function) = &option.set_function {
-            set_function(&mut target_value)?;
+            set_function(&mut target_value, scope)?;
         }
+        self.apply_enable_legacy_parser(name, &target_value)?;
         crate::postgres::pool::validate_setting(&self.function_client, name, &target_value, scope)?;
+        if option.deprecated {
+            self.log_warning(crate::settings::deprecation_text(&option.name))?;
+        }
         self.apply_postgres_pool_limit(name, &target_value);
         self.apply_postgres_cache_setting(name);
-        if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
+        if resolved == SetScope::Global {
             instance.set_extension_global(&option, Some(target_value));
         } else {
             self.extension_session.insert(&option.name, target_value);
         }
+        Ok(())
+    }
+
+    /// `SetEnableLegacyParser`: enabling the legacy parser moves
+    /// `allow_parser_override_extension` off its default (where no parser override is
+    /// consulted) to `strict`, so the 1.5 grammar is the parser; a mode chosen explicitly is
+    /// kept.
+    fn apply_enable_legacy_parser(&mut self, name: &[u8], value: &Value) -> Result<()> {
+        if !name.eq_ignore_ascii_case(LEGACY_PARSER_OPTION.as_bytes())
+            || value.is_null()
+            || value.as_bool() != Some(true)
+            || self.settings.parser_override() != crate::settings::ParserOverride::Default
+        {
+            return Ok(());
+        }
+        let strict = Value::varchar("strict");
+        self.settings.set("allow_parser_override_extension", &strict)?;
+        self.record_setting("allow_parser_override_extension", Some(&strict), SetScope::Global);
         Ok(())
     }
 
@@ -3670,36 +4763,28 @@ impl Connection {
                 "Extension parameter {name} was not found after autoloading"
             ))
         })?;
+        let resolved = option.resolve_scope(scope)?;
+        let global = resolved == SetScope::Global;
         if let Some(set_function) = &option.set_function {
-            let mut default_value = option.default_value.clone();
-            set_function(&mut default_value)?;
+            set_function(&mut option.default_value.clone(), resolved)?;
         }
         crate::postgres::pool::validate_setting(&self.function_client, name, &option.default_value, scope)?;
         self.apply_postgres_pool_limit(name, &option.default_value);
         self.apply_postgres_cache_setting(name);
-        if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
+        // `PhysicalReset::ResetExtensionVariable`: one level is reset, the global value or
+        // the session's (`ClearSetting`), after which the global value applies again.
+        if global {
             instance.set_extension_global(&option, None);
         } else {
-            self.extension_session
-                .insert(&option.name, option.default_value.clone());
+            self.extension_session.remove(&option.name);
         }
         Ok(())
     }
 
+    /// What is known of the tables of a Postgres database depends on some options.
     fn apply_postgres_cache_setting(&self, name: &[u8]) {
-        if [
-            b"pg_use_information_schema_introspection".as_slice(),
-            b"pg_staleness_query_enabled",
-            b"pg_staleness_query",
-        ]
-        .iter()
-        .any(|option| name.eq_ignore_ascii_case(option))
-        {
-            for database in self.database.instance.databases.all() {
-                if let crate::attached::DatabaseStorage::Postgres(pg) = &database.storage {
-                    pg.clear_cache();
-                }
-            }
+        if crate::postgres::settings::clears_cache(name) {
+            crate::postgres::clear_cache::clear(self.database.instance());
         }
     }
 
@@ -3719,8 +4804,31 @@ impl Connection {
         self.extension_session.insert("pg_pool_max_connections", value);
     }
 
+    /// `DUCKDB_LOG_WARNING(context, message)`.
+    pub(crate) fn log_warning(&self, message: impl AsRef<[u8]>) -> Result<()> {
+        use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
+        if self.logger.should_log(LogScope::Connection, "", LogLevel::Warning) {
+            self.logger
+                .write_log_bytes(LogScope::Connection, "", LogLevel::Warning, message.as_ref())?;
+        }
+        Ok(())
+    }
+
     /// Records a `SET` / `RESET` (`value` `None`) of option `name` with `scope`: a global
     /// one is shared with the other connections, a local one overrides the global value.
+    /// `ExtensionRepositoryDirectorySetting::OnSet` while the database runs: the directory
+    /// decides which signing keys are trusted, so it is fixed at start-up unless unsigned
+    /// extensions are allowed anyway.
+    fn check_extension_repository_directory(&self, option: &str) -> Result<()> {
+        if option == "extension_repository_directory" && !self.settings.flag("allow_unsigned_extensions") {
+            return Err(Error::invalid_input(
+                "extension_repository_directory can only be set at startup while signature checking is enabled \
+                 (allow_unsigned_extensions=false)",
+            ));
+        }
+        Ok(())
+    }
+
     fn record_setting(&mut self, name: impl AsRef<[u8]>, value: Option<&Value>, scope: SetScope) {
         let name = name.as_ref();
         let Some(option) = crate::settings::canonical_option(name) else {
@@ -3755,7 +4863,7 @@ impl Connection {
             }
             return;
         }
-        self.local_overrides.remove(option);
+        // A session value of the option stays (see `keeps_session_value`).
         let mut globals = self
             .database
             .instance()
@@ -3769,21 +4877,74 @@ impl Connection {
         self.synced_globals = globals.clone();
     }
 
+    /// `EnableExternalAccessSetting::OnSet`: once external access is off, the files of the
+    /// attached databases (added if it was `enabled` until now) and the temporary directory
+    /// stay accessible.
+    fn allow_open_paths(&mut self, enabled: bool) -> Result<()> {
+        let instance = Arc::clone(&self.database.instance);
+        let mut paths = Vec::new();
+        for database in instance.databases.all() {
+            if enabled && !database.path.is_empty() && database.storage.file().is_some() {
+                paths.extend(database_file_paths(&database.path));
+            }
+        }
+        let mut temporary = instance.env.buffer_manager.temporary_directory();
+        if !temporary.is_empty() && !temporary.ends_with(b"/") {
+            temporary.push(b'/');
+        }
+        let directories = if temporary.is_empty() {
+            Vec::new()
+        } else {
+            vec![temporary]
+        };
+        for (option, added) in [("allowed_paths", paths), ("allowed_directories", directories)] {
+            if added.is_empty() {
+                continue;
+            }
+            // `configured_access_paths` lists the paths latest first.
+            let mut values = self
+                .current_setting(option)?
+                .children()
+                .unwrap_or_default()
+                .to_vec();
+            values.reverse();
+            values.extend(added.iter().map(|path| Value::bytes(LogicalType::VARCHAR, path)));
+            let value = Value::list(LogicalType::VARCHAR, values);
+            self.settings.set(option, &value)?;
+            let value = self.current_setting(option)?;
+            self.record_setting(option, Some(&value), SetScope::Global);
+        }
+        Ok(())
+    }
+
+    /// Whether a `SET` or `RESET` of option `name` in `scope` changes the global value
+    /// while this connection keeps its own session value of the option: DuckDB reads the
+    /// session's value first (`Settings::Get`), so a global change does not replace it.
+    fn keeps_session_value(&self, name: &str, scope: SetScope) -> bool {
+        let global = match scope {
+            SetScope::Global => true,
+            SetScope::Session | SetScope::Local => false,
+            _ => crate::settings::is_global_option(name),
+        };
+        global
+            && crate::settings::canonical_option(name).is_some_and(|option| self.local_overrides.contains(option))
+    }
+
     /// `ClientContext::BeginQueryInternal`'s logging: flush, a logger for this query's
     /// connection, transaction and query, and the `QueryLog` entry.
-    fn begin_query_logging(&mut self, query: impl AsRef<[u8]>) {
+    fn begin_query_logging(&mut self, query: impl AsRef<[u8]>) -> Result<()> {
         use crate::logging::{ContextScope, LoggingContext};
         use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
         let query = query.as_ref();
         self.log_query(query);
         let manager = Arc::clone(&self.logger.manager);
-        let _ = manager.flush();
+        manager.flush()?;
         // Like DuckDB, the query's transaction starts first when the query is logged.
         let transaction_id = if manager.config().enabled || self.transactions.has_current() {
             let transaction = self.transactions.current();
             self.function_client
-                .observe_transaction(transaction.transaction_id);
-            Some(transaction.transaction_id)
+                .observe_transaction(transaction.number());
+            Some(transaction.number())
         } else {
             None
         };
@@ -3797,10 +4958,10 @@ impl Connection {
             .logger
             .should_log(LogScope::Connection, "QueryLog", LogLevel::Info)
         {
-            let _ = self
-                .logger
-                .write_log_bytes(LogScope::Connection, "QueryLog", LogLevel::Info, query);
+            self.logger
+                .write_log_bytes(LogScope::Connection, "QueryLog", LogLevel::Info, query)?;
         }
+        Ok(())
     }
 
     /// `ClientContext::LogQueryInternal`: the statement and a newline, synced to disk.
@@ -3825,21 +4986,20 @@ impl Connection {
         self.log_query_writer = if path.is_empty() {
             None
         } else {
-            Some(std::fs::File::create(&path).map_err(|error| {
-                Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}"))
-            })?)
+            Some(open_query_log(&path)?)
         };
         Ok(())
     }
 
     /// `ClientContext::EndQueryInternal`'s logging: flush and a connection-scoped logger.
-    fn end_query_logging(&self) {
+    fn end_query_logging(&self) -> Result<()> {
         use crate::logging::{ContextScope, LoggingContext};
-        let _ = self.logger.manager.flush();
+        let flushed = self.logger.manager.flush();
         self.logger.refresh(LoggingContext {
             connection_id: Some(self.function_client.connection_id()),
             ..LoggingContext::new(ContextScope::Connection)
         });
+        flushed
     }
 
     /// The logical plan of a parsed statement of `query`, with column references
@@ -3885,16 +5045,61 @@ impl Connection {
     /// The catalogs this connection sees: the attached databases with `default` first,
     /// its `temp` catalog, then `system`.
     fn catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
-        let mut catalogs = self.database.instance().catalogs(default);
+        let mut catalogs = self
+            .database
+            .instance()
+            .catalogs(default, self.settings.planner.replaying_wal);
         let system = catalogs.len().saturating_sub(1);
         catalogs.insert(system, Arc::clone(&self.temp_catalog));
         catalogs
     }
 
+    /// The catalogs names find in the current transaction (`GetDatabase(context, name)`):
+    /// [`Connection::catalogs`], with the databases the transaction uses in place of the
+    /// attached ones of their names, also after another connection detached them.
+    fn resolved_catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
+        let mut catalogs = self.catalogs(default);
+        let mut referenced = self.used_databases.referenced_catalogs();
+        if referenced.is_empty() {
+            return catalogs;
+        }
+        // Most are still attached.
+        let attached: std::collections::HashSet<_> =
+            catalogs.iter().map(|catalog| catalog.locks().database).collect();
+        referenced.retain(|catalog| !attached.contains(&catalog.locks().database));
+        for referenced in referenced {
+            if let Some(catalog) = catalogs
+                .iter_mut()
+                .find(|catalog| catalog.name().eq_ignore_ascii_case(&referenced.name()))
+            {
+                *catalog = referenced;
+            } else {
+                let temp = catalogs.len().saturating_sub(2);
+                catalogs.insert(temp, referenced);
+            }
+        }
+        catalogs
+    }
+
+    /// Marks the connection as the one replaying a WAL: its `ALTER`s bind the altered
+    /// table again without the defaults (`AlterBindMode::SKIP_BINDING`).
+    pub(crate) fn set_replaying_wal(&mut self) {
+        self.settings.planner.replaying_wal = true;
+    }
+
+    /// Runs `f` with the planner's view of this connection in its current transaction (for
+    /// unit tests that inspect the catalog).
+    #[cfg(test)]
+    pub(crate) fn with_client_context<T>(&mut self, f: impl FnOnce(&ClientContext) -> T) -> T {
+        let transaction = self.transactions.current();
+        let context = self.client_context(transaction);
+        f(&context)
+    }
+
     /// The planner's view of this connection, in `transaction`.
-    fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
+    pub(crate) fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
         self.function_client
-            .observe_transaction(transaction.transaction_id);
+            .observe_transaction(transaction.number());
         self.function_client
             .set_temp_catalog(Arc::new(crate::temp_catalog::StatementTempCatalog {
                 catalog: Arc::clone(&self.temp_catalog),
@@ -3906,8 +5111,23 @@ impl Connection {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
+        let catalogs = self.catalogs(&instance.default_database_name());
+        let transaction_databases = TransactionDatabases {
+            used: Arc::clone(&self.used_databases),
+            referenced: self.used_databases.referenced_catalogs(),
+            attached: catalogs
+                .iter()
+                .filter(|catalog| {
+                    !Arc::ptr_eq(catalog, &self.temp_catalog)
+                        && !Arc::ptr_eq(catalog, &instance.system_catalog)
+                })
+                .cloned()
+                .collect(),
+            replaying: self.settings.planner.replaying_wal,
+            renamed: Default::default(),
+        };
         let context = Arc::new(ClientContext {
-            catalogs: self.catalogs(&instance.default_database_name()),
+            catalogs,
             search_path: self.search_path.clone(),
             raw_search_path: self.search_path_set.clone(),
             has_default_database,
@@ -3923,6 +5143,29 @@ impl Connection {
                         && !optimizer
                             .disabled
                             .contains(&roastedduck_optimizer::OptimizerType::BuildSideProbeSide),
+                    enable_optimizer: optimizer.enabled,
+                    delim_join_as_cte: self.settings.flag("delim_join_as_cte"),
+                    verify_column_bindings: self.settings.flag("debug_verify_column_bindings"),
+                    verify_serializer: self.settings.flag("debug_verify_serializer").then(|| {
+                        self.settings
+                            .assigned()
+                            .find(|(name, _)| *name == "storage_compatibility_version")
+                            .and_then(|(_, value)| value.as_bytes())
+                            .and_then(|name| {
+                                roastedduck_serde::StorageCompatibility::from_version_name(name).ok()
+                            })
+                            .unwrap_or_else(roastedduck_serde::StorageCompatibility::latest)
+                    }),
+                    order_verification: self.settings.order_verification(),
+                    verify_aggregate_state_export: self.settings.flag("debug_verify_aggregate_state_export"),
+                    cte_deliminator: optimizer.enabled
+                        && !optimizer
+                            .disabled
+                            .contains(&roastedduck_optimizer::OptimizerType::Deliminator),
+                    remote_pushdown: optimizer.enabled
+                        && !optimizer
+                            .disabled
+                            .contains(&roastedduck_optimizer::OptimizerType::RemotePushdown),
                     ..self.settings.planner.clone()
                 }
             },
@@ -3938,23 +5181,13 @@ impl Connection {
             database_state: Some(Arc::new(InstanceState {
                 secrets: Arc::clone(&instance.secrets),
                 instance: Arc::downgrade(&self.database.instance),
+                transaction: Some(transaction_databases),
             }) as Arc<dyn roastedduck_planner::DatabaseState>),
         });
         let any: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(&context) as _;
         self.function_client
             .set_transaction_context(Some(Arc::downgrade(&any)));
         context
-    }
-
-    /// `IMPORT DATABASE 'dir'` (DuckDB's `PragmaImportDatabase`): runs the directory's
-    /// `schema.sql`, then its `load.sql` with the files taken from the directory.
-    fn import_database(&mut self, parameters: &[roastedduck_types::Value]) -> Result<MaterializedResult> {
-        let statements = self.import_database_statements(parameters)?;
-        let mut result = MaterializedResult::default();
-        for statement in statements {
-            result = self.run_statement(statement)?;
-        }
-        Ok(result)
     }
 
     /// `COPY FROM DATABASE source TO target (SCHEMA | DATA)` (DuckDB's
@@ -3964,6 +5197,12 @@ impl Connection {
     fn copy_database(&mut self, stmt: &roastedduck_ast::CopyDatabaseStatement) -> Result<MaterializedResult> {
         let instance = self.database.instance();
         let source = instance.database(&stmt.from_database)?;
+        if stmt
+            .to_database
+            .eq_ignore_ascii_case(instance.system_catalog.name())
+        {
+            return Err(Error::binder("Cannot copy to the system catalog"));
+        }
         let target = instance.database(&stmt.to_database)?;
         if Arc::ptr_eq(&source.catalog, &target.catalog) {
             return Err(Error::binder(roastedduck_common::byte_format!(
@@ -3980,7 +5219,7 @@ impl Connection {
             (Arc::new(instance.transactions.begin()), true)
         };
         // The statements to run; `queries` are SQL texts to run before `statements[i]`.
-        let mut statements: Vec<SqlStatement> = Vec::new();
+        let mut statements: Vec<roastedduck_ast::CreateInfo> = Vec::new();
         let mut queries: Vec<(usize, roastedduck_common::ByteString)> = Vec::new();
         let prepared = (|| -> Result<()> {
             if stmt.copy_type == roastedduck_ast::CopyDatabaseType::CopySchema {
@@ -3990,42 +5229,48 @@ impl Connection {
                     &self.function_client,
                 )? {
                     info.catalog.clone_from(&target_name);
-                    info.on_conflict = if matches!(info.kind, roastedduck_ast::CreateInfoKind::Schema) {
+                    for dependency in &mut info.dependencies.set {
+                        dependency.catalog.clone_from(&target_name);
+                    }
+                    info.on_conflict = if matches!(info.kind, roastedduck_ast::CreateInfoKind::Schema(_)) {
                         roastedduck_ast::OnCreateConflict::IgnoreOnConflict
                     } else {
                         roastedduck_ast::OnCreateConflict::ErrorOnConflict
                     };
-                    // Keep schemas, sequence usage and fully resolved type definitions
-                    // in their infos instead of round-tripping them through SQL.
+                    // Preserve bound definitions and legacy argument metadata.
+                    // Reprinting a legacy call would give it modern naming rules.
                     if matches!(
                         info.kind,
-                        roastedduck_ast::CreateInfoKind::Schema
+                        roastedduck_ast::CreateInfoKind::Schema(_)
                             | roastedduck_ast::CreateInfoKind::Sequence(_)
                             | roastedduck_ast::CreateInfoKind::Type(_)
+                            | roastedduck_ast::CreateInfoKind::Macro(_)
+                            | roastedduck_ast::CreateInfoKind::TableMacro(_)
+                            | roastedduck_ast::CreateInfoKind::View(_)
                     ) {
-                        statements.push(SqlStatement::new(roastedduck_ast::SqlStatementKind::Create(
-                            Box::new(info),
-                        )));
-                    } else if let Some(sql) = info.to_sql() {
-                        queries.push((statements.len(), sql));
+                        statements.push(info);
+                    } else {
+                        // Rendering grows the stack itself; dropping the copied trees
+                        // recurses along them.
+                        let stack = roastedduck_ast::visit::create_info_depth(&mut info).stack_size();
+                        let sql = roastedduck_common::stack::grow_to(stack, move || info.to_sql());
+                        if let Some(sql) = sql {
+                            queries.push((statements.len(), sql));
+                        }
                     }
                 }
             } else {
                 let mut tables = Vec::new();
-                for schema in source.catalog.scan_entries(
-                    &self.function_client,
-                    &snapshot,
-                    roastedduck_catalog::CatalogType::Schema,
-                    b"",
-                )? {
+                // Every schema by its schema key, nested ones included.
+                for (schema, _) in source.catalog.scan_schemas(&self.function_client, &snapshot)? {
                     for entry in source.catalog.scan_entries(
                         &self.function_client,
                         &snapshot,
                         roastedduck_catalog::CatalogType::Table,
-                        schema.name(),
+                        &schema,
                     )? {
                         if matches!(entry.kind, roastedduck_catalog::EntryKind::Table(_)) && !entry.internal {
-                            tables.push((schema.name().to_owned(), entry));
+                            tables.push((schema.clone(), entry));
                         }
                     }
                 }
@@ -4068,18 +5313,49 @@ impl Connection {
                     self.run_statement(parsed)?;
                 }
             }
-            if let Some(statement) = statement {
-                self.run_statement(statement)?;
+            if let Some(mut info) = statement {
+                let depth = roastedduck_ast::visit::create_info_depth(&mut info);
+                roastedduck_common::stack::grow_to(depth.stack_size(), || self.copy_definition(info))?;
             }
         }
-        Ok(MaterializedResult::default())
+        Ok(
+            MaterializedResult::new(vec!["Success".into()], vec![LogicalType::BOOLEAN], Vec::new())
+                .with_return_type(roastedduck_planner::StatementReturnType::Nothing),
+        )
+    }
+
+    /// Install a copied macro or view from its catalog definition. Binding
+    /// the body here would look up unqualified names in the caller's catalog
+    /// instead of the target database. The regular DDL executor still checks
+    /// permissions, dependencies and transaction ownership.
+    fn copy_definition(&mut self, info: roastedduck_ast::CreateInfo) -> Result<()> {
+        use roastedduck_ast::CreateInfoKind;
+        use roastedduck_planner::LogicalOperatorType;
+        let operator_type = match &info.kind {
+            CreateInfoKind::Macro(_) | CreateInfoKind::TableMacro(_) => LogicalOperatorType::LogicalCreateMacro,
+            CreateInfoKind::View(view) if view.security_type != roastedduck_ast::ViewSecurityType::SecureView => {
+                LogicalOperatorType::LogicalCreateView
+            }
+            // In particular keep the storage-version check on secure views.
+            _ => {
+                self.run_statement(SqlStatement::new(roastedduck_ast::SqlStatementKind::Create(
+                    Box::new(info),
+                )))?;
+                return Ok(());
+            }
+        };
+        let plan = LogicalOperator::new(LogicalKind::Create { operator_type, info: Box::new(info) });
+        self.register_modifications(&plan, &[], roastedduck_ast::StatementType::CopyDatabaseStatement)?;
+        self.run_plan(plan, vec!["Count".into()], vec![LogicalType::BIGINT])?;
+        Ok(())
     }
 
     /// `LOAD` / `INSTALL` (`PhysicalLoad`).
     fn run_load(&mut self, info: &roastedduck_ast::LoadInfo) -> Result<()> {
         let config =
             crate::extensions::ExtensionConfig::from_settings(|name| self.current_setting(name).ok());
-        if let Some(name) = crate::extensions::load_extension(info, &config, &self.database)?
+        let repositories = self.repository_settings();
+        if let Some(name) = crate::extensions::load_extension(info, &config, &self.database, &repositories)?
             && let Some(extension) = StaticExtension::from_name(&name)
         {
             self.database.instance.load_static_extension(extension)?;
@@ -4087,43 +5363,170 @@ impl Connection {
         Ok(())
     }
 
+    /// The extension repository configuration of the running statement.
+    fn repository_settings(&self) -> crate::extension_repositories::Settings {
+        crate::extension_repositories::Settings::from_settings(|name| self.current_setting(name).ok())
+    }
+
+    /// `ExecuteRepositoryStatement` of `PhysicalLoad`: `CREATE EXTENSION REPOSITORY` stores the
+    /// repository and reports it as stored, with its keys' fingerprints; `DROP EXTENSION
+    /// REPOSITORY` removes it.
+    fn run_repository_statement(
+        &mut self,
+        info: &roastedduck_ast::LoadInfo,
+        names: Vec<roastedduck_common::ByteString>,
+        types: Vec<LogicalType>,
+    ) -> Result<MaterializedResult> {
+        use crate::extension_repositories as repositories;
+        let settings = self.repository_settings();
+        let name = String::from_utf8_lossy(&info.repository).into_owned();
+        if info.load_type == roastedduck_ast::LoadType::DropRepository {
+            repositories::drop_repository(&settings, &name, info.missing_ok)?;
+            return Ok(MaterializedResult::new(names, types, Vec::new()));
+        }
+        let reader = repositories::DatabaseReader {
+            database: &self.database,
+            autoload: self
+                .current_setting("autoload_known_extensions")
+                .ok()
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        };
+        let requested = repositories::Requested {
+            name,
+            prefix: info.repository_url.clone(),
+            public_keys: info.public_keys.clone(),
+        };
+        let repository = repositories::create_repository(&settings, &reader, &requested, info.on_conflict)?;
+        let fingerprints = repository
+            .public_keys
+            .iter()
+            .map(|key| Value::varchar(repositories::public_key_fingerprint(key)))
+            .collect();
+        let row = [
+            Value::varchar(&repository.name),
+            Value::varchar(&repository.path),
+            Value::list(LogicalType::VARCHAR, fingerprints),
+        ];
+        let mut chunk = roastedduck_types::DataChunk::with_types(&types, 1);
+        for (column, value) in row.iter().enumerate() {
+            chunk.column_mut(column).set_value(0, value)?;
+        }
+        chunk.set_len(1);
+        Ok(MaterializedResult::new(names, types, vec![chunk]))
+    }
+
     /// Load a native extension without closing an active client result.
     pub fn load_extension(&mut self, name: impl AsRef<[u8]>) -> Result<()> {
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
-        let info = roastedduck_ast::LoadInfo {
-            filename: name.as_ref().into(),
-            load_type: roastedduck_ast::LoadType::Load,
-            repository: roastedduck_common::ByteString::new(),
-            version: roastedduck_common::ByteString::new(),
-            repo_is_alias: false,
-        };
+            .set_settings(self.settings_snapshot());
+        let info = crate::extensions::named_load(name.as_ref(), roastedduck_ast::LoadType::Load);
         self.in_query_scope(|connection| connection.run_load(&info))
     }
 
     /// Loads the extension of the `ATTACH` storage type `db_type`
     /// (`DatabaseManager::GetDatabaseType`'s `LoadExternalExtension`).
     fn load_storage_extension(&mut self, db_type: &[u8]) -> Result<()> {
-        self.run_load(&roastedduck_ast::LoadInfo {
-            filename: db_type.into(),
-            load_type: roastedduck_ast::LoadType::Load,
-            repository: String::new().into(),
-            version: String::new().into(),
-            repo_is_alias: false,
-        })
+        self.run_load(&crate::extensions::named_load(
+            db_type,
+            roastedduck_ast::LoadType::Load,
+        ))
     }
 
     fn run_statement(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {
-        self.start_statement(statement, RunMode::MATERIALIZE)
+        self.start_statement(statement, &ParameterValues::default(), RunMode::MATERIALIZE)
             .and_then(StatementRun::into_materialized)
     }
 
     /// Starts one parsed statement (DuckDB's `PendingStatementInternal`): statements the
     /// connection runs itself complete right away; a query's physical plan runs to
     /// completion or, in [`RunMode::Pending`], is left to the caller to execute.
-    pub(crate) fn start_statement(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
-        if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
-            return self.run_multi_statement(statements).map(StatementRun::Done);
+    ///
+    /// Binding, planning, optimizing, executing and dropping a statement recurse along its
+    /// tree: a statement deeper than the caller's stack holds runs on a segment of the
+    /// caller's stack that holds it ([`Connection::on_statement_stack`]).
+    pub(crate) fn start_statement(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
+        let mut depth = statement.depth;
+        // `EXECUTE` binds the prepared statement again.
+        if let roastedduck_ast::SqlStatementKind::Execute(execute) = &statement.kind
+            && let Some(prepared) = self.prepared_statements.get(&execute.name)
+        {
+            depth = depth.max(prepared.unbound_statement.depth);
+        }
+        self.on_statement_stack(depth, mode, |connection, mode| {
+            connection.start_statement_here(statement, values, mode)
+        })
+    }
+
+    /// Runs `start`, which binds and runs a statement as deep as `depth`, where the caller's
+    /// stack continues if it holds the statement
+    /// ([`roastedduck_ast::StatementDepth::stack_size`]), else on a segment of the caller's
+    /// stack that does ([`Connection::on_stack`]).
+    pub(crate) fn on_statement_stack<T>(
+        &mut self,
+        depth: roastedduck_ast::StatementDepth,
+        mode: RunMode,
+        start: impl FnOnce(&mut Self, RunMode) -> Result<T>,
+    ) -> Result<T> {
+        self.on_stack(depth.stack_size(), |connection| start(connection, mode))
+    }
+
+    /// Runs `rest`, the work after binding a statement into `plan` (optimizing it, planning
+    /// it physically, starting its executor), where the stack continues if it holds what
+    /// the plan's measure asks for ([`roastedduck_planner::PlanDepth::stack_size`]), else on a
+    /// segment of this thread's stack that does ([`Connection::on_stack`]). Binding expands
+    /// views, macros, CTEs and subqueries that the parser's measure
+    /// ([`Connection::on_statement_stack`]) cannot see, and grows the stack itself where it
+    /// recurses; the plan it produced is measured here.
+    pub(crate) fn on_plan_stack<T>(
+        &mut self,
+        mut plan: LogicalOperator,
+        mode: RunMode,
+        rest: impl FnOnce(&mut Self, LogicalOperator, RunMode) -> Result<T>,
+    ) -> Result<T> {
+        let needed = roastedduck_planner::PlanDepth::of(&mut plan).stack_size();
+        self.on_stack(needed, |connection| rest(connection, plan, mode))
+    }
+
+    /// Runs `work`, a step of starting a statement that needs `needed` bytes of stack, where
+    /// the stack continues if that much is left, else on a new segment of this thread's
+    /// stack ([`roastedduck_common::stack::grow_to`]): reserved, committed as used, and
+    /// unmapped when the step returns. The statement stays on the caller's thread with its
+    /// thread-local state and runs as it would anywhere: a pending or streaming plan stays
+    /// pending. Its executor keeps the most any step asked for
+    /// ([`Connection::statement_stack`]), and every later step of the plan, on this thread
+    /// or a worker, runs on that much stack again: each task, each chunk a client fetches,
+    /// finishing the plan and dropping it ([`PlanExecution`]).
+    fn on_stack<T>(&mut self, needed: usize, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let previous = self.statement_stack;
+        self.statement_stack = previous.max(needed);
+        let result = roastedduck_common::stack::grow_to(needed, || work(self));
+        self.statement_stack = previous;
+        result
+    }
+
+    fn start_statement_here(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
+        // `SubmitStatementInternal`: a statement run directly may use named parameters the
+        // user variables of their names fill (`$name`); any other parameter needs a value.
+        if !statement.named_param_map.is_empty()
+            && !matches!(statement.kind, roastedduck_ast::SqlStatementKind::Prepare(_))
+        {
+            let variables = &self.user_variables;
+            roastedduck_planner::verify_parameters_with_variables(
+                values,
+                &statement.named_param_map,
+                |name| variables.get(name).is_some(),
+            )?;
         }
         if let roastedduck_ast::SqlStatementKind::CopyDatabase(copy) = &statement.kind {
             return self.copy_database(copy).map(StatementRun::Done);
@@ -4131,65 +5534,38 @@ impl Connection {
         if let roastedduck_ast::SqlStatementKind::Load(info) = &statement.kind {
             // PhysicalLoad runs inside ExecutorTask in DuckDB, whose error catch
             // rebuilds the exception metadata before the client receives it.
+            if matches!(
+                info.load_type,
+                roastedduck_ast::LoadType::CreateRepository | roastedduck_ast::LoadType::DropRepository
+            ) {
+                let creates = info.load_type == roastedduck_ast::LoadType::CreateRepository;
+                let (names, types) = if creates {
+                    (
+                        vec![
+                            "repository_name".into(),
+                            "prefix".into(),
+                            "key_fingerprints".into(),
+                        ],
+                        roastedduck_planner::load_types(info),
+                    )
+                } else {
+                    (vec!["Success".into()], vec![LogicalType::BOOLEAN])
+                };
+                let result = self
+                    .run_repository_statement(info, names, types)
+                    .map_err(Error::caught)?;
+                return Ok(StatementRun::Done(result.with_return_type(if creates {
+                    roastedduck_planner::StatementReturnType::QueryResult
+                } else {
+                    roastedduck_planner::StatementReturnType::Nothing
+                })));
+            }
             self.run_load(info).map_err(Error::caught)?;
             // `Binder::Bind(LoadStatement &)`: the statement returns nothing.
             return Ok(StatementRun::Done(
                 MaterializedResult::new(vec!["Success".into()], vec![LogicalType::BOOLEAN], Vec::new())
                     .with_return_type(roastedduck_planner::StatementReturnType::Nothing),
             ));
-        }
-        // Bind first so catalog lookup can autoload FTS and validate named options.
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind
-            && crate::fts::is_pragma(&pragma.name)
-        {
-            let name = pragma.name.clone();
-            let parameters = self.bind_pragma_parameters(statement)?;
-            let transaction = self.transactions.current();
-            let context = self.client_context(transaction);
-            let query = crate::fts::pragma_query(&context, &name, &parameters)?;
-            return self.run_pragma_query(&query).map(StatementRun::Done);
-        }
-        // Pragmas that stand for a query run that query (DuckDB's `PragmaHandler`).
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind
-            && self.database.instance.has_extension_pragma(&pragma.name)
-        {
-            // An extension's pragma binds its parameters like any pragma.
-            let name = pragma.name.clone();
-            let parameters = self.bind_pragma_parameters(statement)?;
-            let query = self
-                .database
-                .instance
-                .extension_pragma_query(&name, &parameters.parameters)?;
-            return self.run_pragma_query(&query).map(StatementRun::Done);
-        }
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind {
-            let constants: Option<Vec<roastedduck_types::Value>> = pragma
-                .parameters
-                .iter()
-                .map(|parameter| match &parameter.kind {
-                    roastedduck_ast::ParsedExpressionKind::Constant(constant) => {
-                        Ok(Some(constant.value.clone()))
-                    }
-                    roastedduck_ast::ParsedExpressionKind::ColumnRef(column) => {
-                        Ok(Some(roastedduck_types::Value::try_varchar(
-                            &roastedduck_common::ByteString::join(&column.column_names, b"."),
-                        )?))
-                    }
-                    _ => Ok(None),
-                })
-                .collect::<Result<Option<Vec<_>>>>()?;
-            if let Some(constants) = &constants
-                && pragma.name.eq_ignore_ascii_case("import_database")
-            {
-                return self.import_database(constants).map(StatementRun::Done);
-            }
-            let query = match &constants {
-                Some(constants) => crate::system_functions::pragma_query(&pragma.name, constants)?,
-                None => None,
-            };
-            if let Some(query) = query {
-                return self.run_pragma_query(&query).map(StatementRun::Done);
-            }
         }
         // `VACUUM tbl` compacts the table's indexes (`PhysicalVacuum::Finalize`).
         let vacuum_table = match &statement.kind {
@@ -4203,7 +5579,7 @@ impl Connection {
             _ => None,
         };
         if vacuum_table.is_none() {
-            return self.start_planned(statement, mode);
+            return self.start_planned(statement, values, mode);
         }
         // The connection finishes these statements itself once their plan ran.
         let result = self.run_planned(statement)?;
@@ -4211,10 +5587,10 @@ impl Connection {
             let transaction = self.transactions.current();
             let client = self.client_context(transaction);
             let found = client.get_entry(
-                &base.catalog_name,
-                &base.schema_name,
+                base.catalog_name().clone(),
+                &base.schema_name(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name,
+                base.table_name().clone(),
                 true,
             )?;
             if let Some(found) = found
@@ -4225,16 +5601,6 @@ impl Connection {
             }
         }
         Ok(StatementRun::Done(result))
-    }
-
-    /// Runs the statements of the query a pragma stands for; the result is the last
-    /// statement's.
-    fn run_pragma_query(&mut self, query: impl AsRef<[u8]>) -> Result<MaterializedResult> {
-        let mut result = MaterializedResult::default();
-        for statement in roastedduck_parser::parse_bytes(query.as_ref())? {
-            result = self.run_statement(statement)?;
-        }
-        Ok(result)
     }
 
     /// The values of a `PRAGMA`'s parameters, bound and evaluated as constants
@@ -4249,39 +5615,70 @@ impl Connection {
         // PRAGMA expansion binds before ordinary statement startup, so it must
         // publish the current settings before catalog lookup can autoload.
         self.function_client
-            .set_settings(Arc::new(self.settings_snapshot()));
+            .set_settings(self.settings_snapshot());
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         planner.bind_pragma(&mut pragma)
     }
 
     /// Records that the transaction uses `database` (`MetaTransaction::UseDatabase`).
-    fn use_database(&mut self, database: &Arc<AttachedDatabase>) {
-        if !self.used_databases.iter().any(|used| Arc::ptr_eq(used, database)) {
-            self.used_databases.push(Arc::clone(database));
-        }
+    fn use_database(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
+        self.used_databases.use_database(database)
+    }
+
+    /// The database `name` finds in the current transaction, which then uses it
+    /// (`DatabaseManager::GetDatabase(context, name)`): the one the statement was bound
+    /// to, even if another connection detached it since.
+    fn transaction_database(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
+        self.database.instance().databases.get_used(
+            name,
+            &self.used_databases,
+            self.settings.planner.replaying_wal,
+        )
     }
 
     /// The reason a database the transaction used was invalidated, if one was.
     fn invalidated_used_database(&self) -> Option<roastedduck_common::ByteString> {
-        self.used_databases
-            .iter()
-            .find_map(|database| database.validity.invalidated())
+        self.used_databases.invalidated()
     }
 
     /// Lets go of the databases the finished transaction used; one detached meanwhile is
     /// closed now that no transaction uses it (`MetaTransaction::Finalize`).
     fn release_databases(&mut self) -> Result<()> {
-        let checkpoint = self.database.instance().checkpoint_on_shutdown();
+        let used = self.used_databases.take();
+        // Only a database detached meanwhile closes here; the setting is read for it alone.
+        let instance = self.database.instance();
+        let checkpoint = used
+            .iter()
+            .any(|database| !instance.databases.is_attached(database))
+            && self.checkpoint_on_detach();
         let mut result = Ok(());
-        for database in std::mem::take(&mut self.used_databases) {
-            if let Err(error) = AttachedDatabase::close_if_last_reference(&database, checkpoint)
+        for database in used {
+            if let Err(error) = AttachedDatabase::close_if_last_reference(database, checkpoint)
                 && result.is_ok()
             {
                 result = Err(error);
             }
         }
+        // A detached database whose last other reference was a passing one (a lookup that
+        // overlapped the detach) closes now, as DuckDB's last reference closes it.
+        instance.databases.close_detached();
         result
+    }
+
+    /// Whether closing a detached database checkpoints it (`InvokeCloseIfLastReference`):
+    /// `checkpoint_on_detach` ENABLED or DISABLED decides, DEFAULT defers to
+    /// `checkpoint_on_shutdown`.
+    fn checkpoint_on_detach(&self) -> bool {
+        let setting = self
+            .current_setting("checkpoint_on_detach")
+            .ok()
+            .and_then(|value| value.to_varchar().ok());
+        match setting.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("ENABLED") => true,
+            Some(value) if value.eq_ignore_ascii_case("DISABLED") => false,
+            _ => self.database.instance().checkpoint_on_shutdown(),
+        }
     }
 
     /// Ends the explicit transaction's attaches: kept on commit, detached again when the
@@ -4292,28 +5689,352 @@ impl Connection {
             return;
         }
         let instance = self.database.instance();
+        let checkpoint = self.checkpoint_on_detach();
+        let mut teardowns = Vec::new();
         for attached in attaches {
+            let was_current = instance
+                .databases
+                .get(attached.name())
+                .is_some_and(|current| Arc::ptr_eq(&current, &attached));
             instance
                 .databases
-                .detach_if_current(&attached, instance.checkpoint_on_shutdown());
+                .detach_if_current(&attached, checkpoint);
+            if was_current && let Some(deleter) = attached.extract_deleter() {
+                teardowns.push(deleter);
+            }
         }
+        // The rollback of an attach tears down the resource it owned, best-effort, once the
+        // rollback is done and the attachment closed (`AddPendingTeardown`,
+        // `DrainPendingTeardowns`).
+        for deleter in teardowns {
+            deleter.try_delete();
+        }
+    }
+
+    /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
+    /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
+    /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
+    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo, purpose: AttachPurpose) -> Result<()> {
+        let Some(external) = info.external_resource.as_deref() else {
+            if let Some(attached) = self.attach_database(info)? {
+                self.warn_if_ducklake_metadata(info, &attached)?;
+            }
+            return Ok(());
+        };
+        let mut info = info.clone();
+        let instance = &self.database.instance;
+        let (launched, owner, borrowed) = if external.reference_name.is_empty() {
+            // The scoped resource is anonymous; its log entries are labelled with the
+            // database it backs, unless that has no name anybody gave it.
+            let resource_name = match purpose {
+                AttachPurpose::Statement => String::from_utf8_lossy(info.name.as_bytes()).into_owned(),
+                AttachPurpose::Connect => String::new(),
+            };
+            let params: Vec<(roastedduck_common::ByteString, Value)> = external
+                .params
+                .iter()
+                .map(|(key, value)| (key.as_str().into(), value.clone()))
+                .collect();
+            let launched = crate::external_resources::provision(
+                &self.database,
+                &self.function_client,
+                &external.provider,
+                &params,
+                &resource_name,
+                &Value::null(LogicalType::SQLNULL),
+            )?;
+            (
+                launched,
+                Some((external.provider.clone(), resource_name)),
+                String::new(),
+            )
+        } else {
+            let Some(resource) = instance.external_resources.lookup(&external.reference_name) else {
+                return Err(Error::invalid_input(format!(
+                    "no external resource named \"{}\" is registered",
+                    external.reference_name
+                )));
+            };
+            // The current endpoint, resolved from the registered handle; no deleter.
+            let launched = crate::external_resources::provision(
+                &self.database,
+                &self.function_client,
+                &resource.type_name,
+                &[],
+                &resource.name,
+                &resource.handle,
+            )?;
+            (launched, None, resource.name)
+        };
+        let deleter = owner.map(|(resource_type, resource_name)| {
+            crate::external_resources::ResourceDeleter::new(
+                &self.database,
+                launched.deleter_function.clone(),
+                launched.deleter_payload.clone(),
+                resource_type,
+                resource_name,
+            )
+        });
+        // Applying the resource, its options and the attach itself can all fail with the
+        // resource provisioned and nothing owning it: one guard covers them all.
+        let attached = crate::external_resources::apply_launched_resource(&launched, &mut info)
+            .and_then(|()| self.attach_database(&info));
+        match attached {
+            Ok(Some(attached)) => {
+                attached.set_external_resource(crate::attached::AttachmentResource { deleter, borrowed });
+                // A warning raised as an error must not reap an owned resource.
+                self.warn_if_ducklake_metadata(&info, &attached)
+            }
+            // IF NOT EXISTS found the name taken.
+            Ok(None) => Ok(()),
+            Err(error) => {
+                // A resource this statement provisioned is reaped; a borrowed one never is.
+                if let Some(deleter) = deleter {
+                    deleter.try_delete();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Inspect committed entries only. A lookup in the current transaction
+    /// would prevent DETACH inside a transaction that just attached this file.
+    fn warn_if_ducklake_metadata(
+        &self,
+        info: &roastedduck_ast::AttachInfo,
+        attached: &AttachedDatabase,
+    ) -> Result<()> {
+        let catalog = &attached.catalog;
+        let path = info.path.as_bytes();
+        if catalog.backend().is_some()
+            || catalog.attach_info().is_some_and(|options| options.hidden)
+            || crate::attached::extension_prefix(path).is_some()
+            || info.options.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"type") && value.as_bytes().is_some_and(|ty| !ty.is_empty())
+            })
+        {
+            return Ok(());
+        }
+        let Some(schema) = catalog.schemas().get_committed_existing(catalog.default_schema()) else {
+            return Ok(());
+        };
+        if let Some(table) = schema
+            .as_schema()
+            .and_then(|s| s.tables.get_committed_existing("ducklake_metadata"))
+            && table.catalog_type() == roastedduck_catalog::CatalogType::Table
+            && table.name() == "ducklake_metadata"
+        {
+            self.log_warning(roastedduck_common::byte_format!(
+                "\"{path}\" is a DuckLake metadata catalog, attached as a DuckDB database: only the DuckLake \
+                 metadata tables are visible. Use \"ATTACH 'ducklake:{path}'\" to attach the DuckLake, or \
+                 \"(TYPE duckdb)\" to attach the metadata catalog without this warning."
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// The attach of `PhysicalAttach` (`DatabaseManager::AttachDatabase`): `None` when IF NOT
+    /// EXISTS found the name taken.
+    fn attach_database(
+        &mut self,
+        info: &roastedduck_ast::AttachInfo,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        // `FinalizeAttach`: a replaced attachment's resource is torn down best-effort once the
+        // replacement is in effect.
+        let replaced = (info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict)
+            .then(|| self.database.instance.databases.get(&info.name))
+            .flatten();
+        let attached = self.attach_database_inner(info)?;
+        if let Some(replaced) = replaced
+            && attached
+                .as_ref()
+                .is_some_and(|attached| !Arc::ptr_eq(&replaced, attached))
+        {
+            let deleter = replaced.extract_deleter();
+            // `MetaTransaction::DetachDatabase`: the name now finds the new database.
+            self.used_databases.detach(replaced.name());
+            // `detached_db.reset()`: the replaced database closes, if this was its last
+            // reference, before its resource is torn down.
+            drop(replaced);
+            self.database.instance.databases.close_detached();
+            if let Some(deleter) = deleter {
+                deleter.try_delete();
+            }
+        }
+        if let Some(attached) = &attached {
+            self.used_databases.use_database(attached)?;
+        }
+        Ok(attached)
+    }
+
+    fn attach_database_inner(
+        &mut self,
+        info: &roastedduck_ast::AttachInfo,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        let options = AttachOptions::from_info(info, crate::AccessMode::Automatic)?;
+        // `PhysicalAttach::GetDataInternal`: a `type:` prefix names the type when
+        // the TYPE option does not; `DatabaseManager::GetDatabaseType` treats
+        // `duckdb` as no type, checks the file's magic bytes without one (data
+        // files are attached as views on them) and loads the extension of any
+        // other type, whose storage roastedduck does not have.
+        let mut path = info.path.as_bytes();
+        let mut db_type = options.db_type.clone();
+        if db_type.is_none()
+            && let Some(prefix) = crate::attached::extension_prefix(path)
+        {
+            db_type = Some(prefix.to_ascii_lowercase().into());
+            path = &path[prefix.len() + 1..];
+        }
+        let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
+        if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
+            if db_type == "arn" {
+                self.database.load_extension(StaticExtension::Aws.name())?;
+            }
+            if let Some(storage) = crate::aws::StorageType::of(&db_type)
+                && self.database.instance.is_loaded(StaticExtension::Aws)
+            {
+                return self.attach_with_aws(storage, info, path, &options);
+            }
+            self.load_storage_extension(&db_type)?;
+            if db_type.eq_ignore_ascii_case(b"postgres") || db_type.eq_ignore_ascii_case(b"postgres_scanner")
+            {
+                if self.current_setting("enable_external_access")?.as_bool() == Some(false) {
+                    return Err(Error::new(
+                        ErrorKind::Permission,
+                        "Attaching Postgres databases is disabled through configuration",
+                    ));
+                }
+                let config = crate::postgres::attach::AttachConfig::parse(info)?;
+                let instance = &self.database.instance;
+                let transaction = self.transactions.current();
+                let find_secret = |name: &str| -> Result<Option<crate::secrets::KeyValueSecret>> {
+                    let find = |storage| instance.secrets.get_secret_by_name(name, storage, &transaction);
+                    let secret = match find(None)? {
+                        Some(secret) => Some(secret),
+                        None => find(Some("local_file"))?,
+                    };
+                    Ok(secret.map(|entry| entry.secret))
+                };
+                let secret = if config.secret.is_empty() {
+                    find_secret("__default_postgres")?
+                } else {
+                    let secret = find_secret(&config.secret)?.ok_or_else(|| {
+                        Error::binder(format!("Secret with name \"{}\" not found", config.secret))
+                    })?;
+                    Some(secret)
+                };
+                let attached = instance.databases.attach_postgres(
+                    info,
+                    path,
+                    &options,
+                    &config,
+                    secret.as_ref(),
+                    find_secret,
+                    instance,
+                    &self.function_client,
+                )?;
+                if let Some(attached) = &attached
+                    && !self.transactions.is_auto_commit()
+                {
+                    self.transaction_attaches.push(Arc::clone(attached));
+                }
+                return Ok(attached);
+            }
+            if db_type.eq_ignore_ascii_case(b"quack") {
+                let transaction = self.transactions.current();
+                let context = self.client_context(transaction);
+                let attached = crate::quack::attach(&context, info, path, &options)?;
+                if let Some(attached) = &attached
+                    && !self.transactions.is_auto_commit()
+                {
+                    self.transaction_attaches.push(Arc::clone(attached));
+                }
+                return Ok(attached);
+            }
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Unrecognized storage type \"{db_type}\""
+            )));
+        }
+        let is_open_file = |path: &[u8]| {
+            use roastedduck_function::file_system;
+            if path.is_empty() || path == b":memory:" {
+                return Ok(false);
+            }
+            crate::attached::is_open_file(&if file_system::is_remote_file(path) {
+                file_system::canonicalize_path_bytes(path)
+            } else {
+                file_system::canonicalize_local_path_bytes(path)
+            })
+        };
+        // A name that is taken is all that `IF NOT EXISTS` needs to know: the file is not read.
+        let exists = info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
+            && self.database.instance.databases.get(&info.name).is_some();
+        let attached = if !duckdb_type && !exists && is_open_file(path)? {
+            self.database
+                .attach_open_file(&info.name, path, &options, info.on_conflict)?
+        } else {
+            self.database
+                .attach(&info.name, path, &options, info.on_conflict)?
+        };
+        if let Some(attached) = &attached
+            && !self.transactions.is_auto_commit()
+        {
+            self.transaction_attaches.push(Arc::clone(attached));
+        }
+        Ok(attached)
+    }
+
+    /// `PhysicalExternalResource::GetDataInternal`: CREATE / REGISTER record a resource under
+    /// its name; DESTROY tears it down, forgets it and then detaches the attachments that
+    /// borrowed it (`DetachResourceBorrowers`), best-effort: DETACH refuses a connection's
+    /// default database, and DESTROY goes through anyway.
+    fn run_external_resource(
+        &mut self,
+        data: &roastedduck_planner::operator::BoundExternalResource,
+    ) -> Result<()> {
+        use roastedduck_ast::ExternalResourceOperation;
+        match data.operation {
+            ExternalResourceOperation::Create | ExternalResourceOperation::Register => {
+                crate::external_resources::register_statement(&self.database, &self.function_client, data)
+            }
+            ExternalResourceOperation::Destroy => {
+                let name =
+                    crate::external_resources::destroy_statement(&self.database, data.name.as_bytes())?;
+                let borrowers: Vec<_> = self
+                    .database
+                    .instance
+                    .databases
+                    .all()
+                    .into_iter()
+                    .filter(|database| database.borrowed_resource_name() == name)
+                    .map(|database| database.name())
+                    .collect();
+                for borrower in borrowers {
+                    let _ = self.detach(&roastedduck_ast::DetachInfo {
+                        name: borrower.as_ref().into(),
+                        if_not_found: roastedduck_ast::OnEntryNotFound::ReturnNull,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `QualifyTableCallback` in this connection's search path, in a transaction of its own.
+    pub(crate) fn qualify_table_callback(&mut self, name: &str) -> Result<Option<String>> {
+        self.query("BEGIN TRANSACTION")?;
+        let transaction = self.transactions.current();
+        let context = self.client_context(transaction);
+        let qualified = crate::external_resources::qualify_table_callback(&context, name);
+        drop(context);
+        self.query("COMMIT")?;
+        qualified
     }
 
     /// `DETACH name` (`DatabaseManager::DetachDatabase`).
     fn detach(&mut self, info: &roastedduck_ast::DetachInfo) -> Result<()> {
-        // `PhysicalDetach`: not while this transaction has work on the database.
-        if !self.transactions.is_auto_commit()
-            && self.transactions.current().has_accessed_database(&info.name)
-        {
-            return Err(Error::new_bytes(
-                ErrorKind::Transaction,
-                roastedduck_common::byte_format!(
-                    "Cannot detach database \"{}\" because the current transaction has outstanding work on it - \
-                     commit or rollback first",
-                    info.name
-                ),
-            ));
-        }
+        // A transaction may detach a database it has work on (2.0.1's `PhysicalDetach` no
+        // longer refuses it): it keeps the database until it ends.
         if self.default_catalog().eq_ignore_ascii_case(&info.name) {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Cannot detach database \"{}\" because it is the default database. Select a different database \
@@ -4322,11 +6043,25 @@ impl Connection {
             )));
         }
         let instance = self.database.instance();
-        match instance
+        // `ExtractDeleter`: the resource the attachment owns is torn down last, as it runs SQL;
+        // the detach itself is complete either way. No reference to the database is kept
+        // across the detach: the last one closes it, and that checkpoint's error is the
+        // DETACH's (`InvokeCloseIfLastReference`).
+        let deleter = instance
             .databases
-            .detach(&info.name, instance.checkpoint_on_shutdown())
-        {
-            Some(result) => result,
+            .get(&info.name)
+            .and_then(|database| database.extract_deleter());
+        match instance.databases.detach(&info.name, self.checkpoint_on_detach()) {
+            Some(result) => {
+                // `MetaTransaction::DetachDatabase`: the transaction keeps a database it uses
+                // until it ends, but the name no longer finds it.
+                self.used_databases.detach(&info.name);
+                result?;
+                match deleter {
+                    Some(deleter) => deleter.delete(),
+                    None => Ok(()),
+                }
+            }
             None if info.if_not_found == roastedduck_ast::OnEntryNotFound::ReturnNull => Ok(()),
             None => Err(Error::binder(roastedduck_common::byte_format!(
                 "Failed to detach database with name \"{}\": database not found",
@@ -4346,30 +6081,20 @@ impl Connection {
             "SET search_path"
         };
         let text = value.to_varchar_bytes()?;
-        let entries = parse_search_path(&text)?;
-        if set_schema && entries.len() > 1 {
-            // `CatalogSearchEntry::Parse` reads a single entry.
-            return Err(Error::parser(roastedduck_common::byte_format!(
-                "Failed to convert entry \"{text}\" to CatalogSearchEntry - expected a single entry"
-            )));
-        }
-        if set_schema && entries.len() != 1 {
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "{set_name} can set only 1 schema. This has {}",
-                entries.len()
-            )));
-        }
+        let entries = parse_search_path(&text, set_schema)?;
         self.apply_search_path(entries, set_schema, set_name)
     }
 
     fn apply_search_path(
         &mut self,
-        entries: Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+        entries: Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
         set_schema: bool,
         set_name: &str,
     ) -> Result<()> {
         let instance = self.database.instance();
         let transaction = self.transactions.current();
+        // The catalog of another system reads its schemas for the statement of a client.
+        let _context = self.client_context(Arc::clone(&transaction));
         let mut resolved = Vec::with_capacity(entries.len());
         let mut set_paths = Vec::with_capacity(entries.len());
         // `GetDefault().catalog`: the catalog of the first entry set before.
@@ -4378,58 +6103,135 @@ impl Connection {
             .first()
             .map(|(catalog, _)| catalog.clone())
             .unwrap_or_default();
-        for (catalog, schema) in entries {
-            let display = if catalog.is_empty() {
-                schema.clone()
-            } else {
-                roastedduck_common::byte_format!("{catalog}.{schema}")
+        // An entry without a catalog keeps the catalog it was resolved in unless the new
+        // default catalog resolves it the same way (`CatalogSearchPath::Set`): the default
+        // database for the first entry or when the first has no catalog, else the catalog the
+        // first entry was set with (`new_paths[0]`, already replaced by its resolved form).
+        let current_default = self.default_catalog();
+        let set_catalog_for = |first: Option<&roastedduck_common::ByteString>,
+                               resolved_catalog: &[u8]|
+         -> roastedduck_common::ByteString {
+            let default_catalog: &[u8] = match first {
+                Some(first) if !first.is_empty() => first,
+                _ => &current_default,
             };
+            if !resolved_catalog.eq_ignore_ascii_case(b"system")
+                && (!previous_default.is_empty() || !resolved_catalog.eq_ignore_ascii_case(default_catalog))
+            {
+                roastedduck_common::ByteString::from(resolved_catalog)
+            } else {
+                previous_default.clone()
+            }
+        };
+        for (catalog, schema) in entries {
+            // `CatalogSearchEntry::ToString`.
+            let display = search_entry_display(&catalog, &schema);
             let not_found = || {
                 Error::catalog(roastedduck_common::byte_format!(
                     "{set_name}: No catalog + schema named \"{display}\" found."
                 ))
             };
+            // A first part that names no database is the first schema of the path; a nested
+            // path is looked up in the default catalog of its first schema
+            // (`CatalogSearchPath::Set`).
+            let is_database = |name: &[u8]| {
+                instance.databases.get(name).is_some()
+                    || name.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG.as_bytes())
+                    || name.eq_ignore_ascii_case(b"system")
+            };
+            let (catalog, schema) = if !catalog.is_empty() && !is_database(&catalog) {
+                let mut path = vec![catalog];
+                path.extend(schema.path());
+                (
+                    roastedduck_common::ByteString::new(),
+                    roastedduck_ast::SchemaKey::from_path(&path),
+                )
+            } else {
+                (catalog, schema)
+            };
+            if schema.is_nested() {
+                // Without a catalog, the path starts in the catalog of the search path entry
+                // naming its first schema (`GetDefaultCatalog`), else the default database.
+                let lookup_catalog = if catalog.is_empty() {
+                    let root = schema.root();
+                    self.search_path
+                        .iter()
+                        .find(|(path_catalog, path_schema)| {
+                            !path_catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
+                                && path_schema.is_named(&root)
+                        })
+                        .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone())
+                } else {
+                    catalog.clone()
+                };
+                let database = instance.databases.get(&lookup_catalog).ok_or_else(not_found)?;
+                let path = database
+                    .catalog
+                    .lookup_schema_path(&self.function_client, &transaction, &schema)
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::Catalog => not_found(),
+                        _ => error,
+                    })?;
+                let names: Vec<_> = path.iter().map(|schema| schema.name().clone()).collect();
+                let key = roastedduck_ast::SchemaKey::from_path(&names);
+                let database_name: roastedduck_common::ByteString = (&*database.name()).into();
+                let set_catalog = if catalog.is_empty() {
+                    set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database_name)
+                } else {
+                    catalog
+                };
+                resolved.push((database_name, key));
+                set_paths.push((set_catalog, schema));
+                continue;
+            }
             if catalog.is_empty() {
-                // The `temp` and `system` catalogs alone mean their `main` schema.
-                if schema.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
-                    || schema.eq_ignore_ascii_case("system")
-                {
-                    resolved.push((
-                        schema.to_ascii_lowercase(),
-                        roastedduck_catalog::DEFAULT_SCHEMA.into(),
-                    ));
-                    set_paths.push((schema.clone(), roastedduck_catalog::DEFAULT_SCHEMA.into()));
-                    continue;
-                }
-                // A database name alone means its default schema.
-                if let Some(database) = instance.databases.get(&schema)
-                    && let Some(main) = database.catalog.lookup_schema(
-                        &self.function_client,
-                        &transaction,
-                        database.catalog.default_schema(),
-                    )?
-                {
-                    resolved.push(((&*database.name()).into(), main.name().to_owned()));
-                    set_paths.push((schema.clone(), main.name().to_owned()));
-                    continue;
-                }
-                let default = self.default_catalog();
-                let database = instance.databases.get(&default).ok_or_else(not_found)?;
-                if let Some(found) =
-                    database
+                // `GetDefaultCatalog(schema)`: the catalog of the search path entry naming the
+                // schema, else the default database.
+                let default = self
+                    .search_path
+                    .iter()
+                    .find(|(path_catalog, path_schema)| {
+                        !path_catalog.eq_ignore_ascii_case(roastedduck_catalog::TEMP_CATALOG)
+                            && path_schema.eq_ignore_ascii_case(&schema)
+                    })
+                    .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone());
+                let found = match instance.databases.get(&default) {
+                    Some(database) => database
                         .catalog
                         .lookup_schema(&self.function_client, &transaction, &schema)?
-                {
-                    resolved.push(((&*database.name()).into(), found.name().to_owned()));
-                } else {
-                    // `Catalog::GetSchema` without a catalog also finds the system schemas.
-                    let found = instance
-                        .system_catalog
-                        .schema(&transaction, &schema)
-                        .ok_or_else(not_found)?;
-                    resolved.push(("system".into(), found.name().to_owned()));
+                        .map(|found| (roastedduck_common::ByteString::from(&*database.name()), found)),
+                    None => None,
+                };
+                // `Catalog::GetSchema` without a catalog also finds the system schemas.
+                let found = found.or_else(|| {
+                    let found = instance.system_catalog.schema(&transaction, &schema)?;
+                    Some(("system".into(), found))
+                });
+                if let Some((database, found)) = found {
+                    let set_catalog = set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database);
+                    resolved.push((database, roastedduck_ast::SchemaKey::new(found.name())));
+                    set_paths.push((set_catalog, schema));
+                    continue;
                 }
-                set_paths.push((previous_default.clone(), schema));
+                // The name of no schema may be that of a catalog, which means its default schema.
+                let name = schema.leaf();
+                if schema.is_named(roastedduck_catalog::TEMP_CATALOG) || schema.is_named("system") {
+                    resolved.push((name.to_ascii_lowercase(), roastedduck_ast::SchemaKey::main()));
+                    set_paths.push((name, roastedduck_ast::SchemaKey::main()));
+                    continue;
+                }
+                let database = instance.databases.get(&name).ok_or_else(not_found)?;
+                let main = database
+                    .catalog
+                    .lookup_schema(
+                        &self.function_client,
+                        &transaction,
+                        &roastedduck_ast::SchemaKey::new(database.catalog.default_schema()),
+                    )?
+                    .ok_or_else(not_found)?;
+                let main = roastedduck_ast::SchemaKey::new(main.name());
+                resolved.push(((&*database.name()).into(), main.clone()));
+                set_paths.push((name, main));
                 continue;
             }
             let database = instance.databases.get(&catalog).ok_or_else(not_found)?;
@@ -4437,11 +6239,16 @@ impl Connection {
                 .catalog
                 .lookup_schema(&self.function_client, &transaction, &schema)?
                 .ok_or_else(not_found)?;
-            resolved.push(((&*database.name()).into(), found.name().to_owned()));
+            resolved.push((
+                (&*database.name()).into(),
+                roastedduck_ast::SchemaKey::new(found.name()),
+            ));
             set_paths.push((catalog, schema));
         }
+        // `new_paths[0].GetCatalog()`: the catalog the first entry was set with, which keeps
+        // the user catalog for a system schema (`SET schema = 'pg_catalog'`).
         if set_schema
-            && let Some((catalog, _)) = resolved.first()
+            && let Some((catalog, _)) = set_paths.first()
             && (catalog.eq_ignore_ascii_case("temp") || catalog.eq_ignore_ascii_case("system"))
         {
             return Err(Error::catalog(roastedduck_common::byte_format!(
@@ -4453,11 +6260,44 @@ impl Connection {
         Ok(())
     }
 
-    /// The configuration functions see while the next statement runs.
-    fn settings_snapshot(&self) -> crate::settings::SettingsSnapshot {
+    /// The configuration functions see while the next statement runs. It is built again
+    /// only when one of its inputs changed: the connection's settings (which it shares
+    /// until they change), its session options, search path and extension session values,
+    /// or a global option the connection has not applied yet. What the database configures
+    /// for every connection is read when asked ([`crate::settings::SettingsSnapshot`]).
+    fn settings_snapshot(&self) -> Arc<crate::settings::SettingsSnapshot> {
+        let global_version = self
+            .database
+            .instance
+            .global_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version;
+        let mut cache = self.snapshot_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = cache.as_ref()
+            && cached.is_current(self, global_version)
+        {
+            return Arc::clone(&cached.snapshot);
+        }
+        let snapshot = Arc::new(self.build_settings_snapshot());
+        *cache = Some(CachedSnapshot {
+            settings: self.settings.share(),
+            global_version,
+            synced_version: self.synced_globals.version,
+            local_overrides: self.local_overrides.clone(),
+            search_path: self.search_path.clone(),
+            search_path_set: self.search_path_set.clone(),
+            extension_session: extension_session_values(&self.extension_session),
+            snapshot: Arc::clone(&snapshot),
+        });
+        snapshot
+    }
+
+    /// [`Connection::settings_snapshot`], built.
+    fn build_settings_snapshot(&self) -> crate::settings::SettingsSnapshot {
         // Read-only client APIs also observe global changes without first running
         // a statement that synchronizes the connection's planner settings.
-        let mut settings = self.settings.clone();
+        let mut settings = self.settings.share();
         let globals = self
             .database
             .instance
@@ -4465,6 +6305,7 @@ impl Connection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if globals.version != self.synced_globals.version {
+            let settings = Arc::make_mut(&mut settings);
             for (name, value) in &globals.values {
                 if !self.local_overrides.contains(name) {
                     match value {
@@ -4495,108 +6336,134 @@ impl Connection {
                 part.into()
             }
         };
+        // `CatalogSearchEntry::ToString`: the catalog and each schema of the path.
         let paths: Vec<_> = self
             .search_path_set
             .iter()
             .map(|(catalog, schema)| {
-                if catalog.is_empty() {
-                    quoted(schema)
-                } else {
-                    roastedduck_common::byte_format!("{}.{}", quoted(catalog), quoted(schema))
+                let mut parts = Vec::new();
+                if !catalog.is_empty() {
+                    parts.push(quoted(catalog));
                 }
+                for component in schema.path() {
+                    parts.push(quoted(&component));
+                }
+                roastedduck_common::ByteString::join(&parts, b".")
             })
             .collect();
         let search_path = roastedduck_common::ByteString::join(&paths, b",");
+        // `CatalogSearchEntry::GetSchemaName`: a nested schema by its path.
         let schema = self.search_path.first().map_or_else(
             || roastedduck_catalog::DEFAULT_SCHEMA.into(),
-            |(_, schema)| schema.clone(),
+            |(_, schema)| schema.display(),
         );
-        let buffer_manager = &self.database.instance().env.buffer_manager;
         crate::settings::SettingsSnapshot {
-            extension_registry: Arc::downgrade(&self.database.instance),
-            access_mode: self.database.instance().config.access_mode,
-            logging: self.database.instance().log_manager.config(),
+            instance: Arc::downgrade(&self.database.instance),
             settings,
             search_path,
             schema,
-            memory_limit: buffer_manager.max_memory(),
-            temp_directory: buffer_manager.temporary_directory(),
-            max_swap: buffer_manager.max_swap(),
-            block_allocator_memory: buffer_manager.pool().allocator().physical_memory_size() as u64,
-            threads: self.database.instance().env.threads() as u64,
-            extensions: self
-                .database
-                .instance()
-                .extension_option_values()
-                .into_iter()
-                .map(
-                    |(option, global)| match self.extension_session.get(&option.name) {
-                        Some(value) => {
-                            let value = value.clone();
-                            (option, value, true)
-                        }
-                        None => (option, global, false),
-                    },
-                )
-                .collect(),
+            session_options: self.local_overrides.iter().copied().collect(),
+            extension_session: extension_session_values(&self.extension_session),
         }
     }
 
     /// The name of the default database of this connection.
     fn default_catalog(&self) -> roastedduck_common::ByteString {
-        self.search_path.first().map_or_else(
-            || self.database.instance().default_database_name(),
-            |(catalog, _)| catalog.clone(),
-        )
+        match (self.search_path.first(), self.search_path_set.first()) {
+            // A system schema (`pg_catalog`, `information_schema`) set without a catalog keeps
+            // the catalog it was set in, else the default database (`GetDefault().GetCatalog()`
+            // of `CatalogSearchPath::Set`, which stores the set catalog with the schema).
+            (Some((resolved, _)), Some((set, _)))
+                if resolved.eq_ignore_ascii_case(b"system") && !set.eq_ignore_ascii_case(b"system") =>
+            {
+                if set.is_empty() {
+                    self.database.instance().default_database_name()
+                } else {
+                    set.clone()
+                }
+            }
+            (Some((catalog, _)), _) => catalog.clone(),
+            (None, _) => self.database.instance().default_database_name(),
+        }
     }
 
     fn run_planned(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {
-        self.start_planned(statement, RunMode::MATERIALIZE)
+        self.start_planned(statement, &ParameterValues::default(), RunMode::MATERIALIZE)
             .and_then(StatementRun::into_materialized)
     }
 
     /// Binds and plans `statement` (`CreatePreparedStatementInternal`) and starts its plan.
-    fn start_planned(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
-        use roastedduck_common::profiling::MetricType;
+    fn start_planned(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
         let statement_type = statement.kind.statement_type();
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
-        // `CreatePreparedStatementInternal`: the planner's phase, of which binding is
-        // all here.
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::Planner);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PlannerBinding);
-        let planned = planner.create_plan(statement);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler.end_phase(&self.settings.profiler);
+        // `CreatePreparedStatementInternal`: binding is all the planner does here.
+        let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
+        let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
+        let planned = crate::postgres::clear_cache::plan(self.database.instance(), statement, |statement| {
+            planner.create_plan_with_values(statement, prepared_statement::bound_values(values))
+        });
+        drop((binding_timer, planner_timer));
         let planned = planned?;
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
             return Err(TransactionContext::aborted_error());
         }
-        let parameter_count = planned.properties.parameter_count;
-        if parameter_count > 0 {
-            return Err(Error::invalid_input(format!(
-                "Expected {parameter_count} parameters, but none were supplied"
-            )));
+        // `SubmitStatementInternal`: the parameters were verified before binding; the
+        // user variables they read are bound into the plan.
+        if planned.properties.parameter_count > 0 && !planned.properties.bound_all_parameters {
+            return Err(Error::invalid_input("Not all parameters were bound"));
         }
         let PlannedStatement {
             plan,
             names,
             types,
             properties,
+            parameters,
             ..
         } = planned;
         let plan = match plan {
             Some(plan) if properties.bound_all_parameters => plan,
             _ => return Err(Error::invalid_input("Not all parameters were bound")),
         };
-        self.start_bound_plan(plan, names, types, &properties, statement_type, mode)
+        self.verify_bound_parameters(values, &parameters, &properties)?;
+        self.on_plan_stack(plan, mode, |connection, plan, mode| {
+            connection.start_bound_plan(plan, names, types, &properties, statement_type, mode)
+        })
+    }
+
+    /// `PreparedStatementData::Bind`: the values stand for the parameters of the statement's own
+    /// text. One that a replacement scan's text brought along has none, and stays in the plan
+    /// as a parameter unless a value of its name made it a constant.
+    fn verify_bound_parameters(
+        &self,
+        values: &ParameterValues,
+        unbound: &CaseInsensitiveMap<roastedduck_planner::expression::SharedParameterData, roastedduck_common::ByteString>,
+        properties: &roastedduck_planner::StatementProperties,
+    ) -> Result<()> {
+        if unbound.is_empty() {
+            return if values.is_empty() {
+                Ok(())
+            } else {
+                properties.check_parameter_count(values.len())
+            };
+        }
+        let mut expected = CaseInsensitiveMap::<u64, roastedduck_common::ByteString>::default();
+        for (position, (name, _)) in (0..).zip(unbound.iter_keys()) {
+            expected.insert(name.clone(), position);
+        }
+        let variables = &self.user_variables;
+        roastedduck_planner::verify_parameters_with_variables(values, &expected, |name| variables.get(name).is_some())
     }
 
     /// Starts the bound plan of a statement (`PendingPreparedStatementInternal`): the
-    /// databases it writes join the transaction, and the result streams only if both the
-    /// caller and the statement allow it.
+    /// databases it writes join the transaction, and the result streams only if the
+    /// statement as written (`statement_type`) streams as the caller asks
+    /// ([`Streaming::streams`]).
     pub(crate) fn start_bound_plan(
         &mut self,
         plan: LogicalOperator,
@@ -4606,17 +6473,27 @@ impl Connection {
         statement_type: roastedduck_ast::StatementType,
         mode: RunMode,
     ) -> Result<StatementRun> {
-        self.register_modifications(&plan, &properties.modified_databases, statement_type)?;
+        let writes = self.register_modifications(&plan, &properties.modified_databases, statement_type)?;
         let mode = match mode {
             RunMode::Pending { stream, memory_type } => RunMode::Pending {
-                stream: stream && properties.allow_stream_result,
+                stream: if stream.streams(statement_type, properties.return_type, writes) {
+                    stream
+                } else {
+                    Streaming::Off
+                },
                 memory_type,
             },
-            RunMode::Materialize(memory_type) => RunMode::Materialize(memory_type),
+            RunMode::Materialize(_)
+                if self.result_collector.is_some()
+                    && properties.return_type == roastedduck_planner::StatementReturnType::QueryResult =>
+            {
+                RunMode::Collect
+            }
+            RunMode::Materialize(_) | RunMode::Collect => mode,
         };
         Ok(self
             .start_plan(plan, names, types, mode)?
-            .with_return_type(properties.return_type))
+            .with_statement(properties.return_type, writes))
     }
 
     /// The statements a statement was rewritten into (DuckDB's `UnpackMultiStatement`):
@@ -4657,81 +6534,43 @@ impl Connection {
         Ok(())
     }
 
-    fn run_multi_statement(&mut self, statements: Vec<SqlStatement>) -> Result<MaterializedResult> {
-        let has_select = statements
-            .iter()
-            .any(|statement| matches!(statement.kind, roastedduck_ast::SqlStatementKind::Select(_)));
-        let transactional = statements.len() > 1 && !has_select;
-        let wrap = transactional && self.transactions.is_auto_commit();
-        // In an explicit transaction the body runs under `ALL_ERRORS_INVALIDATE_TRANSACTION`
-        // (`StatementPreprocessor`'s `SET_INVALIDATION_POLICY`): any error aborts it.
-        let all_errors_invalidate = transactional && !wrap;
-        let run_sql = |connection: &mut Self, sql: &str| -> Result<MaterializedResult> {
-            let mut result = MaterializedResult::default();
-            for statement in roastedduck_parser::parse(sql)? {
-                result = connection.run_statement(statement)?;
-            }
-            Ok(result)
-        };
-        if wrap {
-            run_sql(self, "BEGIN TRANSACTION")?;
-        }
-        let mut result = MaterializedResult::default();
-        for statement in statements {
-            // Each statement runs as its own query (`PendingQuery` with its text).
-            if !statement.query.is_empty() {
-                self.function_client.set_query(&statement.query);
-            }
-            match self.run_statement(statement) {
-                Ok(statement_result) => result = statement_result,
-                Err(error) => {
-                    if wrap && !self.transactions.is_auto_commit() {
-                        let _ = run_sql(self, "ROLLBACK");
-                    }
-                    if all_errors_invalidate {
-                        self.transactions.invalidate();
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        if wrap {
-            run_sql(self, "COMMIT")?;
-        }
-        Ok(result)
-    }
-
     /// Records which database the statement writes to in the transaction and rejects
     /// writes to read-only databases (`MetaTransaction::ModifyDatabase` and the check in
-    /// `ClientContext::CreatePreparedStatementInternal`).
+    /// `ClientContext::CreatePreparedStatementInternal`). Returns whether the statement
+    /// writes to any database (`!StatementProperties::IsReadOnly`).
     fn register_modifications(
         &mut self,
         plan: &LogicalOperator,
         function_modified: &[roastedduck_common::ByteString],
         statement_type: roastedduck_ast::StatementType,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let instance = self.database.instance();
         // DuckDB walks its `modified_databases` map, which lists the latest registration
         // first: the databases functions write to come before the statement's own target,
         // which its bind registered earlier.
         let mut modified: Vec<roastedduck_common::ByteString> =
             function_modified.iter().rev().cloned().collect();
-        collect_modified_databases(plan, instance, &self.default_catalog(), &mut modified);
+        collect_modified_databases(
+            plan,
+            instance,
+            &self.used_databases,
+            &self.default_catalog(),
+            &mut modified,
+        );
         // The databases the statement reads or writes join the transaction
-        // (`MetaTransaction::GetTransaction`), unless they were invalidated.
+        // (`MetaTransaction::GetTransaction`), unless they were invalidated. Binding found
+        // them already: a database another connection detached since stays the one the
+        // statement writes through.
         let mut used = modified.clone();
         collect_read_databases(plan, &mut used);
-        let used: Vec<Arc<AttachedDatabase>> = used
-            .iter()
-            .filter_map(|name| instance.databases.get(name))
-            .collect();
-        for database in &used {
-            database.check_valid()?;
-            self.use_database(database);
+        for name in &used {
+            if let Some(database) = self.transaction_database(name) {
+                database.check_valid()?;
+                self.used_databases.start(&database)?;
+            }
         }
-        let instance = self.database.instance();
         if modified.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let transaction = self.transactions.current();
         for name in modified {
@@ -4746,10 +6585,12 @@ impl Connection {
                     ),
                 ));
             }
-            let Some(database) = instance.databases.get(&name) else {
+            let Some(database) = self.transaction_database(&name) else {
                 continue;
             };
-            if database.read_only {
+            // The replay of a read-only database's WAL applies its ALTERs in memory, as
+            // DuckDB's replay alters the catalog directly.
+            if database.read_only && !self.settings.planner.replaying_wal {
                 let ty = statement_type.name();
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Cannot execute statement of type \"{}\" on database \"{}\" which is attached in read-only mode!",
@@ -4765,7 +6606,7 @@ impl Connection {
                 needs_vacuum_lock(plan),
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Runs a bound plan to completion (see [`Connection::start_plan`]).
@@ -4818,7 +6659,10 @@ impl Connection {
         // under the result collector.
         let operator_type = match &plan.kind {
             LogicalKind::Transaction { .. } => Some("TRANSACTION"),
+            LogicalKind::Connect(_) => Some("CONNECT"),
+            LogicalKind::Disconnect => Some("DISCONNECT"),
             LogicalKind::Attach(_) => Some("ATTACH"),
+            LogicalKind::ExternalResource(_) => Some("EXTERNAL_RESOURCE"),
             LogicalKind::Detach(_) => Some("DETACH"),
             LogicalKind::Load(_) => Some("LOAD"),
             LogicalKind::UpdateExtensions(_) => Some("UPDATE_EXTENSIONS"),
@@ -4839,21 +6683,22 @@ impl Connection {
         };
         if let Some(operator_type) = operator_type {
             self.profiler
-                .initialize_statement(&self.settings.profiler, operator_type)?;
+                .initialize_statement(&self.settings.profiler, operator_type);
         }
         match &plan.kind {
             LogicalKind::Transaction { info } => {
                 match info.transaction_type {
                     TransactionType::BeginTransaction => {
+                        let policy = self.resolve_invalidation_policy(info.invalidation_policy);
                         self.transactions.begin_with_options(
                             info.modifier == roastedduck_ast::TransactionModifierType::TransactionReadOnly,
-                            info.invalidation_policy,
+                            policy,
                             info.auto_rollback,
                         )?;
                         // `immediate_transaction_mode` starts the transaction in every valid
                         // database right away.
                         if roastedduck_function::SettingsSource::current_setting(
-                            &self.settings_snapshot(),
+                            &*self.settings_snapshot(),
                             "immediate_transaction_mode",
                         )
                         .ok()
@@ -4862,9 +6707,9 @@ impl Connection {
                         {
                             let transaction = self.transactions.current();
                             for database in self.database.instance().databases.all() {
-                                if database.validity.invalidated().is_none() {
-                                    transaction.access_database(database.name());
-                                    self.use_database(&database);
+                                if database.validity.invalidated().is_none() && !database.is_loading() {
+                                    transaction.snapshot(database.catalog.locks().database);
+                                    self.used_databases.start(&database)?;
                                 }
                             }
                         }
@@ -4883,7 +6728,8 @@ impl Connection {
                             let current = self.transactions.current();
                             let changes = CommittedChanges::of(&current);
                             checkpoint = self.commit_checkpoint(changes.as_ref());
-                            self.explicit_commit = changes.filter(|_| checkpoint.is_none());
+                            self.explicit_commit =
+                                changes.map(|changes| changes.after_checkpoint(checkpoint.is_some()));
                         }
                         let result = self.transactions.commit(checkpoint);
                         self.finish_transaction_attaches(rolls_back || result.is_err());
@@ -4902,90 +6748,20 @@ impl Connection {
                 }
                 return Ok(StatementRun::Done(nothing()));
             }
+            LogicalKind::Connect(info) => {
+                self.run_connect(info)?;
+                return Ok(StatementRun::Done(nothing()));
+            }
+            LogicalKind::Disconnect => {
+                self.run_disconnect()?;
+                return Ok(StatementRun::Done(nothing()));
+            }
             LogicalKind::Attach(info) => {
-                let options = AttachOptions::from_info(info, crate::AccessMode::Automatic)?;
-                // `PhysicalAttach::GetDataInternal`: a `type:` prefix names the type when
-                // the TYPE option does not; `DatabaseManager::GetDatabaseType` treats
-                // `duckdb` as no type, checks the file's magic bytes without one (data
-                // files are attached as views on them) and loads the extension of any
-                // other type, whose storage roastedduck does not have.
-                let mut path = info.path.as_bytes();
-                let mut db_type = options.db_type.clone();
-                if db_type.is_none()
-                    && let Some(prefix) = crate::attached::extension_prefix(path)
-                {
-                    db_type = Some(prefix.to_ascii_lowercase().into());
-                    path = &path[prefix.len() + 1..];
-                }
-                let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
-                if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
-                    self.load_storage_extension(&db_type)?;
-                    if db_type.eq_ignore_ascii_case(b"postgres")
-                        || db_type.eq_ignore_ascii_case(b"postgres_scanner")
-                    {
-                        if self.current_setting("enable_external_access")?.as_bool() == Some(false) {
-                            return Err(Error::new(
-                                ErrorKind::Permission,
-                                "Attaching Postgres databases is disabled through configuration",
-                            ));
-                        }
-                        let mut config = crate::postgres::AttachConfig::parse(info)?;
-                        config.pool = crate::postgres::pool::from_client(&self.function_client)?;
-                        let instance = &self.database.instance;
-                        let name = if config.secret.is_empty() {
-                            "__default_postgres"
-                        } else {
-                            &config.secret
-                        };
-                        let mut secret =
-                            instance
-                                .secrets
-                                .get_secret_by_name(name, None, &self.transactions.current())?;
-                        if secret.is_none() {
-                            secret = instance.secrets.get_secret_by_name(
-                                name,
-                                Some("local_file"),
-                                &self.transactions.current(),
-                            )?;
-                        }
-                        if secret.is_none() && !config.secret.is_empty() {
-                            return Err(Error::binder(format!(
-                                "Secret with name \"{}\" not found",
-                                config.secret
-                            )));
-                        }
-                        config.secret_entry = secret.map(|s| s.secret);
-                        let attached = instance.databases.attach_postgres(
-                            info,
-                            path,
-                            &options,
-                            config,
-                            instance,
-                            &self.function_client,
-                        )?;
-                        if let Some(attached) = attached
-                            && !self.transactions.is_auto_commit()
-                        {
-                            self.transaction_attaches.push(attached);
-                        }
-                        return Ok(StatementRun::Done(nothing()));
-                    }
-                    return Err(Error::binder(roastedduck_common::byte_format!(
-                        "Unrecognized storage type \"{db_type}\""
-                    )));
-                }
-                let attached = if !duckdb_type && crate::attached::is_open_file(path)? {
-                    self.database
-                        .attach_open_file(&info.name, path, &options, info.on_conflict)?
-                } else {
-                    self.database
-                        .attach(&info.name, path, &options, info.on_conflict)?
-                };
-                if let Some(attached) = attached
-                    && !self.transactions.is_auto_commit()
-                {
-                    self.transaction_attaches.push(attached);
-                }
+                self.run_attach(info, AttachPurpose::Statement)?;
+                return Ok(StatementRun::Done(nothing()));
+            }
+            LogicalKind::ExternalResource(data) => {
+                self.run_external_resource(data)?;
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Detach(info) => {
@@ -5106,6 +6882,11 @@ impl Connection {
             LogicalKind::Set { name, value, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
+                // `PhysicalSet::SetVariable`: the value is cast to the option's type before
+                // any callback sees it.
+                let value = &crate::settings::cast_input(name, value)?;
+                self.database.check_provider_switch(name, Some(value))?;
                 if is_secret_setting(name) {
                     self.database.instance().secrets.set_option(name, Some(value))?;
                 }
@@ -5119,7 +6900,7 @@ impl Connection {
                     let list = value.to_varchar()?;
                     self.database
                         .instance()
-                        .set_disabled_file_systems(&list.split(',').collect::<Vec<_>>())?;
+                        .set_disabled_file_systems(&list.split(',').map(str::trim).collect::<Vec<_>>())?;
                 }
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
                     let text = value.to_varchar()?;
@@ -5128,21 +6909,59 @@ impl Connection {
                             crate::settings::enum_value_error(
                                 &text,
                                 "TransactionInvalidationPolicy",
-                                &["STANDARD_POLICY", "ALL_ERRORS_INVALIDATE_TRANSACTION"],
+                                &[
+                                    "STANDARD_POLICY",
+                                    "SYNTACTIC_ERRORS_DO_NOT_INVALIDATE",
+                                    "ALL_ERRORS_INVALIDATE_TRANSACTION",
+                                ],
                             )
                         })?;
+                    let policy = self.resolve_invalidation_policy(policy);
                     self.transactions.set_invalidation_policy(policy);
                 }
                 self.database.instance().set_buffer_setting(name, Some(value))?;
+                if name == "logging_storage" {
+                    // `LoggingStorage::SetGlobal`: the storage used so far gets the warning.
+                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
+                }
                 if crate::logging::is_logging_setting(name) {
                     crate::logging::apply_setting(&self.database.instance().log_manager, name, Some(value))?;
+                }
+                if name.eq_ignore_ascii_case("active_grammar_extensions") {
+                    let registered = self.database.client_extensions().lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .iter().any(|(name, _)| name == "shell");
+                    crate::settings::validate_grammars(value, registered)?;
                 }
                 if name.eq_ignore_ascii_case("default_collation") {
                     self.settings.extension_collations = self.database.instance().extension_collations();
                 }
-                self.settings.set(name, value)?;
+                let external_access = roastedduck_function::file_system::external_access_enabled();
+                if self.keeps_session_value(name, *scope) {
+                    // A global value does not replace the session's own (`Settings::Get`
+                    // reads the session first): it is checked, and published below.
+                    let mut checked = (*self.settings).clone();
+                    checked.set(name, value)?;
+                    for warning in checked.pending_warnings {
+                        self.log_warning(&warning)?;
+                    }
+                } else {
+                    let mut changed = (*self.settings).clone();
+                    changed.set(name, value)?;
+                    // With `warnings_as_errors` the option keeps its value.
+                    for warning in std::mem::take(&mut changed.pending_warnings) {
+                        self.log_warning(&warning)?;
+                    }
+                    *self.settings = changed;
+                }
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
+                if option == "enable_external_access" {
+                    self.allow_open_paths(external_access)?;
+                }
+                if let Some(warning) = crate::settings::deprecation_warning(name) {
+                    self.log_warning(&warning)?;
+                }
                 if is_checkpoint_threshold(name) {
                     self.database.instance().set_checkpoint_threshold(value)?;
                 }
@@ -5169,10 +6988,12 @@ impl Connection {
             LogicalKind::Reset { name, scope } => {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
+                self.check_extension_repository_directory(name)?;
+                self.database.check_provider_switch(name, None)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
-                    self.transactions.set_invalidation_policy(
-                        roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy,
-                    );
+                    let policy = self
+                        .resolve_invalidation_policy(roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy);
+                    self.transactions.set_invalidation_policy(policy);
                 }
                 if is_secret_setting(name) {
                     self.database.instance().secrets.set_option(name, None)?;
@@ -5183,7 +7004,12 @@ impl Connection {
                 if name.eq_ignore_ascii_case("disabled_filesystems") {
                     self.database.instance().set_disabled_file_systems(&[])?;
                 }
-                self.settings.reset(name)?;
+                if self.keeps_session_value(name, *scope) {
+                    // `PhysicalReset`: a global reset leaves the session's own value.
+                    (*self.settings).clone().reset(name)?;
+                } else {
+                    self.settings.reset(name)?;
+                }
                 if name.eq_ignore_ascii_case("log_query_path") {
                     self.set_log_query_path(None)?;
                 }
@@ -5219,7 +7045,7 @@ impl Connection {
             }
             LogicalKind::Prepare { name, prepared } => {
                 let mut prepared = Arc::clone(prepared);
-                self.prepare_aggregate_layouts(Arc::make_mut(&mut prepared))?;
+                self.prepare_nested_statement(Arc::make_mut(&mut prepared))?;
                 self.prepared_statements.insert(name.clone(), prepared);
                 return Ok(StatementRun::Done(nothing()));
             }
@@ -5258,7 +7084,7 @@ impl Connection {
                     Some(roastedduck_ast::ExtraDropInfo::Secret(extra)) => {
                         (extra.persist_mode, extra.secret_storage.clone())
                     }
-                    None => (
+                    Some(roastedduck_ast::ExtraDropInfo::Trigger(_)) | None => (
                         roastedduck_ast::SecretPersistType::Default,
                         roastedduck_common::ByteString::new(),
                     ),
@@ -5292,6 +7118,11 @@ impl Connection {
                                 .join(", ")
                         )));
                     };
+                    if key_name.is_null() || key.is_null() {
+                        return Err(Error::invalid_input(
+                            "add_parquet_key: key name and key cannot be NULL",
+                        ));
+                    }
                     roastedduck_parquet::crypto::add_key(
                         &self.database.instance().object_cache,
                         &key_name.to_varchar()?,
@@ -5299,35 +7130,45 @@ impl Connection {
                     )?;
                     return Ok(StatementRun::Done(nothing()));
                 }
-                // `PragmaEnableProgressBar` and friends set the client's configuration.
-                let progress_setting = match lower.as_bytes() {
-                    b"enable_progress_bar" => Some(("enable_progress_bar", true)),
-                    b"disable_progress_bar" => Some(("enable_progress_bar", false)),
-                    b"enable_print_progress_bar" => Some(("enable_progress_bar_print", true)),
-                    b"disable_print_progress_bar" => Some(("enable_progress_bar_print", false)),
-                    _ => None,
-                };
-                if let Some((setting, enabled)) = progress_setting {
-                    self.settings.set(setting, &Value::boolean(enabled))?;
+                // `PragmaEnableForceParallelism` / `PragmaDisableForceParallelism`.
+                if lower == "verify_parallelism" || lower == "disable_verify_parallelism" {
+                    self.settings.check_lock("verify_parallelism")?;
+                    self.settings.verify_parallelism = lower == "verify_parallelism";
                     return Ok(StatementRun::Done(nothing()));
                 }
-                if lower == "enable_optimizer" || lower == "disable_optimizer" {
-                    self.settings.optimizer_disabled = lower == "disable_optimizer";
-                }
-                if lower == "enable_verification" || lower == "disable_verification" {
-                    self.settings.query_verification = lower == "enable_verification";
+                // `WarnDeprecatedPragma`: pragmas that no longer do anything.
+                if matches!(
+                    lower.as_bytes(),
+                    b"enable_verification"
+                        | b"disable_verification"
+                        | b"enable_object_cache"
+                        | b"disable_object_cache"
+                ) {
+                    self.log_warning(&format!(
+                        "The '{}' pragma no longer has any effect; it is deprecated and will be removed in a \
+                         future release.",
+                        String::from_utf8_lossy(&lower)
+                    ))?;
                     return Ok(StatementRun::Done(nothing()));
                 }
-                match lower.as_bytes() {
-                    b"enable_profiling" | b"enable_profile" => self.settings.profiler.enable(),
-                    b"disable_profiling" | b"disable_profile" => self.settings.profiler.disable(),
-                    _ => {}
+                if lower == "disable_profiling" || lower == "disable_profile" {
+                    self.settings.check_lock("enable_profiling")?;
+                    self.settings.profiler.disable();
                 }
                 if lower == "disable_checkpoint_on_shutdown" || lower == "enable_checkpoint_on_shutdown" {
+                    self.settings.check_lock("checkpoint_on_shutdown")?;
                     self.database.instance().shutdown_checkpoint_disabled.store(
                         lower.starts_with(b"disable"),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                }
+                // `PragmaForceCheckpoint`: checkpoints are written even when the WAL is
+                // empty, from now on.
+                if lower == "force_checkpoint" {
+                    self.settings.check_lock("force_checkpoint")?;
+                    self.database
+                        .instance()
+                        .set_checkpoint_setting("force_checkpoint", Some(&roastedduck_types::Value::boolean(true)))?;
                 }
                 if NO_OP_PRAGMAS
                     .iter()
@@ -5348,10 +7189,11 @@ impl Connection {
             }
             _ => {}
         }
-        // `PhysicalDrop`: dropping the current schema resets the schema to `main`.
+        // `PhysicalDrop`: dropping the current schema, or a schema it is nested in, resets the
+        // schema to `main`.
         let dropped_schema = match &plan.kind {
             LogicalKind::Drop(info) if info.catalog_type == roastedduck_ast::CatalogType::SchemaEntry => {
-                Some((info.catalog.clone(), info.name.clone()))
+                Some((info.catalog.clone(), info.schema.child(&info.name)))
             }
             _ => None,
         };
@@ -5364,8 +7206,8 @@ impl Connection {
                 .search_path
                 .first()
                 .cloned()
-                .unwrap_or_else(|| (self.default_catalog(), roastedduck_catalog::DEFAULT_SCHEMA.into()));
-            if catalog == current_catalog && schema == current_schema {
+                .unwrap_or_else(|| (self.default_catalog(), roastedduck_ast::SchemaKey::main()));
+            if catalog.eq_ignore_ascii_case(&current_catalog) && current_schema.is_within(&schema) {
                 self.set_search_path(
                     "schema",
                     &roastedduck_types::Value::varchar(roastedduck_catalog::DEFAULT_SCHEMA),
@@ -5386,57 +7228,64 @@ impl Connection {
             .and_then(StatementRun::into_materialized)
     }
 
-    /// Optimizes a logical plan, plans it physically and initializes its executor
+    /// Optimizes a logical plan and starts it ([`Connection::start_optimized`]).
+    fn start_execution(
+        &mut self,
+        plan: LogicalOperator,
+        names: Vec<roastedduck_common::ByteString>,
+        types: Vec<LogicalType>,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
+        if let Some(PlannerHook(hook)) = &self.planner_hook {
+            hook();
+        }
+        let transaction = self.transactions.current();
+        let client = self.client_context(transaction);
+        let mut optimizer_config = self.settings.optimizer_config();
+        // `Planner::Optimize`: `debug_disable_optimizer` disables the optimizer except for
+        // EXPLAIN, whose output would change otherwise.
+        if self.settings.flag("debug_disable_optimizer") && !matches!(plan.kind, LogicalKind::Explain { .. }) {
+            optimizer_config.enabled = false;
+        }
+        let optimizer_timer = optimizer_config
+            .enabled
+            .then(|| profiling::start_timer(metric::OPTIMIZER_TOTAL_TIME));
+        let optimized = Optimizer::new(Arc::clone(&client), optimizer_config.clone()).optimize(plan);
+        drop(optimizer_timer);
+        // The optimized plan can be deeper than the bound one.
+        self.on_plan_stack(optimized?, mode, |connection, plan, mode| {
+            connection.start_optimized(plan, names, types, mode, client, &optimizer_config)
+        })
+    }
+
+    /// Plans an optimized plan physically and initializes its executor
     /// (`PendingPreparedStatementInternal`); in [`RunMode::Materialize`] the plan also runs
     /// to completion.
-    fn start_execution(
+    fn start_optimized(
         &mut self,
         mut plan: LogicalOperator,
         names: Vec<roastedduck_common::ByteString>,
         types: Vec<LogicalType>,
         mode: RunMode,
+        client: Arc<ClientContext>,
+        optimizer_config: &OptimizerConfig,
     ) -> Result<StatementRun> {
-        use roastedduck_common::profiling::MetricType;
-        let transaction = self.transactions.current();
-        let client = self.client_context(transaction);
-        let optimizer_config = self.settings.optimizer_config();
         let optimizer_client = optimizer_config.enabled.then(|| Arc::clone(&client));
         let preserve_insertion_order = optimizer_config.preserve_insertion_order;
-        let plan_client = Arc::clone(&client);
-        let execution_client = Arc::clone(&client);
-        let optimize = optimizer_config.enabled;
-        if optimize {
-            self.profiler
-                .start_phase(&self.settings.profiler, MetricType::AllOptimizers);
-        }
-        let mut optimizer = Optimizer::new(client, optimizer_config);
-        let optimized = optimizer.optimize(plan);
-        if optimize {
-            for (pass, time) in optimizer.timings() {
-                self.profiler
-                    .add_optimizer_timing(&self.settings.profiler, *pass, time.as_secs_f64());
-            }
-            self.profiler.end_phase(&self.settings.profiler);
-        }
-        plan = optimized?;
+        // `Planner::Optimize` ends with `RenderSQLExplain`: `EXPLAIN (SQL)` exports the
+        // optimized plan.
+        roastedduck_planner::sql_export::render_sql_explain(&mut plan, &client)?;
         // `PhysicalPlanGenerator::Plan`: the operators' types are already resolved.
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlanner);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerResolveTypes);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerColumnBinding);
-        let resolved = ColumnBindingResolver::resolve(&mut plan);
-        self.profiler.end_phase(&self.settings.profiler);
-        if let Err(error) = resolved {
-            self.profiler.end_phase(&self.settings.profiler);
-            return Err(error);
+        let physical_planner_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_TOTAL_TIME);
+        drop(profiling::start_timer(metric::PHYSICAL_PLANNER_RESOLVE_TYPES));
+        {
+            let _timer = profiling::start_timer(metric::PHYSICAL_PLANNER_COLUMN_BINDING);
+            ColumnBindingResolver::resolve(&mut plan)?;
         }
         seed_samples(&mut plan, &self.function_client);
         let context = PlanContext {
             transaction: self.transactions.current(),
-            catalogs: self.catalogs(&self.default_catalog()),
+            catalogs: self.resolved_catalogs(&self.default_catalog()),
             join_settings: self.settings.join_plan_settings(),
             explain_output: self.settings.explain_output(),
             query: self.function_client.query(),
@@ -5444,27 +7293,31 @@ impl Connection {
             threads: self.database.instance().env.threads(),
             preserve_insertion_order,
             index_scan: self.settings.index_scan_thresholds(),
-            client: plan_client,
+            client: Arc::clone(&client),
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerCreatePlan);
+        let create_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_CREATE_PLAN);
         let physical = create_physical_plan_with(plan, &context);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler.end_phase(&self.settings.profiler);
+        drop((create_timer, physical_planner_timer));
         let roastedduck_execution::PhysicalPlan {
             root: physical,
             estimates,
+            delim_joins,
         } = physical?;
-        let explain_analyze = physical.name() == "EXPLAIN_ANALYZE";
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
-        let root: PhysicalRef = if streaming {
-            Arc::new(PhysicalResultCollector::streaming(
-                physical,
-                env.threads(),
-                preserve_insertion_order,
-                usize::try_from(self.settings.streaming_buffer_size()).unwrap_or(usize::MAX),
-            ))
+        let collector = (mode == RunMode::Collect)
+            .then(|| self.result_collector.take())
+            .flatten();
+        let root: PhysicalRef = if let Some(collector) = &collector {
+            let order = SinkOrder::of(physical.as_ref(), env.threads(), preserve_insertion_order);
+            collector.collect(physical, &names, order)?
+        } else if streaming {
+            let buffer_size = usize::try_from(self.settings.streaming_buffer_size()).unwrap_or(usize::MAX);
+            Arc::new(
+                PhysicalResultCollector::streaming(physical, env.threads(), preserve_insertion_order, buffer_size)
+                    .with_format(self.result_format.take()),
+            )
         } else {
             Arc::new(
                 PhysicalResultCollector::for_plan(physical, env.threads(), preserve_insertion_order)
@@ -5473,64 +7326,86 @@ impl Connection {
         };
         // `Executor::Initialize`; EXPLAIN ANALYZE and profiled queries record what every
         // operator did.
-        self.profiler
-            .initialize(&self.settings.profiler, &root, &estimates)?;
-        let profiler = (explain_analyze || self.profiler.is_running()).then(|| {
-            Arc::new(
-                roastedduck_execution::QueryProfiler::new()
-                    .with_query_metrics(self.profiler.active_metrics().cloned())
-                    .with_json_by_default(crate::query_profiler::QueryProfiler::prints_json(
-                        &self.settings.profiler,
-                    ))
-                    .with_memory(env.buffer_manager.clone()),
-            )
-        });
+        let profiler =
+            self.profiler
+                .initialize(&self.settings.profiler, root.as_ref(), &estimates, &delim_joins);
+        let stack = self.statement_stack;
+        let operator_memory_limit = self
+            .settings
+            .assigned()
+            .find(|(name, value)| *name == "operator_memory_limit" && !value.is_null())
+            .map(|(_, value)| crate::settings::optional_memory_limit(&value.to_varchar()?))
+            .transpose()?
+            .flatten();
+        let assigned_text = |option: &str| {
+            self.settings
+                .assigned()
+                .find(|(name, _)| *name == option)
+                .and_then(|(_, value)| value.as_str())
+        };
+        let progress_verification = assigned_text("debug_verify_progress")
+            .filter(|mode| !mode.eq_ignore_ascii_case("none"))
+            .map(|mode| {
+                roastedduck_execution::ProgressVerification::new(
+                    mode.eq_ignore_ascii_case("error"),
+                    assigned_text("debug_verify_progress_ignore").unwrap_or_default(),
+                )
+            });
         let options = roastedduck_execution::QueryOptions {
+            progress_verification,
+            operator_memory_limit,
             profiler: profiler.clone(),
             preserve_insertion_order,
             client_interrupted: Some(self.client.interrupt_flag()),
             estimates,
             streaming_result: streaming,
             force_external: self.settings.force_external(),
+            verify_parallelism: self.settings.verify_parallelism,
+            force_fetch_row: self.settings.enabled("debug_force_fetch_row"),
+            combine_small_chunks: !self.settings.turned_off("debug_enable_caching_operators"),
+            stack,
+            deadline: self.query_deadline,
+            verification_casts: (self.settings.debug_verify_vector()
+                == roastedduck_execution::operators::DebugVectorVerification::VariantVector)
+                .then(|| self.casts()),
+            debug_verify_vector: self.settings.debug_verify_vector(),
         };
-        let execution = match QueryExecution::new(root, env, &options) {
-            Ok(execution) => execution,
-            Err(error) => {
-                if let Some(profiler) = &profiler {
-                    self.profiler.flush(&self.settings.profiler, profiler)?;
-                }
-                return Err(error);
-            }
-        };
-        let run =
-            PlanExecution::new(execution, names, types, profiler, streaming).with_context(execution_client);
+        let execution = QueryExecution::new(root, env, &options)?;
+        let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
+            .with_context(client);
         match mode {
-            RunMode::Materialize(_) => self.finish_execution(run).map(StatementRun::Done),
+            RunMode::Collect if collector.is_some() => Self::finish_collected(run).map(StatementRun::Done),
+            RunMode::Materialize(_) | RunMode::Collect => self.finish_execution(run).map(StatementRun::Done),
             RunMode::Pending { .. } => Ok(StatementRun::Executing(Box::new(run))),
         }
     }
 
-    /// Finish an exhausted streaming executor and flush its actual operator counters.
+    /// Runs a plan whose rows go to a [`ResultCollector`]; its result has none.
+    fn finish_collected(run: PlanExecution) -> Result<MaterializedResult> {
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, names, types, return_type) = run.into_parts();
+            drop(execution.finish()?);
+            Ok(MaterializedResult::new(names, types, Vec::new()).with_return_type(return_type))
+        })
+    }
+
+    /// Finishes an exhausted streaming executor, on the stack the plan needs.
     pub(crate) fn finish_stream(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
-        let (execution, _, _, profiler, _) = run.into_parts();
-        let state = execution.finish();
-        if let Some(profiler) = &profiler {
-            self.profiler.flush(&self.settings.profiler, profiler)?;
-        }
-        drop(state?);
-        Ok(MaterializedResult::default())
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, _, _, _) = run.into_parts();
+            drop(execution.finish()?);
+            Ok(MaterializedResult::default())
+        })
     }
 
     /// Runs the remaining tasks of a plan and collects its result
-    /// (`ClientContext::ExecutePendingQueryInternal`).
+    /// (`ClientContext::ExecutePendingQueryInternal`), on the stack the plan needs.
     pub(crate) fn finish_execution(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
-        let (execution, names, types, profiler, return_type) = run.into_parts();
-        let state = execution.finish();
-        if let Some(profiler) = &profiler {
-            self.profiler.flush(&self.settings.profiler, profiler)?;
-        }
-        let rows = PhysicalResultCollector::take_rows(&state?)?;
-        Ok(MaterializedResult::from_rows(names, types, rows).with_return_type(return_type))
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, names, types, return_type) = run.into_parts();
+            let rows = PhysicalResultCollector::take_rows(&execution.finish()?)?;
+            Ok(MaterializedResult::from_rows(names, types, rows).with_return_type(return_type))
+        })
     }
 }
 
@@ -5543,7 +7418,7 @@ fn seed_samples(plan: &mut LogicalOperator, client: &roastedduck_function::Funct
     if let LogicalKind::Sample { sample_options } = &mut plan.kind
         && sample_options.seed.is_none()
     {
-        sample_options.seed = Some(u64::from(client.random_engine().next_random_integer()));
+        sample_options.seed = Some(u64::from(client.random_engine().next_seed32()));
     }
 }
 
@@ -5553,36 +7428,40 @@ fn is_search_path_setting(name: impl AsRef<[u8]>) -> bool {
     name.eq_ignore_ascii_case(b"schema") || name.eq_ignore_ascii_case(b"search_path")
 }
 
-/// `CatalogSearchEntry::ParseList`: comma-separated `[catalog.]schema` entries with
-/// double-quoted identifiers.
+/// `CatalogSearchEntry::ParseList`: comma-separated `[catalog.][parents.]schema` entries
+/// with double-quoted identifiers; a deeper entry keeps its schema path as a schema key.
 fn parse_search_path(
     input: &[u8],
-) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>> {
+    single: bool,
+) -> Result<Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>> {
     let mut entries = Vec::new();
     let mut parts: Vec<roastedduck_common::ByteString> = Vec::new();
     let mut current = roastedduck_common::ByteString::new();
     let mut chars = input.iter().copied().peekable();
+    let finish_part = |current: &mut roastedduck_common::ByteString| {
+        if current.is_empty() {
+            return Err(Error::parser("Unexpected dot - empty CatalogSearchEntry"));
+        }
+        Ok(std::mem::take(current))
+    };
     let finish_entry = |parts: &mut Vec<roastedduck_common::ByteString>,
                         current: &mut roastedduck_common::ByteString,
-                        entries: &mut Vec<(
-        roastedduck_common::ByteString,
-        roastedduck_common::ByteString,
-    )>|
+                        entries: &mut Vec<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>|
      -> Result<()> {
-        parts.push(std::mem::take(current));
+        parts.push(finish_part(current)?);
         let entry = match parts.len() {
-            1 => (roastedduck_common::ByteString::new(), parts[0].clone()),
-            2 => (parts[0].clone(), parts[1].clone()),
-            _ => {
-                return Err(Error::parser(roastedduck_common::byte_format!(
-                    "Too many dots - expected [schema] or [catalog.schema] for search path entry \"{input}\""
-                )));
-            }
+            1 => (
+                roastedduck_common::ByteString::new(),
+                roastedduck_ast::SchemaKey::new(&parts[0]),
+            ),
+            // `FromSchemaPath`: the first part is the catalog, the rest the schema path.
+            _ => (
+                parts[0].clone(),
+                roastedduck_ast::SchemaKey::from_path(&parts[1..]),
+            ),
         };
         parts.clear();
-        if !entry.1.is_empty() {
-            entries.push(entry);
-        }
+        entries.push(entry);
         Ok(())
     };
     while let Some(c) = chars.next() {
@@ -5595,21 +7474,52 @@ fn parse_search_path(
                     }
                     Some(b'"') => break,
                     Some(c) => current.push(c),
-                    None => {
-                        return Err(Error::parser(roastedduck_common::byte_format!(
-                            "Unterminated quote in qualified name! (input: {input})"
-                        )));
-                    }
+                    None => return Err(Error::parser("Unterminated quote in qualified name!")),
                 }
             },
-            b'.' => parts.push(std::mem::take(&mut current)),
-            b',' => finish_entry(&mut parts, &mut current, &mut entries)?,
-            c if c.is_ascii_whitespace() && current.is_empty() => {}
+            b'.' => parts.push(finish_part(&mut current)?),
+            b',' => {
+                finish_entry(&mut parts, &mut current, &mut entries)?;
+                if chars.peek().is_none() {
+                    return Ok(entries);
+                }
+                if single {
+                    return Err(Error::parser(roastedduck_common::byte_format!(
+                        "Failed to convert entry \"{input}\" to CatalogSearchEntry - expected a single entry"
+                    )));
+                }
+            }
             c => current.push(c),
         }
     }
-    finish_entry(&mut parts, &mut current, &mut entries)?;
+    // ParseList accepts a completely empty path. Parse requires one entry.
+    if single || !input.is_empty() {
+        finish_entry(&mut parts, &mut current, &mut entries)?;
+    }
     Ok(entries)
+}
+
+/// `CatalogSearchEntry::ToString`: the catalog and each schema of the path, quoted when
+/// they hold a `.`, `,` or `"`.
+fn search_entry_display(
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+) -> roastedduck_common::ByteString {
+    let quoted = |name: &[u8]| {
+        if name.iter().any(|&byte| matches!(byte, b'.' | b',' | b'"')) {
+            roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+        } else {
+            roastedduck_common::ByteString::from(name)
+        }
+    };
+    let mut parts = Vec::new();
+    if !catalog.is_empty() {
+        parts.push(quoted(catalog));
+    }
+    for component in schema.path() {
+        parts.push(quoted(&component));
+    }
+    roastedduck_common::ByteString::join(&parts, ".")
 }
 
 /// The databases a plan writes to: the catalog of DDL statements and the database of
@@ -5647,6 +7557,7 @@ fn collect_read_databases(plan: &LogicalOperator, out: &mut Vec<roastedduck_comm
 fn collect_modified_databases(
     plan: &LogicalOperator,
     instance: &DatabaseInstance,
+    used: &crate::attached::UsedDatabases,
     default_catalog: &[u8],
     out: &mut Vec<roastedduck_common::ByteString>,
 ) {
@@ -5655,37 +7566,37 @@ fn collect_modified_databases(
             out.push(name.into());
         }
     };
+    // The database whose catalog holds the table: one the transaction uses (the statement
+    // was bound to it), else an attached one. A server's table is only known by its catalog.
     let table_database =
-        |entry: &roastedduck_catalog::CatalogEntry| -> Option<roastedduck_common::ByteString> {
+        |entry: &roastedduck_catalog::CatalogEntry,
+         catalog: &roastedduck_common::ByteString|
+         -> Option<roastedduck_common::ByteString> {
             let roastedduck_catalog::EntryKind::Table(table) = &entry.kind else {
                 return None;
             };
+            if table.backend.is_some() {
+                return Some(catalog.clone());
+            }
             let storage = table.storage.as_ref()?;
-            instance
-                .databases
-                .all()
-                .into_iter()
-                .find(|database| {
-                    database
-                        .catalog
-                        .io()
-                        .is_ok_and(|io| Arc::ptr_eq(io, storage.io()))
-                })
-                .map(|database| (&*database.name()).into())
+            match used.with_io(storage.io()) {
+                Some(database) => Some((&*database.name()).into()),
+                None => instance.databases.name_with_io(storage.io()),
+            }
         };
     match &plan.kind {
         LogicalKind::Insert(insert) => {
-            if let Some(name) = table_database(&insert.table) {
+            if let Some(name) = table_database(&insert.table, &insert.catalog) {
                 push(&name);
             }
         }
         LogicalKind::Delete(delete) => {
-            if let Some(name) = table_database(&delete.table) {
+            if let Some(name) = table_database(&delete.table, &delete.catalog) {
                 push(&name);
             }
         }
         LogicalKind::Update(update) => {
-            if let Some(name) = table_database(&update.table) {
+            if let Some(name) = table_database(&update.table, &update.catalog) {
                 push(&name);
             }
         }
@@ -5699,7 +7610,7 @@ fn collect_modified_databases(
                         | roastedduck_ast::MergeActionType::MergeInsert
                 )
             });
-            if modifies && let Some(name) = table_database(&merge.table) {
+            if modifies && let Some(name) = table_database(&merge.table, &merge.catalog) {
                 push(&name);
             }
         }
@@ -5707,7 +7618,7 @@ fn collect_modified_databases(
         LogicalKind::Create { info, .. } if info.catalog.is_empty() => push(default_catalog),
         LogicalKind::Create { info, .. } => push(&info.catalog),
         LogicalKind::CreateIndex(index) => {
-            if let Some(name) = table_database(&index.table) {
+            if let Some(name) = table_database(&index.table, &index.info.catalog) {
                 push(&name);
             }
         }
@@ -5721,7 +7632,7 @@ fn collect_modified_databases(
         _ => {}
     }
     for child in &plan.children {
-        collect_modified_databases(child, instance, default_catalog, out);
+        collect_modified_databases(child, instance, used, default_catalog, out);
     }
 }
 
@@ -5774,22 +7685,10 @@ fn needs_vacuum_lock(plan: &LogicalOperator) -> bool {
 
 /// Pragmas without a result that only tune testing or profiling behaviour.
 const NO_OP_PRAGMAS: &[&str] = &[
-    "verify_external",
-    "disable_verify_external",
-    "verify_serializer",
-    "disable_verify_serializer",
-    "verify_parallelism",
-    "disable_verify_parallelism",
-    "verify_fetch_row",
-    "disable_verify_fetch_row",
-    "enable_profiling",
-    "enable_profile",
     "disable_profiling",
     "disable_profile",
     "enable_object_cache",
     "disable_object_cache",
-    "enable_optimizer",
-    "disable_optimizer",
     "enable_checkpoint_on_shutdown",
     "disable_checkpoint_on_shutdown",
     // Nothing to checkpoint while databases live in memory.
@@ -5808,5 +7707,6 @@ const fn invalidates_transaction(kind: ErrorKind) -> bool {
             | ErrorKind::ParameterNotAllowed
             | ErrorKind::Parser
             | ErrorKind::Permission
+            | ErrorKind::ResourceInUse
     )
 }

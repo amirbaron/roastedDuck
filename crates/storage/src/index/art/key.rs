@@ -160,79 +160,189 @@ pub fn create_key(value: &Value) -> Result<ArtKey> {
     Ok(key)
 }
 
-/// Appends the encoding of every row of `vector` to the matching key; rows that are NULL
-/// make their key `None`.
-fn concat_vector(vector: &Vector, count: usize, keys: &mut [Option<ArtKey>]) -> Result<()> {
-    let flat;
-    let vector = if vector.kind() == VectorKind::Sequence {
-        flat = vector.flattened(count);
-        &flat
-    } else {
-        vector
+/// The keys of the rows of a chunk, one after the other. A row with a NULL has no key.
+#[derive(Clone, Debug)]
+pub struct ArtKeys {
+    bytes: Vec<u8>,
+    /// Where the key of each row begins, and the end of the last one. A key has at least one
+    /// byte, so no key is one of length zero (`ARTKey::Empty`).
+    offsets: Vec<usize>,
+}
+
+impl ArtKeys {
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The key of `row`, unless one of its columns is NULL.
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<&[u8]> {
+        let key = &self.bytes[self.offsets[row]..self.offsets[row + 1]];
+        (!key.is_empty()).then_some(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Option<&[u8]>> {
+        (0..self.len()).map(|row| self.get(row))
+    }
+}
+
+#[cfg(test)]
+impl From<&[Option<ArtKey>]> for ArtKeys {
+    fn from(keys: &[Option<ArtKey>]) -> Self {
+        let mut result = Self {
+            bytes: Vec::new(),
+            offsets: vec![0],
+        };
+        for key in keys {
+            result.bytes.extend_from_slice(key.as_deref().unwrap_or_default());
+            result.offsets.push(result.bytes.len());
+        }
+        result
+    }
+}
+
+/// Calls `$visit` with the native type of a fixed-size key column and the function that
+/// encodes one of its values.
+macro_rules! with_fixed_encoding {
+    ($physical_type:expr, $visit:ident, $otherwise:expr) => {
+        match $physical_type {
+            PhysicalType::Bool => $visit!(bool, |v: bool| [u8::from(v)]),
+            PhysicalType::Int8 => $visit!(i8, |v: i8| [(v as u8) ^ 0x80]),
+            PhysicalType::Int16 => $visit!(i16, |v: i16| ((v as u16) ^ (1 << 15)).to_be_bytes()),
+            PhysicalType::Int32 => $visit!(i32, |v: i32| ((v as u32) ^ (1 << 31)).to_be_bytes()),
+            PhysicalType::Int64 => $visit!(i64, row_id_key),
+            PhysicalType::Int128 => $visit!(i128, |v: i128| ((v as u128) ^ (1 << 127)).to_be_bytes()),
+            PhysicalType::UInt8 => $visit!(u8, |v: u8| [v]),
+            PhysicalType::UInt16 => $visit!(u16, u16::to_be_bytes),
+            PhysicalType::UInt32 => $visit!(u32, u32::to_be_bytes),
+            PhysicalType::UInt64 => $visit!(u64, u64::to_be_bytes),
+            PhysicalType::UInt128 => $visit!(u128, u128::to_be_bytes),
+            PhysicalType::Float => $visit!(f32, |v: f32| encode_float(v).to_be_bytes()),
+            PhysicalType::Double => $visit!(f64, |v: f64| encode_double(v).to_be_bytes()),
+            _ => $otherwise,
+        }
     };
+}
+
+/// The size of the keys of a column of type `ty`, if they all have the same.
+pub(super) fn fixed_key_size(ty: &LogicalType) -> Option<usize> {
+    let physical_type = ty.physical_type();
+    (physical_type != PhysicalType::Varchar && is_supported_key_type(ty)).then(|| physical_type.size())
+}
+
+/// Adds the size of each row's key part to `sizes`; a row with a NULL gets no key.
+fn add_sizes(vector: &Vector, sizes: &mut [Option<usize>]) -> Result<()> {
     macro_rules! fixed {
         ($ty:ty, $encode:expr) => {{
             let data = vector.unified::<$ty>();
-            for (row, key) in keys.iter_mut().enumerate().take(count) {
-                let Some(key_bytes) = key.as_mut() else { continue };
-                match data.get(row) {
-                    Some(value) => {
-                        let encode: fn($ty, &mut Vec<u8>) = $encode;
-                        encode(value, key_bytes);
-                    }
-                    None => *key = None,
-                }
+            for (row, size) in sizes.iter_mut().enumerate() {
+                *size = match (*size, data.get(row)) {
+                    (Some(size), Some(_)) => Some(size + size_of::<$ty>()),
+                    _ => None,
+                };
             }
         }};
     }
-    match vector.logical_type().physical_type() {
-        PhysicalType::Bool => fixed!(bool, |v, out| out.push(u8::from(v))),
-        PhysicalType::Int8 => fixed!(i8, |v, out| out.push((v as u8) ^ 0x80)),
-        PhysicalType::Int16 => fixed!(i16, |v, out| {
-            let mut b = v.to_be_bytes();
-            b[0] ^= 0x80;
-            out.extend_from_slice(&b);
-        }),
-        PhysicalType::Int32 => fixed!(i32, |v, out| {
-            let mut b = v.to_be_bytes();
-            b[0] ^= 0x80;
-            out.extend_from_slice(&b);
-        }),
-        PhysicalType::Int64 => fixed!(i64, |v, out| out.extend_from_slice(&row_id_key(v))),
-        PhysicalType::Int128 => fixed!(i128, |v, out| push_i128(out, v)),
-        PhysicalType::UInt8 => fixed!(u8, |v, out| out.push(v)),
-        PhysicalType::UInt16 => fixed!(u16, |v, out| out.extend_from_slice(&v.to_be_bytes())),
-        PhysicalType::UInt32 => fixed!(u32, |v, out| out.extend_from_slice(&v.to_be_bytes())),
-        PhysicalType::UInt64 => fixed!(u64, |v, out| out.extend_from_slice(&v.to_be_bytes())),
-        PhysicalType::UInt128 => fixed!(u128, |v, out| out.extend_from_slice(&v.to_be_bytes())),
-        PhysicalType::Float => fixed!(f32, |v, out| out
-            .extend_from_slice(&encode_float(v).to_be_bytes())),
-        PhysicalType::Double => fixed!(f64, |v, out| out
-            .extend_from_slice(&encode_double(v).to_be_bytes())),
-        PhysicalType::Varchar => {
-            let data = vector.unified::<StringT>();
-            for (row, key) in keys.iter_mut().enumerate().take(count) {
-                let Some(key_bytes) = key.as_mut() else { continue };
-                match data.get(row) {
-                    Some(value) => push_string(key_bytes, vector.string_value(&value)),
-                    None => *key = None,
-                }
-            }
+    with_fixed_encoding!(vector.logical_type().physical_type(), fixed, {
+        if vector.logical_type().physical_type() != PhysicalType::Varchar {
+            return Err(Error::internal("Invalid type for index"));
         }
-        _ => return Err(Error::internal("Invalid type for index")),
+        let data = vector.unified::<StringT>();
+        for (row, size) in sizes.iter_mut().enumerate() {
+            *size = match (*size, data.get(row)) {
+                (Some(size), Some(value)) => {
+                    let bytes = vector.string_value(&value);
+                    let escaped = bytes.iter().filter(|&&byte| byte <= 1).count();
+                    Some(size + bytes.len() + escaped + 1)
+                }
+                _ => None,
+            };
+        }
+    });
+    Ok(())
+}
+
+/// Writes each row's key part at its position in `bytes` and moves the position behind it.
+/// Rows whose key is empty are skipped.
+fn write_parts(vector: &Vector, bytes: &mut [u8], positions: &mut [usize], ends: &[usize]) -> Result<()> {
+    let corrupt = || Error::internal("the size of an index key changed");
+    macro_rules! fixed {
+        ($ty:ty, $encode:expr) => {{
+            let data = vector.unified::<$ty>();
+            for (row, (position, &end)) in positions.iter_mut().zip(ends).enumerate() {
+                if *position == end {
+                    continue;
+                }
+                let encoded = $encode(data.get(row).ok_or_else(corrupt)?);
+                let next = *position + encoded.len();
+                bytes[*position..next].copy_from_slice(&encoded);
+                *position = next;
+            }
+        }};
     }
+    with_fixed_encoding!(vector.logical_type().physical_type(), fixed, {
+        let data = vector.unified::<StringT>();
+        for (row, (position, &end)) in positions.iter_mut().zip(ends).enumerate() {
+            if *position == end {
+                continue;
+            }
+            let value = data.get(row).ok_or_else(corrupt)?;
+            let mut out = bytes[*position..end].iter_mut();
+            let mut push = |byte| out.next().map(|slot| *slot = byte).ok_or_else(corrupt);
+            for &byte in vector.string_value(&value) {
+                if byte <= 1 {
+                    push(1)?;
+                }
+                push(byte)?;
+            }
+            push(0)?;
+            *position = end - out.len();
+        }
+    });
     Ok(())
 }
 
 /// The keys of the rows of `chunk`, one column per key part (`ART::GenerateKeys`); rows
-/// with a NULL in any column get `None`.
-pub fn generate_keys(chunk: &DataChunk) -> Result<Vec<Option<ArtKey>>> {
+/// with a NULL in any column have none.
+pub fn generate_keys(chunk: &DataChunk) -> Result<ArtKeys> {
     let count = chunk.len();
-    let mut keys: Vec<Option<ArtKey>> = vec![Some(Vec::new()); count];
-    for column in chunk.columns() {
-        concat_vector(column, count, &mut keys)?;
+    let flattened: Vec<Vector>;
+    let columns = if chunk
+        .columns()
+        .iter()
+        .any(|column| column.kind() == VectorKind::Sequence)
+    {
+        flattened = chunk
+            .columns()
+            .iter()
+            .map(|column| column.flattened(count))
+            .collect();
+        &flattened
+    } else {
+        chunk.columns()
+    };
+    let mut sizes = vec![Some(0); count];
+    for column in columns {
+        add_sizes(column, &mut sizes)?;
     }
-    Ok(keys)
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut end = 0;
+    offsets.push(end);
+    for size in sizes {
+        end += size.unwrap_or(0);
+        offsets.push(end);
+    }
+    let mut bytes = vec![0; end];
+    let mut positions = offsets[..count].to_vec();
+    for column in columns {
+        write_parts(column, &mut bytes, &mut positions, &offsets[1..])?;
+    }
+    Ok(ArtKeys { bytes, offsets })
 }
 
 #[cfg(test)]

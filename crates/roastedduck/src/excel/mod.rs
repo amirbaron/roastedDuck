@@ -1,71 +1,61 @@
 //! Bundled Excel SQL functions and Office Open XML workbook I/O.
 
+mod append;
+mod number_format;
+mod package;
 mod read;
+mod sheet;
 mod write;
+mod xml;
 
+use number_format::NumberFormat;
 use roastedduck_catalog::Catalog;
 use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_function::registered_files;
 use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
 use roastedduck_functions::scalar::executor::{Str, StrOut, binary};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 const MAX_ROWS: usize = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
-const EXCEL_EPOCH: f64 = 25_569.0;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
+/// The days from the start of Excel's dates to 1970.
+const EXCEL_EPOCH: i64 = 25_569;
+const SECONDS_PER_DAY: i64 = 86_400;
 
+/// The name of a column (`A`, `B`, ...), which count from 1.
 fn column_name(mut column: usize) -> String {
     let mut letters = Vec::new();
-    loop {
-        letters.push(char::from(b'A' + (column % 26) as u8));
-        if column < 26 {
-            break;
-        }
-        column = column / 26 - 1;
+    while column > 0 {
+        letters.push(char::from(b'A' + ((column - 1) % 26) as u8));
+        column = (column - 1) / 26;
     }
     letters.into_iter().rev().collect()
 }
 
-fn escaped_code_unit(text: &str) -> Option<u16> {
-    let escape = text.get(..7)?;
-    let digits = escape.strip_prefix("_x")?.strip_suffix('_')?;
-    u16::from_str_radix(digits, 16).ok()
+fn error(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Io, message.into())
 }
 
-fn decode_excel_string(text: &str) -> String {
-    let mut remaining = text;
-    let mut units = Vec::new();
-    while let Some(index) = remaining.find("_x") {
-        units.extend(remaining[..index].encode_utf16());
-        remaining = &remaining[index..];
-        if let Some(unit) = escaped_code_unit(remaining) {
-            units.push(unit);
-            remaining = &remaining[7..];
-        } else {
-            units.push(u16::from(b'_'));
-            remaining = &remaining[1..];
-        }
-    }
-    units.extend(remaining.encode_utf16());
-    String::from_utf16_lossy(&units)
-}
-
-fn io_error(error: impl std::fmt::Display) -> Error {
-    Error::new(ErrorKind::Io, format!("XLSX: {error}"))
+/// The cause of a failed read or write, as the file system reported it.
+fn io_error(error: &std::io::Error) -> Error {
+    registered_files::callback_error(error)
+        .unwrap_or_else(|| Error::new(ErrorKind::Io, roastedduck_common::os_error_text(error)))
 }
 
 fn excel_text(input: &DataChunk, _: &mut FunctionState, output: &mut Vector) -> Result<()> {
-    binary::<f64, Str, StrOut>(input, output, |number, format, out| {
-        if format.len() > 4096 {
-            return Err(Error::invalid_input("Excel number format exceeds 4096 bytes"));
+    // Most queries use one format for all rows.
+    let mut parsed: Option<(Vec<u8>, NumberFormat)> = None;
+    binary::<f64, Str, StrOut>(input, output, |number, code, out| {
+        let unformattable = |_| Error::invalid_input("Unexpected result for number format");
+        if parsed.as_ref().is_none_or(|(parsed, _)| parsed != code) {
+            let format = NumberFormat::parse(code).map_err(unformattable)?;
+            parsed = Some((code.to_vec(), format));
         }
-        let format = std::str::from_utf8(format).map_err(|error| Error::invalid_input(error.to_string()))?;
-        // A malformed user-supplied format must stay a SQL error, including
-        // formats that the formatter rejects through an internal assertion.
-        let result = std::panic::catch_unwind(|| ssf_rs::format_str(format, number))
-            .map_err(|_| Error::invalid_input("Invalid Excel number format"))?
-            .map_err(|error| Error::invalid_input(format!("Invalid Excel format: {error}")))?;
-        out.extend_from_slice(result.as_bytes());
+        if let Some((_, format)) = &parsed {
+            let text = format.format(number).map_err(unformattable)?;
+            // A long format can end within a character.
+            out.extend_from_slice(String::from_utf8_lossy(&text).as_bytes());
+        }
         Ok(true)
     })
 }

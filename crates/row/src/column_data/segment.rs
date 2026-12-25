@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_types::{DataChunk, LogicalType, PhysicalType, StringT, Vector};
+use roastedduck_types::{DataChunk, LogicalType, PhysicalType, StringT, ValidityMask, Vector};
 
 use super::allocator::{ChunkManagementState, ColumnDataAllocator};
 use crate::gather::HeapKeepAlive;
@@ -348,15 +348,13 @@ impl ColumnDataCollectionSegment {
             let mask = unsafe { base_ptr.add(data_size(width)) };
             // SAFETY: the mask is `STANDARD_MASK_SIZE` bytes.
             if unsafe { has_invalid(mask, count) } {
+                // SAFETY: the words of the first `count <= STANDARD_VECTOR_SIZE` rows are in the mask.
+                let words = (0..count.div_ceil(64)).map(|word| unsafe { load::<u64>(mask.add(word * 8)) });
+                let source = ValidityMask::from_words(words.collect());
                 let capacity = result.capacity().max(vector_count);
-                let validity = result.validity_mut();
-                for row in 0..count {
-                    // SAFETY: `row < STANDARD_VECTOR_SIZE`, inside the mask.
-                    let word = unsafe { load::<u64>(mask.add(row / 64 * 8)) };
-                    if word & (1u64 << (row % 64)) == 0 {
-                        validity.set_invalid(current_offset + row, capacity);
-                    }
-                }
+                result
+                    .validity_mut()
+                    .copy_rows(&source, 0..count, current_offset, capacity);
             }
             current_offset += count;
             next_index = vdata.next_data;
@@ -389,6 +387,10 @@ impl ColumnDataCollectionSegment {
                 let new_base = unsafe { pin.as_ptr().add(heap.offset as usize) } as usize;
                 if !pins.iter().any(|pinned| Arc::ptr_eq(pinned, pin)) {
                     pins.push(Arc::clone(pin));
+                }
+                if new_base == swizzle.ptr {
+                    // The heap is where it was when the strings were written.
+                    continue;
                 }
                 let start = v_offset + swizzle.offset as usize;
                 let rows = &mut strings[start..start + swizzle.count as usize];

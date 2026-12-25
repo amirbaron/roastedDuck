@@ -167,6 +167,10 @@ impl FunctionData for CTableBindData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
 }
 
 /// The C API bind data of a scan.
@@ -453,7 +457,7 @@ fn c_table_function_scan(projection_pushdown: bool) -> ParallelTableScan {
         }),
         partition_data: None,
         dynamic_to_string: None,
-        row_group_metrics: None,
+        metrics: None,
     }
 }
 

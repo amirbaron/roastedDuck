@@ -7,7 +7,7 @@
 //! ```
 //!
 //! Options: `--tests <dir>` (default: the reference checkout's `test/`), `--duckdb <cli>`,
-//! `--dir <output dir>` (default `target/corpus`).
+//! `--dir <output dir>` (default `target/corpus`). `JOBS=<n>` limits the worker processes.
 
 mod check;
 mod walcheck;
@@ -99,7 +99,7 @@ fn oracle(options: &Options) -> Result<()> {
     let statements: Vec<(u64, &str)> = entries.iter().map(|e| (e.id, e.statement.sql.as_str())).collect();
     let work = options.dir.join("work");
     std::fs::create_dir_all(&work)?;
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let jobs = jobs();
     let (rows, failed) = oracle::serialize_sql(&options.duckdb, &work, &statements, jobs);
     let path = options.dir.join("serialized.jsonl");
     write_jsonl(&path, &rows)?;
@@ -133,12 +133,12 @@ fn wal(options: &Options) -> Result<bool> {
     let work = options.dir.join("wal");
     std::fs::create_dir_all(&work)?;
     let cwd = options.tests.parent().unwrap_or(&options.tests);
-    let jobs = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let jobs = jobs();
     let report = walcheck::check_wal(&options.duckdb, cwd, &work, &scripts, jobs);
     let mut log = String::new();
     for (category, samples) in &report.mismatches {
         let _ = writeln!(log, "=== {category}");
-        for sample in samples.iter().take(5) {
+        for sample in samples {
             log.push_str(sample);
             log.push('\n');
         }
@@ -148,6 +148,14 @@ fn wal(options: &Options) -> Result<bool> {
     print!("{}", report.summary());
     println!("mismatch samples → {}", log_path.display());
     Ok(report.mismatches.is_empty())
+}
+
+/// Worker count: `JOBS` when set, otherwise one per core.
+fn jobs() -> usize {
+    std::env::var("JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
 }
 
 fn run() -> Result<bool> {

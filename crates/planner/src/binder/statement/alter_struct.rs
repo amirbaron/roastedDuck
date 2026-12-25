@@ -13,6 +13,7 @@ pub(super) struct FieldChange {
     pub column: ByteString,
     pub new_type: LogicalType,
     pub expression: ParsedExpression,
+    pub default: Option<ParsedExpression>,
 }
 
 /// `PackExpression`: `struct_pack(expr AS name)`.
@@ -108,8 +109,8 @@ fn add_field_to_struct(
 ) -> Result<std::result::Result<(LogicalType, ParsedExpression), Error>> {
     if !ty.is_nested() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "Column '{}' is not a nested type, ADD COLUMN can only be used on nested types",
-            path[depth]
+            "Column {} is not a nested type, ADD COLUMN can only be used on nested types",
+            roastedduck_types::identifier::write_quoted_bytes(&path[depth], b'"')
         )));
     }
     let mut children = child_list(ty)?;
@@ -118,7 +119,8 @@ fn add_field_to_struct(
     if depth + 1 == path.len() {
         if ty.id() != LogicalTypeId::Struct {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Column {current} is not a struct - ALTER TABLE can only add fields to structs"
+                "Column {} is not a struct - ALTER TABLE can only add fields to structs",
+                roastedduck_types::identifier::write_quoted_bytes(current, b'"')
             )));
         }
         if children
@@ -126,8 +128,9 @@ fn add_field_to_struct(
             .any(|(name, _)| name.eq_ignore_ascii_case(&field.name))
         {
             return Ok(Err(Error::catalog(roastedduck_common::byte_format!(
-                "Duplicate field \"{}\" - field already exists in struct {current}",
-                field.name
+                "Duplicate field {} - field already exists in struct {}",
+                roastedduck_types::identifier::write_quoted_bytes(&field.name, b'"'),
+                roastedduck_types::identifier::write_quoted_bytes(current, b'"')
             ))));
         }
         children.push((field.name.clone(), field.logical_type.clone()));
@@ -202,16 +205,22 @@ fn edit_field(
                     FieldEdit::Drop => {
                         if ty.id() != LogicalTypeId::Struct {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
-                                "Cannot drop field '{}' from column '{}' - it's not a struct",
-                                path[path.len() - 1],
-                                path[0]
+                                "Cannot drop field {} from column {} - it's not a struct",
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         if children.len() == 1 {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
                                 "Cannot drop field {} from column {} - it is the last field of the struct",
-                                path[path.len() - 1],
-                                path[0]
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         continue;
@@ -219,9 +228,12 @@ fn edit_field(
                     FieldEdit::Rename(new_name) => {
                         if ty.id() != LogicalTypeId::Struct {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
-                                "Cannot rename field '{}' from column '{}' - can only rename fields inside a struct",
-                                path[path.len() - 1],
-                                path[0]
+                                "Cannot rename field {} from column {} - can only rename fields inside a struct",
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         if children
@@ -230,8 +242,11 @@ fn edit_field(
                         {
                             return Err(Error::catalog(roastedduck_common::byte_format!(
                                 "Cannot rename field {} from column {} to {new_name} - a field with this name already exists",
-                                path[path.len() - 1],
-                                path[0]
+                                roastedduck_types::identifier::write_quoted_bytes(
+                                    &path[path.len() - 1],
+                                    b'"'
+                                ),
+                                roastedduck_types::identifier::write_quoted_bytes(&path[0], b'"')
                             )));
                         }
                         (*new_name).clone_into(&mut field_name);
@@ -272,7 +287,7 @@ fn edit_field(
 
 /// `remap_struct(column, NULL::new_type, mapping, defaults)`.
 fn remap(
-    column: &ByteString,
+    source: ParsedExpression,
     new_type: &LogicalType,
     mapping: Value,
     defaults: ParsedExpression,
@@ -280,12 +295,34 @@ fn remap(
     ParsedExpression::function(
         "remap_struct",
         vec![
-            ParsedExpression::column_ref([column]),
+            source,
             ParsedExpression::constant(Value::null(new_type.clone())),
             ParsedExpression::constant(mapping),
             defaults,
         ],
     )
+}
+
+/// The column default belongs to the original type and is stored as an
+/// expression. Reapply the same mapping and field defaults on each INSERT,
+/// including after checkpoint and replay.
+fn mapped_change(
+    column: &roastedduck_catalog::TableColumn,
+    name: &ByteString,
+    new_type: LogicalType,
+    mapping: Value,
+    defaults: ParsedExpression,
+) -> FieldChange {
+    let default = column.default_value.as_ref().map(|old| {
+        let source = ParsedExpression::cast(old.clone(), &column.logical_type);
+        remap(source, &new_type, mapping.clone(), defaults.clone())
+    });
+    FieldChange {
+        column: name.clone(),
+        expression: remap(ParsedExpression::column_ref([name]), &new_type, mapping, defaults),
+        new_type,
+        default,
+    }
 }
 
 /// `DuckTableEntry::AddField`; `None` if the field exists and `IF NOT EXISTS` is given.
@@ -302,11 +339,13 @@ pub(super) fn add_field(table: &TableEntry, info: &AddFieldInfo) -> Result<Optio
         Err(error) => return Err(error),
     };
     let mapping = construct_mapping(&column.name, &column.logical_type)?;
-    Ok(Some(FieldChange {
-        column: info.column_path[0].clone(),
-        expression: remap(&info.column_path[0], &new_type, mapping, default),
+    Ok(Some(mapped_change(
+        column,
+        &info.column_path[0],
         new_type,
-    }))
+        mapping,
+        default,
+    )))
 }
 
 /// `DuckTableEntry::RemoveField`; `None` if the column or field is missing and
@@ -329,8 +368,9 @@ pub(super) fn remove_field(table: &TableEntry, info: &RemoveFieldInfo) -> Result
     };
     Ok(Some(FieldChange {
         column: info.column_path[0].clone(),
+        default: None,
         expression: remap(
-            &info.column_path[0],
+            ParsedExpression::column_ref([&info.column_path[0]]),
             &new_type,
             mapping,
             ParsedExpression::constant(Value::null(LogicalType::SQLNULL)),
@@ -349,14 +389,11 @@ pub(super) fn rename_field(table: &TableEntry, info: &RenameFieldInfo) -> Result
     };
     let edit = FieldEdit::Rename(&info.new_name);
     let (new_type, mapping) = edit_field(&column.logical_type, &info.column_path, &edit, 1)??;
-    Ok(FieldChange {
-        column: info.column_path[0].clone(),
-        expression: remap(
-            &info.column_path[0],
-            &new_type,
-            mapping,
-            ParsedExpression::constant(Value::null(LogicalType::SQLNULL)),
-        ),
+    Ok(mapped_change(
+        column,
+        &info.column_path[0],
         new_type,
-    })
+        mapping,
+        ParsedExpression::constant(Value::null(LogicalType::SQLNULL)),
+    ))
 }

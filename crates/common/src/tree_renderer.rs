@@ -6,9 +6,13 @@
 //! renderer and the JSON renderer reproduce DuckDB's output byte for byte.
 
 mod formats;
+pub use formats::{HtmlQueryMetrics, render_html_with};
+pub mod text;
 pub(crate) mod unicode;
 
-use crate::{ByteString, Error, OrderedMap, Result, byte_format};
+pub use text::{PlanPresenter, RenderedText, TextTreeRendererConfig, TreeRenderType, render_text};
+
+use crate::{ByteString, Error, OrderedMap, Result};
 
 /// The key-value lines of a node (DuckDB's `InsertionOrderPreservingMap<string>`).
 #[derive(Clone, Debug, Default)]
@@ -253,461 +257,131 @@ pub enum RendererKind {
     Graphviz,
     Yaml,
     Mermaid,
+    /// One line per operator (DuckDB 2.0.1's `CompactTreeRenderer`).
+    Compact,
+    /// Nothing (the `no_output` format has no renderer).
+    NoOutput,
+    /// The text of [`PlanPresenter::console_text`].
+    Console,
+    /// Nothing, as [`PlanPresenter::open_page`] shows the plan.
+    Web,
 }
 
 /// Renders a tree in the given format (DuckDB's `TreeRenderer::CreateRenderer` +
-/// `ToStream`).
-pub fn render(kind: RendererKind, mut tree: RenderTree) -> Result<ByteString> {
+/// `ToStream`); `config` holds the text renderer's options.
+pub fn render(kind: RendererKind, mut tree: RenderTree, config: &TextTreeRendererConfig) -> Result<ByteString> {
+    // The text and compact renderers read the raw key names (`UsesRawKeyNames`).
     if kind == RendererKind::Text {
-        return TextTreeRenderer::default().render(&tree);
+        return Ok(render_text(&tree, config).to_bytes());
+    }
+    if kind == RendererKind::Compact {
+        return Ok(render_compact(&tree));
+    }
+    if kind == RendererKind::Html {
+        return Ok(render_html_with(&tree, None));
+    }
+    if kind == RendererKind::Console {
+        return Ok(config.presenter()?.console_text(&render_text(&tree, config)));
+    }
+    if kind == RendererKind::Web {
+        config.presenter()?.open_page(&render_html_with(&tree, None));
+        return Ok(ByteString::new());
     }
     tree.sanitize_key_names();
     Ok(match kind {
-        RendererKind::Text => unreachable!(),
         RendererKind::Json => return render_json(&tree),
-        RendererKind::Html => formats::render_html(&tree),
         RendererKind::Graphviz => formats::render_graphviz(&tree),
         RendererKind::Yaml => formats::render_yaml(&tree),
         RendererKind::Mermaid => formats::render_mermaid(&tree),
+        RendererKind::NoOutput => ByteString::new(),
+        RendererKind::Text
+        | RendererKind::Html
+        | RendererKind::Compact
+        | RendererKind::Console
+        | RendererKind::Web => unreachable!("rendered from the raw tree"),
     })
 }
 
-/// The box-drawing text renderer (DuckDB's `TextTreeRenderer` with its default
-/// `TextTreeRendererConfig`).
-#[derive(Clone, Debug)]
-pub struct TextTreeRenderer {
-    pub maximum_render_width: usize,
-    pub node_render_width: usize,
-    pub minimum_render_width: usize,
-    pub max_extra_lines: usize,
-    pub thousand_separator: Option<char>,
-    pub decimal_separator: Option<char>,
-}
-
-impl Default for TextTreeRenderer {
-    fn default() -> Self {
-        Self {
-            maximum_render_width: 240,
-            node_render_width: 29,
-            minimum_render_width: 15,
-            max_extra_lines: 30,
-            thousand_separator: Some(','),
-            decimal_separator: Some('.'),
-        }
-    }
-}
-
-const LTCORNER: &str = "┌";
-const RTCORNER: &str = "┐";
-const LDCORNER: &str = "└";
-const RDCORNER: &str = "┘";
-const TMIDDLE: &str = "┬";
-const LMIDDLE: &str = "├";
-const DMIDDLE: &str = "┴";
-const VERTICAL: &str = "│";
-const HORIZONTAL: &str = "─";
-
-/// Whether a line may be broken before this byte (`CanSplitOnThisChar`).
-const fn can_split_on(byte: u8) -> bool {
-    // The reference compares plain C++ char, whose signedness follows the target ABI.
-    let byte = byte as std::ffi::c_char as i32;
-    (byte < 48 || (byte > 57 && byte < 65) || (byte > 90 && byte < 97)) && byte != 95
-}
-
-const fn is_padding(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
-}
-
-/// Trims padding characters (`RemovePadding`).
-fn remove_padding(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && is_padding(bytes[start]) {
-        start += 1;
-    }
-    while end > start && is_padding(bytes[end - 1]) {
-        end -= 1;
-    }
-    &bytes[start..end]
-}
-
-fn adjust_text_for_rendering(source: &[u8], max_render_width: usize) -> Result<ByteString> {
-    let mut render_width = 0;
-    let mut render_widths = Vec::new();
-    let mut offset = 0;
-    while offset < source.len() {
-        let (next, width) = unicode::cluster(source, offset)?;
-        render_width += width;
-        offset = next;
-        render_widths.push((offset, render_width));
-        if render_width > max_render_width {
-            break;
-        }
-    }
-    let mut source = source;
-    if render_width > max_render_width {
-        for &(start, width) in render_widths.iter().rev() {
-            if width + 4 < max_render_width {
-                return Ok(byte_format!(
-                    "{}...{}",
-                    &source[..start],
-                    " ".repeat(max_render_width - width - 3)
-                ));
-            }
-        }
-        source = b"...";
-        render_width = 3;
-    }
-    let total_spaces = max_render_width.saturating_sub(render_width);
-    let half_spaces = total_spaces / 2;
-    Ok(byte_format!(
-        "{}{}{}",
-        " ".repeat(half_spaces + total_spaces % 2),
-        source,
-        " ".repeat(half_spaces)
-    ))
-}
-
-impl TextTreeRenderer {
-    /// Renders the tree as text (DuckDB's `TextTreeRenderer::ToStreamInternal`).
-    pub fn render(mut self, root: &RenderTree) -> Result<ByteString> {
-        while root.width * self.node_render_width > self.maximum_render_width {
-            if self.node_render_width - 2 < self.minimum_render_width {
-                break;
-            }
-            self.node_render_width -= 2;
-        }
-        let mut out = ByteString::new();
-        for y in 0..root.height {
-            self.render_top_layer(root, &mut out, y);
-            self.render_box_content(root, &mut out, y)?;
-            self.render_bottom_layer(root, &mut out, y);
-        }
-        Ok(out)
-    }
-
-    fn half(&self) -> usize {
-        self.node_render_width / 2
-    }
-
-    fn has_adjacent_nodes(root: &RenderTree, x: usize, y: usize) -> bool {
-        (x..root.width).any(|i| root.has_node(i, y))
-    }
-
-    fn render_top_layer(&self, root: &RenderTree, out: &mut ByteString, y: usize) {
-        for x in 0..root.width {
-            if x * self.node_render_width >= self.maximum_render_width {
-                break;
-            }
-            if root.has_node(x, y) {
-                out.push_bytes(LTCORNER);
-                out.push_bytes(HORIZONTAL.repeat(self.half() - 1));
-                out.push_bytes(if y == 0 { HORIZONTAL } else { DMIDDLE });
-                out.push_bytes(HORIZONTAL.repeat(self.half() - 1));
-                out.push_bytes(RTCORNER);
-            } else {
-                if !Self::has_adjacent_nodes(root, x, y) {
-                    continue;
-                }
-                out.push_bytes(" ".repeat(self.node_render_width));
-            }
-        }
-        out.push(b'\n');
-    }
-
-    fn render_bottom_layer(&self, root: &RenderTree, out: &mut ByteString, y: usize) {
-        for x in 0..=root.width {
-            if x * self.node_render_width >= self.maximum_render_width {
-                break;
-            }
-            let has_adjacent_nodes = Self::has_adjacent_nodes(root, x, y);
-            if root.node(x, y).is_some() {
-                out.push_bytes(LDCORNER);
-                out.push_bytes(HORIZONTAL.repeat(self.half() - 1));
-                out.push_bytes(if root.has_node(x, y + 1) {
-                    TMIDDLE
-                } else {
-                    HORIZONTAL
-                });
-                out.push_bytes(HORIZONTAL.repeat(self.half() - 1));
-                out.push_bytes(RDCORNER);
-            } else if root.has_node(x, y + 1) {
-                out.push_bytes(" ".repeat(self.half()));
-                out.push_bytes(VERTICAL);
-                if has_adjacent_nodes || should_render_whitespace(root, x, y) {
-                    out.push_bytes(" ".repeat(self.half()));
-                }
-            } else if has_adjacent_nodes || should_render_whitespace(root, x, y) {
-                out.push_bytes(" ".repeat(self.node_render_width));
-            }
-        }
-        out.push(b'\n');
-    }
-
-    /// Adds thousand separators (DuckDB's `FormatNumber`).
-    fn format_number(&self, input: &[u8]) -> ByteString {
-        if self.decimal_separator.is_none() && self.thousand_separator.is_none() {
-            return input.into();
-        }
-        let character_count = input.iter().take_while(|b| b.is_ascii_digit()).count();
-        let mut separator_position = if character_count % 3 == 0 {
-            3
-        } else {
-            character_count % 3
-        };
-        let mut result = ByteString::new();
-        let mut encoded = [0; 4];
-        for (c, &byte) in input.iter().enumerate().take(character_count) {
-            if c == separator_position
-                && let Some(separator) = self.thousand_separator
-            {
-                result.push_bytes(separator.encode_utf8(&mut encoded));
-                separator_position += 3;
-            }
-            result.push(byte);
-        }
-        for &byte in &input[character_count..] {
-            if byte == b'.'
-                && let Some(separator) = self.decimal_separator
-            {
-                result.push_bytes(separator.encode_utf8(&mut encoded));
-            } else {
-                result.push(byte);
-            }
-        }
-        result
-    }
-
-    fn cardinality_text(&self, prefix: &str, value: &[u8]) -> ByteString {
-        byte_format!(
-            "{prefix}{} row{}",
-            self.format_number(value),
-            if value == b"1" { "" } else { "s" }
-        )
-    }
-
-    fn render_box_content(&self, root: &RenderTree, out: &mut ByteString, y: usize) -> Result<()> {
-        let mut extra_info: Vec<Vec<ByteString>> = vec![Vec::new(); root.width];
-        let mut extra_height = 0;
-        for (x, info) in extra_info.iter_mut().enumerate() {
-            if let Some(node) = root.node(x, y) {
-                self.split_up_extra_info(&node.extra_text, info)?;
-                extra_height = extra_height.max(info.len());
-            }
-        }
-        let halfway_point = extra_height.div_ceil(2);
-        for render_y in 0..=extra_height {
-            for (x, info) in extra_info.iter().enumerate() {
-                if x * self.node_render_width >= self.maximum_render_width {
-                    break;
-                }
-                let has_adjacent_nodes = Self::has_adjacent_nodes(root, x, y);
-                let Some(node) = root.node(x, y) else {
-                    self.render_empty_spot(root, out, x, y, render_y, halfway_point, has_adjacent_nodes);
-                    continue;
-                };
-                out.push_bytes(VERTICAL);
-                let mut render_text = if render_y == 0 {
-                    node.name.clone()
-                } else {
-                    info.get(render_y - 1).cloned().unwrap_or_default()
-                };
-                if render_y + 1 == extra_height
-                    && render_text.is_empty()
-                    && let Some(value) = node.extra_text.get(RenderTreeNode::CARDINALITY)
-                {
-                    render_text = self.cardinality_text("", value);
-                }
-                if render_y == extra_height && render_text.is_empty() {
-                    let has_cardinality = node.extra_text.contains_key(RenderTreeNode::CARDINALITY);
-                    if let Some(timing) = node.extra_text.get(RenderTreeNode::TIMING) {
-                        render_text = byte_format!("({timing})");
-                    }
-                    if !has_cardinality
-                        && let Some(value) = node.extra_text.get(RenderTreeNode::ESTIMATED_CARDINALITY)
-                    {
-                        render_text = self.cardinality_text("~", value);
-                    }
-                }
-                out.push_bytes(&adjust_text_for_rendering(
-                    &render_text,
-                    self.node_render_width - 2,
-                )?);
-                if render_y == halfway_point && node.child_positions.len() > 1 {
-                    out.push_bytes(LMIDDLE);
-                } else {
-                    out.push_bytes(VERTICAL);
-                }
-            }
-            out.push(b'\n');
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_empty_spot(
-        &self,
-        root: &RenderTree,
-        out: &mut ByteString,
-        x: usize,
-        y: usize,
-        render_y: usize,
-        halfway_point: usize,
-        has_adjacent_nodes: bool,
-    ) {
-        if render_y == halfway_point {
-            let has_child_to_the_right = should_render_whitespace(root, x, y);
-            if root.has_node(x, y + 1) {
-                out.push_bytes(HORIZONTAL.repeat(self.half()));
-                if has_child_to_the_right {
-                    out.push_bytes(TMIDDLE);
-                    out.push_bytes(HORIZONTAL.repeat(self.half()));
-                } else {
-                    out.push_bytes(RTCORNER);
-                    if has_adjacent_nodes {
-                        out.push_bytes(" ".repeat(self.half()));
-                    }
-                }
-            } else if has_child_to_the_right {
-                out.push_bytes(HORIZONTAL.repeat(self.node_render_width));
-            } else if has_adjacent_nodes {
-                out.push_bytes(" ".repeat(self.node_render_width));
-            }
-        } else if render_y >= halfway_point {
-            if root.has_node(x, y + 1) {
-                out.push_bytes(" ".repeat(self.half()));
-                out.push_bytes(VERTICAL);
-                if has_adjacent_nodes || should_render_whitespace(root, x, y) {
-                    out.push_bytes(" ".repeat(self.half()));
-                }
-            } else if has_adjacent_nodes || should_render_whitespace(root, x, y) {
-                out.push_bytes(" ".repeat(self.node_render_width));
-            }
-        } else if has_adjacent_nodes {
-            out.push_bytes(" ".repeat(self.node_render_width));
-        }
-    }
-
-    /// Breaks a line into pieces that fit a box (DuckDB's `SplitStringBuffer`).
-    fn split_string_buffer(&self, source: &[u8], result: &mut Vec<ByteString>) -> Result<()> {
-        let max_line_render_size = self.node_render_width - 2;
-        let mut character_pos = 0;
-        let mut start_pos = 0;
-        let mut render_width = 0;
-        let mut last_possible_split = 0;
-        while character_pos < source.len() {
-            let (next_character_pos, char_render_width) = unicode::cluster(source, character_pos)?;
-            if render_width + char_render_width > max_line_render_size {
-                if start_pos + 8 > last_possible_split {
-                    last_possible_split = character_pos;
-                }
-                result.push(source[start_pos..last_possible_split].into());
-                render_width = character_pos - last_possible_split;
-                start_pos = last_possible_split;
-                character_pos = last_possible_split;
-            }
-            if can_split_on(source[character_pos]) {
-                last_possible_split = character_pos;
-            }
-            character_pos = next_character_pos;
-            render_width += char_render_width;
-        }
-        if source.len() > start_pos {
-            result.push(source[start_pos..].into());
-        }
-        Ok(())
-    }
-
-    /// The lines of a node's key-value text (DuckDB's `SplitUpExtraInfo`).
-    fn split_up_extra_info(&self, extra_info: &RenderParams, result: &mut Vec<ByteString>) -> Result<()> {
-        if extra_info.is_empty()
-            || extra_info
-                .iter()
-                .any(|(_, value)| std::str::from_utf8(value).is_err())
-        {
-            return Ok(());
-        }
-        result.push(HORIZONTAL.repeat(self.node_render_width - 9).into());
-        let mut requires_padding = false;
-        let mut was_inlined = false;
-        for (key, value) in extra_info.iter() {
-            let trimmed = remove_padding(value);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let mut text = ByteString::from(trimmed);
-            let mut is_inlined = false;
-            if !key.starts_with(b"__") {
-                let available_width = self.node_render_width - 7;
-                let total_size = key.len() + text.len() + 2;
-                let is_multiline = text.contains(&b'\n');
-                if !is_multiline && total_size < available_width {
-                    text = byte_format!("{key}: {text}");
-                    is_inlined = true;
-                } else {
-                    text = byte_format!("{key}:\n{text}");
-                }
-            }
-            if is_inlined && was_inlined {
-                requires_padding = false;
-            }
-            if requires_padding {
-                result.push(ByteString::new());
-            }
-            if key == RenderTreeNode::CARDINALITY {
-                result.push(ByteString::new());
-                if extra_info.contains_key(RenderTreeNode::TIMING) {
-                    result.push(ByteString::new());
-                }
-                continue;
-            }
-            if key == RenderTreeNode::ESTIMATED_CARDINALITY {
-                if extra_info.contains_key(RenderTreeNode::CARDINALITY) {
-                    result.pop();
-                    continue;
-                }
-                result.push(ByteString::new());
-                continue;
-            }
-            let mut splits: Vec<&[u8]> = split_newlines(&text);
-            if splits.len() > self.max_extra_lines {
-                let half = self.max_extra_lines / 2;
-                let mut truncated: Vec<&[u8]> = splits[..half].to_vec();
-                truncated.push(b"...");
-                truncated.extend_from_slice(&splits[splits.len() - half..]);
-                splits = truncated;
-            }
-            for split in splits {
-                self.split_string_buffer(split, result)?;
-            }
-            requires_padding = true;
-            was_inlined = is_inlined;
-        }
-        Ok(())
-    }
-}
-
-/// Whether an empty spot lies between a node and one of its later children
-/// (DuckDB's `ShouldRenderWhitespace`).
-fn should_render_whitespace(root: &RenderTree, x: usize, y: usize) -> bool {
-    let mut found_children = 0;
-    let mut x = x;
-    loop {
-        if root.has_node(x, y + 1) {
-            found_children += 1;
-        }
-        if let Some(node) = root.node(x, y) {
-            return node.child_positions.len() > 1 && found_children < node.child_positions.len();
-        }
-        if x == 0 {
-            return false;
-        }
-        x -= 1;
+impl TextTreeRendererConfig {
+    /// The client's presenter. The statement or setting that asked for one of its formats
+    /// was refused if there is none.
+    pub fn presenter(&self) -> Result<&dyn PlanPresenter> {
+        self.presenter
+            .as_deref()
+            .ok_or_else(|| Error::internal("a plan format of the client without a presenter"))
     }
 }
 
 // StringUtil::Split(string, string) omits empty pieces, and preserves the input
 // as one piece when every piece is empty.
+/// `CompactTreeRenderer::ToStreamInternal`: an operator per line, indented by depth, its
+/// counts and timing in parentheses and its other properties on one line.
+pub fn render_compact(tree: &RenderTree) -> ByteString {
+    fn render_node(tree: &RenderTree, out: &mut ByteString, depth: usize, x: usize, y: usize) {
+        let Some(node) = tree.node(x, y) else {
+            return;
+        };
+        let mut stats: Vec<ByteString> = Vec::new();
+        let mut properties: Vec<ByteString> = Vec::new();
+        for (key, value) in node.extra_text.iter() {
+            if value.is_empty() {
+                continue;
+            }
+            let key = key.as_bytes();
+            let mut entry = |label: &str| {
+                let mut stat = ByteString::from(label);
+                stat.push_bytes(value);
+                stats.push(stat);
+            };
+            if key == RenderTreeNode::CARDINALITY.as_bytes() {
+                entry("rows=");
+            } else if key == RenderTreeNode::ESTIMATED_CARDINALITY.as_bytes() {
+                entry("est=");
+            } else if key == RenderTreeNode::TIMING.as_bytes() {
+                entry("time=");
+            } else {
+                let display_key = if key.starts_with(b"__") {
+                    let cleaned: Vec<u8> = String::from_utf8_lossy(key)
+                        .replace("__", "")
+                        .replace('_', " ")
+                        .into_bytes();
+                    title(&cleaned)
+                } else {
+                    key.into()
+                };
+                // `CompactValue`: the value's non-empty trimmed lines, joined.
+                let parts: Vec<&[u8]> = split_newlines(value)
+                    .into_iter()
+                    .map(<[u8]>::trim_ascii)
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                let mut property = display_key;
+                property.push_bytes(": ");
+                property.push_bytes(ByteString::join(&parts, b", "));
+                properties.push(property);
+            }
+        }
+        out.push_bytes(" ".repeat(depth * 2));
+        out.push_bytes(&node.name);
+        if !stats.is_empty() {
+            out.push_bytes(" (");
+            out.push_bytes(ByteString::join(&stats, b", "));
+            out.push(b')');
+        }
+        if !properties.is_empty() {
+            out.push(b' ');
+            out.push_bytes(ByteString::join(&properties, b"; "));
+        }
+        out.push(b'\n');
+        for &(child_x, child_y) in &node.child_positions {
+            render_node(tree, out, depth + 1, child_x, child_y);
+        }
+    }
+    let mut out = ByteString::new();
+    render_node(tree, &mut out, 0, 0, 0);
+    out
+}
+
 fn split_newlines(text: &[u8]) -> Vec<&[u8]> {
     let parts: Vec<_> = text
         .split(|byte| *byte == b'\n')
@@ -851,62 +525,144 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renders_a_single_node_like_duckdb() {
-        let tree = RenderTree::create(&&Node {
-            name: "SEQ_SCAN ",
-            params: vec![
-                ("Table", "memory.main.test"),
-                ("Type", "Sequential Scan"),
-                ("Projections", "X"),
-                ("__estimated_cardinality__", "0"),
-            ],
-            children: Vec::new(),
-        });
-        let text = render(RendererKind::Text, tree).unwrap();
-        let expected = "┌───────────────────────────┐\n\
-                        │         SEQ_SCAN          │\n\
-                        │    ────────────────────   │\n\
-                        │           Table:          │\n\
-                        │      memory.main.test     │\n\
-                        │                           │\n\
-                        │   Type: Sequential Scan   │\n\
-                        │       Projections: X      │\n\
-                        │                           │\n\
-                        │          ~0 rows          │\n\
-                        └───────────────────────────┘\n";
-        assert_eq!(text, expected);
-    }
-
-    #[test]
-    fn renders_two_children() {
-        let leaf = |name| Node {
+    fn node(name: &'static str, params: Vec<(&'static str, &'static str)>, children: Vec<Node>) -> Node {
+        Node {
             name,
-            params: Vec::new(),
-            children: Vec::new(),
-        };
-        let tree = RenderTree::create(&&Node {
-            name: "HASH_JOIN",
-            params: vec![("Join Type", "INNER")],
-            children: vec![leaf("A"), leaf("B")],
-        });
-        let text = render(RendererKind::Text, tree).unwrap();
-        assert!(
-            text.windows("├──────────────┐".len())
-                .any(|part| part == "├──────────────┐".as_bytes()),
-            "{text:?}"
-        );
-        assert!(
-            text.windows("┌─────────────┴─────────────┐┌─────────────┴─────────────┐".len())
-                .any(|part| part == "┌─────────────┴─────────────┐┌─────────────┴─────────────┐".as_bytes()),
-            "{text:?}"
-        );
+            params,
+            children,
+        }
     }
 
+    /// The plan of `SELECT j, sum(i) FROM t JOIN u ON i = k WHERE i > 5 GROUP BY j
+    /// ORDER BY j` as DuckDB 2.0.1 explains it, rendered by its CLI.
     #[test]
-    fn formats_numbers_with_separators() {
-        let renderer = TextTreeRenderer::default();
-        assert_eq!(renderer.format_number(b"1234567"), "1,234,567");
-        assert_eq!(renderer.format_number(b"123"), "123");
+    fn renders_a_plan_like_duckdb_2_0_1() {
+        let projection = |projections, child| {
+            node(
+                "PROJECTION",
+                vec![("__projections__", projections), ("__estimated_cardinality__", "1")],
+                vec![child],
+            )
+        };
+        let scan_t = node(
+            "SEQ_SCAN",
+            vec![
+                ("Table", "memory.main.t"),
+                ("Type", "Sequential Scan"),
+                ("__projections__", "i\nj"),
+                ("Filters", "i > 5"),
+                ("__estimated_cardinality__", "20"),
+            ],
+            Vec::new(),
+        );
+        let scan_u = node(
+            "SEQ_SCAN",
+            vec![
+                ("Table", "memory.main.u"),
+                ("Type", "Sequential Scan"),
+                ("__projections__", "k"),
+                ("Filters", "k > 5"),
+                ("__estimated_cardinality__", "2"),
+            ],
+            Vec::new(),
+        );
+        let filter = node(
+            "FILTER",
+            vec![("__expression__", "(i <= 9)"), ("__estimated_cardinality__", "20")],
+            vec![scan_t],
+        );
+        let join = node(
+            "HASH_JOIN",
+            vec![
+                ("Join Type", "INNER"),
+                ("Conditions", "i = k"),
+                ("__estimated_cardinality__", "1"),
+            ],
+            vec![filter, scan_u],
+        );
+        let group = node(
+            "PERFECT_HASH_GROUP_BY",
+            vec![
+                ("Groups", "#0"),
+                ("Aggregates", "sum(#1)"),
+                ("__estimated_cardinality__", "1"),
+            ],
+            vec![projection("j\ni", projection("#0\nCAST(#1 AS TINYINT)\n#2", join))],
+        );
+        let order = node(
+            "ORDER_BY",
+            vec![("__order_by__", "j ASC"), ("__estimated_cardinality__", "1")],
+            vec![projection(
+                "CAST(#0 AS TINYINT)\n#1",
+                projection("CAST(#0 AS BIGINT)\n#1", group),
+            )],
+        );
+        let tree = RenderTree::create(&&projection("CAST(#0 AS BIGINT)\n#1", order));
+        let text = render(RendererKind::Text, tree, &TextTreeRendererConfig::default()).unwrap();
+        let expected = "\
+╭─ Projection ──────────────────────╮
+│ Projections: CAST(#0 AS BIGINT),  │
+│              #1                   │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Order By ──────┴─────────────────╮
+│ Order By: j ASC                   │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Projection ────┴─────────────────╮
+│ Projections: CAST(#0 AS TINYINT), │
+│              #1                   │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Projection ────┴─────────────────╮
+│ Projections: CAST(#0 AS BIGINT),  │
+│              #1                   │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Perfect Hash Group By ───────────╮
+│ Groups: #0                        │
+│ Aggregates: sum(#1)               │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Projection ────┴─────────────────╮
+│ Projections: j, i                 │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Projection ────┴─────────────────╮
+│ Projections: #0,                  │
+│              CAST(#1 AS TINYINT), │
+│              #2                   │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+╭─ Hash Join ─────┴─────────────────╮
+│ Join Type: INNER                  │
+│ Conditions: i = k                 │
+│ ~1 row                            │
+╰─────────────────┬─────────────────╯
+                  ├────────────────────────────────╮
+╭─ Filter ────────┴─────────────────╮  ╭─ Seq Scan ┴───────────╮
+│ Expression: i <= 9                │  │ Table: memory.main.u  │
+│ ~20 rows                          │  │ Type: Sequential Scan │
+╰─────────────────┬─────────────────╯  │ Projections: k        │
+╭─ Seq Scan ──────┴─────────────────╮  │ Filters: k > 5        │
+│ Table: memory.main.t              │  │ ~2 rows               │
+│ Type: Sequential Scan             │  ╰───────────────────────╯
+│ Projections: i, j                 │
+│ Filters: i > 5                    │
+│ ~20 rows                          │
+╰───────────────────────────────────╯
+";
+        assert_eq!(text, expected);
+        // `operator_casing = 'upper'` keeps the raw operator names.
+        let config = TextTreeRendererConfig {
+            upper_case_operators: true,
+            ..TextTreeRendererConfig::default()
+        };
+        let tree = RenderTree::create(&&node("HASH_JOIN", vec![("Join Type", "INNER")], Vec::new()));
+        let text = render(RendererKind::Text, tree, &config).unwrap();
+        assert_eq!(
+            text,
+            "╭─ HASH_JOIN ──────╮\n│ Join Type: INNER │\n╰──────────────────╯\n"
+        );
     }
 }

@@ -1,7 +1,6 @@
 # Release pipeline
 
-The current release is `1.5.6.post6`, with bundled Avro and Excel.
-The compatibility target remains DuckDB 1.5.6. `render_homebrew.py` renders a base
+`release.json` names the version, the branch and the DuckDB release it follows. `render_homebrew.py` renders a base
 formula from accepted SDK checksums; the tap workflow packages, tests and pours
 real Homebrew bottles, then public-download checks verify them. Never substitute
 an SDK tarball for a Homebrew bottle or invent artifact checksums.
@@ -9,13 +8,15 @@ an SDK tarball for a Homebrew bottle or invent artifact checksums.
 ## Build and qualify
 
 `.github/workflows/build-candidate.yml` builds from a recorded Git commit and
-locked dependency graph. It scans dependencies, builds native SDKs and the 15
-normal CPython/platform wheels, executes security/persistence harnesses on native
-targets, compares the pinned Python fast suite with the official C++ control,
+locked dependency graph. It scans dependencies, builds native SDKs and two
+Python wheels per platform (`wheel_matrix.py`: one for CPython 3.11, one of the stable ABI for
+3.12 and later), executes security/persistence harnesses on native
+targets, compares the pinned Python fast suite with the official C++ control (every verdict must be
+the same, except those that `python/test-differences.json` declares with a reason),
 and rebuilds an extracted source archive outside the checkout. Each native target
-also runs the full public C API (155 cases), isolated ADBC (64 cases), Go (652
+also runs the full public C API (199 cases), isolated ADBC (105 cases), Go (1,007
 cases), and Swift (132 upstream cases plus one image-identity case) suites.
-The ADBC test bridge is isolated from the 547-export shipping library. A separate
+The ADBC test bridge is isolated from the 549-export shipping library. A separate
 public ADBC 1.0/1.1 consumer uses the shipped header and feature-free library and
 checks Arrow schema/batch ownership after releasing the result stream.
 
@@ -31,8 +32,18 @@ artifacts; acceptance booleans alone cannot authorize publication.
 
 ## Freeze and promote
 
-Complete Apple simulator and final relocation requirements against the frozen
-images. Preserve raw failures and explicit platform exceptions.
+The Apple package is made on a Mac with the signing identity, from the candidate's commit:
+
+1. `build_apple_slices.py` builds and signs the library for macOS, the iOS simulator and iOS.
+2. `qualify_apple.py` packages them as a Swift SDK, and runs the 133 cases, the encryption checks and the
+   exchange of files with DuckDB on macOS and in a booted simulator.
+3. `package_apple_release.py` packs the SDK with its receipts. Extract the archive and run
+   `scripts/swift-tests/consumer.py` on it.
+4. `assemble_release.py` downloads the candidate run's artifacts, verifies them and the Apple archive, and
+   writes the files of the GitHub release with `launch-acceptance.json` and `SHA256SUMS`. It publishes nothing.
+
+Preserve raw failures and explicit platform exceptions. `launch-acceptance.json` lists the jobs that failed in
+earlier attempts of the run.
 
 Publish a GitHub release containing the exact tested distributions, checksums,
 producer manifest and an evidence-backed `launch-acceptance.json`. That manifest
@@ -44,7 +55,7 @@ workflow identity and distribution hashes, then publishes the same wheels and
 source archive using the PyPI trusted publisher for `amirbaron/roastedDuck`,
 workflow `pypi-publish.yml`, environment `pypi`. No long-lived token is needed.
 The workflow checks ordinary PyPI resolution and installed native hashes on all
-15 advertised cells. Live install documentation changes only after those pass.
+15 cells (five Pythons on three platforms). Live install documentation changes only after those pass.
 
 `archive_native_sdk.py` checks complete shipping inventories, including the CLI,
 static libraries, headers and notices. `package_apple_release.py` preserves the
@@ -115,9 +126,13 @@ continues to be reported as failed; recovery does not rewrite its result.
 
 ## Maintaining validation dependencies
 
+The wheels of 1.5.6 supported CPython 3.10 to 3.14 with one wheel each; validate them with the
+scripts of their tag. This checkout's scripts validate 2.0 and later, so the workflow's
+`RELEASE_TAG` moves with the first 2.0 release.
+
 `validate-published-python.yml` requalifies the immutable 1.5.6.post1 wheels when
 validation dependencies change. It verifies release checksums and native hashes,
-binds the artifact source to its immutable release tag, and runs all five ABIs on each of the
+binds the artifact source to its immutable release tag, and runs all five Pythons on each of the
 three supported platforms against the same pinned upstream corpus. It does not
 rebuild or repack release files. The corpus fetcher and runtime identity guard
 must match the release source. The recorded tooling commit may contain newer

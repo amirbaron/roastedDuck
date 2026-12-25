@@ -1,17 +1,26 @@
+# What upstream's tests/fast needs, except pyspark (only for tests against a real Spark), torch and
+# tensorflow, whose tests skip without them.
 pip==26.3
 setuptools==84.2.1
-pytest==9.0.3
-pytest-timeout==2.4.0
+pytest==9.2.0
+pytest-codspeed==5.1.0
 pytest-reraise==2.1.2
-packaging==26.3
-numpy==2.2.6; python_version < '3.14'
-numpy==2.3.4; python_version >= '3.14'
-pandas==2.2.3; python_version < '3.14'
-pandas==2.3.3; python_version >= '3.14'
-pyarrow==23.0.1
-polars==2.0.0
-fsspec==2026.6.0
+pytest-timeout==2.4.0
+pytest-timestamper==0.0.10
+pytest-xdist==3.9.0
+coverage==7.18.0
+mypy==2.5.0
+packaging==26.4
+numpy==2.4.6; python_version < '3.12'
+numpy==2.5.5; python_version >= '3.12'
+pandas==3.0.6; python_version < '3.12'
+pandas==3.1.2; python_version >= '3.12'
+pyarrow==27.0.0
+polars==2.2.0
+fsspec==2026.9.0
 requests==2.34.2
+urllib3==2.8.1
 psutil==7.2.2
-adbc-driver-manager==1.4.0; python_version < '3.14'
-adbc-driver-manager==1.9.0; python_version >= '3.14'
+py4j==0.10.9.9
+pyotp==2.12.5
+adbc-driver-manager==1.13.0; python_version < '3.15'

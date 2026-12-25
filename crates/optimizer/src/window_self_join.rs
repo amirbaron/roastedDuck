@@ -5,9 +5,11 @@
 
 use roastedduck_ast::{ExpressionType, JoinType, WindowBoundary, WindowExcludeMode};
 use roastedduck_common::Result;
+use roastedduck_function::aggregate::{AggregateFunction, OrderDependence};
 use roastedduck_planner::expression::{
-    AggregateType, BoundAggregateExpression, BoundOrderModifier, BoundWindowExpression,
+    AggregateType, BoundAggregateExpression, BoundOrderByNode, BoundOrderModifier, BoundWindowExpression,
 };
+use roastedduck_planner::expression_binder::is_functionally_dependent;
 use roastedduck_planner::operator::{JoinCondition, LogicalAggregate, LogicalComparisonJoin};
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
@@ -28,36 +30,57 @@ pub fn optimize_window_self_joins(optimizer: &Optimizer, plan: &mut LogicalOpera
     Ok(())
 }
 
-/// Whether the window function is an aggregate over its whole partition (DuckDB's
-/// `CanOptimize(BoundWindowExpression, BoundWindowExpression)`).
-fn can_optimize_window(window: &BoundWindowExpression, first: &BoundWindowExpression) -> bool {
-    window.aggregate.is_some()
-        && window.orders.is_empty()
-        && !window.partitions.is_empty()
-        && window.exclude_clause == WindowExcludeMode::NoOther
-        && partitions_are_equivalent(window, first)
-        && matches!(
-            window.start,
-            WindowBoundary::UnboundedPreceding
-                | WindowBoundary::CurrentRowRange
-                | WindowBoundary::CurrentRowGroups
-        )
-        && matches!(
-            window.end,
-            WindowBoundary::UnboundedFollowing
-                | WindowBoundary::CurrentRowRange
-                | WindowBoundary::CurrentRowGroups
-        )
+/// Whether the window's ORDER BY cannot change the aggregate: rows that tie on the argument
+/// ordering have equal arguments (2.0.1's `FrameOrderIsRedundant`).
+fn frame_order_is_redundant(window: &BoundWindowExpression) -> bool {
+    !window.arg_orders.is_empty()
+        && window.children.iter().all(|argument| {
+            is_functionally_dependent(argument, window.arg_orders.iter().map(|order| &order.expression))
+        })
 }
 
-/// Whether two calls partition by the same expressions, in any order (DuckDB's
-/// `BoundWindowExpression::PartitionsAreEquivalent`).
-fn partitions_are_equivalent(lhs: &BoundWindowExpression, rhs: &BoundWindowExpression) -> bool {
-    lhs.partitions.len() == rhs.partitions.len()
-        && lhs
-            .partitions
+/// The orderings the aggregate must see its rows in: the argument ordering, with ties broken
+/// by the window's.
+fn aggregate_orders(window: &BoundWindowExpression) -> Vec<BoundOrderByNode> {
+    let mut orders = window.arg_orders.clone();
+    if !frame_order_is_redundant(window) {
+        orders.extend_from_slice(&window.orders);
+    }
+    orders
+}
+
+/// An ordered DISTINCT aggregate may only be ordered by what its arguments determine
+/// (2.0.1's `IsOrderableDistinctAggregate`).
+fn is_orderable_distinct_aggregate(window: &BoundWindowExpression, function: &AggregateFunction) -> bool {
+    function.order_dependence == OrderDependence::NotOrderDependent
+        || !window.distinct
+        || aggregate_orders(window)
             .iter()
-            .all(|partition| rhs.partitions.iter().any(|other| other.equals(partition)))
+            .all(|order| is_functionally_dependent(&order.expression, &window.children))
+}
+
+/// Whether the window function is an aggregate over its whole partition (DuckDB's
+/// `CanOptimize(BoundWindowExpression, BoundWindowExpression)`). Without an ORDER BY all
+/// rows of a partition are peers of the current one.
+fn can_optimize_window(window: &BoundWindowExpression, first: &BoundWindowExpression) -> bool {
+    let all_peers = window.orders.is_empty();
+    window
+        .aggregate
+        .as_ref()
+        .is_some_and(|function| is_orderable_distinct_aggregate(window, function))
+        && !window.partitions.is_empty()
+        && window.exclude_clause == WindowExcludeMode::NoOther
+        && window.partitions_are_equivalent(first)
+        && match window.start {
+            WindowBoundary::UnboundedPreceding => true,
+            WindowBoundary::CurrentRowRange | WindowBoundary::CurrentRowGroups => all_peers,
+            _ => false,
+        }
+        && match window.end {
+            WindowBoundary::UnboundedFollowing => true,
+            WindowBoundary::CurrentRowRange | WindowBoundary::CurrentRowGroups => all_peers,
+            _ => false,
+        }
 }
 
 /// Whether the window's input can be copied and evaluated twice (DuckDB's
@@ -80,9 +103,13 @@ fn translate_aggregate(
     return_type: &roastedduck_types::LogicalType,
 ) -> Option<Expression> {
     let function = window.aggregate.clone()?;
-    let order_bys = (!window.arg_orders.is_empty()).then(|| BoundOrderModifier {
-        orders: window.arg_orders.clone(),
-    });
+    // An ORDER BY changes nothing for an aggregate that does not depend on the order.
+    let orders = if function.order_dependence == OrderDependence::NotOrderDependent {
+        Vec::new()
+    } else {
+        aggregate_orders(window)
+    };
+    let order_bys = (!orders.is_empty()).then_some(BoundOrderModifier { orders });
     Some(Expression::new(
         ExpressionType::BoundAggregate,
         return_type.clone(),
@@ -97,6 +124,7 @@ fn translate_aggregate(
             },
             filter: window.filter_expr.clone(),
             order_bys,
+            dropped_arguments: Vec::new(),
         })),
     ))
 }
@@ -138,6 +166,14 @@ fn optimize_internal(
         return Ok(());
     };
     optimize_internal(optimizer, child, replacer)?;
+    // 2.0.1's `VolatileExpressionCounter::HasVolatiles`: no self-join over volatile
+    // expressions in the window or below it, whose two evaluations would differ.
+    if has_volatiles(op) {
+        return Ok(());
+    }
+    let Some(child) = op.children.first_mut() else {
+        return Ok(());
+    };
     if !can_optimize_input(child) {
         return Ok(());
     }
@@ -156,8 +192,10 @@ fn optimize_internal(
     let window_count = op.expressions.len();
 
     // The aggregate reads a copy of the input, whose bindings differ only in table index.
+    let Some(copy) = deep_copy(optimizer, &op.children[0]) else {
+        return Ok(());
+    };
     let original = op.children.swap_remove(0);
-    let copy = deep_copy(optimizer, &original);
     let local_replacer = ColumnBindingReplacer {
         replacement_bindings: original
             .column_bindings()
@@ -209,4 +247,12 @@ fn optimize_internal(
         ));
     }
     Ok(())
+}
+
+/// Whether an expression of `op` or of an operator below it is volatile (2.0.1's
+/// `VolatileExpressionCounter`).
+fn has_volatiles(op: &LogicalOperator) -> bool {
+    let mut volatile = false;
+    op.for_each_expression(|expression| volatile |= expression.is_volatile());
+    volatile || op.children.iter().any(has_volatiles)
 }

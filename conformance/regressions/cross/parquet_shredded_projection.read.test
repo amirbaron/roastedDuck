@@ -1,0 +1,47 @@
+# name: conformance/regressions/cross/parquet_shredded_projection.read.test
+# description: Read typed and untyped fields over multiple row groups, with and without filtering.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+query IIIIII
+SELECT vector_type(v),vector_type(v.a),vector_type(v.missing),count(*),sum(v.a::INT),sum(v.b::INT)
+FROM '${REGRESSION_CROSS_DIR}/typed.parquet' WHERE v.a::INT>0 GROUP BY ALL;
+----
+SHREDDED_VECTOR	SHREDDED_VECTOR	FLAT_VECTOR	3	6	9
+
+query IIII
+SELECT vector_type(v),vector_type(v.a),vector_type(v.c),count(*)
+FROM '${REGRESSION_CROSS_DIR}/mixed.parquet' WHERE j%2=0 GROUP BY ALL;
+----
+SHREDDED_VECTOR	FLAT_VECTOR	FLAT_VECTOR	2106
+
+query IIIIIIIII
+SELECT i,count(*),count(v),count(v.a),count(v.a[2]),sum(try_cast(v.a[1] AS INT)),
+       sum(try_cast(v.b AS INT)),sum(try_cast(v.B AS INT)),sum(try_cast(v.c.z AS INT))
+FROM '${REGRESSION_CROSS_DIR}/mixed.parquet' GROUP BY i ORDER BY i;
+----
+0	467	467	467	467	467	934	NULL	NULL
+1	467	467	467	0	1401	1868	NULL	NULL
+2	467	467	467	467	NULL	NULL	NULL	NULL
+3	467	0	0	0	NULL	NULL	NULL	NULL
+4	467	467	467	0	NULL	NULL	NULL	NULL
+5	467	467	0	0	NULL	NULL	NULL	NULL
+6	467	467	467	467	1868	NULL	467	NULL
+7	467	467	0	0	NULL	NULL	NULL	NULL
+8	467	467	0	0	NULL	NULL	NULL	1401
+
+query II
+SELECT i,v FROM '${REGRESSION_CROSS_DIR}/mixed.parquet' WHERE j=466 ORDER BY i;
+----
+0	{'a': [1, 2], 'b': 2}
+1	{'a': [3, NULL], 'b': 4}
+2	{'a': [a, b], 'c': 3}
+3	NULL
+4	{'a': [], 'b': NULL}
+5	hello
+6	{'B': 1, 'a': [4, 5]}
+7	{'a': NULL, 'b': str, 'd': 7}
+8	{'D': 5, 'c': {'z': 3}}

@@ -6,7 +6,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+debug-fs = []
+
 [dependencies]
+getrandom = "0.4"
 roastedduck-common.workspace = true
 roastedduck-types.workspace = true
 roastedduck-ast.workspace = true

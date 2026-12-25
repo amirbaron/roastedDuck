@@ -5,7 +5,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_types::StringT;
 
 use crate::format::{ChunkFormat, FormatKind, SlotMap, VectorFormat};
-use crate::heap::{child_rows, elements_size, write_elements};
+use crate::heap::{Elements, elements_size, write_elements};
 use crate::layout::{HEAP_SIZE_WIDTH, TupleDataLayout, validity_bytes};
 use crate::row::{RowPtr, copy, set_all_valid, set_invalid, store};
 
@@ -13,6 +13,18 @@ use crate::row::{RowPtr, copy, set_all_valid, set_invalid, store};
 #[inline]
 pub(crate) fn input_row(sel: Option<&[u32]>, i: usize) -> usize {
     sel.map_or(i, |sel| sel[i] as usize)
+}
+
+/// The heap bytes each row of `chunk` needs in rows of `layout` (`ToUnifiedFormat` and
+/// `ComputeHeapSizes` over a whole chunk), as `CopyBatchSlicer` sizes COPY batches.
+pub fn chunk_heap_sizes(
+    layout: &TupleDataLayout,
+    chunk: &roastedduck_types::DataChunk,
+) -> Result<Vec<usize>> {
+    let formats = ChunkFormat::new(chunk)?;
+    let mut sizes = vec![0; chunk.len()];
+    compute_heap_sizes(layout, &formats, None, chunk.len(), &mut sizes)?;
+    Ok(sizes)
 }
 
 /// Computes the heap bytes each appended row needs (`ComputeHeapSizes`).
@@ -24,9 +36,8 @@ pub(crate) fn compute_heap_sizes(
     heap_sizes: &mut [usize],
 ) -> Result<()> {
     heap_sizes[..count].fill(0);
-    let mut scratch = Vec::new();
     for &col in layout.variable_columns() {
-        add_heap_sizes(&formats.columns[col], sel, count, heap_sizes, &mut scratch);
+        add_heap_sizes(&formats.columns[col], sel, count, heap_sizes);
     }
     if let Some(&too_large) = heap_sizes[..count].iter().find(|&&size| size > u32::MAX as usize) {
         return Err(Error::not_implemented(format!(
@@ -36,13 +47,7 @@ pub(crate) fn compute_heap_sizes(
     Ok(())
 }
 
-fn add_heap_sizes(
-    format: &VectorFormat<'_>,
-    sel: Option<&[u32]>,
-    count: usize,
-    heap_sizes: &mut [usize],
-    scratch: &mut Vec<usize>,
-) {
+fn add_heap_sizes(format: &VectorFormat<'_>, sel: Option<&[u32]>, count: usize, heap_sizes: &mut [usize]) {
     match format.kind {
         FormatKind::Fixed(_) => {}
         FormatKind::Varchar => {
@@ -58,17 +63,17 @@ fn add_heap_sizes(
         }
         FormatKind::Struct => {
             for child in &format.children {
-                add_heap_sizes(child, sel, count, heap_sizes, scratch);
+                add_heap_sizes(child, sel, count, heap_sizes);
             }
         }
         FormatKind::List | FormatKind::Array(_) => {
             for (i, size) in heap_sizes[..count].iter_mut().enumerate() {
-                let row = input_row(sel, i);
-                if !format.row_is_valid(row) {
+                let slot = format.slot(input_row(sel, i));
+                if !format.slot_is_valid(slot) {
                     continue;
                 }
-                child_rows(format, &[row], scratch);
-                *size += size_of::<u64>() + elements_size(&format.children[0], scratch);
+                let (start, len) = format.list_entry(slot);
+                *size += size_of::<u64>() + elements_size(&format.children[0], Elements::Run { start, len });
             }
         }
     }
@@ -180,20 +185,18 @@ pub(crate) unsafe fn scatter_column(
                 }
             }
             FormatKind::List | FormatKind::Array(_) => {
-                let mut elements = Vec::new();
                 for (i, row) in rows[..count].iter().enumerate() {
-                    let input = input_row(sel, i);
-                    if !format.row_is_valid(input) {
+                    let slot = format.slot(input_row(sel, i));
+                    if !format.slot_is_valid(slot) {
                         set_invalid(row.as_ptr().add(base), col);
                         continue;
                     }
                     let mut heap = heaps[i].as_ptr();
                     store(heap as u64, row.as_ptr().add(offset));
-                    let (_, length) = format.list_entry(format.slot(input));
-                    store(length as u64, heap);
+                    let (start, len) = format.list_entry(slot);
+                    store(len as u64, heap);
                     heap = heap.add(size_of::<u64>());
-                    child_rows(format, &[input], &mut elements);
-                    write_elements(&format.children[0], &elements, &mut heap);
+                    write_elements(&format.children[0], Elements::Run { start, len }, &mut heap);
                     heaps[i] = RowPtr::from_ptr(heap);
                 }
             }

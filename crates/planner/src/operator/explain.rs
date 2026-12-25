@@ -19,7 +19,14 @@ pub fn renderer_kind(format: ExplainFormat) -> RendererKind {
         ExplainFormat::Graphviz => RendererKind::Graphviz,
         ExplainFormat::Yaml => RendererKind::Yaml,
         ExplainFormat::Mermaid => RendererKind::Mermaid,
-        ExplainFormat::Default | ExplainFormat::Text => RendererKind::Text,
+        ExplainFormat::Compact => RendererKind::Compact,
+        ExplainFormat::NoOutput => RendererKind::NoOutput,
+        ExplainFormat::ShellExplainPrinter => RendererKind::Console,
+        ExplainFormat::Web => RendererKind::Web,
+        ExplainFormat::Default
+        | ExplainFormat::Text
+        | ExplainFormat::QueryTree
+        | ExplainFormat::QueryTreeOptimizer => RendererKind::Text,
     }
 }
 
@@ -48,6 +55,12 @@ pub const fn logical_operator_name(operator_type: LogicalOperatorType) -> &'stat
         T::LogicalSample => "SAMPLE",
         T::LogicalCopyToFile => "COPY_TO_FILE",
         T::LogicalCopyDatabase => "COPY_DATABASE",
+        T::LogicalSecureView => "SECURE_VIEW",
+        T::LogicalTrigger => "TRIGGER",
+        T::LogicalCreateTrigger => "CREATE_TRIGGER",
+        T::LogicalConnect => "CONNECT",
+        T::LogicalDisconnect => "DISCONNECT",
+        T::LogicalExternalResource => "EXTERNAL_RESOURCE",
         T::LogicalJoin => "JOIN",
         T::LogicalCrossProduct => "CROSS_PRODUCT",
         T::LogicalPositionalJoin => "POSITIONAL_JOIN",
@@ -123,6 +136,17 @@ impl LogicalOperator {
     /// The operator's key-value lines in `EXPLAIN` output (DuckDB's `ParamsToString`).
     pub fn params_to_string(&self) -> RenderParams {
         let mut result = RenderParams::new();
+        if let LogicalKind::SecureView(view) = &self.kind {
+            // `LogicalSecureView::ParamsToString`.
+            result.insert("View".to_owned(), view.view_name.clone());
+            if !view.pushed_filters.is_empty() {
+                result.insert(
+                    "Filters".to_owned(),
+                    roastedduck_common::ByteString::join(&view.pushed_filters, b"\n"),
+                );
+            }
+            return result;
+        }
         match &self.kind {
             LogicalKind::Aggregate(aggregate) => {
                 result.insert("Groups".to_owned(), names(&aggregate.groups));
@@ -173,7 +197,10 @@ impl LogicalOperator {
                 result.insert("Table Index".to_owned(), table_index.to_string());
             }
             LogicalKind::Get(get) => {
-                if let Some(explain) = &get.function.static_explain {
+                // An operator of an extension only shows its parameters once it is planned.
+                if let Some(explain) = &get.function.static_explain
+                    && !get.function.in_out
+                {
                     for (key, value) in explain(get.bind_data.as_deref()) {
                         result.insert(key, value);
                     }
@@ -182,16 +209,16 @@ impl LogicalOperator {
                     .table_filters
                     .filters
                     .iter()
-                    .filter_map(|(&column, filter)| get.names.get(column).map(|name| filter.to_sql(name)))
+                    .filter_map(|(&position, filter)| {
+                        let column = get.column_ids.get(position)?;
+                        Some(filter.to_explain_string(column.name(get.column_name(column))))
+                    })
                     .collect();
                 result.insert("Filters".to_owned(), ByteString::join(&filters, b"\n"));
                 if let Some(sample_options) = &get.sample_options {
                     result.insert(
                         "Sample Method".to_owned(),
-                        format!(
-                            "System: {}%",
-                            sample_options.sample_size.to_varchar().unwrap_or_default()
-                        ),
+                        sample_options.system_scan_description(),
                     );
                 }
                 for (key, value) in get.file_filters.explain_params() {
@@ -214,8 +241,12 @@ impl LogicalOperator {
     }
 
     /// The plan rendered for `EXPLAIN` (DuckDB's `LogicalOperator::ToString(format)`).
-    pub fn to_explain_string(&self, format: ExplainFormat) -> Result<ByteString> {
-        render(renderer_kind(format), RenderTree::create(&self))
+    pub fn to_explain_string(
+        &self,
+        format: ExplainFormat,
+        config: &roastedduck_common::tree_renderer::TextTreeRendererConfig,
+    ) -> Result<ByteString> {
+        render(renderer_kind(format), RenderTree::create(&self), config)
     }
 }
 
@@ -225,6 +256,10 @@ impl RenderSource for &LogicalOperator {
     }
 
     fn render_children(&self) -> Vec<Self> {
+        // The operators inside a secure view are never shown (DuckDB's `HidesChildren`).
+        if matches!(self.kind, LogicalKind::SecureView(_)) {
+            return Vec::new();
+        }
         self.children.iter().collect()
     }
 }

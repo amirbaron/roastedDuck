@@ -17,6 +17,8 @@ pub struct RuleContext<'a> {
     /// The groups and grouping sets of an aggregate operator (for the ordered aggregate
     /// rule).
     pub aggregate: Option<(Vec<Expression>, Vec<GroupingSet>)>,
+    /// The join type of a join operator.
+    pub join_type: Option<roastedduck_ast::JoinType>,
 }
 
 /// Applies the expression rules to a plan (DuckDB's `ExpressionRewriter`).
@@ -53,10 +55,24 @@ impl<'a> ExpressionRewriter<'a> {
             client: self.client,
             op_type: op.operator_type(),
             aggregate,
+            join_type: op.join_type(),
         };
-        op.try_for_each_expression_mut(|expression| Self::visit_expression(&context, expression))?;
         if matches!(op.kind, LogicalKind::Filter { .. }) {
-            split_predicates(&mut op.expressions);
+            // 2.0.1: a FILTER's split predicates are visited too; rewrites can add
+            // predicates (e.g. the factored-out terms of an OR), so loop until no AND is
+            // left to split.
+            let mut visited_until = 0;
+            loop {
+                for expression in &mut op.expressions[visited_until..] {
+                    Self::visit_expression(&context, expression)?;
+                }
+                visited_until = op.expressions.len();
+                if !split_predicates(&mut op.expressions) {
+                    break;
+                }
+            }
+        } else {
+            op.try_for_each_expression_mut(|expression| Self::visit_expression(&context, expression))?;
         }
         Ok(())
     }

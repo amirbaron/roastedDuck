@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add complete third-party notices to freshly built wheels, preserving native bytes."""
+"""Give freshly built wheels their final layout and third-party notices, preserving native bytes."""
 import argparse
 import base64
 import csv
@@ -7,9 +7,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/python-package"))
+from lift_module import lift
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--input", type=Path, required=True)
 parser.add_argument("--notices", type=Path, required=True)
@@ -27,6 +31,7 @@ for base in [ROOT / "crates", ROOT / "third_party", ROOT / "python"]:
             notices["project/" + str(path.relative_to(ROOT))] = path
 reports = []
 for source in sorted(args.input.glob("*.whl")):
+    lift(source)
     destination = args.out / source.name
     records, native = [], {}
     with zipfile.ZipFile(source) as original, zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as output:

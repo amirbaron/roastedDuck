@@ -2,6 +2,12 @@
 //! `GlobMultiFileList`, the local file system's glob and `HivePartitioning`). Shared by
 //! the readers of all file formats.
 
+pub mod column_mapper;
+mod column_statistics;
+pub mod schema;
+
+pub use column_statistics::bind_column_statistics;
+
 use roastedduck_function::file_system::native_path;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -21,9 +27,16 @@ pub struct MultiFileOptions {
     pub auto_detect_hive_partitioning: bool,
     pub union_by_name: bool,
     pub hive_types_autocast: bool,
+    /// A user mapping for text readers. Parquet also supports nested field IDs.
+    pub schema: Vec<schema::SchemaColumn>,
     /// The partition types, given or detected (DuckDB's `case_insensitive_map_t`), in the
     /// order they were added.
     pub hive_types_schema: Vec<(roastedduck_common::ByteString, LogicalType)>,
+    /// `allow_empty`: a pattern matching no file reads as an empty result.
+    pub allow_empty: bool,
+    /// `column_statistics`: a map of column paths to maps of statistic names to values, or
+    /// NULL. See [`bind_column_statistics`].
+    pub column_statistics: Value,
 }
 
 impl Default for MultiFileOptions {
@@ -35,12 +48,62 @@ impl Default for MultiFileOptions {
             auto_detect_hive_partitioning: true,
             union_by_name: false,
             hive_types_autocast: true,
+            schema: Vec::new(),
             hive_types_schema: Vec::new(),
+            allow_empty: false,
+            column_statistics: Value::default(),
         }
     }
 }
 
 impl MultiFileOptions {
+    /// Bind text-reader options that need the same context as the schema's casts.
+    pub fn parse_mapping(
+        &mut self,
+        key: &[u8],
+        value: &Value,
+        context: &roastedduck_planner::ClientContext,
+    ) -> Result<bool> {
+        if key.eq_ignore_ascii_case(b"schema") {
+            self.schema = schema::parse_schema_parameter(value, context)?;
+        } else if key.eq_ignore_ascii_case(b"file_row_number") {
+            if value.as_bool() == Some(true) {
+                return Err(Error::binder(
+                    "The file_row_number option is not supported by this reader",
+                ));
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn check_mapping(&mut self) -> Result<()> {
+        if self.schema.is_empty() {
+            return Ok(());
+        }
+        if self.union_by_name {
+            return Err(Error::binder(
+                "'schema' cannot be combined with union_by_name=true",
+            ));
+        }
+        if self.hive_types_schema.is_empty() {
+            self.auto_detect_hive_partitioning = false;
+        }
+        Ok(())
+    }
+
+
+    /// Checks `column_statistics` against the columns of the scan (`VerifyColumnStatistics`).
+    pub fn verify_column_statistics(
+        &self,
+        names: &[ByteString],
+        types: &[LogicalType],
+        casts: &CastFunctionSet,
+    ) -> Result<()> {
+        bind_column_statistics(names, types, &self.column_statistics, casts).map(drop)
+    }
+
     /// The type given or detected for the partition `name` (case-insensitively).
     pub fn hive_type(&self, name: impl AsRef<[u8]>) -> Option<&LogicalType> {
         self.hive_types_schema
@@ -49,10 +112,10 @@ impl MultiFileOptions {
             .map(|(_, ty)| ty)
     }
 
-    /// `hive_types_schema` as DuckDB walks it: a `case_insensitive_map_t`, in libc++'s
+    /// `hive_types_schema` as DuckDB walks it: a `case_insensitive_map_t`, in the platform's
     /// iteration order.
     pub fn hive_types_in_map_order(&self) -> Vec<(&[u8], &LogicalType)> {
-        let mut map = roastedduck_common::libcxx::UnorderedOrder::default();
+        let mut map = roastedduck_common::platform_order::UnorderedOrder::default();
         for (name, _) in &self.hive_types_schema {
             map.insert(
                 roastedduck_common::libcxx::ci_hash(name),
@@ -106,9 +169,8 @@ pub enum FileExpandResult {
     MultipleFiles,
 }
 
-/// The named parameters of every multi-file reader (`MultiFileReader::AddParameters`).
-/// A reader (`MultiFileFunction`) adds them first, which decides where they come in the
-/// map of its named parameters.
+/// The options of every multi-file reader (`MultiFileReader::AddParameters`), which declare
+/// them before their own.
 pub fn multi_file_parameters() -> Vec<(String, LogicalType)> {
     vec![
         ("filename".to_owned(), LogicalType::ANY),
@@ -116,6 +178,10 @@ pub fn multi_file_parameters() -> Vec<(String, LogicalType)> {
         ("union_by_name".to_owned(), LogicalType::BOOLEAN),
         ("hive_types".to_owned(), LogicalType::ANY),
         ("hive_types_autocast".to_owned(), LogicalType::BOOLEAN),
+        ("schema".to_owned(), LogicalType::ANY),
+        ("file_row_number".to_owned(), LogicalType::BOOLEAN),
+        ("column_statistics".to_owned(), LogicalType::ANY),
+        ("allow_empty".to_owned(), LogicalType::BOOLEAN),
     ]
 }
 
@@ -186,6 +252,13 @@ impl MultiFileOptions {
                 }
                 self.union_by_name = value.as_bool().unwrap_or(false);
             }
+            "allow_empty" => {
+                if value.is_null() {
+                    return Err(null_argument(key));
+                }
+                self.allow_empty = value.as_bool().unwrap_or(false);
+            }
+            "column_statistics" => self.column_statistics = column_statistics::parse(value)?,
             "hive_types_autocast" | "hive_type_autocast" => {
                 if value.is_null() {
                     return Err(null_argument(key));
@@ -206,10 +279,16 @@ impl MultiFileOptions {
                     .struct_children()
                     .map(|children| children.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
+                if value.children().unwrap_or_default().is_empty() {
+                    return Err(Error::invalid_input(
+                        "'hive_types' must specify the type of at least one column",
+                    ));
+                }
                 for (name, child) in names.iter().zip(value.children().unwrap_or_default()) {
                     if child.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                            "hive_types: '{name}' must be a VARCHAR, instead: '{}' was provided",
+                            "hive_types: \"{}\" must be a VARCHAR, instead: '{}' was provided",
+                            name.replace_byte(b'"', b"\"\""),
                             child.logical_type()
                         )));
                     }
@@ -268,9 +347,9 @@ impl MultiFileOptions {
     /// `AutoDetectHiveTypesInternal`.
     fn auto_detect_hive_types(&mut self, files: &FileList, casts: &CastFunctionSet) -> Result<()> {
         let candidates = [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT];
-        // An `unordered_map<string, LogicalType>`: its types join the schema in libc++'s
+        // An `unordered_map<string, LogicalType>`: its types join the schema in the platform's
         // iteration order.
-        let mut detected = roastedduck_common::libcxx::UnorderedOrder::default();
+        let mut detected = roastedduck_common::platform_order::UnorderedOrder::default();
         let mut detected_types: Vec<LogicalType> = Vec::new();
         for file in &files.files {
             let partitions = hive_parse(file);
@@ -287,7 +366,7 @@ impl MultiFileOptions {
                     .find(|candidate| text.try_cast_as(casts, candidate, true).is_ok())
                     .cloned()
                     .unwrap_or(LogicalType::VARCHAR);
-                let hash = roastedduck_common::libcxx::string_hash(name.as_bytes());
+                let hash = roastedduck_common::platform_order::string_hash(name.as_bytes());
                 let (inserted, index) = detected.insert(hash, name, |a, b| a == b);
                 if inserted {
                     detected_types.push(detected_type);
@@ -396,6 +475,12 @@ pub fn bind_options(
         }
         for key in partitions.keys() {
             let index = if let Some(index) = names.iter().position(|name| name.eq_ignore_ascii_case(key)) {
+                if bind_data.filename_idx == Some(index) {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Option filename adds column \"{}\", but a hive partition column with this name also exists. Try setting a different name: filename='<filename column name>'",
+                        options.filename_column
+                    )));
+                }
                 return_types[index] = options.hive_logical_type(key);
                 index
             } else {
@@ -428,53 +513,232 @@ impl FileList {
     pub fn first_file(&self) -> Option<&[u8]> {
         self.files.first().map(ByteString::as_bytes)
     }
+
+    /// [`estimate_rows`] of these files, if they are local.
+    pub fn estimate_rows(&self) -> Option<u64> {
+        estimate_rows(self.files.iter().map(|file| local_file_size(file).ok().flatten()))
+    }
+}
+
+/// A string names a pattern. A file struct names one literal file, even
+/// when its remaining fields are all NULL.
+#[derive(Debug)]
+pub struct FileEntry {
+    pub path: ByteString,
+    pub options: Option<Vec<(ByteString, Value)>>,
+}
+
+impl FileEntry {
+    fn parse(name: &str, input: &Value) -> Result<Self> {
+        if input.is_null() {
+            return Err(Error::parser(format!(
+                "\"{name}\" reader cannot take NULL input as parameter"
+            )));
+        }
+        match input.logical_type().id() {
+            LogicalTypeId::Varchar => Ok(Self {
+                path: input.as_bytes().unwrap_or_default().into(),
+                options: None,
+            }),
+            LogicalTypeId::Variant => {
+                use roastedduck_types::variant::{VariantAccess, VariantData};
+                let Some(variant) = VariantData::from_value(input)? else {
+                    return Err(Error::parser(format!(
+                        "\"{name}\" reader cannot take NULL input as parameter"
+                    )));
+                };
+                Self::parse(name, &variant.to_sql_value(0)?)
+            }
+            LogicalTypeId::Struct => {
+                let mut path = None;
+                let mut options = Vec::new();
+                let fields = input.logical_type().struct_children().unwrap_or_default();
+                for ((field, _), value) in fields.iter().zip(input.children().unwrap_or_default()) {
+                    if field.eq_ignore_ascii_case(b"filename") {
+                        if value.is_null() || value.logical_type().id() != LogicalTypeId::Varchar {
+                            return Err(Error::parser(format!(
+                                "\"{name}\" reader requires the \"filename\" field of a file struct to be a non-NULL VARCHAR"
+                            )));
+                        }
+                        path = Some(ByteString::from(value.as_bytes().unwrap_or_default()));
+                    } else if !value.is_null() {
+                        options.push((field.clone(), value.clone()));
+                    }
+                }
+                let path = path.ok_or_else(|| Error::parser(format!(
+                    "\"{name}\" reader requires a file struct to have a \"filename\" field holding the path of the file"
+                )))?;
+                Ok(Self { path, options: Some(options) })
+            }
+            _ => Err(Error::parser(format!(
+                "\"{name}\" reader can only take a list of strings, structs or variants as a parameter"
+            ))),
+        }
+    }
+
+    /// Convert on access. Unknown provider options need not be convertible.
+    pub fn option(&self, name: &str, ty: &LogicalType) -> Result<Option<Value>> {
+        let Some((_, value)) = self
+            .options
+            .iter()
+            .flatten()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name.as_bytes()))
+        else {
+            return Ok(None);
+        };
+        if let Ok(cast) = value.default_cast_as(ty)
+            && !cast.is_null()
+        {
+            return Ok(Some(cast));
+        }
+        Err(Error::invalid_input(roastedduck_common::byte_format!(
+            "Invalid value for file option \"{name}\" - expected a {ty}, but \"{}\" was provided",
+            value.to_varchar_bytes()?
+        )))
+    }
+
+    pub fn expand(&self, extension: Option<&str>, allow_empty: bool) -> Result<Vec<ByteString>> {
+        if self.options.is_some() {
+            roastedduck_function::file_system::verify_can_access_file(&self.path)?;
+            return Ok(vec![self.path.clone()]);
+        }
+        let mut files = glob_file_list_with(&self.path, extension, allow_empty)?;
+        files.sort();
+        Ok(files)
+    }
+
+    /// The size of `file`, one of the files of this entry, if finding it told the size: a local
+    /// file that a path or pattern matched, but not one of a file struct.
+    pub fn listed_size(&self, file: &[u8]) -> Result<Option<u64>> {
+        if self.options.is_some() {
+            return Ok(None);
+        }
+        local_file_size(file)
+    }
+
+    /// `TableFunctionFileBindInput::GetFile`: no glob, list or directory expansion.
+    pub fn single(name: &str, input: &Value) -> Result<Self> {
+        if input.is_null() {
+            return Err(Error::binder(format!("{name} requires a non-NULL file name")));
+        }
+        if !matches!(
+            input.logical_type().id(),
+            LogicalTypeId::Varchar | LogicalTypeId::Struct | LogicalTypeId::Variant
+        ) {
+            return Err(Error::binder(format!(
+                "\"{name}\" reads a single file - given as a VARCHAR path or as a file struct, not as {}",
+                input.logical_type()
+            )));
+        }
+        Self::parse(name, input)
+    }
+}
+
+/// The size of a local file.
+fn local_file_size(file: &[u8]) -> Result<Option<u64>> {
+    use roastedduck_function::file_system::{
+        is_remote_file, native_path, strip_file_url, verify_access_settings,
+    };
+    if is_remote_file(file) {
+        return Ok(None);
+    }
+    verify_access_settings(file, false)?;
+    Ok(std::fs::metadata(native_path(strip_file_url(file))?)
+        .ok()
+        .map(|metadata| metadata.len()))
+}
+
+/// `MultiFileList::EstimateRowsPerFile` for a scan that opened no file to bind: the rows of files
+/// of these sizes at ten bytes each, if every size is known.
+pub fn estimate_rows(sizes: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+    let (mut files, mut rows) = (0u64, 0u64);
+    for size in sizes {
+        files += 1;
+        rows = rows.saturating_add((size? / 10).max(1));
+    }
+    Some(rows.checked_div(files)? * files)
+}
+
+pub fn file_entries(function_name: &str, input: &Value) -> Result<Vec<FileEntry>> {
+    if input.is_null() {
+        return Err(Error::parser(format!(
+            "\"{function_name}\" cannot take NULL list as parameter"
+        )));
+    }
+    if input.logical_type().id() == LogicalTypeId::List {
+        input
+            .children()
+            .unwrap_or_default()
+            .iter()
+            .map(|entry| FileEntry::parse(function_name, entry))
+            .collect()
+    } else {
+        Ok(vec![FileEntry::parse(function_name, input)?])
+    }
 }
 
 /// `MultiFileReader::ParsePaths`.
 pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>> {
-    if input.is_null() {
-        return Err(Error::parser(roastedduck_common::byte_format!(
-            "{function_name} cannot take NULL list as parameter"
+    Ok(file_entries(function_name, input)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+/// The types of the file argument of the overloads of a multi-file reader
+/// (`MultiFileReader::CreateFunctionSet`): a path, a list of files, or a file struct.
+pub fn file_argument_types() -> [LogicalType; 3] {
+    [
+        LogicalType::VARCHAR,
+        LogicalType::list(LogicalType::ANY),
+        LogicalType::variant(),
+    ]
+}
+
+/// The files of the first argument of a multi-file reader (`MultiFileReader::CreateFileList`).
+/// A path without glob that matches no file is read as a directory of files with `extension`, if
+/// there is one.
+pub fn expand_input(
+    function_name: &str,
+    value: &Value,
+    extension: Option<&str>,
+    allow_empty: bool,
+) -> Result<FileList> {
+    let mut files = Vec::new();
+    for entry in file_entries(function_name, value)? {
+        files.extend(entry.expand(extension, allow_empty)?);
+    }
+    if files.is_empty() && !allow_empty {
+        return Err(io_error(format!(
+            "\"{function_name}\" needs at least one file to read"
         )));
     }
-    match input.logical_type().id() {
-        LogicalTypeId::Varchar => Ok(vec![ByteString::from(input.as_bytes().unwrap_or_default())]),
-        LogicalTypeId::List => {
-            let mut paths = Vec::new();
-            for value in input.children().unwrap_or_default() {
-                if value.is_null() {
-                    return Err(Error::parser(roastedduck_common::byte_format!(
-                        "{function_name} reader cannot take NULL input as parameter"
-                    )));
-                }
-                if value.logical_type().id() != LogicalTypeId::Varchar {
-                    return Err(Error::parser(roastedduck_common::byte_format!(
-                        "{function_name} reader can only take a list of strings as a parameter"
-                    )));
-                }
-                paths.push(ByteString::from(value.as_bytes().unwrap_or_default()));
-            }
-            Ok(paths)
-        }
-        _ => Err(Error::internal(
-            "Unsupported type for MultiFileReader::ParsePaths called with: '%s'",
-        )),
-    }
+    Ok(FileList { files })
 }
 
 /// `MultiFileReader::CreateFileList`: expands the paths and globs (falling back to
 /// `<path>/**/*.<extension>` for a path without glob that matches no file).
 pub fn create_file_list(function_name: &str, paths: &[ByteString], extension: &str) -> Result<FileList> {
+    create_file_list_with(function_name, paths, extension, false)
+}
+
+/// `CreateFileList` with `FileGlobInput::allow_empty`: patterns may match no file.
+pub fn create_file_list_with(
+    function_name: &str,
+    paths: &[ByteString],
+    extension: &str,
+    allow_empty: bool,
+) -> Result<FileList> {
     let mut files = Vec::new();
     for path in paths {
-        let mut expanded = glob_file_list(path, Some(extension))?;
+        let mut expanded = glob_file_list_with(path, Some(extension), allow_empty)?;
         expanded.sort();
         files.extend(expanded);
     }
     let list = FileList { files };
-    if list.expand_result() == FileExpandResult::NoFiles {
+    if list.expand_result() == FileExpandResult::NoFiles && !allow_empty {
         return Err(io_error(roastedduck_common::byte_format!(
-            "{function_name} needs at least one file to read"
+            "\"{function_name}\" needs at least one file to read"
         )));
     }
     Ok(list)
@@ -489,7 +753,7 @@ struct GlobData {
 #[derive(Debug)]
 struct GlobFiles {
     expanded: Vec<ByteString>,
-    pending: VecDeque<ByteString>,
+    pending: VecDeque<FileEntry>,
     current: Option<Box<dyn roastedduck_function::registered_files::GlobResult>>,
     finished: bool,
 }
@@ -497,7 +761,7 @@ struct GlobFiles {
 impl GlobFiles {
     /// `GetExpandResult` ensures that up to the first two paths are available
     /// during binding. Later pages stay deferred until scan execution.
-    fn new(paths: Vec<ByteString>) -> Result<Self> {
+    fn new(paths: Vec<FileEntry>) -> Result<Self> {
         let mut files = Self {
             expanded: Vec::new(),
             pending: paths.into(),
@@ -518,11 +782,15 @@ impl GlobFiles {
                 }
                 self.current = None;
             }
-            let Some(path) = self.pending.pop_front() else {
+            let Some(FileEntry { path, options }) = self.pending.pop_front() else {
                 self.finished = true;
                 return Ok(false);
             };
             roastedduck_function::file_system::verify_can_access_file(&path)?;
+            if options.is_some() {
+                self.expanded.push(path);
+                return Ok(true);
+            }
             if let Some(fs) = roastedduck_function::registered_files::lookup(&path)
                 && let Some(source) = fs.glob_lazy(&path)?
             {
@@ -541,6 +809,10 @@ impl roastedduck_function::FunctionData for GlobData {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
 }
 
 /// The `glob(pattern)` table function (DuckDB's `GlobTableFunction`): the files matching
@@ -554,7 +826,7 @@ pub fn glob_functions() -> Vec<roastedduck_function::TableFunctionSet> {
                     .inputs
                     .first()
                     .ok_or_else(|| Error::internal("glob without a pattern"))?;
-                let files = Mutex::new(GlobFiles::new(parse_paths("glob", first)?)?);
+                let files = Mutex::new(GlobFiles::new(file_entries("glob", first)?)?);
                 Ok(TableFunctionBindOutput {
                     return_types: vec![LogicalType::VARCHAR],
                     names: vec!["file".into()],
@@ -583,7 +855,8 @@ pub fn glob_functions() -> Vec<roastedduck_function::TableFunctionSet> {
     };
     let mut set = TableFunctionSet::new("glob");
     set.add(function(LogicalType::VARCHAR));
-    set.add(function(LogicalType::list(LogicalType::VARCHAR)));
+    set.add(function(LogicalType::list(LogicalType::ANY)));
+    set.add(function(LogicalType::variant()));
     vec![set]
 }
 
@@ -596,6 +869,15 @@ pub fn has_glob(path: &[u8]) -> bool {
 
 /// `FileSystem::GlobFileList`: the files matching a pattern; an error when none match.
 pub fn glob_file_list(pattern: &[u8], fallback_extension: Option<&str>) -> Result<Vec<ByteString>> {
+    glob_file_list_with(pattern, fallback_extension, false)
+}
+
+/// `FileSystem::GlobFileList`; with `allow_empty` a pattern matching nothing is no error.
+pub fn glob_file_list_with(
+    pattern: &[u8],
+    fallback_extension: Option<&str>,
+    allow_empty: bool,
+) -> Result<Vec<ByteString>> {
     let result = local_glob(pattern)?;
     if result.is_empty() {
         if let Some(extension) = fallback_extension
@@ -609,6 +891,9 @@ pub fn glob_file_list(pattern: &[u8], fallback_extension: Option<&str>) -> Resul
             if !fallback.is_empty() {
                 return Ok(fallback);
             }
+        }
+        if allow_empty {
+            return Ok(result);
         }
         return Err(io_error(roastedduck_common::byte_format!(
             "No files found that match the pattern \"{pattern}\""
@@ -938,15 +1223,17 @@ pub fn url_decode(bytes: &[u8]) -> Result<ByteString> {
     Ok(result)
 }
 
-/// `HivePartitioning::GetValue`: validates when C++ constructs its VARCHAR Value.
+/// `HivePartitioning::GetValue`: validates when C++ constructs its VARCHAR Value. Only
+/// `__HIVE_DEFAULT_PARTITION__` (what a NULL is written as) is NULL for every type; a VARCHAR
+/// column reads `NULL` as the string, the other types read it (in any case) as NULL.
 pub fn hive_value(key: &[u8], value: &[u8], ty: &LogicalType, casts: &CastFunctionSet) -> Result<Value> {
-    if hive_is_null(value) {
+    if value == b"__HIVE_DEFAULT_PARTITION__" {
         return Ok(Value::null(ty.clone()));
     }
     if ty.id() == LogicalTypeId::Varchar {
         return Value::try_varchar(&url_decode(value)?);
     }
-    if value.is_empty() {
+    if hive_is_null(value) || value.is_empty() {
         return Ok(Value::null(ty.clone()));
     }
     let decoded = url_decode(value)?;
@@ -960,21 +1247,23 @@ pub fn hive_value(key: &[u8], value: &[u8], ty: &LogicalType, casts: &CastFuncti
     })
 }
 
-/// The value of the column named `name` (of type `ty`) in the file at `path`, if its path
-/// determines it: the `filename` column or a hive partition (`GetKnownColumnValues` +
-/// `HivePartitioning::GetValue`).
+/// Resolve a filename or Hive partition by the same source index the reader uses.
+/// SQL aliases cannot change which columns are constant in a file.
 pub fn known_column_value(
-    options: &MultiFileOptions,
+    binding: &MultiFileBindData,
     casts: &CastFunctionSet,
     path: &[u8],
-    name: &[u8],
+    index: usize,
     ty: &LogicalType,
 ) -> Result<Option<Value>> {
-    if options.filename && name == b"filename" {
+    if binding.filename_idx == Some(index) {
         return Ok(Some(Value::try_varchar(path)?));
     }
-    if options.hive_partitioning
-        && let Some((key, value)) = hive_parse(path).iter().find(|(key, _)| key.as_bytes() == name)
+    if let Some((key, _)) = binding
+        .hive_partitioning_indexes
+        .iter()
+        .find(|(_, column)| *column == index)
+        && let Some(value) = hive_parse(path).get(key)
     {
         return hive_value(key, value, ty, casts).map(Some);
     }

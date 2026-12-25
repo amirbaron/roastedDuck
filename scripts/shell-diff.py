@@ -50,14 +50,17 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARTIFACTS = os.path.join(ROOT, ".context", "artifacts")
+LOCAL = os.environ.get("CONDUCTOR_IS_LOCAL") == "1"
 DEFAULT_WORK = os.path.join(
-    os.environ.get("TMP_ROOT", "/Volumes/amirs ssd/ai context/conductor/duckdb-rust/tmp"), "shell-diff")
-REF = os.environ.get("REF", os.path.join(ROOT, ".context/duckdb-download/duckdb-1.5.6"))
+    os.environ.get("TMP_ROOT") or (ARTIFACTS if LOCAL else tempfile.gettempdir()), "shell-diff")
+REF = os.environ.get("REF", os.path.join(ARTIFACTS, "duckdb-src", "duckdb-2.0.1"))
 # Files whose bytes depend on the library (database files hold its version): compared by
 # existence only.
 OPAQUE_SUFFIXES = (".db", ".duckdb", ".wal", ".parquet")
@@ -128,7 +131,15 @@ def prepare(work, case):
     for name, content in case.get("home", {}).items():
         with open(os.path.join(home, name), "w") as f:
             f.write(content)
-    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "LANG": "en_US.UTF-8"}
+    tmp = os.path.join(work, "tmp")
+    os.mkdir(tmp)
+    # `.web` and `FORMAT WEB` open a page: do nothing instead.
+    openers = os.path.join(work, ".openers")
+    os.mkdir(openers)
+    for name in ("open", "xdg-open"):
+        os.symlink("/usr/bin/true", os.path.join(openers, name))
+    env = {"PATH": openers + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "LANG": "en_US.UTF-8",
+           "TMPDIR": tmp, "TZ": "UTC"}
     env.update(case.get("env", {}))
     return home, env
 
@@ -147,11 +158,11 @@ def written_files(work, case):
             if rel.startswith("home/") and rel[5:] in case.get("home", {}):
                 continue
             with open(path, "rb") as f:
-                data = f.read()
-            if rel.endswith(OPAQUE_SUFFIXES) or ".wal" in rel or rel.endswith(".tmp") or data[8:12] == b"DUCK":
-                result[rel] = b"<opaque>"
-            else:
-                result[rel] = data
+                header = f.read(12)
+                if rel.endswith(OPAQUE_SUFFIXES) or ".wal" in rel or rel.endswith(".tmp") or header[8:12] == b"DUCK":
+                    result[rel] = b"<opaque>"
+                else:
+                    result[rel] = header + f.read()
     return result
 
 
@@ -274,8 +285,14 @@ def run_pty(binary, work, case):
 
 
 def normalize(result, case):
-    # The reference CLI is built from a source tarball, without the release's version.
-    rules = [(re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)"), b"VERSION")]
+    # The reference CLI is built from a source tarball, without the release's version. The
+    # product's name in the startup text and `-version` is ours.
+    rules = [(re.compile(rb"(?:DuckDB|roastedDuck) (?=v\d)"), b"PRODUCT "),
+             (re.compile(rb"\(DuckDB-compatible, "), b"("),
+             (re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)|v2\.0\.1 \(Cyanoptera\)"), b"VERSION")]
+    if case.get("pty"):
+        # The terminal of macOS repeats the return of a newline now and then, for either shell.
+        rules.append((re.compile(rb"\r\r\n"), b"\r\n"))
     rules += [(re.compile(p.encode()), r.encode()) for p, r in case.get("normalize", [])]
     out = dict(result)
     for key in ("stdout", "stderr"):
@@ -293,7 +310,9 @@ def normalize(result, case):
 
 
 def run_case(case, binary, reference, work_root, index):
-    work = os.path.join(work_root, f"case-{index}")
+    # Two invocations may run the same case number. Only delete scratch
+    # directories created by this invocation.
+    work = tempfile.mkdtemp(prefix=f"case-{index}-", dir=work_root)
     runner = run_pty if case.get("pty") else run_pipe
     try:
         ref = normalize(runner(reference, work, case), case)
@@ -314,6 +333,11 @@ def show_bytes(label, data):
         print("  " + repr(line)[1:-1])
 
 
+def split_hint(trace):
+    frames, marker, hint = trace.partition(b"\nhint: ")
+    return frames, marker + hint
+
+
 def known_difference_allowed(case, ref, got):
     if "known" not in case:
         return False
@@ -326,7 +350,10 @@ def known_difference_allowed(case, ref, got):
         return False
     left, left_trace = ref["stderr"].split(marker, 1)
     right, right_trace = got["stderr"].split(marker, 1)
-    if left != right:
+    # The shell's last words follow the frames.
+    left_trace, left_hint = split_hint(left_trace)
+    right_trace, right_hint = split_hint(right_trace)
+    if left != right or left_hint != right_hint:
         return False
 
     def native_frames(data):
@@ -375,7 +402,7 @@ def main():
     parser.add_argument("-k", dest="filter", action="append", default=[],
                         help="run only cases whose name contains this (repeatable)")
     parser.add_argument("--show", action="store_true", help="print both outputs of every case run")
-    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--jobs", type=int, default=2 if LOCAL else 4)
     parser.add_argument("--work", default=DEFAULT_WORK)
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
@@ -392,6 +419,10 @@ def main():
     if args.filter:
         cases = [c for c in cases if any(f in c["name"] for f in args.filter)]
 
+    if not cases:
+        parser.error("no shell cases matched")
+    if LOCAL and not os.environ.get("TMP_ROOT") and args.work == DEFAULT_WORK and not os.path.isdir(ARTIFACTS):
+        parser.error("workspace artifact storage is unavailable")
     binary, reference = os.path.abspath(args.binary), os.path.abspath(args.reference)
     os.makedirs(args.work, exist_ok=True)
     differ = known = 0

@@ -36,30 +36,31 @@ pub fn time_tz_normalized_micros(value: TimeTz) -> i64 {
     time_add_interval(value.time(), offset).0.0
 }
 
-/// `date + days` (DuckDB's `AddOperator<date_t, int32_t>`): infinities stay infinite.
-pub fn date_add_days(date: Date, days: i32) -> Result<Date> {
+/// The smallest finite day sorts below negative infinity. Shifting
+/// a finite date across that sentinel is an out-of-range operation.
+#[inline]
+fn shift_date(date: Date, shifted: Option<i32>) -> Result<Date> {
     if !date.is_finite() {
         return Ok(date);
     }
-    let result = date.0.checked_add(days).map(Date).ok_or_else(date_out_of_range)?;
-    if result.is_finite() {
+    let result = shifted.map(Date).ok_or_else(date_out_of_range)?;
+    if result.is_finite() && (date.0 < Date::NEG_INFINITY.0) == (result.0 < Date::NEG_INFINITY.0) {
         Ok(result)
     } else {
         Err(date_out_of_range())
     }
 }
 
+/// `date + days` (DuckDB's `AddOperator<date_t, int32_t>`): infinities stay infinite.
+#[inline]
+pub fn date_add_days(date: Date, days: i32) -> Result<Date> {
+    shift_date(date, date.0.checked_add(days))
+}
+
 /// `date - days` (DuckDB's `SubtractOperator<date_t, int32_t>`).
+#[inline]
 pub fn date_subtract_days(date: Date, days: i32) -> Result<Date> {
-    if !date.is_finite() {
-        return Ok(date);
-    }
-    let result = date.0.checked_sub(days).map(Date).ok_or_else(date_out_of_range)?;
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err(date_out_of_range())
-    }
+    shift_date(date, date.0.checked_sub(days))
 }
 
 /// `Date::FromDate` with its conversion error.
@@ -88,7 +89,7 @@ pub fn date_add_interval(date: Date, interval: Interval) -> Result<Date> {
             month += 12;
         }
         let day = day.min(Date::month_days(year, month).unwrap_or(31));
-        date_from_ymd(year, month, day)?
+        Date::from_ymd(year, month, day).ok_or_else(date_out_of_range)?
     };
     if interval.days != 0 {
         result = Date(
@@ -132,6 +133,31 @@ pub fn timestamp_add_interval(timestamp: Timestamp, interval: Interval) -> Resul
     timestamp_from_datetime(Date(date.0 + carry), time)
 }
 
+/// A `TIMESTAMP_S` or `TIMESTAMP_MS` value (in units of `precision`) as a TIMESTAMP
+/// (`Cast::Operation<timestamp_sec_t/timestamp_ms_t, timestamp_t>`).
+pub fn timestamp_from_precision(value: i64, precision: i64) -> Result<Timestamp> {
+    use roastedduck_types::timestamp::{US_PRECISION, cast_precision};
+    cast_precision(value, precision, US_PRECISION)
+        .map(Timestamp)
+        .ok_or_else(|| Error::conversion("Could not convert Timestamp to higher precision."))
+}
+
+/// `timestamp_ns + interval` (2.0.1 `Interval::Add(timestamp_ns_t, interval_t)`): the
+/// microseconds move by the interval, the nanoseconds stay.
+pub fn timestamp_ns_add_interval(nanos: i64, interval: Interval) -> Result<i64> {
+    let overflow = || Error::out_of_range("Cannot add interval to timestamp_ns");
+    if !Timestamp(nanos).is_finite() {
+        return Ok(nanos);
+    }
+    // `Timestamp::SplitTime`: floor division.
+    let (micros, part) = (nanos.div_euclid(1000), nanos.rem_euclid(1000));
+    let micros = timestamp_add_interval(Timestamp(micros), interval).map_err(|_| overflow())?;
+    if !micros.is_finite() {
+        return Err(overflow());
+    }
+    roastedduck_types::timestamp::combine_units(micros.0, part, 1000).ok_or_else(overflow)
+}
+
 /// `date + interval` as a TIMESTAMP (DuckDB's `AddOperator<date_t, interval_t, timestamp_t>`).
 pub fn date_add_interval_timestamp(date: Date, interval: Interval) -> Result<Timestamp> {
     if date == Date::INFINITY {
@@ -171,11 +197,28 @@ pub fn timestamp_difference(left: Timestamp, right: Timestamp) -> Result<Interva
     if !left.is_finite() || !right.is_finite() {
         return Err(Error::invalid_input("Cannot subtract infinite timestamps"));
     }
-    let delta = left
-        .0
-        .checked_sub(right.0)
-        .ok_or_else(|| Error::conversion("Timestamp difference is out of bounds"))?;
-    Ok(interval_from_micros(delta))
+    if let Some(delta) = left.0.checked_sub(right.0) {
+        return Ok(interval_from_micros(delta));
+    }
+    // The days between two finite timestamps always fit, even when their microseconds do not.
+    let delta = i128::from(left.0) - i128::from(right.0);
+    let day = i128::from(MICROS_PER_DAY);
+    let out_of_bounds = |_| Error::conversion("Timestamp difference is out of bounds");
+    Ok(Interval {
+        months: 0,
+        days: i32::try_from(delta / day).map_err(out_of_bounds)?,
+        micros: i64::try_from(delta % day).map_err(out_of_bounds)?,
+    })
+}
+
+/// The number of whole units of `micros_per_unit` from `start` to `end` (DuckDB's
+/// `Interval::GetDifferenceInUnits`).
+pub fn difference_in_units(start: i64, end: i64, micros_per_unit: i64) -> Result<i64> {
+    if let Some(delta) = end.checked_sub(start) {
+        return Ok(delta / micros_per_unit);
+    }
+    let units = (i128::from(end) - i128::from(start)) / i128::from(micros_per_unit);
+    i64::try_from(units).map_err(|_| Error::out_of_range("Overflow in the difference of two timestamps"))
 }
 
 /// DuckDB's `Interval::FromMicro`.
@@ -184,15 +227,6 @@ pub fn interval_from_micros(micros: i64) -> Interval {
         months: 0,
         days: (micros / MICROS_PER_DAY) as i32,
         micros: micros % MICROS_PER_DAY,
-    }
-}
-
-/// DuckDB's `Interval::Invert`.
-pub fn interval_invert(interval: Interval) -> Interval {
-    Interval {
-        months: interval.months.wrapping_neg(),
-        days: interval.days.wrapping_neg(),
-        micros: interval.micros.wrapping_neg(),
     }
 }
 
@@ -240,10 +274,10 @@ pub fn interval_multiply_double(interval: Interval, factor: f64) -> Option<Inter
     );
     if sec_remainder.abs() >= Interval::SECS_PER_DAY as f64 {
         let whole_days = (sec_remainder / Interval::SECS_PER_DAY as f64) as i32;
-        days = days.wrapping_add(whole_days);
+        days = days.checked_add(whole_days)?;
         sec_remainder -= (i64::from(whole_days) * Interval::SECS_PER_DAY) as f64;
     }
-    days = days.wrapping_add(day_remainder);
+    days = days.checked_add(day_remainder)?;
     let micros = (interval.micros as f64)
         .mul_add(factor, sec_remainder * Interval::MICROS_PER_SEC as f64)
         .round_ties_even();

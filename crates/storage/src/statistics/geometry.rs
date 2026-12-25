@@ -29,6 +29,17 @@ impl GeometryTypeSet {
     }
 
     /// `AddWKBType`.
+    /// `TryAddWKBType`: false for codes outside the known geometry and vertex types.
+    pub fn try_add_wkb_type(&mut self, wkb_type: i32) -> bool {
+        let vertex = wkb_type / 1000;
+        let geometry = wkb_type % 1000;
+        if !(0..4).contains(&vertex) || !(1..8).contains(&geometry) {
+            return false;
+        }
+        self.sets[vertex as usize] |= 1 << geometry;
+        true
+    }
+
     pub fn add_wkb_type(&mut self, wkb_type: i32) {
         let vertex = ((wkb_type / 1000) % 10) as usize;
         let geometry = (wkb_type % 1000) as u32;

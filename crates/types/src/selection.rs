@@ -47,12 +47,9 @@ impl SelectionVector {
     /// The selection `self ∘ inner`: row `i` maps to `inner[self[i]]`.
     #[must_use]
     pub fn compose(&self, inner: &SelectionVector) -> Self {
-        Self::new(
-            self.indices
-                .iter()
-                .map(|&i| inner.indices[i as usize])
-                .collect::<Vec<_>>(),
-        )
+        Self {
+            indices: Gather::new(&inner.indices, &self.indices).iter().collect(),
+        }
     }
 }
 
@@ -75,6 +72,34 @@ impl Sel<'_> {
             Self::Constant => 0,
             Self::Indices(indices) => indices[row] as usize,
         }
+    }
+}
+
+/// The values of a dictionary's rows. All slots are checked at once: a check per row needs a
+/// panic path, which costs a loop over the rows more than the comparison.
+#[derive(Clone, Copy, Debug)]
+pub struct Gather<'a, T> {
+    values: &'a [T],
+    slots: &'a [u32],
+}
+
+impl<'a, T: Copy> Gather<'a, T> {
+    /// Panics if a slot is out of range.
+    pub fn new(values: &'a [T], slots: &'a [u32]) -> Self {
+        let last = slots.iter().fold(0, |last, &slot| last.max(slot));
+        assert!(
+            slots.is_empty() || (last as usize) < values.len(),
+            "slot {last} of {} values",
+            values.len()
+        );
+        Self { values, slots }
+    }
+
+    pub fn iter(self) -> impl ExactSizeIterator<Item = T> + 'a {
+        self.slots.iter().map(move |&slot| {
+            // SAFETY: `new` checked every slot.
+            unsafe { *self.values.get_unchecked(slot as usize) }
+        })
     }
 }
 

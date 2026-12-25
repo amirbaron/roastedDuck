@@ -13,7 +13,7 @@ use super::node::{
     write_node, write_u16, write_u64,
 };
 
-fn slot_of(owner: Node, offset: usize) -> Slot {
+pub(super) fn slot_of(owner: Node, offset: usize) -> Slot {
     Slot::In {
         owner,
         // segment offsets are below 2056
@@ -21,7 +21,7 @@ fn slot_of(owner: Node, offset: usize) -> Slot {
     }
 }
 
-const fn base_capacity(ty: NType) -> usize {
+pub(super) const fn base_capacity(ty: NType) -> usize {
     match ty {
         NType::Node4 => NODE4_CAPACITY,
         _ => NODE16_CAPACITY,
@@ -33,7 +33,7 @@ fn mask_is_set(bytes: &[u8], byte: u8) -> bool {
     word & (1 << (byte % 64)) != 0
 }
 
-fn mask_set(bytes: &mut [u8], byte: u8, valid: bool) {
+pub(super) fn mask_set(bytes: &mut [u8], byte: u8, valid: bool) {
     let offset = NODE256_CHILDREN + usize::from(byte / 64) * 8;
     let mut word = read_u64(bytes, offset);
     if valid {
@@ -56,13 +56,18 @@ impl Art {
 
     /// The slot of the child of inner node `node` at `byte` (`Node::GetChild`).
     pub(crate) fn get_child(&self, node: Node, byte: u8) -> Result<Option<Slot>> {
+        Ok(self.find_child(node, byte)?.map(|(slot, _)| slot))
+    }
+
+    /// The child of inner node `node` at `byte`, and its slot.
+    pub(crate) fn find_child(&self, node: Node, byte: u8) -> Result<Option<(Slot, Node)>> {
         let ty = node.ntype()?;
         let bytes = self.seg(node)?;
         let offset = match ty {
             NType::Node4 | NType::Node16 => {
                 let children = base_node_children(base_capacity(ty));
                 let count = usize::from(bytes[0]);
-                match (0..count).find(|&i| bytes[1 + i] == byte) {
+                match bytes[1..=count].iter().position(|&key| key == byte) {
                     Some(i) => children + 8 * i,
                     None => return Ok(None),
                 }
@@ -87,12 +92,13 @@ impl Art {
                 )));
             }
         };
-        if !read_node(bytes, offset).has_metadata() {
+        let child = read_node(bytes, offset);
+        if !child.has_metadata() {
             return Err(Error::internal(format!(
                 "empty child for byte {byte} in {ty:?}::GetChild"
             )));
         }
-        Ok(Some(slot_of(node, offset)))
+        Ok(Some((slot_of(node, offset), child)))
     }
 
     /// The first child of inner node `node` at a byte `>= byte`, with that byte

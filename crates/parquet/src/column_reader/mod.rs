@@ -30,6 +30,8 @@ pub struct ReaderContext {
     /// read whole through the external file cache; else each page header is read through
     /// it (`ParquetReaderScanState::prefetch_mode`).
     pub prefetch: bool,
+    /// What happens to invalid UTF-8 in VARCHAR columns (`utf8_validation`).
+    pub utf8_validation: crate::schema::Utf8Validation,
 }
 
 /// A node of the reader tree.
@@ -45,6 +47,57 @@ pub enum ColumnReader {
     Geometry(Box<GeometryReader>),
     /// `VariantColumnReader`.
     Variant(Box<VariantReader>),
+    /// An INT96 column read as STRUCT(date DATE, time `TIME_NS`) (`int96_as='struct'`: an
+    /// `ExpressionColumnReader` with `__internal_int96_as_struct` over the raw 12 bytes).
+    Int96Struct(Box<Int96StructReader>),
+}
+
+/// The reader of an INT96 column as STRUCT(date, time): the raw 12 bytes are read as a
+/// BLOB and split into the Julian day and the nanoseconds of the day.
+#[derive(Debug)]
+pub struct Int96StructReader {
+    blob: LeafReader,
+    logical_type: LogicalType,
+}
+
+impl Int96StructReader {
+    fn read(
+        &mut self,
+        num_values: usize,
+        defines: &mut [u8],
+        repeats: &mut [u8],
+        result: &mut Vector,
+    ) -> Result<usize> {
+        use roastedduck_types::{Date, TimeNs, Value};
+        let mut blobs = Vector::flat(LogicalType::BLOB, roastedduck_common::STANDARD_VECTOR_SIZE);
+        let read = self.blob.read(num_values, defines, repeats, &mut blobs)?;
+        if result.logical_type() != &self.logical_type {
+            *result = Vector::flat(
+                self.logical_type.clone(),
+                roastedduck_common::STANDARD_VECTOR_SIZE,
+            );
+        }
+        for row in 0..read {
+            if blobs.is_null(row) {
+                result.set_value(row, &Value::null(self.logical_type.clone()))?;
+                continue;
+            }
+            let bytes = blobs.string_bytes(row);
+            if bytes.len() != 12 {
+                return Err(Error::invalid_input("Int96 timestamp is out of range"));
+            }
+            let date = values::impala_to_date(bytes)?;
+            let time = values::impala_to_time_ns(bytes)?;
+            result.set_value(
+                row,
+                &Value::struct_value(vec![
+                    ("date".into(), Value::date(Date(date))),
+                    ("time".into(), Value::time_ns(TimeNs(time))),
+                ]),
+            )?;
+        }
+        Ok(read)
+    }
 }
 
 /// The reader of a VARIANT column (`VariantColumnReader`): its `metadata`, `value` and
@@ -89,7 +142,7 @@ impl VariantReader {
                 "The shredded Variant column did not contain the same amount of values for 'typed_value' and 'value'",
             ));
         }
-        crate::variant::read::convert_column(
+        crate::variant_reader::convert_column(
             &vectors[self.metadata_index],
             &vectors[self.value_index],
             typed_value,
@@ -105,8 +158,6 @@ impl VariantReader {
 pub struct GeometryReader {
     blob: LeafReader,
     logical_type: LogicalType,
-    /// The BLOB values of the last read.
-    scratch: Option<Vector>,
 }
 
 impl GeometryReader {
@@ -117,12 +168,10 @@ impl GeometryReader {
         repeats: &mut [u8],
         result: &mut Vector,
     ) -> Result<usize> {
-        let mut blobs = self.scratch.take().unwrap_or_else(|| {
-            Vector::flat(
-                self.blob.logical_type().clone(),
-                roastedduck_common::STANDARD_VECTOR_SIZE,
-            )
-        });
+        let mut blobs = Vector::flat(
+            self.blob.logical_type().clone(),
+            roastedduck_common::STANDARD_VECTOR_SIZE,
+        );
         let read = self.blob.read(num_values, defines, repeats, &mut blobs)?;
         if result.logical_type() != &self.logical_type || result.kind() != roastedduck_types::VectorKind::Flat
         {
@@ -143,7 +192,6 @@ impl GeometryReader {
             let stored = result.add_string(&converted);
             result.values_mut::<roastedduck_types::StringT>()[row] = stored;
         }
-        self.scratch = Some(blobs);
         Ok(read)
     }
 }
@@ -172,21 +220,32 @@ impl ColumnReader {
                 Ok(Self::Geometry(Box::new(GeometryReader {
                     blob: LeafReader::new(context, blob)?,
                     logical_type: schema.logical_type.clone(),
-                    scratch: None,
                 })))
             }
             SchemaKind::Variant => {
-                let child = |name: &str| schema.children.iter().position(|child| child.name == name);
-                let (Some(metadata_index), Some(value_index)) = (child("metadata"), child("value")) else {
+                // `CreateReaderRecursive` and the `VariantColumnReader` constructor: the first
+                // two children are 'metadata' and 'value', in either order.
+                if schema.children.len() < 2 {
                     return Err(Error::internal(
-                        "The Variant column must have 'metadata' and 'value' as the first two columns",
-                    ));
-                };
-                if metadata_index > 1 || value_index > 1 {
-                    return Err(Error::internal(
-                        "The Variant column must have 'metadata' and 'value' as the first two columns",
+                        "VARIANT schema type used for a non-variant type column",
                     ));
                 }
+                let (metadata_index, value_index) = match (
+                    schema.children[0].name.as_bytes(),
+                    schema.children[1].name.as_bytes(),
+                ) {
+                    (b"metadata", b"value") => (0, 1),
+                    (b"value", b"metadata") => (1, 0),
+                    _ => {
+                        return Err(Error::new_bytes(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Failed to read file \"{}\": the Variant column must have 'metadata' and 'value' as the first two columns",
+                                context.file_name
+                            ),
+                        ));
+                    }
+                };
                 let children = schema
                     .children
                     .iter()
@@ -201,6 +260,15 @@ impl ColumnReader {
             }
             SchemaKind::Column => {
                 if schema.children.is_empty() {
+                    if schema.parquet_type == crate::thrift::Type::INT96 && schema.logical_type.is_struct() {
+                        // `CreateInt96StructReader`: the raw INT96 value read as a BLOB.
+                        let mut blob_schema = schema.clone();
+                        blob_schema.logical_type = LogicalType::BLOB;
+                        return Ok(Self::Int96Struct(Box::new(Int96StructReader {
+                            blob: LeafReader::new(context, &blob_schema)?,
+                            logical_type: schema.logical_type.clone(),
+                        })));
+                    }
                     return Ok(Self::Leaf(Box::new(LeafReader::new(context, schema)?)));
                 }
                 let mut children: Vec<Option<ColumnReader>> = Vec::with_capacity(schema.children.len());
@@ -227,7 +295,7 @@ impl ColumnReader {
                             .ok_or_else(|| Error::internal("LIST reader without a child"))?;
                         Ok(Self::List(Box::new(ListReader::new(schema, child))))
                     }
-                    roastedduck_types::LogicalTypeId::Struct => {
+                    roastedduck_types::LogicalTypeId::Struct | roastedduck_types::LogicalTypeId::Tuple => {
                         Ok(Self::Struct(StructReader::new(schema, children)))
                     }
                     _ => Err(Error::internal(
@@ -246,6 +314,7 @@ impl ColumnReader {
             Self::Struct(node) => node.logical_type().clone(),
             Self::RowNumber(_) => LogicalType::BIGINT,
             Self::Geometry(reader) => reader.logical_type.clone(),
+            Self::Int96Struct(reader) => reader.logical_type.clone(),
             Self::Variant(_) => LogicalType::variant(),
         }
     }
@@ -260,6 +329,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => leaf.initialize_read(row_group),
             Self::Geometry(reader) => reader.blob.initialize_read(row_group),
+            Self::Int96Struct(reader) => reader.blob.initialize_read(row_group),
             Self::Variant(reader) => reader
                 .children
                 .iter_mut()
@@ -267,6 +337,24 @@ impl ColumnReader {
             Self::List(list) => list.initialize_read(row_group_index, row_group, context),
             Self::Struct(node) => node.initialize_read(row_group_index, row_group, context),
             Self::RowNumber(reader) => {
+                // The row numbers come from the row count without reading a column chunk:
+                // every column chunk has a value (or NULL) per row, so it cannot have fewer
+                // values than the row group has rows.
+                for column in &row_group.columns {
+                    if let Some(meta) = &column.meta_data
+                        && meta.num_values < row_group.num_rows
+                    {
+                        return Err(Error::new_bytes(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Failed to read file \"{}\": metadata is corrupt. Column has {} values but row group has {} rows",
+                                context.file_name,
+                                meta.num_values,
+                                row_group.num_rows
+                            ),
+                        ));
+                    }
+                }
                 reader.row_group_offset = context
                     .metadata
                     .row_groups
@@ -291,6 +379,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => leaf.read(num_values, defines, repeats, result),
             Self::Geometry(reader) => reader.read(num_values, defines, repeats, result),
+            Self::Int96Struct(reader) => reader.read(num_values, defines, repeats, result),
             Self::Variant(reader) => reader.read(num_values, defines, repeats, result),
             Self::List(list) => list.read(num_values, defines, repeats, result),
             Self::Struct(node) => node.read(num_values, defines, repeats, result),
@@ -310,6 +399,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => leaf.skip(num_values),
             Self::Geometry(reader) => reader.blob.skip(num_values),
+            Self::Int96Struct(reader) => reader.blob.skip(num_values),
             Self::Variant(reader) => reader
                 .children
                 .iter_mut()
@@ -325,6 +415,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => Ok(leaf.group_rows_available()),
             Self::Geometry(reader) => Ok(reader.blob.group_rows_available()),
+            Self::Int96Struct(reader) => Ok(reader.blob.group_rows_available()),
             Self::Variant(reader) => reader
                 .children
                 .first()
@@ -347,6 +438,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => leaf.register_prefetch(buffer, file, allow_merge),
             Self::Geometry(reader) => reader.blob.register_prefetch(buffer, file, allow_merge),
+            Self::Int96Struct(reader) => reader.blob.register_prefetch(buffer, file, allow_merge),
             Self::Variant(reader) => reader
                 .children
                 .iter()
@@ -367,6 +459,7 @@ impl ColumnReader {
         match self {
             Self::Leaf(leaf) => leaf.attach_read_head(buffer),
             Self::Geometry(reader) => reader.blob.attach_read_head(buffer),
+            Self::Int96Struct(reader) => reader.blob.attach_read_head(buffer),
             Self::Variant(reader) => reader
                 .children
                 .iter_mut()
@@ -381,26 +474,47 @@ impl ColumnReader {
         }
     }
 
-    /// The compressed bytes this reader reads from the current row group.
-    pub fn total_compressed_size(&self) -> u64 {
+    /// `GatherColumnChunks`: the column chunks this reader reads.
+    pub fn gather_column_chunks(&self, column_chunks: &mut Vec<usize>) {
         match self {
-            Self::Leaf(leaf) => leaf.total_compressed_size(),
-            Self::Geometry(reader) => reader.blob.total_compressed_size(),
-            Self::Variant(reader) => reader
-                .children
-                .iter()
-                .map(ColumnReader::total_compressed_size)
-                .sum(),
-            Self::List(list) => list.total_compressed_size(),
-            Self::Struct(node) => node.total_compressed_size(),
-            Self::RowNumber(_) => 0,
+            Self::Leaf(leaf) => column_chunks.push(leaf.column_index()),
+            Self::Geometry(reader) => column_chunks.push(reader.blob.column_index()),
+            Self::Int96Struct(reader) => column_chunks.push(reader.blob.column_index()),
+            Self::Variant(reader) => {
+                for child in &reader.children {
+                    child.gather_column_chunks(column_chunks);
+                }
+            }
+            Self::List(list) => list.child().gather_column_chunks(column_chunks),
+            Self::Struct(node) => {
+                for child in node.children.iter().flatten() {
+                    child.gather_column_chunks(column_chunks);
+                }
+            }
+            Self::RowNumber(_) => {}
+        }
+    }
+
+    /// `InitializePageIndex`: the readers of non-repeated column chunks with an
+    /// `OffsetIndex` skip the pages without rows that may match. Lists skip by reading.
+    pub fn initialize_page_index(&mut self, page_index: &Arc<crate::page_index::RowGroupPageIndex>) {
+        match self {
+            Self::Leaf(leaf) => leaf.initialize_page_index(page_index),
+            Self::Geometry(reader) => reader.blob.initialize_page_index(page_index),
+            Self::Int96Struct(reader) => reader.blob.initialize_page_index(page_index),
+            Self::Variant(reader) => {
+                for child in &mut reader.children {
+                    child.initialize_page_index(page_index);
+                }
+            }
+            Self::Struct(node) => {
+                for child in node.children.iter_mut().flatten() {
+                    child.initialize_page_index(page_index);
+                }
+            }
+            Self::List(_) | Self::RowNumber(_) => {}
         }
     }
 }
 
-/// The struct fields to read below a column (DuckDB's nested `ColumnIndex`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChildProjection {
-    pub index: usize,
-    pub children: Vec<ChildProjection>,
-}
+pub use roastedduck_csv::multi_file::column_mapper::ChildProjection;

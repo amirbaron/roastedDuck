@@ -63,6 +63,11 @@ class Endpoint:
         if upper.startswith('SHOW SERVER_VERSION_NUM'):return [('server_version_num',25)],['170011'],'SHOW'
         if upper.startswith('SELECT VERSION()'):return [('version',25),('count',20)],['PostgreSQL 17.11 fixture','1'],'SELECT 1'
         if upper.startswith('SELECT TO_REGCLASS'):return [('to_regclass',2205)],[None],'SELECT 1'
+        if upper.startswith('SELECT DATCOLLATE'):
+            # C++ also asks for the time zone, and does not use it.
+            values=['C','C','c',None,'UTF8','UTC'][:6 if 'CURRENT_SETTING' in upper else 5]
+            return [(f'c{n}',25) for n in range(len(values))],values,'SELECT 1'
+        if upper.startswith('COPY (SELECT 1)'):return [],[],'COPY 1'
         if upper=='SELECT 1':return [('?column?',23)],['1'],'SELECT 1'
         if upper.startswith(('BEGIN','COMMIT','ROLLBACK','DISCARD','SET ')):return [],[],upper.split()[0]
         raise AssertionError('Unexpected fixture SQL: '+sql[:180])
@@ -82,7 +87,13 @@ class Endpoint:
     def authenticate(self,conn,startup):
         message(conn,b'R',I(3));kind,password=packet(conn);assert kind==b'p'
         self.tokens.append(validate(password.rstrip(b'\0').decode(),self.port));message(conn,b'R',I(0));return True
-    def copy_query(self,conn,sql):return False
+    def copy_query(self,conn,sql):
+        if not sql.strip().upper().startswith('COPY (SELECT 1)'):return False
+        time.sleep(1.1);self.copy_out(conn,I(1));return True
+    def copy_out(self,conn,value):
+        message(conn,b'H',b'\x01'+H(1)+H(1))
+        message(conn,b'd',b'PGCOPY\n\xff\r\n\0'+I(0)+I(0)+H(1)+I(len(value))+value+struct.pack('!h',-1))
+        message(conn,b'c');message(conn,b'C',b'COPY 1\0')
     def client(self,conn):
         statements={};portals={};state=b'I'
         try:
@@ -103,7 +114,6 @@ class Endpoint:
                         columns,values,tag=self.shape(sql)
                         if tag=='BEGIN':state=b'T'
                         if tag in ('COMMIT','ROLLBACK'):state=b'I'
-                        if sql.strip().upper()=='SELECT 1' and state==b'T':time.sleep(1.1)
                         if columns:self.describe(conn,columns);self.rows(conn,columns,values)
                         message(conn,b'C',tag.encode()+b'\0')
                     message(conn,b'Z',state)

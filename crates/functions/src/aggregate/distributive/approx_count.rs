@@ -1,38 +1,59 @@
-//! `approx_count_distinct` and DuckDB's `HyperLogLog` sketch (`approx_count.cpp`,
-//! `common/types/hyperloglog.cpp`), bit-exact: 64 registers indexed by the low 6 bits of
-//! DuckDB's hash, estimated with Ertl's improved estimator.
+//! `approx_count_distinct` and DuckDB's `HyperLogLogP` sketches (`approx_count.cpp`,
+//! `common/types/hyperloglog.hpp`), bit-exact: `2^P` registers indexed by the low `P` bits
+//! of DuckDB's hash, estimated with Ertl's improved estimator. 2.0.1's aggregate uses
+//! precision 10; distinct statistics keep precision 6.
 
-use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
 use roastedduck_row::hash::hash_vector;
 use roastedduck_types::{LogicalType, Vector};
 
-/// DuckDB's `HyperLogLog` (format `HLL_V2`): `M = 2^P` one-byte registers.
+use crate::aggregate::nested::list::{append_list, list_parts};
+
+/// DuckDB 2.0.1's `HyperLogLogP<P>`: `M = 2^P` one-byte registers (`M` is passed along
+/// because array lengths cannot be computed from a const parameter yet).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HyperLogLog {
-    registers: [u8; Self::M],
+pub struct HyperLogLogP<const P: u32, const M: usize> {
+    registers: [u8; M],
 }
 
-impl Default for HyperLogLog {
+/// DuckDB's `HyperLogLog` (`HyperLogLogP<6>`, the format `HLL_V2` of distinct statistics).
+pub type HyperLogLog = HyperLogLogP<6, 64>;
+
+/// The sketch of 2.0.1's `approx_count_distinct` (`ApproxCountDistinctHLL`).
+pub type ApproxCountDistinctHll = HyperLogLogP<10, 1024>;
+
+impl<const P: u32, const M: usize> Default for HyperLogLogP<P, M> {
     fn default() -> Self {
-        Self {
-            registers: [0; Self::M],
-        }
+        Self { registers: [0; M] }
     }
 }
 
-impl HyperLogLog {
-    const P: u32 = 6;
-    const Q: u32 = 64 - Self::P;
-    const M: usize = 1 << Self::P;
+impl<const P: u32, const M: usize> HyperLogLogP<P, M> {
+    const Q: u32 = 64 - P;
     const ALPHA: f64 = 0.721_347_520_444_481_7;
+    /// The precision (`PRECISION`).
+    pub const PRECISION: u32 = P;
+
+    /// Register `index` (`GetRegister`).
+    pub fn register(&self, index: usize) -> u8 {
+        self.registers[index]
+    }
+
+    /// Sets register `index` (`SetRegister`).
+    pub fn set_register(&mut self, index: usize, value: u8) {
+        self.registers[index] = value;
+    }
 
     /// Adds an element by its hash (`InsertElement`).
     #[inline]
     pub fn insert_hash(&mut self, hash: u64) {
-        let index = (hash & ((1 << Self::P) - 1)) as usize;
-        let rest = (hash >> Self::P) | (1u64 << Self::Q);
+        let index = (hash & ((1 << P) - 1)) as usize;
+        let rest = (hash >> P) | (1u64 << Self::Q);
         let zeros = (rest.trailing_zeros() + 1) as u8;
         self.registers[index] = self.registers[index].max(zeros);
     }
@@ -51,7 +72,7 @@ impl HyperLogLog {
 
     /// The estimated number of distinct elements (`Count`).
     pub fn count(&self) -> u64 {
-        let mut counts = [0u32; Self::Q as usize + 2];
+        let mut counts = [0u32; 66];
         for &register in &self.registers {
             counts[usize::from(register)] += 1;
         }
@@ -59,7 +80,7 @@ impl HyperLogLog {
     }
 
     fn estimate_cardinality(counts: &[u32]) -> i64 {
-        let m = Self::M as f64;
+        let m = M as f64;
         let q = Self::Q as usize;
         let mut z = m * tau((m - f64::from(counts[q])) / m);
         for k in (1..=q).rev() {
@@ -113,17 +134,17 @@ fn tau(mut x: f64) -> f64 {
 struct ApproxCountDistinct;
 
 impl Aggregate for ApproxCountDistinct {
-    type State = HyperLogLog;
+    type State = ApproxCountDistinctHll;
 
-    fn initialize(&self) -> HyperLogLog {
-        HyperLogLog::default()
+    fn initialize(&self) -> ApproxCountDistinctHll {
+        ApproxCountDistinctHll::default()
     }
 
     fn update(
         &self,
         inputs: &[Vector],
         _: AggregateInput<'_>,
-        states: &mut States<'_, HyperLogLog>,
+        states: &mut States<'_, ApproxCountDistinctHll>,
         count: usize,
     ) -> Result<()> {
         let input = &inputs[0];
@@ -146,19 +167,101 @@ impl Aggregate for ApproxCountDistinct {
         Ok(())
     }
 
-    fn combine(&self, source: &HyperLogLog, target: &mut HyperLogLog, _: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &ApproxCountDistinctHll,
+        target: &mut ApproxCountDistinctHll,
+        _: AggregateInput<'_>,
+    ) -> Result<()> {
         target.merge(source);
         Ok(())
     }
 
     fn finalize(
         &self,
-        state: &mut HyperLogLog,
+        state: &mut ApproxCountDistinctHll,
         _: AggregateInput<'_>,
         result: &mut Vector,
         row: usize,
     ) -> Result<()> {
         result.values_mut::<i64>()[row] = state.count() as i64;
+        Ok(())
+    }
+
+    // 2.0.1 `ApproxCountDistinctGetStateType`: the sketch itself,
+    // `STRUCT(precision UTINYINT, registers UTINYINT[])`; an empty sketch is exported as is.
+    fn state_type(&self, _: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(LogicalType::struct_type(vec![
+            ("precision".into(), LogicalType::UTINYINT),
+            ("registers".into(), LogicalType::list(LogicalType::UTINYINT)),
+        ])))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |_| ApproxCountDistinctHll::PRECISION as u8);
+        for (row, state) in states.iter() {
+            let registers = state.registers();
+            append_list(
+                &mut fields[1],
+                row,
+                |child, offset| {
+                    child.values_mut::<u8>()[offset..offset + registers.len()].copy_from_slice(registers);
+                    Ok(())
+                },
+                registers.len(),
+            )?;
+        }
+        Ok(())
+    }
+
+    // `ApproxCountDistinctImportState`.
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        let invalid = |message: String| Error::invalid_input(format!("Invalid approx_count_distinct state - {message}"));
+        let fields = states.fields(values)?;
+        let precisions = fields[0].unified::<u8>();
+        let (entries, elements, _) = list_parts(&fields[1])?;
+        let elements = elements.unified::<u8>();
+        let limit = 64 - ApproxCountDistinctHll::PRECISION + 1;
+        for (row, state) in states.iter_mut() {
+            let (Some(precision), Some(entry)) = (precisions.get(row), entries.get(row)) else {
+                return Err(invalid("the state fields cannot be NULL".to_owned()));
+            };
+            if u32::from(precision) != ApproxCountDistinctHll::PRECISION {
+                return Err(invalid(format!(
+                    "expected precision {}, got {precision}",
+                    ApproxCountDistinctHll::PRECISION
+                )));
+            }
+            let registers = entry.range();
+            if registers.len() != state.registers().len() {
+                return Err(invalid(format!(
+                    "expected {} registers, got {}",
+                    state.registers().len(),
+                    registers.len()
+                )));
+            }
+            for (index, element) in registers.enumerate() {
+                let Some(register) = elements.get(element) else {
+                    return Err(invalid("the registers cannot be NULL".to_owned()));
+                };
+                // A register holds the position of the first set bit of a hash, at most Q + 1.
+                if u32::from(register) > limit {
+                    return Err(invalid(format!("register value {register} exceeds {limit}")));
+                }
+                state.set_register(index, register);
+            }
+        }
         Ok(())
     }
 }

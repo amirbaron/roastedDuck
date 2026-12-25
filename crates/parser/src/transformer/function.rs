@@ -100,18 +100,20 @@ fn new_window(
     name: &[u8],
 ) -> WindowExpression {
     WindowExpression {
-        function_name: name.to_ascii_lowercase().into(),
-        schema,
-        catalog,
-        children: Vec::new(),
+        qualified_name: roastedduck_ast::QualifiedName::from_parts(
+            catalog,
+            &roastedduck_ast::SchemaKey::new(schema),
+            name.to_ascii_lowercase(),
+        ),
+        arguments: Vec::new(),
         partitions: Vec::new(),
         orders: Vec::new(),
         start: WindowBoundary::Invalid,
         end: WindowBoundary::Invalid,
         start_expr: None,
         end_expr: None,
-        offset_expr: None,
-        default_expr: None,
+        has_ignore_nulls: false,
+        is_legacy_function_call: false,
         ignore_nulls: false,
         filter_expr: None,
         exclude_clause: WindowExcludeMode::NoOther,
@@ -236,15 +238,6 @@ impl<'a> Transformer<'a> {
         } else {
             WindowExcludeMode::NoOther
         };
-        if expr.exclude_clause != WindowExcludeMode::NoOther
-            && !expr.arg_orders.is_empty()
-            && !is_excludable_window_function(window_type_of(expr))?
-        {
-            return Err(Error::parser(roastedduck_common::byte_format!(
-                "EXCLUDE is not supported for the window function \"{}\"",
-                expr.function_name
-            )));
-        }
         Ok(())
     }
 
@@ -377,7 +370,7 @@ impl<'a> Transformer<'a> {
                     let nulls = build::varchar_constant(order_by.null_order.name());
                     let unordered = build::function_full(
                         catalog.clone(),
-                        schema.clone(),
+                        &roastedduck_ast::SchemaKey::new(&schema),
                         &lowercase_name,
                         std::mem::take(&mut children),
                         filter.take(),
@@ -396,13 +389,13 @@ impl<'a> Transformer<'a> {
                 let [child]: [ParsedExpression; 1] = children
                     .try_into()
                     .map_err(|_| Error::parser("Wrong number of arguments provided to DATE function"))?;
-                return Ok(build::cast(LogicalType::DATE, child, false));
+                return Ok(build::cast(&LogicalType::DATE, child, false));
             }
             _ => {}
         }
         let mut function = build::function_full(
             catalog,
-            schema,
+            &roastedduck_ast::SchemaKey::new(schema),
             &lowercase_name,
             children,
             filter,
@@ -423,7 +416,7 @@ impl<'a> Transformer<'a> {
         catalog: roastedduck_common::ByteString,
         schema: roastedduck_common::ByteString,
         lowercase_name: &[u8],
-        mut children: Vec<ParsedExpression>,
+        children: Vec<ParsedExpression>,
     ) -> Result<ParsedExpression> {
         if self.in_window_definition() {
             return Err(Error::parser(
@@ -434,75 +427,20 @@ impl<'a> Transformer<'a> {
         if win_fun_type == ExpressionType::Invalid {
             return Err(Error::internal("Unknown/unsupported window function"));
         }
-        if win_fun_type != ExpressionType::WindowAggregate && root.agg_distinct {
-            return Err(Error::parser(
-                "DISTINCT is not implemented for non-aggregate window functions!",
-            ));
-        }
-        if !root.agg_order.is_empty() && !is_orderable_window_function(win_fun_type)? {
-            return Err(Error::parser(roastedduck_common::byte_format!(
-                "ORDER BY is not supported for the window function \"{lowercase_name}\""
-            )));
-        }
-        if win_fun_type != ExpressionType::WindowAggregate && root.agg_filter.is_some() {
-            return Err(Error::parser(
-                "FILTER is not implemented for non-aggregate window functions!",
-            ));
-        }
         if root.export_state {
             return Err(Error::parser(
                 "EXPORT_STATE is not supported for window functions!",
             ));
         }
-        if win_fun_type == ExpressionType::WindowAggregate && root.agg_ignore_nulls != IgnoreNulls::Default {
-            return Err(Error::parser(
-                "RESPECT/IGNORE NULLS is not supported for windowed aggregates",
-            ));
-        }
         let mut expr = new_window(catalog, schema, lowercase_name);
+        expr.has_ignore_nulls = root.agg_ignore_nulls != IgnoreNulls::Default;
         expr.ignore_nulls = root.agg_ignore_nulls == IgnoreNulls::Ignore;
         expr.distinct = root.agg_distinct;
         expr.filter_expr = self.transform_opt_boxed(root.agg_filter.as_ref())?;
         if !root.agg_order.is_empty() {
             self.transform_order_by(&root.agg_order, &mut expr.arg_orders)?;
         }
-        if win_fun_type == ExpressionType::WindowAggregate {
-            expr.children = children;
-        } else {
-            let count = children.len();
-            let mut rest = children.drain(..);
-            if let Some(first) = rest.next() {
-                expr.children.push(first);
-            }
-            match win_fun_type {
-                ExpressionType::WindowLead | ExpressionType::WindowLag => {
-                    expr.offset_expr = rest.next().map(Box::new);
-                    expr.default_expr = rest.next().map(Box::new);
-                    if count > 3 {
-                        return Err(Error::parser(roastedduck_common::byte_format!(
-                            "Incorrect number of parameters for function {lowercase_name}"
-                        )));
-                    }
-                }
-                ExpressionType::WindowNthValue => {
-                    if let Some(second) = rest.next() {
-                        expr.children.push(second);
-                    }
-                    if count > 2 {
-                        return Err(Error::parser(roastedduck_common::byte_format!(
-                            "Incorrect number of parameters for function {lowercase_name}"
-                        )));
-                    }
-                }
-                _ => {
-                    if count > 1 {
-                        return Err(Error::parser(roastedduck_common::byte_format!(
-                            "Incorrect number of parameters for function {lowercase_name}"
-                        )));
-                    }
-                }
-            }
-        }
+        expr.arguments = children.into_iter().map(roastedduck_ast::FunctionArgument::from_child).collect();
         let mut window_spec = over;
         if let Some(name) = &window_spec.name {
             window_spec = *self.frame().window_clauses.get(name).ok_or_else(|| {
@@ -539,10 +477,4 @@ impl<'a> Transformer<'a> {
         set_location(&mut result, root.location);
         Ok(result)
     }
-}
-
-/// The expression type a window expression was created with; the window function's
-/// name determines it.
-fn window_type_of(expr: &WindowExpression) -> ExpressionType {
-    window_to_expression_type(&expr.function_name)
 }

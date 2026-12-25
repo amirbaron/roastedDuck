@@ -3,8 +3,8 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_ast::QueryNode;
 use roastedduck_ast::keyword::write_optionally_quoted_bytes;
+use roastedduck_ast::{QueryNode, SchemaKey};
 use roastedduck_catalog::CatalogEntry;
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Result, byte_format};
 use roastedduck_types::LogicalType;
@@ -21,7 +21,8 @@ pub const DUMMY_NAME: &str = "0_macro_parameters";
 #[derive(Clone, Debug, Default)]
 pub struct BindingAlias {
     pub catalog: ByteString,
-    pub schema: ByteString,
+    /// The key of the schema qualification (a nested schema's whole path).
+    pub schema: SchemaKey,
     pub alias: ByteString,
 }
 
@@ -33,10 +34,10 @@ impl BindingAlias {
         }
     }
 
-    pub fn qualified(catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>, alias: impl AsRef<[u8]>) -> Self {
+    pub fn qualified(catalog: impl AsRef<[u8]>, schema: SchemaKey, alias: impl AsRef<[u8]>) -> Self {
         Self {
             catalog: catalog.as_ref().into(),
-            schema: schema.as_ref().into(),
+            schema,
             alias: alias.as_ref().into(),
         }
     }
@@ -45,12 +46,37 @@ impl BindingAlias {
         !self.alias.is_empty()
     }
 
-    /// Whether this alias is what `other` refers to: `tbl` matches `catalog.schema.tbl`,
-    /// but `schema2.tbl` does not match `schema.tbl`.
+    /// Whether this alias is what `other` refers to (`BindingAlias::Matches`): `tbl` matches
+    /// `catalog.schema.tbl`, and `schema2.tbl` matches `catalog.schema1.schema2.tbl`, but
+    /// `schema1.tbl` does not (the reference's schema qualification must end this
+    /// binding's schema path).
     pub fn matches(&self, other: &Self) -> bool {
-        (other.catalog.is_empty() || self.catalog.eq_ignore_ascii_case(&other.catalog))
-            && (other.schema.is_empty() || self.schema.eq_ignore_ascii_case(&other.schema))
-            && self.alias.eq_ignore_ascii_case(&other.alias)
+        if !self.alias.eq_ignore_ascii_case(&other.alias) {
+            return false;
+        }
+        if !other.catalog.is_empty() && !self.catalog.eq_ignore_ascii_case(&other.catalog) {
+            return false;
+        }
+        let path = self.schema.path();
+        let other_path = other.schema.path();
+        other_path.len() <= path.len()
+            && other_path
+                .iter()
+                .rev()
+                .zip(path.iter().rev())
+                .all(|(reference, schema)| reference.eq_ignore_ascii_case(schema))
+    }
+
+    /// The catalog, the schema path and the alias: the qualification a column reference
+    /// to this binding carries (`BindContext::CreateColumnReference`).
+    pub fn qualified_parts(&self) -> Vec<ByteString> {
+        let mut parts = Vec::with_capacity(3);
+        if !self.catalog.is_empty() {
+            parts.push(self.catalog.clone());
+        }
+        parts.extend(self.schema.path());
+        parts.push(self.alias.clone());
+        parts
     }
 }
 
@@ -63,15 +89,15 @@ impl PartialEq for BindingAlias {
 }
 
 impl BindingAlias {
+    /// `BindingAlias::ToString`: the catalog, each schema of the path and the alias.
     pub fn to_bytes(&self) -> ByteString {
         let mut out = ByteString::new();
-        for part in [&self.catalog, &self.schema] {
-            if !part.is_empty() {
-                out.push_bytes(write_optionally_quoted_bytes(part));
+        for part in self.qualified_parts() {
+            if !out.is_empty() {
                 out.push(b'.');
             }
+            out.push_bytes(write_optionally_quoted_bytes(&part));
         }
-        out.push_bytes(write_optionally_quoted_bytes(&self.alias));
         out
     }
 }
@@ -132,6 +158,8 @@ pub enum BindingKind {
 /// A relation in scope and its columns (DuckDB's `Binding`).
 #[derive(Clone, Debug)]
 pub struct Binding {
+    /// Rows from this binding may be absent on one side of an outer or positional join.
+    pub null_extended: bool,
     pub kind: BindingKind,
     pub alias: BindingAlias,
     /// The table index of the relation's columns.
@@ -139,9 +167,8 @@ pub struct Binding {
     pub types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
     name_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
-    /// The catalog and schema of the binding's catalog entry (DuckDB reads them from
-    /// `GetStandardEntry()->ParentCatalog()` / `ParentSchema()`), whatever its alias.
-    pub entry_parent: Option<(ByteString, ByteString)>,
+    /// The names added by [`Binding::add_column_alias`].
+    column_aliases: Vec<(ByteString, u64)>,
 }
 
 impl Binding {
@@ -154,13 +181,14 @@ impl Binding {
         index: u64,
     ) -> Result<Self> {
         let mut binding = Self {
+            null_extended: false,
             kind,
             alias,
             index,
             types,
             names,
             name_map: CaseInsensitiveMap::default(),
-            entry_parent: None,
+            column_aliases: Vec::new(),
         };
         binding.initialize()?;
         if let BindingKind::Table { virtual_columns, .. } = &binding.kind {
@@ -213,6 +241,25 @@ impl Binding {
     /// The alias (DuckDB's `GetAlias`).
     pub fn alias_name(&self) -> &ByteString {
         &self.alias.alias
+    }
+
+    /// Makes column `column_index` also reachable as `column_alias`, unless a column has
+    /// that name already (DuckDB's `AddColumnAlias`); `*` still only expands `names`.
+    pub fn add_column_alias(&mut self, column_alias: ByteString, column_index: u64) {
+        if !self.name_map.contains_key(&column_alias) {
+            self.name_map.insert(column_alias.clone(), column_index);
+            self.column_aliases.push((column_alias, column_index));
+        }
+    }
+
+    /// The spelling under which `column_name` names column `column_index` (DuckDB's
+    /// `GetRegisteredColumnName`): the column's own name, or its alias.
+    pub fn registered_column_name(&self, column_name: &[u8], column_index: u64) -> Option<&ByteString> {
+        self.column_aliases
+            .iter()
+            .find(|(alias, index)| *index == column_index && alias.eq_ignore_ascii_case(column_name))
+            .map(|(alias, _)| alias)
+            .or_else(|| self.names.get(column_index as usize))
     }
 
     /// The index of `column_name` (case-insensitive).
@@ -291,7 +338,9 @@ impl Binding {
             let index = column_index as usize;
             let ty = self.types.get(index).cloned().unwrap_or_default();
             let name = if alias.is_empty() {
-                self.names.get(index).cloned().unwrap_or_default()
+                self.registered_column_name(column_name, column_index)
+                    .cloned()
+                    .unwrap_or_default()
             } else {
                 roastedduck_common::ByteString::from(alias)
             };
@@ -342,13 +391,6 @@ impl Binding {
         })?;
         argument.alias = alias.into();
         Ok(argument)
-    }
-
-    /// Records the catalog and schema the binding's catalog entry belongs to.
-    #[must_use]
-    pub fn with_entry_parent(mut self, catalog: impl AsRef<[u8]>, schema: impl AsRef<[u8]>) -> Self {
-        self.entry_parent = Some((catalog.as_ref().into(), schema.as_ref().into()));
-        self
     }
 
     /// The catalog entry behind a table or view binding.

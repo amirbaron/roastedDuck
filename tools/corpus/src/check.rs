@@ -8,7 +8,7 @@ use roastedduck_ast::SelectStatement;
 use roastedduck_ast::json::{JsonSerializeOptions, deserialize_statements, serialize_statements};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::JsonOptions;
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility, StorageVersion};
 use serde_json::Value as Json;
 
 use corpus::oracle::SerializedSql;
@@ -78,7 +78,13 @@ fn check_version_error(row: &SerializedSql) -> Option<(bool, bool)> {
     let message = error.get("error_message").and_then(Json::as_str)?;
     let statements = deserialize_statements(&row.json_latest).ok()?;
     Some(
-        match serialize_statements(&statements, &JsonSerializeOptions::default()) {
+        match serialize_statements(
+            &statements,
+            &JsonSerializeOptions {
+                compatibility: oracle_compatibility(),
+                ..JsonSerializeOptions::default()
+            },
+        ) {
             Ok(_) => (false, false),
             Err(actual) => (true, actual.raw_message() == message),
         },
@@ -162,16 +168,28 @@ fn binary_round_trip(
         .collect()
 }
 
+/// What the oracle (DuckDB 1.5.6) serialized for by default: storage version v0.10.2.
+fn oracle_compatibility() -> StorageCompatibility {
+    StorageCompatibility {
+        duckdb_version: "v0.10.2".into(),
+        storage_version: StorageVersion::V0_10_2,
+        manually_set: false,
+    }
+}
+
 /// Checks one statement; returns the failed check, if any.
 fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
-    let default = JsonSerializeOptions::default();
+    let default = JsonSerializeOptions {
+        compatibility: oracle_compatibility(),
+        ..JsonSerializeOptions::default()
+    };
     let skip = JsonSerializeOptions {
         json: JsonOptions {
             skip_null: true,
             skip_empty: true,
             skip_default: true,
         },
-        ..JsonSerializeOptions::default()
+        ..default.clone()
     };
     let skip_defaults = JsonSerializeOptions {
         json: JsonOptions {
@@ -179,11 +197,11 @@ fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
             skip_empty: false,
             skip_default: true,
         },
-        ..JsonSerializeOptions::default()
+        ..default.clone()
     };
     let pretty = JsonSerializeOptions {
         format: true,
-        ..JsonSerializeOptions::default()
+        ..default.clone()
     };
     let statements = match deserialize_statements(&row.json) {
         Ok(statements) => statements,
@@ -211,7 +229,7 @@ fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
     // writing it for the default version must give what DuckDB wrote for that version
     // (binding builtin types, folding set operations into binary trees, ...).
     let latest = JsonSerializeOptions {
-        compatibility: SerializationCompatibility::latest(),
+        compatibility: StorageCompatibility::latest(),
         ..JsonSerializeOptions::default()
     };
     let parsed = match deserialize_statements(&row.json_latest) {
@@ -235,8 +253,8 @@ fn check_one(row: &SerializedSql) -> Option<(String, String, String)> {
         }
     }
     for (name, compatibility) in [
-        ("binary", SerializationCompatibility::default()),
-        ("binary latest", SerializationCompatibility::latest()),
+        ("binary", oracle_compatibility()),
+        ("binary latest", StorageCompatibility::latest()),
     ] {
         let options = SerializationOptions {
             compatibility,

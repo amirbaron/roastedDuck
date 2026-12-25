@@ -4,8 +4,11 @@
 //! Binder Error: Referenced column "xyz" not found in FROM clause!
 //!
 //! LINE 1: select xyz from t
-//!                ^
+//!                ^^^
 //! ```
+//!
+//! As in DuckDB 2.0, the carets underline the whole source range of the error (its
+//! `location` length), at least one character.
 
 use crate::ByteString;
 
@@ -22,13 +25,13 @@ fn is_space(byte: u8) -> bool {
 
 /// Appends the line of `query` containing byte `position`, with a caret under it.
 #[cfg(test)]
-pub(crate) fn format(query: &str, message: &str, position: u64) -> String {
+pub(crate) fn format(query: &str, message: &str, position: u64, length: usize) -> String {
     // Text input guarantees the resulting source slice is UTF-8.
-    String::from_utf8(format_bytes(query.as_bytes(), message.as_bytes(), position).into_bytes())
+    String::from_utf8(format_bytes(query.as_bytes(), message.as_bytes(), position, length).into_bytes())
         .expect("UTF-8 query context")
 }
 
-pub(crate) fn format_bytes(query: &[u8], message: &[u8], position: u64) -> ByteString {
+pub(crate) fn format_bytes(query: &[u8], message: &[u8], position: u64, error_length: usize) -> ByteString {
     let Ok(error_location) = usize::try_from(position) else {
         return message.into();
     };
@@ -130,10 +133,23 @@ pub(crate) fn format_bytes(query: &[u8], message: &[u8], position: u64) -> ByteS
     let end_trunc = if truncate_end { "..." } else { "" };
     let caret_offset: usize =
         widths[spos..epos].iter().sum::<usize>() + line_indicator.len() + begin_trunc.len();
+    // The carets cover the location's length, clamped to the visible line.
+    let error_end_in_line = target + error_length;
+    let display_end_in_line = end_pos - error_line_start;
+    let mut caret_width: usize = positions[epos..]
+        .iter()
+        .zip(&widths[epos..])
+        .take_while(|(position, _)| **position < error_end_in_line && **position < display_end_in_line)
+        .map(|(_, width)| width)
+        .sum();
+    if caret_width == 0 {
+        caret_width = 1;
+    }
     let shown = &query[start_pos..end_pos];
     crate::byte_format!(
-        "{message}\n\n{line_indicator}{begin_trunc}{shown}{end_trunc}\n{}^",
-        " ".repeat(caret_offset)
+        "{message}\n\n{line_indicator}{begin_trunc}{shown}{end_trunc}\n{}{}",
+        " ".repeat(caret_offset),
+        "^".repeat(caret_width)
     )
 }
 
@@ -147,13 +163,16 @@ mod tests {
             "select xyz from (select 1 as a) t",
             "Referenced column \"xyz\" not found in FROM clause!\nCandidate bindings: \"a\"",
             7,
+            0,
         );
         assert_eq!(
             rendered,
             "Referenced column \"xyz\" not found in FROM clause!\nCandidate bindings: \"a\"\n\n\
              LINE 1: select xyz from (select 1 as a) t\n               ^"
         );
-        assert_eq!(format("a\nbc", "m", 3), "m\n\nLINE 2: bc\n         ^");
-        assert_eq!(format("abc", "m", 10), "m");
+        assert_eq!(format("a\nbc", "m", 3, 0), "m\n\nLINE 2: bc\n         ^");
+        assert_eq!(format("abc", "m", 10, 0), "m");
+        assert_eq!(format("select xyz from t", "m", 7, 3), "m\n\nLINE 1: select xyz from t\n               ^^^");
+        assert_eq!(format("select x", "m", 7, 9), "m\n\nLINE 1: select x\n               ^");
     }
 }

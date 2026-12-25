@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use roastedduck_buffer::BlockId;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_types::variant::VariantData;
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{GeometryStorageType, LogicalType, LogicalTypeId, PhysicalType, Vector, geometry};
 
 use super::pointers::{BlockPointer, DataPointer, PersistentColumnData};
@@ -45,7 +45,7 @@ pub(crate) struct FinishedSegment {
 /// `PartialBlockManager`).
 #[derive(Debug)]
 pub(crate) struct SegmentSink<'a> {
-    pub(crate) writer: &'a mut BlockWriter,
+    pub(crate) writer: &'a BlockWriter,
     /// The type of the segments (`Validity` for validity columns).
     pub(crate) ty: &'a LogicalType,
     pub(crate) info: CompressionInfo,
@@ -67,6 +67,8 @@ impl SegmentSink<'_> {
         if segment.count == 0 {
             return Ok(());
         }
+        let byte_size = u32::try_from(segment.data.len())
+            .map_err(|_| Error::internal("segment size exceeds the range of a uint32"))?;
         let (block_pointer, compression) = if segment.stats.is_constant() {
             (BlockPointer::invalid(), CompressionType::Constant)
         } else if segment.data.is_empty() {
@@ -81,6 +83,7 @@ impl SegmentSink<'_> {
             compression,
             statistics: segment.stats,
             overflow_blocks: segment.overflow_blocks,
+            byte_size: Some(byte_size),
         });
         *self.next_row += segment.count;
         Ok(())
@@ -90,7 +93,7 @@ impl SegmentSink<'_> {
 /// The state shared by the columns of a checkpoint.
 #[derive(Debug)]
 pub(crate) struct CheckpointContext<'a> {
-    pub writer: &'a mut BlockWriter,
+    pub writer: &'a BlockWriter,
     pub io: &'a Arc<TableIoManager>,
     pub info: CompressionInfo,
     /// The compression the column was declared with (`USING COMPRESSION`,
@@ -99,7 +102,7 @@ pub(crate) struct CheckpointContext<'a> {
     /// `schema.table` of the column, for the log.
     pub table_name: &'a [u8],
     /// The storage version written: GEOMETRY uses the legacy format before v1.5.0.
-    pub storage_version: u64,
+    pub storage_version: roastedduck_serde::StorageVersion,
     /// `geometry_minimum_shredding_size`.
     pub geometry_minimum_shredding_size: i64,
 }
@@ -155,12 +158,12 @@ pub(crate) fn checkpoint_column(
     }
 }
 
-/// Calls `callback` with the values of every vector of rows `0..count` of a VARIANT
-/// column (`None` for NULL rows), as `VariantColumnData::Checkpoint` scans them.
+/// Calls `callback` with every vector of rows `0..count` of a VARIANT column and its number of
+/// rows, as `VariantColumnData::Checkpoint` scans them.
 fn scan_variant_rows(
     column: &ColumnData,
     count: u64,
-    mut callback: impl FnMut(&[Option<VariantData>]) -> Result<()>,
+    mut callback: impl FnMut(&Vector, usize) -> Result<()>,
 ) -> Result<()> {
     let mut state = ColumnScanState::for_type(column.logical_type());
     column.initialize_scan(&mut state);
@@ -169,10 +172,7 @@ fn scan_variant_rows(
     while row < count {
         let rows = (count - row).min(STANDARD_VECTOR_SIZE as u64) as usize;
         column.checkpoint_scan(&mut state, row, rows, &mut vector)?;
-        let values = (0..rows)
-            .map(|index| VariantData::from_vector(&vector, index))
-            .collect::<Result<Vec<_>>>()?;
-        callback(&values)?;
+        callback(&vector, rows)?;
         row += rows as u64;
     }
     Ok(())
@@ -182,9 +182,10 @@ fn scan_variant_rows(
 /// shredding on.
 fn variant_shredded_type(column: &ColumnData, count: u64) -> Result<Option<LogicalType>> {
     let mut analysis = ShreddingAnalysis::new();
-    scan_variant_rows(column, count, |rows| {
-        for data in rows.iter().flatten() {
-            analysis.update(data)?;
+    scan_variant_rows(column, count, |vector, rows| {
+        let view = VariantVectorView::new(vector)?;
+        for data in (0..rows).filter_map(|row| view.row(row)) {
+            analysis.update(&data)?;
         }
         Ok(())
     })?;
@@ -213,10 +214,11 @@ fn write_shredded_data(
     );
     let mut unshredded_append = unshredded.initialize_append()?;
     let mut shredded_append = shredded.initialize_append()?;
-    scan_variant_rows(column, count, |rows| {
-        let (unshredded_vector, shredded_vector) = shred_rows(rows, shredded_type)?;
-        unshredded.append(&mut unshredded_append, &unshredded_vector, rows.len())?;
-        shredded.append(&mut shredded_append, &shredded_vector, rows.len())
+    scan_variant_rows(column, count, |vector, rows| {
+        let (unshredded_vector, shredded_vector) = shred_rows(vector, rows, shredded_type)?;
+        unshredded.append(&mut unshredded_append, &unshredded_vector, rows)?;
+        shredded.append(&mut shredded_append, &shredded_vector, rows)?;
+        Ok(())
     })?;
     Ok((unshredded, shredded))
 }
@@ -275,7 +277,7 @@ fn checkpoint_variant(
 }
 
 /// The storage version that added GEOMETRY to the core (`Geometry::VERSION_ADDED`).
-const GEOMETRY_VERSION_ADDED: u64 = 7;
+const GEOMETRY_VERSION_ADDED: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The geometry statistics of a WKB GEOMETRY column: its segments' (the `old_stats`
 /// `GeoColumnData::Checkpoint` decides the shredding by).
@@ -600,7 +602,7 @@ fn checkpoint_segments<const N: usize>(
     scan_segments(column, count, vector_type, |vector, rows| {
         for (index, compressor) in compressors.iter_mut().enumerate() {
             let mut sink = SegmentSink {
-                writer: &mut *ctx.writer,
+                writer: ctx.writer,
                 ty: &targets[index],
                 info,
                 pointers: &mut pointers[index],
@@ -613,7 +615,7 @@ fn checkpoint_segments<const N: usize>(
     })?;
     for (index, compressor) in compressors.iter_mut().enumerate() {
         let mut sink = SegmentSink {
-            writer: &mut *ctx.writer,
+            writer: ctx.writer,
             ty: &targets[index],
             info,
             pointers: &mut pointers[index],
@@ -637,6 +639,7 @@ pub(crate) fn merge_persistent_statistics(data: &PersistentColumnData, stats: &m
         if let Some(validity) = children.next() {
             merge_persistent_statistics(validity, &mut row_group);
         }
+        let has_rows = row_group.can_have_null() || row_group.can_have_no_null();
         if let Some(variant) = row_group.variant_mut() {
             if let Some(unshredded) = children.next() {
                 merge_persistent_statistics(unshredded, &mut variant.unshredded);
@@ -645,6 +648,10 @@ pub(crate) fn merge_persistent_statistics(data: &PersistentColumnData, stats: &m
                 let mut shredded_stats = BaseStatistics::create_empty(shredded.logical_type.clone());
                 merge_persistent_statistics(shredded, &mut shredded_stats);
                 variant.set_shredded_stats(shredded_stats);
+            } else if has_rows {
+                // 2.0.1 leaves the state uninitialized; merging it into the statistics of the
+                // table then ignores this row group.
+                variant.mark_as_not_shredded();
             }
         }
         stats.merge(&row_group);

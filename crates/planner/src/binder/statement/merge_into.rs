@@ -7,19 +7,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    AggregateHandling, BaseTableRef, CommonTableExpressionMap, ComparisonExpression, ConjunctionExpression,
-    DistinctModifier, ExpressionType, InsertColumnOrder, InsertStatement, JoinRefType, JoinType,
+    AggregateHandling, BaseTableRef, CaseCheck, CaseExpression, CommonTableExpressionMap,
+    ComparisonExpression, ConjunctionExpression, Constraint, DistinctModifier, ExpressionType, ExternalDependency, InsertColumnOrder, InsertStatement, JoinRefType, JoinType,
     MergeActionCondition, MergeActionType, MergeIntoAction, MergeIntoStatement, OnConflictAction,
     ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, ResultModifier, SelectNode,
     SelectStatement, StarExpression, SubqueryRef, TableRef, TableRefKind, UpdateSetInfo,
 };
 use roastedduck_catalog::{CatalogEntry, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::super::query_node::plan_subqueries;
 use super::super::tableref::bind_joinref::{JoinSpec, bind_bound_join};
-use super::super::tableref::{bind_table_ref, table_references};
+use super::super::tableref::{InsertColumnCount, bind_table_ref};
 use super::super::{BindScope, Binder, BindingAlias, BoundStatement, Scope};
 use super::modify::{
     InsertColumnList, UpdateSet, bind_insert_column_list, bind_row_id_column, bind_update_constraints,
@@ -37,6 +37,7 @@ use crate::operator::{
     BoundConstraint, BoundMergeIntoAction, LogicalKind, LogicalMergeInto, LogicalOperator,
 };
 use crate::prepared::StatementReturnType;
+use crate::sql_export::expression::{collate, is_sql_representable, varchar_collation};
 
 /// A source column: the alias of its relation and its name.
 type SourceColumn = (BindingAlias, ByteString);
@@ -245,52 +246,42 @@ fn bind_merge_action(
     Ok(result)
 }
 
-/// Rewrites references to `source_bindings` into references to the projection
-/// `new_table_index` pushed above the source (DuckDB's `RewriteMergeBindings`).
-fn rewrite_merge_bindings(
-    expression: &mut Expression,
-    source_bindings: &[ColumnBinding],
-    new_table_index: u64,
-) {
-    if let crate::expression::ExpressionKind::ColumnRef(column) = &mut expression.kind {
-        if let Some(position) = source_bindings
-            .iter()
-            .position(|binding| *binding == column.binding)
-        {
-            column.binding = ColumnBinding::new(new_table_index, position as u64);
-        }
-        return;
-    }
-    let _: Result<()> = expression.try_for_each_child_mut(|child| {
-        rewrite_merge_bindings(child, source_bindings, new_table_index);
-        Ok(())
-    });
-}
-
-/// Rewrites the references of one operator's expressions (not its children's).
-fn rewrite_operator_bindings(
-    op: &mut LogicalOperator,
-    source_bindings: &[ColumnBinding],
-    new_table_index: u64,
-) {
-    op.for_each_expression_mut(|expression| {
-        rewrite_merge_bindings(expression, source_bindings, new_table_index);
-    });
-}
-
 /// The join operator below the filters/projections that binding the join produced.
-fn join_operator(root: &mut LogicalOperator) -> Result<&mut LogicalOperator> {
-    let mut current = root;
-    while current.children.len() == 1 {
-        current = &mut current.children[0];
+/// Whether the subtree of `op` holds the operator with node id `target`.
+fn contains_operator(op: &LogicalOperator, target: u64) -> bool {
+    op.node_id() == target
+        || roastedduck_common::stack::grow(|| op.children.iter().any(|child| contains_operator(child, target)))
+}
+
+/// The join between the source and the target (DuckDB 2.0.1's `FindMergeJoin`):
+/// subqueries in the join condition add other joins above it. Returns the join and the
+/// position of its source child.
+fn find_merge_join(op: &mut LogicalOperator, source: u64, target: u64) -> Option<(&mut LogicalOperator, usize)> {
+    if op.children.len() == 2 {
+        for source_index in 0..2 {
+            if contains_operator(&op.children[source_index], source)
+                && contains_operator(&op.children[1 - source_index], target)
+            {
+                return Some((op, source_index));
+            }
+        }
     }
-    if current.children.len() != 2 {
-        return Err(Error::not_implemented(roastedduck_common::byte_format!(
+    roastedduck_common::stack::grow(move || {
+        op.children
+            .iter_mut()
+            .find_map(|child| find_merge_join(child, source, target))
+    })
+}
+
+/// [`find_merge_join`], or the error of a join that was not found.
+fn join_operator(root: &mut LogicalOperator, source: u64, target: u64) -> Result<(&mut LogicalOperator, usize)> {
+    let operator_type = root.operator_type();
+    find_merge_join(root, source, target).ok_or_else(|| {
+        Error::not_implemented(roastedduck_common::byte_format!(
             "Expected a join after binding a join operator - but got a {}",
-            current.operator_type().name()
-        )));
-    }
-    Ok(current)
+            operator_type.name()
+        ))
+    })
 }
 
 /// `MERGE INTO` (DuckDB's `Binder::Bind(MergeIntoStatement &)`).
@@ -315,6 +306,20 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         _ => (None, 0, Default::default()),
     };
     let entry: Arc<CatalogEntry> = entry.ok_or_else(|| Error::binder("Can only merge into base tables!"))?;
+    // A MERGE of a trigger chain (an upsert in a trigger expansion) fires nothing; a
+    // MERGE of the statement itself cannot fire triggers yet.
+    if let Some(catalog_entry) = scope.context.catalog(&catalog)
+        && !catalog_entry
+            .table_triggers(&scope.context.transaction, &schema, entry.name())
+            .is_empty()
+        && !scope
+            .binder
+            .with_triggers(|state| state.expanded_tables.contains(&entry.oid))
+    {
+        return Err(Error::not_implemented(
+            "MERGE INTO is not supported on tables with triggers",
+        ));
+    }
     let table = table_of(&entry)?;
     let table_name = entry.name().to_owned();
 
@@ -402,6 +407,10 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         std::mem::take(&mut stmt.using_columns)
     };
     let mut join_condition = stmt.join_condition.take();
+    let source_node = source_bound.plan.node_id();
+    let target_node = find_get(&mut bound_table.plan, target_index)
+        .map(|get| get.node_id())
+        .ok_or_else(|| Error::internal("MERGE target scan not found"))?;
     let bound_join = bind_bound_join(
         scope,
         JoinSpec {
@@ -409,7 +418,7 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
             ref_type: JoinRefType::Regular,
             using_columns: &using_columns,
             condition: &mut join_condition,
-            location: None,
+            location: roastedduck_common::QueryLocation::default(),
         },
         (source_binder, source_bound),
         (target_binder, bound_table),
@@ -417,8 +426,15 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
     let mut root = bound_join.plan;
 
     // The table's defaults and constraints, which the actions may need.
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
 
     // WHEN MATCHED sees both sides.
     if let Some(condition_actions) = stmt.actions.get_mut(&MergeActionCondition::WhenMatched) {
@@ -452,6 +468,7 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         table_index: merge_table_index,
         bound_defaults,
         row_id_start: 0,
+        delete_return_columns: Vec::new(),
         source_marker: None,
         bound_constraints,
         return_chunk,
@@ -461,38 +478,44 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
     if has_not_matched_by_source {
         // A marker pushed into the source tells whether a row has a source match.
         let new_proj_index = scope.generate_table_index();
-        let root_is_join = root.children.len() != 1;
-        let join = join_operator(&mut root)?;
-        let source_side = usize::from(table_references(&join.children[0]).contains(&target_index));
-        let source_plan = &mut join.children[source_side];
-        source_plan.resolve_operator_types()?;
-        let source_bindings = source_plan.column_bindings();
-        let mut select_list: Vec<Expression> = source_bindings
-            .iter()
-            .zip(&source_plan.types)
-            .map(|(&binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
-            .collect();
-        let marker_binding = ColumnBinding::new(new_proj_index, select_list.len() as u64);
-        let mut marker = Expression::constant(Value::integer(42));
-        marker.alias = "source_marker".into();
-        select_list.push(marker);
-        let source_op = std::mem::replace(source_plan, LogicalOperator::new(LogicalKind::CrossProduct));
-        *source_plan = LogicalOperator::projection(new_proj_index, select_list, source_op);
-
-        for expression in &mut projection_expressions {
-            rewrite_merge_bindings(expression, &source_bindings, new_proj_index);
-        }
-        rewrite_operator_bindings(join, &source_bindings, new_proj_index);
-        if !root_is_join {
-            rewrite_operator_bindings(&mut root, &source_bindings, new_proj_index);
-        }
+        let (source_bindings, marker_binding, source_node) = {
+            let (join, source_side) = join_operator(&mut root, source_node, target_node)?;
+            let source_plan = &mut join.children[source_side];
+            source_plan.resolve_operator_types()?;
+            let source_bindings = source_plan.column_bindings();
+            let mut select_list: Vec<Expression> = source_bindings
+                .iter()
+                .zip(&source_plan.types)
+                .map(|(&binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
+                .collect();
+            let marker_binding = ColumnBinding::new(new_proj_index, select_list.len() as u64);
+            let mut marker = Expression::constant(Value::integer(42));
+            marker.alias = "source_marker".into();
+            select_list.push(marker);
+            let source_op = std::mem::replace(source_plan, LogicalOperator::new(LogicalKind::CrossProduct));
+            *source_plan = LogicalOperator::projection(new_proj_index, select_list, source_op);
+            (source_bindings, marker_binding, source_plan.node_id())
+        };
+        // Remap the source references above the marker projection, those of correlated
+        // subqueries in the join condition included (2.0.1's `CorrelatedColumnBindingReplacer`
+        // with the source as stop operator).
+        let mut replacer = crate::binding_rewrite::ColumnBindingReplacer::correlated();
+        replacer.add_replacements(
+            &source_bindings,
+            &crate::generate_column_bindings(new_proj_index, source_bindings.len()),
+        )?;
+        replacer.stop_operator = Some(source_node);
+        replacer.visit_operator(&mut root, Some(scope.binder));
         for action in merge.actions.values_mut().flatten() {
             if let Some(condition) = &mut action.condition {
-                rewrite_merge_bindings(condition, &source_bindings, new_proj_index);
+                replacer.visit_expression(condition, Some(scope.binder));
             }
             for expression in &mut action.expressions {
-                rewrite_merge_bindings(expression, &source_bindings, new_proj_index);
+                replacer.visit_expression(expression, Some(scope.binder));
             }
+        }
+        for expression in &mut projection_expressions {
+            replacer.visit_expression(expression, Some(scope.binder));
         }
         merge.source_marker = Some(projection_expressions.len());
         let mut marker_ref = Expression::column_ref("source_marker", LogicalType::INTEGER, marker_binding, 0);
@@ -500,10 +523,46 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
         projection_expressions.push(marker_ref);
     }
 
-    // The target's row id ends the projection (`BindRowIdColumns`).
-    merge.row_id_start = projection_expressions.len();
     let get =
         find_get(&mut root, target_index).ok_or_else(|| Error::internal("MERGE target scan not found"))?;
+    if merge.return_chunk
+        && merge
+            .actions
+            .values()
+            .flatten()
+            .any(|action| action.action_type == MergeActionType::MergeDelete)
+    {
+        // Pass the target row through the join so DELETE can return it without
+        // fetching the row again. Generated columns stay in RETURNING.
+        let LogicalKind::Get(scan) = &get.kind else {
+            return Err(Error::internal("Expected a MERGE target scan"));
+        };
+        let shared = scan
+            .shared_column_ids
+            .as_ref()
+            .ok_or_else(|| Error::internal("Missing MERGE target columns"))?;
+        let mut ids = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, logical, col) in table.physical_columns() {
+            let position = ids
+                .iter()
+                .position(|id| id.index == logical as u64)
+                .unwrap_or_else(|| {
+                    ids.push(crate::operator::ColumnIndex::new(logical as u64));
+                    ids.len() - 1
+                });
+            merge
+                .delete_return_columns
+                .push(projection_expressions.len() as u64);
+            projection_expressions.push(Expression::column_ref(
+                "",
+                col.logical_type.clone(),
+                ColumnBinding::new(scan.table_index, position as u64),
+                0,
+            ));
+        }
+    }
+    // The target's row id ends the projection.
+    merge.row_id_start = projection_expressions.len();
     projection_expressions.push(bind_row_id_column(get)?);
 
     let projection = LogicalOperator::projection(proj_index, projection_expressions, root);
@@ -558,7 +617,7 @@ fn do_update_set_qualify(
             return Ok(());
         }
         ParsedExpressionKind::Function(function) if is_lambda_function(function) => {
-            for child in &mut function.children {
+            for child in function.children_mut() {
                 let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
                     do_update_set_qualify(child, table_name, lambda_params)?;
                     continue;
@@ -592,9 +651,12 @@ fn do_update_set_qualify(
 }
 
 /// The physical columns of each unique index of `table`, in index order.
-fn unique_index_columns(table: &TableEntry) -> Vec<HashSet<usize>> {
-    if table.backend.is_some() {
-        return table
+fn unique_index_columns(context: &crate::ClientContext, table: &TableEntry) -> Result<Vec<HashSet<usize>>> {
+    if let Some(backend) = &table.backend {
+        if !backend.has_storage_info(&context.function_client, &context.transaction)? {
+            return Ok(Vec::new());
+        }
+        let columns = table
             .constraints
             .iter()
             .filter_map(|constraint| {
@@ -613,15 +675,16 @@ fn unique_index_columns(table: &TableEntry) -> Vec<HashSet<usize>> {
                     .collect::<Option<HashSet<_>>>()
             })
             .collect();
+        return Ok(columns);
     }
-    table.storage.as_ref().map_or_else(Vec::new, |storage| {
+    Ok(table.storage.as_ref().map_or_else(Vec::new, |storage| {
         storage
             .indexes()
             .unique_column_sets()
             .into_iter()
             .map(|columns| columns.into_iter().collect())
             .collect()
-    })
+    }))
 }
 
 /// `CreateSetInfoForReplace`: `INSERT OR REPLACE` updates every inserted column that is
@@ -701,6 +764,7 @@ fn subquery_ref(subquery: SelectStatement, column_name_alias: Vec<ByteString>) -
             subquery: Box::new(subquery),
             column_name_alias,
         }),
+        query_location_length: 0,
     }
 }
 
@@ -748,10 +812,74 @@ fn conjunction(expression_type: ExpressionType, mut children: Vec<ParsedExpressi
     )
 }
 
+/// `source` with the conflict columns cast to the types of `table`, so they are compared as
+/// they are inserted.
+fn cast_conflict_columns(table: &TableEntry, keys: &[Vec<ByteString>], source: TableRef) -> TableRef {
+    let mut cast_star = star();
+    let ParsedExpressionKind::Star(casts) = &mut cast_star.kind else {
+        return source;
+    };
+    for name in keys.iter().flatten() {
+        let Some((_, column)) = table.column(name) else {
+            continue;
+        };
+        let ty = &column.logical_type;
+        // A parsed cast resolves an ENUM or a named type again, by name or from all its values.
+        if !is_sql_representable(ty) || ty.alias().is_some() || ty.id() == LogicalTypeId::Enum {
+            continue;
+        }
+        let mut key = ParsedExpression::cast(ParsedExpression::column_ref([name]), ty);
+        if ty.id() == LogicalTypeId::Varchar {
+            // A cast from VARCHAR keeps the collation of its source.
+            key = collate(key, varchar_collation(ty).cloned().unwrap_or_default());
+        }
+        casts.replace_list.insert(name.clone(), key);
+    }
+    if casts.replace_list.is_empty() {
+        return source;
+    }
+    excluded_subquery(vec![cast_star], source, Vec::new())
+}
+
+/// The DISTINCT ON target that keeps every row with a NULL in a key apart: NULLs are distinct
+/// in a unique index, so those rows never conflict. `None` if no key column can be NULL.
+fn distinct_null_key(table: &TableEntry, key: &[ByteString]) -> Option<ParsedExpression> {
+    let is_nullable = |name: &&ByteString| {
+        let logical = table.column(name).map(|(logical, _)| logical as u64);
+        !table.constraints.iter().any(|constraint| {
+            matches!(constraint, Constraint::NotNull(not_null) if Some(not_null.index.0) == logical)
+        })
+    };
+    let any_null = key
+        .iter()
+        .filter(is_nullable)
+        .map(|name| {
+            ParsedExpression::operator(
+                ExpressionType::OperatorIsNull,
+                vec![ParsedExpression::column_ref([name])],
+            )
+        })
+        .reduce(|left, right| conjunction(ExpressionType::ConjunctionOr, vec![left, right]))?;
+    Some(ParsedExpression::new(
+        ExpressionType::CaseExpr,
+        ParsedExpressionKind::Case(CaseExpression {
+            case_checks: vec![CaseCheck {
+                when_expr: Box::new(any_null),
+                then_expr: Box::new(ParsedExpression::function("uuid", Vec::new())),
+            }],
+            else_expr: Box::new(ParsedExpression::constant(Value::null(LogicalType::SQLNULL))),
+        }),
+    ))
+}
+
 /// `Binder::GenerateMergeInto`: the MERGE INTO statement equivalent to an
 /// `INSERT ... ON CONFLICT`.
 #[allow(clippy::too_many_lines, reason = "mirrors Binder::GenerateMergeInto")]
-pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> Result<MergeIntoStatement> {
+pub fn generate_merge_into(
+    context: &crate::ClientContext,
+    stmt: &mut InsertStatement,
+    entry: &CatalogEntry,
+) -> Result<MergeIntoStatement> {
     let table = table_of(entry)?;
     let mut on_conflict_info = stmt
         .on_conflict_info
@@ -764,13 +892,12 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             alias: ByteString::new(),
             sample: None,
             query_location: None,
-            kind: TableRefKind::BaseTable(Box::new(BaseTableRef {
-                schema_name: stmt.schema.clone(),
-                table_name: stmt.table.clone(),
-                column_name_alias: Vec::new(),
-                catalog_name: stmt.catalog.clone(),
-                at_clause: None,
-            })),
+            kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+                stmt.catalog.clone(),
+                &stmt.schema,
+                stmt.table.clone(),
+            ))),
+            query_location_length: 0,
         }),
     };
     let table_name = if target.alias.is_empty() {
@@ -778,7 +905,7 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
     } else {
         target.alias.clone()
     };
-    let unique = unique_index_columns(table);
+    let unique = unique_index_columns(context, table)?;
 
     // The join between the target and `excluded`.
     let mut all_distinct_on_columns: Vec<Vec<ByteString>> = Vec::new();
@@ -852,31 +979,43 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
         using_columns = std::mem::take(&mut on_conflict_info.indexed_columns);
     }
 
-    // DEFAULT in a VALUES list.
-    if super::modify::values_list(stmt).is_some() {
-        let mut named_column_map = Vec::new();
-        if stmt.columns.is_empty() {
-            named_column_map.extend(table.physical_columns().map(|(_, logical, _)| logical));
-        } else {
-            for name in &stmt.columns {
-                let (logical, _) = table
-                    .column(name)
-                    .ok_or_else(|| super::table::missing_column_error(table, &stmt.table, name))?;
-                named_column_map.push(logical);
-            }
-        }
+    // The MERGE only uses the column list as aliases of its source: check it as a plain INSERT
+    // does.
+    let mut named_column_map = Vec::new();
+    if stmt.column_order == InsertColumnOrder::InsertByPosition {
+        named_column_map =
+            bind_insert_column_list(table, &stmt.table, &stmt.columns, stmt.default_values)?.named_column_map;
+    }
+    let has_values_list = super::modify::values_list(stmt).is_some();
+    if has_values_list {
         expand_default_in_values_list(stmt, table, stmt.table.clone(), &named_column_map)?;
     }
 
     // The source `excluded`.
     let mut source = match stmt.select_statement.take() {
-        Some(select) => subquery_ref(*select, Vec::new()),
+        Some(select) => {
+            let mut source = subquery_ref(*select, Vec::new());
+            if stmt.column_order == InsertColumnOrder::InsertByPosition && !has_values_list {
+                let columns_provided = !stmt.columns.is_empty();
+                source.external_dependency = ExternalDependency::new(Arc::new(InsertColumnCount {
+                    expected: if columns_provided {
+                        stmt.columns.len()
+                    } else {
+                        table.physical_columns().count()
+                    },
+                    columns_provided,
+                    table: stmt.table.clone(),
+                }));
+            }
+            source
+        }
         None => TableRef {
             external_dependency: roastedduck_ast::ExternalDependency::default(),
             alias: ByteString::new(),
             sample: None,
             query_location: None,
             kind: TableRefKind::Empty,
+            query_location_length: 0,
         },
     };
     if stmt.column_order == InsertColumnOrder::InsertByPosition {
@@ -903,14 +1042,15 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             aliases.extend(table.physical_columns().map(|(_, _, column)| column.name.clone()));
         }
     }
+    source = cast_conflict_columns(table, &all_distinct_on_columns, source);
     // DISTINCT ON each key: one row per key value is inserted or updated.
     for distinct_on_columns in all_distinct_on_columns {
-        let distinct = DistinctModifier {
-            distinct_on_targets: distinct_on_columns
-                .into_iter()
-                .map(|column| ParsedExpression::column_ref([column]))
-                .collect(),
-        };
+        let mut distinct_on_targets: Vec<_> = distinct_on_columns
+            .iter()
+            .map(|column| ParsedExpression::column_ref([column]))
+            .collect();
+        distinct_on_targets.extend(distinct_null_key(table, &distinct_on_columns));
+        let distinct = DistinctModifier { distinct_on_targets };
         source = excluded_subquery(vec![star()], source, vec![ResultModifier::Distinct(distinct)]);
     }
 

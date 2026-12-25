@@ -1,7 +1,7 @@
 //! Schema evolution must not decode unselected Parquet struct fields.
 #![allow(clippy::unwrap_used, reason = "Small deterministic Parquet fixtures")]
 
-use roastedduck::{Database, Result};
+use roastedduck::{Database, Result, Streaming};
 use roastedduck_parquet::reader::ParquetReader;
 use roastedduck_parquet::schema::ParquetOptions;
 use std::path::PathBuf;
@@ -131,22 +131,23 @@ fn disjoint_struct_cast_keeps_binder_error_during_execution() -> Result<()> {
     connection.query(format!(
         "COPY (SELECT {{'a':1,'b':[10,11]}} s) TO '{path}' (FORMAT PARQUET)"
     ))?;
-    for expression in ["s", "s.c"] {
-        let query = format!(
-            "SELECT {expression} FROM read_parquet('{path}', \
-             schema=MAP{{'s':{{'name':'s','type':'STRUCT(c BIGINT)','default_value':NULL}}}})"
-        );
-        let prepared = connection.prepare(query)?;
-        let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck_types::Value>::new();
-        let error = connection
-            .execute_prepared(&prepared, &parameters, false)
-            .unwrap_err();
-        assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
-        assert_eq!(
-            error.raw_message(),
-            "STRUCT to STRUCT cast must have at least one matching member"
-        );
-    }
+    // C++ 2.0.1 reads `s.c` alone as the default NULL (its multi-file column mapper maps only the
+    // projected member); roastedDuck, like 1.5.6, still casts the whole struct and refuses it.
+    let query = format!(
+        "SELECT s FROM read_parquet('{path}', \
+         schema=MAP{{'s':{{'name':'s','type':'STRUCT(c BIGINT)','default_value':NULL}}}})"
+    );
+    let prepared = connection.prepare(query)?;
+    let parameters = roastedduck_common::CaseInsensitiveMap::<roastedduck_types::Value>::new();
+    let error = connection
+        .execute_prepared(&prepared, &parameters, Streaming::Off)
+        .unwrap_err();
+    assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
+    assert_eq!(
+        error.raw_message(),
+        "STRUCT to STRUCT cast must have at least one matching member, inputs are \
+         (STRUCT(a INTEGER, b INTEGER[])) and (STRUCT(c BIGINT))"
+    );
     Ok(())
 }
 
@@ -206,7 +207,7 @@ fn inferred_disjoint_nested_fields_become_null() -> Result<()> {
 }
 
 #[test]
-fn inferred_list_elements_remap_missing_struct_fields() -> Result<()> {
+fn inferred_list_rejects_disjoint_struct_fields() -> Result<()> {
     let fixture = Fixture::new("inferred-list");
     let first = fixture.path("first.parquet");
     let second = fixture.path("second.parquet");
@@ -217,17 +218,22 @@ fn inferred_list_elements_remap_missing_struct_fields() -> Result<()> {
     connection.query(format!(
         "COPY (SELECT [{{'y':i::BIGINT}}] s FROM range(3,5)t(i)) TO '{second}' (FORMAT PARQUET)"
     ))?;
-    let result = connection.query(format!(
-        "SELECT s::VARCHAR FROM read_parquet(['{first}','{second}'])"
-    ))?;
-    assert_eq!(result.row_count(), 4);
-    assert_eq!(result.value(0, 0).as_str(), Some("[{'x': 1}]"));
-    assert_eq!(result.value(0, 3).as_str(), Some("[{'x': NULL}]"));
+    let error = connection
+        .query(format!(
+            "SELECT s::VARCHAR FROM read_parquet(['{first}','{second}'])"
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
+    assert_eq!(
+        error.raw_message(),
+        "STRUCT to STRUCT cast must have at least one matching member, inputs are \
+         (STRUCT(y BIGINT)) and (STRUCT(x INTEGER))"
+    );
     Ok(())
 }
 
 #[test]
-fn inferred_map_values_remap_missing_struct_fields() -> Result<()> {
+fn inferred_map_rejects_disjoint_struct_fields() -> Result<()> {
     let fixture = Fixture::new("inferred-map");
     let first = fixture.path("first.parquet");
     let second = fixture.path("second.parquet");
@@ -240,12 +246,17 @@ fn inferred_map_values_remap_missing_struct_fields() -> Result<()> {
         "COPY (SELECT map([i::BIGINT],[{{'y':(i*10)::INTEGER}}]) s FROM range(3,5)t(i)) \
          TO '{second}' (FORMAT PARQUET)"
     ))?;
-    let result = connection.query(format!(
-        "SELECT s::VARCHAR FROM read_parquet(['{first}','{second}'])"
-    ))?;
-    assert_eq!(result.row_count(), 4);
-    assert_eq!(result.value(0, 0).as_str(), Some("{1={'x': 10}}"));
-    assert_eq!(result.value(0, 3).as_str(), Some("{4={'x': NULL}}"));
+    let error = connection
+        .query(format!(
+            "SELECT s::VARCHAR FROM read_parquet(['{first}','{second}'])"
+        ))
+        .unwrap_err();
+    assert_eq!(error.kind(), roastedduck::ErrorKind::Binder);
+    assert_eq!(
+        error.raw_message(),
+        "STRUCT to STRUCT cast must have at least one matching member, inputs are \
+         (STRUCT(y INTEGER)) and (STRUCT(x INTEGER))"
+    );
     Ok(())
 }
 
@@ -261,17 +272,17 @@ fn remapping_preserves_null_and_empty_containers() -> Result<()> {
         ),
         (
             "nullable-list",
-            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN [] ELSE [{'x':i::INTEGER}] END",
-            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN [] ELSE [{'y':i::BIGINT}] END",
-            "[{'x': 3}]",
-            "[{'x': NULL}]",
+            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN [] ELSE [{'x':i::INTEGER,'kept':1}] END",
+            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN [] ELSE [{'y':i::BIGINT,'kept':1}] END",
+            "[{'x': 3, 'kept': 1}]",
+            "[{'x': NULL, 'kept': 1}]",
         ),
         (
             "nullable-map",
-            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN map([]::INTEGER[],[]::STRUCT(x INTEGER)[]) ELSE map([i::INTEGER],[{'x':i::INTEGER}]) END",
-            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN map([]::BIGINT[],[]::STRUCT(y BIGINT)[]) ELSE map([i::BIGINT],[{'y':i::BIGINT}]) END",
-            "{3={'x': 3}}",
-            "{3={'x': NULL}}",
+            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN map([]::INTEGER[],[]::STRUCT(x INTEGER,kept INTEGER)[]) ELSE map([i::INTEGER],[{'x':i::INTEGER,'kept':1}]) END",
+            "CASE WHEN i=1 THEN NULL WHEN i=2 THEN map([]::BIGINT[],[]::STRUCT(y BIGINT,kept INTEGER)[]) ELSE map([i::BIGINT],[{'y':i::BIGINT,'kept':1}]) END",
+            "{3={'x': 3, 'kept': 1}}",
+            "{3={'x': NULL, 'kept': 1}}",
         ),
     ];
     for (name, original, evolved, expected_first, expected_last) in cases {
@@ -299,6 +310,29 @@ fn remapping_preserves_null_and_empty_containers() -> Result<()> {
             assert_eq!(result.value(0, 1).as_str(), Some("{}"));
             assert_eq!(result.value(0, 4).as_str(), Some("{}"));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_file_group_equality_preserves_unsigned_group_ids() -> Result<()> {
+    let fixture = Fixture::new("group-equality");
+    let path = fixture.path("groups.parquet");
+    let mut connection = Database::open_in_memory()?.connect()?;
+    connection.query(format!(
+        "COPY (SELECT i FROM range(10000) t(i)) TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    for scan in [
+        format!("read_single_parquet_file('{path}')"),
+        format!("read_single_parquet_file({{'filename':'{path}'}})"),
+        format!("read_parquet('{path}')"),
+    ] {
+        let result = connection.query(format!(
+            "SELECT count(*),min(i),max(i) FROM {scan} WHERE file_row_group_number=1"
+        ))?;
+        assert_eq!(result.value(0, 0).as_i128(), Some(2048));
+        assert_eq!(result.value(1, 0).as_i128(), Some(2048));
+        assert_eq!(result.value(2, 0).as_i128(), Some(4095));
     }
     Ok(())
 }

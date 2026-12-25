@@ -162,27 +162,25 @@ def main():
             (directory / 'query.sql').write_text(sql)
             (directory / 'stderr').write_text(run.stderr)
             engines[engine] = dict(exit=run.returncode,
-                                   error=re.sub(r'port=\d+', 'port=<port>', run.stderr.strip()),
+                                   # Only roastedDuck hides the password.
+                                   error=re.sub(r'port([= ])\d+', r'port\1<port>', run.stderr.strip())
+                                         .replace('password=owned-fixture', 'password=redacted'),
                                    attempts=fixture.observed)
-        # The gate is what the client put on the wire. The reference connects twice per
-        # failed ATTACH and words connection failures as libpq does; roastedDuck connects
-        # once and uses its own client's wording. Both are recorded, not required equal.
+        # The gate is what the client put on the wire, and the error. The reference connects
+        # twice per failed ATTACH, roastedDuck once: that is recorded, not required equal.
         selection = {engine: sorted({json.dumps(attempt, sort_keys=True) for attempt in run['attempts']})
                      for engine, run in engines.items()}
-        reason = {engine: run['error'].rsplit(' failed: ', 1)[-1].replace('authentication error: ', '').replace('FATAL:  ', 'FATAL: ')
-                  for engine, run in engines.items()}
         record = dict(name=label, mechanisms=mechanisms, channel_binding=binding, **engines,
                       same_selection=selection['cpp'] == selection['rust'],
-                      same_reason=reason['cpp'].endswith(reason['rust'].removeprefix('IO Error: ')),
                       same_error_text=engines['cpp']['error'] == engines['rust']['error'],
                       same_attempt_count=len(engines['cpp']['attempts']) == len(engines['rust']['attempts']))
-        record['passed'] = (record['same_selection'] and record['same_reason']
+        record['passed'] = (record['same_selection'] and record['same_error_text']
                             and engines['cpp']['exit'] == engines['rust']['exit'])
         cases.append(record)
-        print(json.dumps({key: record[key] for key in ['name', 'passed', 'same_selection', 'same_reason', 'same_error_text', 'same_attempt_count']}), flush=True)
+        print(json.dumps({key: record[key] for key in ['name', 'passed', 'same_selection', 'same_error_text', 'same_attempt_count']}), flush=True)
         (out / 'progress.json').write_text(json.dumps(cases, indent=2) + '\n')
     report = dict(cases=cases, scope='Owned protocol fixture for SASL mechanism selection; not a PostgreSQL server. '
-                  'Passing means the same wire selection and failure reason; full error text and attempt counts are reported separately',
+                  'Passing means the same wire selection and error; attempt counts are reported separately',
                   sha256={name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest() for name in ['cli', 'oracle', 'extension']})
     (out / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
     if not all(case['passed'] for case in cases):

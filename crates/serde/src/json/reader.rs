@@ -10,11 +10,22 @@ const MAX_DEPTH: usize = 10_000;
 
 /// Parses a complete JSON document.
 pub fn parse_json(text: &str) -> Result<JsonValue> {
+    parse_document(text, MAX_DEPTH)
+}
+
+/// Check before building a recursive tree. The envelope object and the
+/// statements array sit outside each statement deserializer's stack.
+pub fn parse_serialized_sql(text: &str) -> Result<JsonValue> {
+    parse_document(text, super::MAX_NESTING_DEPTH + 2)
+}
+
+fn parse_document(text: &str, max_depth: usize) -> Result<JsonValue> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
         pos: 0,
         depth: 0,
+        max_depth,
     };
     parser.skip_whitespace();
     let value = parser.parse_value()?;
@@ -30,6 +41,7 @@ struct Parser<'a> {
     text: &'a str,
     pos: usize,
     depth: usize,
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -73,7 +85,10 @@ impl Parser<'_> {
 
     fn nested(&mut self, parse: fn(&mut Self) -> Result<JsonValue>) -> Result<JsonValue> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > self.max_depth {
+            if self.max_depth != MAX_DEPTH {
+                return Err(super::nesting_error());
+            }
             return Err(self.error("document nested too deeply"));
         }
         let value = parse(self);

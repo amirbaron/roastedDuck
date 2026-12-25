@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::operators::{
-    MergeIntoOperator, PhysicalMergeInto, PhysicalPartitionedAggregate, PhysicalPerfectHashAggregate,
-    SharedAppend,
+    MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto, PhysicalPartitionedAggregate,
+    PhysicalPerfectHashAggregate, SharedAppend,
 };
 use roastedduck_ast::MergeActionType;
 use roastedduck_ast::{JoinType, OrderByNullType, OrderType};
@@ -52,7 +52,7 @@ use crate::operators::{
 use crate::operators::{
     BATCH_LIMIT_THRESHOLD, PhysicalColumnDataScan, PhysicalDummyScan, PhysicalFilter, PhysicalHashAggregate,
     PhysicalLimit, PhysicalLimitPercent, PhysicalOrder, PhysicalProjection, PhysicalStreamingLimit,
-    PhysicalTableScan, PhysicalTopN, PhysicalUngroupedAggregate,
+    PhysicalTableScan, PhysicalTopN, PhysicalUngroupedAggregate, RemoteModifyTarget,
 };
 use crate::operators::{CreateEntryAction, PhysicalCreateType, PhysicalCrossProduct, bind_table_indexes};
 use crate::operators::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte};
@@ -82,6 +82,28 @@ pub fn verify_aggregate_state_layouts(plan: &mut LogicalOperator) -> Result<()> 
     plan.try_for_each_expression_mut(expression)
 }
 
+/// Fails as physical planning does if a `VALUES` row cannot be evaluated: rows of constant
+/// expressions are evaluated once planned, so a statement with such a row cannot be prepared
+/// (`CreatePlan(LogicalExpressionGet &)`). The optimizer folded what evaluates.
+pub fn verify_constant_rows(plan: &LogicalOperator) -> Result<()> {
+    if let LogicalKind::ExpressionGet {
+        expressions: rows, ..
+    } = &plan.kind
+        && plan
+            .children
+            .first()
+            .is_some_and(|child| matches!(child.kind, LogicalKind::DummyScan { .. }))
+        && rows.iter().flatten().all(Expression::is_foldable)
+    {
+        for expression in rows.iter().flatten() {
+            if !matches!(expression.kind, ExpressionKind::Constant(_)) {
+                ExpressionExecutor::evaluate_scalar(expression)?;
+            }
+        }
+    }
+    plan.children.iter().try_for_each(verify_constant_rows)
+}
+
 /// Converts a logical plan whose column references are resolved into a physical plan.
 /// Plans that read or change tables or the catalog need [`create_physical_plan_with`].
 pub fn create_physical_plan(mut op: LogicalOperator) -> Result<PhysicalRef> {
@@ -100,24 +122,59 @@ pub fn create_physical_plan_with(mut op: LogicalOperator, context: &PlanContext)
         context: Some(context.clone()),
         ..PlanGenerator::default()
     };
-    let root = generator.plan(op)?;
+    let mut root = generator.plan(op)?;
+    if context.debug_verify_vector.verifies_operators() {
+        let estimate = generator
+            .estimates
+            .get(&explain::operator_key(root.as_ref()))
+            .copied();
+        root = Arc::new(crate::operators::PhysicalVerifyVector::new(
+            root,
+            context.debug_verify_vector,
+        ));
+        if let Some(estimate) = estimate {
+            generator
+                .estimates
+                .insert(explain::operator_key(root.as_ref()), estimate);
+        }
+    }
     Ok(PhysicalPlan {
         root,
         estimates: CardinalityEstimates(Arc::new(std::mem::take(&mut generator.estimates))),
+        delim_joins: DelimJoins(std::mem::take(&mut generator.delim_explain)),
     })
 }
 
-/// A physical plan with the planner's estimated cardinality of its operators.
+/// A physical plan with what the planner knows about its operators.
 #[derive(Debug)]
 pub struct PhysicalPlan {
     pub root: PhysicalRef,
     pub estimates: CardinalityEstimates,
+    pub delim_joins: DelimJoins,
+}
+
+/// How the delim joins of a plan are shown, by join.
+#[derive(Debug, Default)]
+pub struct DelimJoins(HashMap<usize, explain::DelimExplain>);
+
+impl DelimJoins {
+    /// How `op` is shown if it is the join of a delim join.
+    pub(crate) fn get(&self, op: &dyn PhysicalOperator) -> Option<&explain::DelimExplain> {
+        self.0.get(&explain::operator_key(op))
+    }
 }
 
 /// The estimated cardinality of the operators of a physical plan (DuckDB keeps it in
 /// `PhysicalOperator::estimated_cardinality`).
 #[derive(Clone, Debug, Default)]
 pub struct CardinalityEstimates(Arc<HashMap<usize, u64>>);
+
+#[cfg(test)]
+impl FromIterator<(usize, u64)> for CardinalityEstimates {
+    fn from_iter<I: IntoIterator<Item = (usize, u64)>>(estimates: I) -> Self {
+        Self(Arc::new(estimates.into_iter().collect()))
+    }
+}
 
 impl CardinalityEstimates {
     /// The estimate for `op`, 0 if it has none.
@@ -156,6 +213,9 @@ pub struct PlanContext {
     pub index_scan: (u64, f64),
     /// The client, for the collations planning pushes (`ExpressionBinder::PushCollation`).
     pub client: Arc<roastedduck_planner::ClientContext>,
+    /// `debug_verify_vector`: its operator modes put a [`PhysicalVerifyVector`] on top of
+    /// the plan.
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
 }
 
 impl PlanContext {
@@ -177,33 +237,61 @@ impl PlanContext {
     }
 }
 
-/// The scan's filters keyed by position in its column list instead of by table column
-/// (DuckDB's `CreateTableFilterSet`).
-fn table_filter_set(get: &LogicalGet) -> Result<Option<roastedduck_storage::TableFilterSet>> {
-    scan_filter_set(get, &get.table_filters)
+/// Lets a function that cannot leave out columns scan all of them in order, as it does
+/// anyway, and returns the columns the plan reads if they differ from that.
+fn scan_all_columns(get: &mut LogicalGet) -> Option<Vec<Expression>> {
+    let count = get.returned_types.len();
+    if get.function.projection_pushdown || get.function.projected_output || !get.projection_ids.is_empty() {
+        return None;
+    }
+    // Such a scan does not take the filters of joins above it.
+    get.dynamic_filters = None;
+    // Virtual columns are not among those of the function.
+    let columns: Vec<usize> = get
+        .column_ids
+        .iter()
+        .map(|column| usize::try_from(column.index).ok().filter(|&index| index < count))
+        .collect::<Option<_>>()?;
+    if columns.iter().copied().eq(0..count) {
+        return None;
+    }
+    let filters = std::mem::take(&mut get.table_filters.filters);
+    get.table_filters.filters = filters
+        .into_iter()
+        .map(|(position, filter)| (columns[position], filter))
+        .collect();
+    get.column_ids = (0..count as u64).map(ColumnIndex::new).collect();
+    Some(
+        columns
+            .into_iter()
+            .map(|column| Expression::reference("", get.returned_types[column].clone(), column as u64))
+            .collect(),
+    )
 }
 
-/// `filter_set` (keyed by column index) keyed by position in the scanned columns.
-fn scan_filter_set(
+/// The scan's filters with their expressions ready to run (DuckDB's `CreateTableFilterSet`).
+fn table_filter_set(
     get: &LogicalGet,
-    filter_set: &roastedduck_storage::TableFilterSet,
-) -> Result<Option<roastedduck_storage::TableFilterSet>> {
+    context: Option<&PlanContext>,
+) -> Option<roastedduck_storage::TableFilterSet> {
+    let filter_set = &get.table_filters;
     if filter_set.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut filters = roastedduck_storage::TableFilterSet::default();
-    for (&column, filter) in &filter_set.filters {
-        let position = get
-            .column_ids
-            .iter()
-            .position(|id| id.index == column as u64)
-            .ok_or_else(|| Error::internal("Could not find column index for table filter"))?;
+    filters
+        .row_group_filters
+        .clone_from(&filter_set.row_group_filters);
+    let settings = context
+        .map(|ctx| roastedduck_optimizer::statistics_propagator::DivisionSettings::from_client(&ctx.client))
+        .unwrap_or_default();
+    for (&position, filter) in &filter_set.filters {
         filters.filters.insert(
             position,
-            crate::operators::bind_expression_filters(filter.clone()),
+            crate::operators::bind_scan_filters(filter.clone(), settings),
         );
     }
-    Ok(Some(filters))
+    Some(filters)
 }
 
 /// What `EXPLAIN` lists under `Projections` for each scanned column of `get` (the names
@@ -255,7 +343,7 @@ fn add_projection_names(
         )
     };
     match ty.id() {
-        LogicalTypeId::Struct => {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => {
             let fields = ty.struct_children().unwrap_or_default();
             for child in &index.child_indexes {
                 if child.has_primary_index() {
@@ -305,6 +393,7 @@ fn table_storage(entry: &CatalogEntry) -> Result<Arc<DataTable>> {
 /// State carried through physical planning (DuckDB's `PhysicalPlanGenerator`).
 #[derive(Debug, Default)]
 struct PlanGenerator {
+    recursive_changes: std::collections::HashSet<usize>,
     /// The delim joins being planned, innermost last; their delim gets read the data of
     /// the innermost one.
     delim: Vec<(Arc<DelimShared>, usize)>,
@@ -361,19 +450,36 @@ impl PlanGenerator {
         limit: BoundLimitNode,
         offset: BoundLimitNode,
         child: PhysicalRef,
-    ) -> PhysicalRef {
+    ) -> Result<PhysicalRef> {
         let (threads, preserve_setting) = self.context.as_ref().map_or((1, true), |context| {
             (context.threads, context.preserve_insertion_order)
         });
+        if !matches!(offset, BoundLimitNode::Unset)
+            && let Some(context) = &self.context
+            && !order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting)
+        {
+            context.client.log_warning(
+                "OFFSET is applied to a query whose row order is not guaranteed - the result may differ between \
+                 runs. This happens when the query contains order-breaking operators (e.g. hash joins or \
+                 aggregations), reads from a source that does not preserve order, or when \
+                 preserve_insertion_order=false. Add an ORDER BY to make the result deterministic.",
+            )?;
+        }
+        // Keep the LIMIT node to apply OFFSET and trim the last chunk.
+        let child = limited_distinct(&child, &limit, &offset).unwrap_or(child);
         if !order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting) {
-            return Arc::new(PhysicalStreamingLimit::new(types, limit, offset, true, child));
+            return Ok(Arc::new(PhysicalStreamingLimit::new(
+                types, limit, offset, true, child,
+            )));
         }
         if order_preservation::use_batch_index(child.as_ref(), threads)
             && use_batch_limit(child.as_ref(), &limit, &offset)
         {
-            return Arc::new(PhysicalLimit::new(types, limit, offset, child));
+            return Ok(Arc::new(PhysicalLimit::new(types, limit, offset, child)));
         }
-        Arc::new(PhysicalStreamingLimit::new(types, limit, offset, false, child))
+        Ok(Arc::new(PhysicalStreamingLimit::new(
+            types, limit, offset, false, child,
+        )))
     }
 
     fn context(&self) -> Result<&PlanContext> {
@@ -402,6 +508,9 @@ impl PlanGenerator {
                 if column.index == COLUMN_IDENTIFIER_ROW_ID {
                     return Ok(StorageIndex::row_id());
                 }
+                if column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER {
+                    return Ok(StorageIndex::new(column.index));
+                }
                 let physical = usize::try_from(column.index)
                     .ok()
                     .and_then(|logical| table.logical_to_physical(logical))
@@ -415,15 +524,19 @@ impl PlanGenerator {
             types = vec![LogicalType::BIGINT];
         }
         let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
-        let filters = table_filter_set(get)?;
-        // `TableScanInitGlobal` binds the ART indexes before it tries an index scan.
+        let filters = table_filter_set(get, Some(context));
+        // `TableScanInitGlobal` binds the ART indexes before it tries an index scan, which
+        // it only does for a single filter.
+        if filters.as_ref().is_some_and(|filters| filters.filters.len() == 1) {
+            storage.indexes().mark_bound();
+        }
         if (filters.is_some() || get.dynamic_filters.is_some())
             && let Some(table_entry) = &get.table
         {
             crate::operators::bind_table_indexes_with_intent(
                 &context.client,
                 table_entry,
-                crate::operators::IndexBindIntent::Read,
+                crate::operators::IndexBindIntent::Read("ART"),
             )?;
         }
         let explain = ScanExplainInfo {
@@ -439,7 +552,7 @@ impl PlanGenerator {
                     if column.is_row_id_column() {
                         ByteString::from("rowid")
                     } else {
-                        get.names.get(column.index as usize).cloned().unwrap_or_default()
+                        column.name(get.column_name(column))
                     }
                 })
                 .collect(),
@@ -448,13 +561,16 @@ impl PlanGenerator {
                 .column_ids
                 .iter()
                 .enumerate()
-                .filter(|(_, column)| column.is_row_id_column())
+                .filter(|(_, column)| {
+                    column.is_row_id_column()
+                        || column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER
+                })
                 .map(|(position, _)| position)
                 .collect(),
             sample_method: get
                 .sample_options
                 .as_ref()
-                .map(|sample| format!("System: {}%", sample.sample_size.to_varchar().unwrap_or_default())),
+                .map(|sample| sample.system_scan_description()),
             file_filters: get.file_filters.explain_params(),
         };
         let mut scan = PhysicalSeqScan::new(
@@ -471,65 +587,35 @@ impl PlanGenerator {
         .with_row_group_order(get.row_group_order.clone())
         .with_casts(Arc::clone(&context.client.casts));
         if let Some(sample) = &get.sample_options {
-            // DuckDB's `ScanSamplingInfo`: the percentage as a fraction.
-            let percentage = sample.sample_size.as_f64().unwrap_or(100.0);
-            scan = scan.with_sampling(percentage / 100.0, sample.seed);
+            scan = if sample.is_percentage {
+                let percentage = sample.sample_size.as_f64().unwrap_or(100.0);
+                scan.with_sampling(percentage / 100.0, sample.seed)
+            } else {
+                scan.with_row_sampling(sample.sample_rate, sample.seed)
+            };
         }
         Ok(Arc::new(scan))
     }
 
     /// `INSERT` (DuckDB's `CreatePlan(LogicalInsert&)`); the defaults of columns missing
     /// from the input are computed by a projection (`PhysicalInsert::ResolveDefaults`).
-    fn plan_insert(&self, insert: &LogicalInsert, child: PhysicalRef) -> Result<PhysicalRef> {
+    fn plan_insert(&self, insert: &LogicalInsert, child: PhysicalRef, buffered: bool) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &insert.table.kind
             && let Some(backend) = &table.backend
         {
             backend.validate_insert(insert.return_chunk)?;
-            let mut columns = vec![0; child.types().len()];
-            if insert.column_index_map.is_empty() {
-                columns = (0..child.types().len()).collect();
-            } else {
-                for (column, input) in insert.column_index_map.iter().enumerate() {
-                    if let Some(input) = input {
-                        columns[*input] = column;
-                    }
-                }
+            if let Some(plan) = backend.insert_plan() {
+                return remote_insert(context, plan, resolve_defaults(insert, child)?);
             }
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Insert(backend.clone()),
-                columns,
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let rows = resolve_defaults(insert, child)?;
+            let rows = cast_to_stored_types(context, &*context.catalog(&insert.catalog)?, rows)?;
+            return remote_modify(context, rows, &insert.table, RemoteModifyTarget::Insert, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &insert.table)?;
         let storage = table_storage(&insert.table)?;
-        let child = if insert.column_index_map.is_empty() {
-            child
-        } else {
-            let input_types = child.types().to_vec();
-            let expressions = insert
-                .column_index_map
-                .iter()
-                .enumerate()
-                .map(|(column, source)| match source {
-                    Some(source) => input_types
-                        .get(*source)
-                        .map(|ty| Expression::reference("", ty.clone(), *source as u64))
-                        .ok_or_else(|| Error::internal("insert column map out of range")),
-                    None => insert
-                        .bound_defaults
-                        .get(column)
-                        .cloned()
-                        .ok_or_else(|| Error::internal("insert without a default")),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let types = expressions.iter().map(|e| e.return_type.clone()).collect();
-            Arc::new(PhysicalProjection::new(types, expressions, child))
-        };
+        let child = resolve_defaults(insert, child)?;
         let constraints = table_constraints(
             &context.transaction,
             &context.catalogs,
@@ -537,8 +623,7 @@ impl PlanGenerator {
             &storage,
             &insert.bound_constraints,
         )?;
-        let parallel_ok =
-            !insert.return_chunk && !storage.has_indexes() && constraints.foreign_keys.is_empty();
+        let parallel_ok = !insert.return_chunk && !refers_to_itself(&constraints, &storage);
         Ok(insert_operator(
             context,
             child,
@@ -549,12 +634,14 @@ impl PlanGenerator {
         ))
     }
 
-    /// `DELETE`: the single expression references the row id column of the input.
+    /// `DELETE`: the first expression references the row id column of the input, the others
+    /// the columns to return.
     fn plan_delete(
         &self,
         delete: &LogicalDelete,
         expressions: &[Expression],
         child: PhysicalRef,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &delete.table.kind
@@ -565,13 +652,8 @@ impl PlanGenerator {
                 Some(ExpressionKind::Reference(r)) => r.index as usize,
                 _ => return Err(Error::internal("DELETE without row identity")),
             };
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Delete(backend.clone(), row_id),
-                vec![],
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let target = RemoteModifyTarget::Delete(row_id);
+            return remote_modify(context, child, &delete.table, target, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &delete.table)?;
@@ -580,6 +662,16 @@ impl PlanGenerator {
             Some(ExpressionKind::Reference(reference)) => reference.index as usize,
             _ => return Err(Error::internal("DELETE without a row id reference")),
         };
+        let return_columns = delete
+            .return_columns
+            .iter()
+            .map(
+                |&column| match expressions.get(column as usize).map(|e| &e.kind) {
+                    Some(ExpressionKind::Reference(reference)) => Ok(reference.index),
+                    _ => Err(Error::internal("DELETE without a reference to a returned column")),
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         let constraints = table_constraints(
             &context.transaction,
             &context.catalogs,
@@ -595,6 +687,8 @@ impl PlanGenerator {
                 row_id_index,
                 delete.return_chunk,
             )
+            .with_return_columns(&return_columns)?
+            .returning_row_id()
             .with_constraints(constraints),
         ))
     }
@@ -606,15 +700,17 @@ impl PlanGenerator {
         update: LogicalUpdate,
         expressions: Vec<Expression>,
         child: PhysicalRef,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &update.table.kind
             && let Some(backend) = &table.backend
         {
-            let defaults = expressions
+            let defaults: Vec<bool> = expressions
                 .iter()
-                .any(|e| matches!(e.kind, ExpressionKind::Default));
-            backend.validate_update(update.return_chunk, defaults)?;
+                .map(|e| matches!(e.kind, ExpressionKind::Default))
+                .collect();
+            backend.validate_update(update.return_chunk, defaults.contains(&true))?;
             let row_id = child
                 .types()
                 .len()
@@ -633,13 +729,9 @@ impl PlanGenerator {
             projections.push(Expression::reference("", LogicalType::BIGINT, row_id as u64));
             let types = projections.iter().map(|e| e.return_type.clone()).collect();
             let child: PhysicalRef = Arc::new(PhysicalProjection::new(types, projections, child));
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Update(backend.clone(), defaults),
-                update.columns,
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let child = cast_to_stored_types(context, &*context.catalog(&update.catalog)?, child)?;
+            let target = RemoteModifyTarget::Update(update.columns, defaults);
+            return remote_modify(context, child, &update.table, target, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &update.table)?;
@@ -672,7 +764,7 @@ impl PlanGenerator {
             &storage,
             &update.bound_constraints,
         )?;
-        Ok(Arc::new(PhysicalUpdate::new(
+        let operator = PhysicalUpdate::new(
             child,
             storage,
             Arc::clone(&context.transaction),
@@ -680,19 +772,29 @@ impl PlanGenerator {
             constraints,
             update.update_is_del_and_insert,
             update.return_chunk,
-        )))
+        );
+        Ok(Arc::new(if update.capture_old_rows {
+            operator.with_old_rows()
+        } else {
+            operator
+        }))
     }
 
     /// `MERGE INTO` (DuckDB's `DuckCatalog::PlanMergeInto` and `PlanMergeIntoAction`):
     /// each action gets its own INSERT, UPDATE or DELETE operator, fed by the merge; the
     /// operators that append share one append.
-    fn plan_merge_into(&self, merge: LogicalMergeInto, child: PhysicalRef) -> Result<PhysicalRef> {
+    fn plan_merge_into(
+        &mut self,
+        merge: LogicalMergeInto,
+        child: PhysicalRef,
+        buffered: bool,
+    ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &merge.table.kind
             && let Some(backend) = &table.backend
         {
             let backend = backend.clone();
-            return self.plan_remote_merge(merge, child, &backend);
+            return self.plan_remote_merge(merge, child, &backend, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &merge.table)?;
@@ -706,15 +808,32 @@ impl PlanGenerator {
             &merge.bound_constraints,
         )?;
         let append = SharedAppend::default();
+        // Threads append in parallel unless several actions append to the table, or its rows may
+        // refer to each other (see `insert_operator`).
+        let appending_actions = merge
+            .actions
+            .iter()
+            .flat_map(|(_, actions)| actions)
+            .filter(|action| match action.action_type {
+                MergeActionType::MergeInsert => true,
+                MergeActionType::MergeUpdate => action.update_is_del_and_insert,
+                _ => false,
+            })
+            .count();
+        let parallel_insert = appending_actions == 1
+            && !merge.return_chunk
+            && context.threads > 1
+            && !refers_to_itself(&constraints, &storage);
         let input_types = child.types().to_vec();
         let row_id = Expression::reference("", LogicalType::BIGINT, merge.row_id_start as u64);
-        // The sub-operators are not part of the pipeline: their child only gives their types.
-        let placeholder =
-            |types: Vec<LogicalType>| -> PhysicalRef { Arc::new(PhysicalDummyScan::new(types)) };
         let mut actions = Vec::with_capacity(merge.actions.len());
         for (condition, bound_actions) in merge.actions {
             let mut planned = Vec::with_capacity(bound_actions.len());
             for action in bound_actions {
+                let action_type = action.action_type;
+                let source = |types: Vec<LogicalType>| -> PhysicalRef {
+                    Arc::new(PhysicalMergeActionSource::new(types, condition, action_type))
+                };
                 let mut operator = MergeIntoOperator {
                     action_type: action.action_type,
                     condition: action.condition,
@@ -745,7 +864,7 @@ impl PlanGenerator {
                             .collect();
                         operator.op = Some(Arc::new(
                             PhysicalUpdate::new(
-                                placeholder(types),
+                                source(types),
                                 Arc::clone(&storage),
                                 Arc::clone(&context.transaction),
                                 action.columns,
@@ -759,12 +878,13 @@ impl PlanGenerator {
                     MergeActionType::MergeDelete => {
                         operator.op = Some(Arc::new(
                             PhysicalDelete::new(
-                                placeholder(input_types.clone()),
+                                source(input_types.clone()),
                                 Arc::clone(&storage),
                                 Arc::clone(&context.transaction),
                                 merge.row_id_start,
                                 merge.return_chunk,
                             )
+                            .with_return_columns(&merge.delete_return_columns)?
                             .with_constraints(constraints.clone()),
                         ));
                     }
@@ -787,17 +907,24 @@ impl PlanGenerator {
                             }
                             expressions = mapped;
                         }
-                        operator.expressions = expressions;
-                        operator.op = Some(Arc::new(
-                            PhysicalInsert::new(
-                                placeholder(table_types.clone()),
-                                InsertTarget::Table(Arc::clone(&storage)),
-                                Arc::clone(&context.transaction),
-                                constraints.clone(),
-                                merge.return_chunk,
-                            )
-                            .with_shared_append(Arc::clone(&append)),
+                        let input = Arc::new(PhysicalProjection::new(
+                            table_types.clone(),
+                            expressions.clone(),
+                            source(input_types.clone()),
                         ));
+                        operator.expressions = expressions;
+                        let insert = PhysicalInsert::new(
+                            input,
+                            InsertTarget::Table(Arc::clone(&storage)),
+                            Arc::clone(&context.transaction),
+                            constraints.clone(),
+                            merge.return_chunk,
+                        );
+                        operator.op = Some(Arc::new(if parallel_insert {
+                            insert.with_parallel(true)
+                        } else {
+                            insert.with_shared_append(Arc::clone(&append))
+                        }));
                     }
                     MergeActionType::MergeError => operator.expressions = action.expressions,
                     MergeActionType::MergeDoNothing => {}
@@ -806,14 +933,19 @@ impl PlanGenerator {
             }
             actions.push((condition, planned));
         }
-        Ok(Arc::new(PhysicalMergeInto::new(
+        let estimate = self.recorded_estimate(&child);
+        let operator = PhysicalMergeInto::new(
             child,
             table_types,
             actions,
             merge.row_id_start,
             merge.source_marker,
             merge.return_chunk,
-        )))
+        );
+        for action in &operator.explain_children()[1..] {
+            self.record_estimate(action, estimate);
+        }
+        Ok(Arc::new(operator))
     }
 
     /// A catalog statement run by [`PhysicalDdl`].
@@ -837,9 +969,14 @@ impl PlanGenerator {
         merge: LogicalMergeInto,
         child: PhysicalRef,
         backend: &Arc<dyn roastedduck_catalog::backend::TableBackend>,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         backend.validate_merge(merge.return_chunk)?;
+        let catalog = context.catalog(&merge.catalog)?;
+        let catalog = catalog
+            .backend()
+            .ok_or_else(|| Error::internal("a table of a server in a catalog without one"))?;
         let EntryKind::Table(table) = &merge.table.kind else {
             return Err(Error::internal("MERGE target is not a table"));
         };
@@ -866,11 +1003,12 @@ impl PlanGenerator {
                         None
                     }
                     MergeActionType::MergeUpdate => {
-                        let defaults = action
+                        let defaults: Vec<bool> = action
                             .expressions
                             .iter()
-                            .any(|e| matches!(e.kind, ExpressionKind::Default));
-                        backend.validate_update(false, defaults)?;
+                            .map(|e| matches!(e.kind, ExpressionKind::Default))
+                            .collect();
+                        backend.validate_update(false, defaults.contains(&true))?;
                         operator.expressions = action
                             .expressions
                             .into_iter()
@@ -883,17 +1021,11 @@ impl PlanGenerator {
                             })
                             .collect();
                         operator.expressions.push(row_id.clone());
-                        Some((
-                            crate::operators::RemoteModifyTarget::Update(backend.clone(), defaults),
-                            action.columns,
-                        ))
+                        Some(RemoteModifyTarget::Update(action.columns, defaults))
                     }
                     MergeActionType::MergeDelete => {
                         backend.validate_delete(false)?;
-                        Some((
-                            crate::operators::RemoteModifyTarget::Delete(backend.clone(), merge.row_id_start),
-                            vec![],
-                        ))
+                        Some(RemoteModifyTarget::Delete(merge.row_id_start))
                     }
                     MergeActionType::MergeInsert => {
                         backend.validate_insert(false)?;
@@ -918,10 +1050,7 @@ impl PlanGenerator {
                                 })
                                 .collect::<Result<Vec<_>>>()?
                         };
-                        Some((
-                            crate::operators::RemoteModifyTarget::Insert(backend.clone()),
-                            (0..table_types.len()).collect(),
-                        ))
+                        Some(RemoteModifyTarget::Insert)
                     }
                     MergeActionType::MergeError => {
                         operator.expressions = action.expressions;
@@ -929,7 +1058,20 @@ impl PlanGenerator {
                     }
                     MergeActionType::MergeDoNothing => None,
                 };
-                if let Some((target, columns)) = mutation {
+                if let Some(target) = mutation {
+                    for expression in &mut operator.expressions {
+                        let stored = catalog.stored_type(&expression.return_type);
+                        let value = std::mem::replace(
+                            expression,
+                            Expression::constant(Value::null(LogicalType::SQLNULL)),
+                        );
+                        *expression = roastedduck_planner::function_binder::add_cast_to_type(
+                            &context.client,
+                            value,
+                            &stored,
+                            false,
+                        )?;
+                    }
                     let types = if operator.expressions.is_empty() {
                         input_types.clone()
                     } else {
@@ -940,16 +1082,7 @@ impl PlanGenerator {
                             .collect()
                     };
                     let placeholder: PhysicalRef = Arc::new(PhysicalDummyScan::new(types));
-                    operator.op = Some(Arc::new(
-                        crate::operators::PhysicalRemoteModify::new(
-                            placeholder,
-                            target,
-                            columns,
-                            context.transaction.clone(),
-                            context.client.function_client.clone(),
-                        )
-                        .with_streaming(),
-                    ));
+                    operator.op = Some(remote_modify(context, placeholder, &merge.table, target, false)?);
                 }
                 planned.push(operator);
             }
@@ -963,6 +1096,9 @@ impl PlanGenerator {
             merge.source_marker,
             false,
         ));
+        if !buffered {
+            return Ok(inner);
+        }
         Ok(Arc::new(crate::operators::PhysicalBufferedModify::new(
             child, inner,
         )))
@@ -978,13 +1114,10 @@ impl PlanGenerator {
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
         let mut children = children.into_iter();
-        let (Some(left), Some(right)) = (children.next(), children.next()) else {
+        let (Some(mut left), Some(mut right)) = (children.next(), children.next()) else {
             return Err(Error::internal("delim join must have two inputs"));
         };
-        let cardinalities = (
-            comparison_join::estimate_cardinality(&left),
-            comparison_join::estimate_cardinality(&right),
-        );
+        let cardinalities = (left.estimate_cardinality(), right.estimate_cardinality());
         // DuckDB's `PhysicalRightDelimJoin` (flipped): the duplicate-eliminated input is
         // the right (build) side and the subquery side probes; else the left input is
         // duplicate eliminated and the subquery side builds.
@@ -1149,6 +1282,7 @@ impl PlanGenerator {
                     aggr_type: AggregateType::NonDistinct,
                     filter: None,
                     order_bys: order_by.cloned(),
+                    dropped_arguments: Vec::new(),
                 })),
             );
             if let Some(client) = &client {
@@ -1168,7 +1302,7 @@ impl PlanGenerator {
                 (group_count + aggregates.len()) as u64,
             ));
             aggregate_types.push(ty.clone());
-            aggregates.push(bind_sorted_aggregate(*first)?);
+            aggregates.push(bind_sorted_aggregate(*first, client.as_deref())?);
             requires_projection = true;
         }
         let child = self.extract_aggregate_expressions(child, &mut aggregates, &mut groups);
@@ -1191,9 +1325,20 @@ impl PlanGenerator {
     }
 
     /// Plans `op` and records its estimated cardinality for the planned operators.
-    fn plan(&mut self, op: LogicalOperator) -> Result<PhysicalRef> {
-        let estimate = op.estimated_cardinality.unwrap_or(0);
+    fn plan(&mut self, mut op: LogicalOperator) -> Result<PhysicalRef> {
+        let estimate = op.estimate_cardinality();
+        let changes = !self.external.is_empty()
+            && (!op.repeatable_operator()
+                || matches!(&op.kind, LogicalKind::CteRef { cte_index, .. }
+                if self.working_tables.contains_key(cte_index))
+                || op
+                    .join_type()
+                    .is_some_and(crate::operators::join::propagates_build_side));
         let plan = self.plan_operator(op)?;
+        if changes {
+            self.recursive_changes
+                .insert(explain::operator_key(plan.as_ref()));
+        }
         self.record_estimate(&plan, estimate);
         Ok(plan)
     }
@@ -1212,22 +1357,36 @@ impl PlanGenerator {
                 LogicalKind::CreateTable(info) => self.context()?.catalog(&info.catalog)?.backend().is_some(),
                 _ => false,
             };
+        let mut remote_scans = 0;
         if provider_modify {
-            fn prepare(plan: &mut LogicalOperator) -> Result<()> {
-                if let LogicalKind::Get(get) = &mut plan.kind
-                    && let Some(callback) = &get.function.prepare_modify
-                    && let Some(data) = &get.bind_data
-                {
-                    get.bind_data = Some(callback(data.as_ref())?);
-                }
-                for child in &mut plan.children {
-                    prepare(child)?;
-                }
-                Ok(())
-            }
             for child in &mut op.children {
-                prepare(child)?;
+                remote_scans += prepare_remote_modify(child)?;
             }
+        }
+        // A scan that starts after another one would see what the statement has changed by then.
+        let buffered = remote_scans > 1;
+        // Row sampling over a filtered scan or subquery stays above its input.
+        // Calculate the rate before planning consumes the logical child.
+        let system_rows = if let LogicalKind::Sample { sample_options } = &mut op.kind
+            && sample_options.method == roastedduck_ast::SampleMethod::SystemSample
+            && !sample_options.is_percentage
+        {
+            let input_rows = op
+                .children
+                .first_mut()
+                .map_or(0, LogicalOperator::estimate_cardinality);
+            Some(sample_options.set_system_row_rate(input_rows)?)
+        } else {
+            None
+        };
+        // After column binding and pruning, positions in a residual
+        // filter can be mapped to the final physical scan columns.
+        if let Some(client) = self
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.optimizer_client.as_deref())
+        {
+            crate::operators::add_row_group_filters(&mut op, client);
         }
         let operator_type = op.operator_type();
         let LogicalOperator {
@@ -1283,6 +1442,7 @@ impl PlanGenerator {
             explain_type,
             explain_format,
             logical_plan_unopt,
+            ..
         } = kind
         {
             let [child] = <[LogicalOperator; 1]>::try_from(children)
@@ -1306,19 +1466,51 @@ impl PlanGenerator {
             LogicalKind::MaterializedCte {
                 table_index, ctename, ..
             } => {
-                let [definition, query] = two_children(children, "CTE")?;
+                let [mut definition, query] = two_children(children, "CTE")?;
+                // EXPLAIN has its own fixed cardinality. The CTE producer's
+                // estimate is still needed to select the execution mode.
+                let estimate = definition.estimate_cardinality();
+                definition.estimated_cardinality = Some(estimate);
+                let body_has_side_effects = definition.has_side_effects();
+                // A downstream LIMIT can cancel a streaming producer. Recursive
+                // CTEs that were not inlined must finish before the first read.
+                let allow_exchange = self.external.is_empty()
+                    && !definition.contains_operator(LogicalOperatorType::LogicalRecursiveCte)
+                    && !query.contains_operator(LogicalOperatorType::LogicalRecursiveCte);
                 let definition = self.plan(definition)?;
-                let data = Arc::new(CteData::default());
+                // Plan the definition first. The consumers use its ordering
+                // and batch capabilities when choosing LIMIT and insert sinks.
+                let (threads, preserve) = self
+                    .context
+                    .as_ref()
+                    .map_or((1, true), |ctx| (ctx.threads, ctx.preserve_insertion_order));
+                let ordered = order_preservation::preserve_insertion_order(definition.as_ref(), preserve);
+                let order = if ordered {
+                    order_preservation::order_preservation_recursive(definition.as_ref())
+                } else {
+                    crate::operator::OrderPreservationType::NoOrder
+                };
+                let batches = ordered && order_preservation::use_batch_index(definition.as_ref(), threads);
+                let data = Arc::new(CteData::materialized(order, batches, allow_exchange));
                 self.materialized
                     .insert(table_index, (Arc::clone(&data), self.external.len()));
                 let query = self.plan(query)?;
-                return Ok(PhysicalCte::new(ctename, table_index, &data, definition, query));
+                return Ok(PhysicalCte::new(
+                    ctename,
+                    table_index,
+                    &data,
+                    definition,
+                    query,
+                    body_has_side_effects,
+                ));
             }
             LogicalKind::RecursiveCte {
                 ctename,
                 table_index,
                 union_all,
                 key_targets,
+                payload_aggregates,
+                default_collation,
                 ref_recurring,
                 ..
             } => {
@@ -1338,10 +1530,38 @@ impl PlanGenerator {
                     )
                 };
                 let [anchor, recursive] = two_children(children, "recursive CTE")?;
+                let key_columns = if let Some(columns) = key_columns {
+                    let mut client = self.context.as_ref().map(|ctx| Arc::clone(&ctx.client));
+                    if let Some(context) = &mut client
+                        && context.config.default_collation != default_collation
+                    {
+                        Arc::make_mut(context).config.default_collation = default_collation;
+                    }
+                    let client = client.as_deref();
+                    let keys = columns
+                        .iter()
+                        .zip(&key_targets)
+                        .map(|(&i, key)| collated_reference(client, &key.return_type, i))
+                        .collect::<Result<_>>()?;
+                    Some(crate::operators::RecursiveKeys::new(
+                        client,
+                        &columns,
+                        keys,
+                        &types,
+                        payload_aggregates,
+                    )?)
+                } else {
+                    None
+                };
+                let working_types = if union_all {
+                    anchor.types.clone()
+                } else {
+                    types.clone()
+                };
                 let working_table = Arc::new(CteData::default());
                 self.working_tables
-                    .insert(table_index, (Arc::clone(&working_table), types.clone()));
-                let recurring_table = Arc::new(CteData::default());
+                    .insert(table_index, (Arc::clone(&working_table), working_types));
+                let recurring_table = Arc::new(CteData::recurring(key_columns.as_ref()));
                 self.recurring_tables
                     .insert(table_index, (Arc::clone(&recurring_table), types.clone()));
                 self.external.push(Vec::new());
@@ -1359,6 +1579,7 @@ impl PlanGenerator {
                     external,
                     key_columns,
                     ref_recurring.then_some(recurring_table),
+                    self.recursive_changes.clone(),
                 )));
             }
             LogicalKind::CteRef {
@@ -1393,6 +1614,7 @@ impl PlanGenerator {
                     types.clone(),
                     Arc::clone(data),
                     cte_index,
+                    is_recurring,
                 )));
             }
             _ => {}
@@ -1411,9 +1633,11 @@ impl PlanGenerator {
         let plan: PhysicalRef = match kind {
             LogicalKind::DummyScan { .. } => Arc::new(PhysicalDummyScan::new(types)),
             LogicalKind::EmptyResult { .. } => Arc::new(PhysicalColumnDataScan::empty_result(types)),
-            LogicalKind::ChunkGet { collection, .. } => {
-                Arc::new(PhysicalColumnDataScan::new(types, collection))
-            }
+            LogicalKind::ChunkGet {
+                collection,
+                column_ids,
+                ..
+            } => Arc::new(PhysicalColumnDataScan::projected(types, collection, column_ids)),
             LogicalKind::Get(get) if get.is_native_table() => {
                 let entry = get
                     .table
@@ -1421,18 +1645,37 @@ impl PlanGenerator {
                     .ok_or_else(|| Error::internal("base table scan without a table"))?;
                 self.plan_table_scan(&get, &entry, types)?
             }
-            LogicalKind::Insert(insert) => self.plan_insert(&insert, next_child("insert")?)?,
-            LogicalKind::Delete(delete) => self.plan_delete(&delete, &expressions, next_child("delete")?)?,
-            LogicalKind::Update(update) => self.plan_update(*update, expressions, next_child("update")?)?,
-            LogicalKind::MergeInto(merge) => self.plan_merge_into(*merge, next_child("merge")?)?,
+            LogicalKind::Insert(insert) => self.plan_insert(&insert, next_child("insert")?, buffered)?,
+            LogicalKind::Delete(delete) => {
+                self.plan_delete(&delete, &expressions, next_child("delete")?, buffered)?
+            }
+            LogicalKind::Update(update) => {
+                self.plan_update(*update, expressions, next_child("update")?, buffered)?
+            }
+            LogicalKind::MergeInto(merge) => self.plan_merge_into(*merge, next_child("merge")?, buffered)?,
             LogicalKind::CopyToFile(copy) => {
                 plan_copy_to_file(*copy, next_child("copy")?, self.context.as_ref())?
             }
-            LogicalKind::Vacuum(vacuum) => Arc::new(crate::operators::PhysicalVacuum::new(
-                next_child("vacuum")?,
-                table_storage(&vacuum.table)?,
-                vacuum.column_id_map,
-            )),
+            LogicalKind::SecureView(view) => {
+                let view = *view;
+                Arc::new(crate::operators::PhysicalSecureView::new(
+                    next_child("secure view")?,
+                    view.view_name,
+                    view.pushed_filters,
+                ))
+            }
+            LogicalKind::Vacuum(vacuum) => {
+                if matches!(&vacuum.table.kind, EntryKind::Table(table) if table.storage.is_none()) {
+                    return Err(Error::not_implemented(
+                        "Vacuum is only implemented for DuckDB tables",
+                    ));
+                }
+                Arc::new(crate::operators::PhysicalVacuum::new(
+                    next_child("vacuum")?,
+                    table_storage(&vacuum.table)?,
+                    vacuum.column_id_map,
+                ))
+            }
             LogicalKind::Export(export) => {
                 let context = self.context()?;
                 let catalog = context.catalog(&export.catalog)?;
@@ -1451,22 +1694,45 @@ impl PlanGenerator {
                 let context = self.context()?;
                 let info = *info;
                 let catalog = context.catalog(&info.catalog)?;
-                if catalog.backend().is_some() {
-                    match children.next() {
-                        Some(query) => {
-                            let columns = (0..query.types().len()).collect();
-                            Arc::new(crate::operators::PhysicalRemoteModify::new(
-                                query,
-                                crate::operators::RemoteModifyTarget::Create {
+                // Nothing is computed for a table that is there already: creating it does
+                // nothing or fails.
+                let exists = children.len() > 0
+                    && info.info.on_conflict != roastedduck_ast::OnCreateConflict::ReplaceOnConflict
+                    && catalog
+                        .lookup_entry(
+                            &context.client.function_client,
+                            &context.transaction,
+                            roastedduck_catalog::CatalogType::Table,
+                            &info.schema,
+                            &created_table(&info.info)?.table,
+                        )?
+                        .is_some();
+                let query = children.next().filter(|_| !exists);
+                if let Some(backend) = catalog.backend() {
+                    let plan = match &query {
+                        Some(_) => backend.create_table_as_plan(&info.info)?,
+                        None => None,
+                    };
+                    match (query, plan) {
+                        (Some(query), Some(plan)) => remote_insert(context, plan, query)?,
+                        (Some(query), None) => {
+                            // The table that is replaced may be one that the query reads.
+                            let replaces =
+                                info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict;
+                            let buffered = buffered || replaces && remote_scans > 0;
+                            let rows = cast_to_stored_types(context, &catalog, query)?;
+                            Arc::new(
+                                crate::operators::PhysicalRemoteModify::create_table_as(
+                                    rows,
                                     catalog,
-                                    info: Box::new(info.info),
-                                },
-                                columns,
-                                context.transaction.clone(),
-                                context.client.function_client.clone(),
-                            ))
+                                    info.info,
+                                    context.transaction.clone(),
+                                    context.client.function_client.clone(),
+                                )
+                                .with_buffered_input(buffered),
+                            )
                         }
-                        None => self.ddl(
+                        (None, _) => self.ddl(
                             "CREATE_TABLE",
                             types,
                             Arc::new(crate::operators::BackendCreateAction {
@@ -1478,13 +1744,28 @@ impl PlanGenerator {
                     }
                 } else {
                     let io = Arc::clone(catalog.io()?);
+                    // The table a `CREATE OR REPLACE` drops stops referencing the tables of
+                    // its foreign keys, as with `DROP TABLE`.
+                    let replaced =
+                        if info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict {
+                            crate::operators::replaced_table_references(
+                                &context.client,
+                                &catalog,
+                                &context.transaction,
+                                &info.schema,
+                                &created_table(&info.info)?.table,
+                            )?
+                        } else {
+                            Vec::new()
+                        };
                     let creator = Arc::new(CatalogTableCreator {
                         catalog,
                         schema: info.schema,
                         info: info.info,
                         io,
+                        replaced,
                     });
-                    match children.next() {
+                    match query {
                         Some(query) => insert_operator(
                             context,
                             query,
@@ -1549,6 +1830,11 @@ impl PlanGenerator {
                         types,
                         Arc::new(CreateEntryAction { catalog, info }),
                     )?,
+                    LogicalOperatorType::LogicalCreateTrigger => self.ddl(
+                        "CREATE_TRIGGER",
+                        types,
+                        Arc::new(crate::operators::CreateTriggerAction { catalog, info }),
+                    )?,
                     other => return Err(not_implemented(other)),
                 }
             }
@@ -1568,21 +1854,23 @@ impl PlanGenerator {
             }
             LogicalKind::CreateIndex(create) => {
                 let create = *create;
-                let catalog = self.context()?.catalog(&create.info.catalog)?;
-                self.ddl(
-                    "CREATE_INDEX",
-                    types,
-                    Arc::new(CreateIndexAction {
-                        settings: self.context()?.client.function_client.settings(),
-                        index_types: self.context()?.client.function_client.object_cache().and_then(
-                            |cache| roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache),
-                        ),
-                        catalog,
-                        info: create.info,
-                        table: create.table,
-                        expressions: create.expressions,
-                    }),
-                )?
+                let context = self.context()?;
+                let action = CreateIndexAction {
+                    client: Arc::clone(&context.client.function_client),
+                    catalog: context.catalog(&create.info.catalog)?,
+                    info: create.info,
+                    table: create.table,
+                    expressions: create.expressions,
+                };
+                // An index that exists already is not built (`CreatePlan(LogicalCreateIndex
+                // &)`): with IF NOT EXISTS, the statement returns its dummy scan's row,
+                // whose count DuckDB leaves as allocated (0).
+                if action.exists(&context.transaction)? {
+                    Arc::new(PhysicalDummyScan::with_row(types, vec![Value::bigint(0)]))
+                } else {
+                    action.check()?;
+                    self.ddl("CREATE_INDEX", types, Arc::new(action))?
+                }
             }
             LogicalKind::Alter(alter)
                 if alter.info.is_some() && self.context()?.catalog(&alter.catalog)?.backend().is_some() =>
@@ -1602,7 +1890,8 @@ impl PlanGenerator {
             }
             LogicalKind::Alter(alter) => {
                 let alter = *alter;
-                let catalog = self.context()?.catalog(&alter.catalog)?;
+                let context = self.context()?;
+                let catalog = context.catalog(&alter.catalog)?;
                 self.ddl(
                     "ALTER",
                     types,
@@ -1612,9 +1901,23 @@ impl PlanGenerator {
                         entry: alter.entry,
                         action: alter.action,
                         dependents_allowed: alter.dependents_allowed,
+                        build: crate::operators::build_options(&context.client.function_client),
                         info: alter.info,
+                        dependencies: alter.dependencies,
                     }),
                 )?
+            }
+            // DuckDB 2.0 reads an unknown catalog as the first schema of a nested schema path in
+            // the default catalog: the entry's lookup in the binder reported it, `IF EXISTS`
+            // drops nothing and a schema names its missing parent.
+            LogicalKind::Drop(info) if self.context()?.catalog(&info.catalog).is_err() => {
+                if info.if_not_found != roastedduck_ast::OnEntryNotFound::ReturnNull {
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "Schema with name {} does not exist!",
+                        info.catalog
+                    )));
+                }
+                self.ddl("DROP", types, Arc::new(crate::operators::NoAction))?
             }
             LogicalKind::Drop(info) if self.context()?.catalog(&info.catalog)?.backend().is_some() => {
                 let context = self.context()?;
@@ -1629,8 +1932,23 @@ impl PlanGenerator {
                 )?
             }
             LogicalKind::Drop(info) => {
-                let catalog = self.context()?.catalog(&info.catalog)?;
-                self.ddl("DROP", types, Arc::new(DropAction { catalog, info: *info }))?
+                let context = self.context()?;
+                let catalog = context.catalog(&info.catalog)?;
+                let referenced_dependencies = crate::operators::dropped_table_references(
+                    &context.client,
+                    &catalog,
+                    &context.transaction,
+                    &info,
+                )?;
+                self.ddl(
+                    "DROP",
+                    types,
+                    Arc::new(DropAction {
+                        catalog,
+                        info: *info,
+                        referenced_dependencies,
+                    }),
+                )?
             }
             LogicalKind::Get(get) if has_children => {
                 // A table in-out function over its arguments' rows (`CreatePlan(LogicalGet &)`
@@ -1647,17 +1965,23 @@ impl PlanGenerator {
                     child,
                 )?)
             }
-            LogicalKind::Get(get)
+            LogicalKind::Get(mut get)
                 if (get.function.scan.is_some() || get.function.parallel_scan.is_some())
                     && (get.projection_ids.is_empty() || get.function.pushdown_filters.is_some()) =>
             {
+                let selected = scan_all_columns(&mut get);
+                let scan_types = if selected.is_some() {
+                    get.returned_types.clone()
+                } else {
+                    types.clone()
+                };
                 let column_ids: Vec<u64> = get.column_ids.iter().map(|column| column.index).collect();
                 let explain = crate::operators::ScanExplainInfo {
                     table: ByteString::new(),
                     column_names: get
                         .column_ids
                         .iter()
-                        .map(|column| get.column_name(column))
+                        .map(|column| column.name(get.column_name(column)))
                         .collect(),
                     projection_names: projection_names(&get)?,
                     virtual_columns: get
@@ -1671,7 +1995,7 @@ impl PlanGenerator {
                     file_filters: get.file_filters.explain_params(),
                 };
                 // Filters pushed into the scan are applied by the function itself.
-                let filters = table_filter_set(&get)?;
+                let filters = table_filter_set(&get, self.context.as_ref());
                 let mut bind_data = get.bind_data;
                 if let (Some(filters), Some(pushdown), Some(data)) =
                     (&filters, &get.function.pushdown_filters, &bind_data)
@@ -1683,14 +2007,18 @@ impl PlanGenerator {
                     )?);
                 }
                 let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
-                Arc::new(
-                    PhysicalTableScan::new(types, get.function, bind_data, column_ids)
+                let scan: PhysicalRef = Arc::new(
+                    PhysicalTableScan::new(scan_types, get.function, bind_data, column_ids)
                         .with_column_indexes(get.column_ids)
                         .with_projection(projection)
                         .with_filters(filters)
                         .with_dynamic_filters(get.dynamic_filters)
                         .with_explain_info(explain),
-                )
+                );
+                match selected {
+                    Some(columns) => Arc::new(PhysicalProjection::new(types, columns, scan)),
+                    None => scan,
+                }
             }
             LogicalKind::Projection { .. } => {
                 let child = next_child("projection")?;
@@ -1699,6 +2027,7 @@ impl PlanGenerator {
                 let omit = child.types().len() == types.len()
                     && expressions.iter().enumerate().all(|(i, expression)| {
                         matches!(&expression.kind, ExpressionKind::Reference(reference) if reference.index == i as u64)
+                            && types[i].equals_including_collation(&child.types()[i])
                     });
                 if omit {
                     child
@@ -1753,7 +2082,10 @@ impl PlanGenerator {
                 let mut aggregates = expressions
                     .into_iter()
                     .map(|expression| match expression.kind {
-                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(*aggregate),
+                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(
+                            *aggregate,
+                            self.context.as_ref().map(|context| &*context.client),
+                        ),
                         _ => Err(Error::internal(format!(
                             "non-aggregate {expression} in an aggregate operator"
                         ))),
@@ -1819,7 +2151,7 @@ impl PlanGenerator {
                 }
                 Arc::new(PhysicalUngroupedAggregate::new(types, aggregates, child)?)
             }
-            LogicalKind::Limit { limit, offset } => {
+            LogicalKind::Limit { limit, offset, .. } => {
                 let child = next_child("limit")?;
                 if matches!(
                     limit,
@@ -1827,7 +2159,7 @@ impl PlanGenerator {
                 ) {
                     Arc::new(PhysicalLimitPercent::new(types, limit, offset, child))
                 } else {
-                    self.plan_limit(types, limit, offset, child)
+                    self.plan_limit(types, limit, offset, child)?
                 }
             }
             LogicalKind::Order {
@@ -1847,6 +2179,7 @@ impl PlanGenerator {
                 limit,
                 offset,
                 dynamic_filter,
+                ..
             } => Arc::new(PhysicalTopN::new(
                 types,
                 orders,
@@ -1865,16 +2198,39 @@ impl PlanGenerator {
                 let right = next_child("cross product")?;
                 Arc::new(PhysicalCrossProduct::new(types, left, right))
             }
-            LogicalKind::AnyJoin { join_type, condition } => {
+            LogicalKind::AnyJoin {
+                join_type,
+                condition,
+                left_projection_map,
+                right_projection_map,
+                ..
+            } => {
                 let left = next_child("join")?;
                 let right = next_child("join")?;
-                Arc::new(PhysicalBlockwiseNLJoin::new(
-                    types, join_type, *condition, left, right,
-                )?)
+                if left_projection_map.is_empty() && right_projection_map.is_empty() {
+                    Arc::new(PhysicalBlockwiseNLJoin::new(
+                        types, join_type, *condition, left, right,
+                    )?)
+                } else {
+                    // The blockwise join emits whole input rows: a projection selects the
+                    // mapped columns of each side.
+                    let (join_types, select_list) = comparison_join::projection_map_selection(
+                        join_type,
+                        left.types(),
+                        right.types(),
+                        &left_projection_map,
+                        &right_projection_map,
+                    )?;
+                    let join: PhysicalRef = Arc::new(PhysicalBlockwiseNLJoin::new(
+                        join_types, join_type, *condition, left, right,
+                    )?);
+                    Arc::new(PhysicalProjection::new(types, select_list, join))
+                }
             }
             LogicalKind::SetOperation {
                 operator_type,
                 setop_all,
+                allow_out_of_order,
                 ..
             } => {
                 if operator_type != LogicalOperatorType::LogicalUnion {
@@ -1886,14 +2242,8 @@ impl PlanGenerator {
                     let client = self.context.as_ref().map(|context| &*context.client);
                     return except_or_intersect(client, operator_type, setop_all, types, left, right);
                 }
-                let inputs: Vec<PhysicalRef> = children.by_ref().collect();
-                let mut inputs = inputs.into_iter().rev();
-                let mut plan = inputs
-                    .next()
-                    .ok_or_else(|| Error::internal("UNION without inputs"))?;
-                for left in inputs {
-                    plan = Arc::new(PhysicalUnion::new(types.clone(), left, plan));
-                }
+                let inputs = children.by_ref().collect();
+                let plan: PhysicalRef = Arc::new(PhysicalUnion::new(types.clone(), inputs, allow_out_of_order));
                 if setop_all {
                     plan
                 } else {
@@ -1919,23 +2269,31 @@ impl PlanGenerator {
                     let mut random = roastedduck_function::random::RandomEngine::default();
                     sample_options.seed = Some(u64::from(random.next_random_integer()));
                 }
-                match sample_options.method {
-                    roastedduck_ast::SampleMethod::ReservoirSample => {
-                        Arc::new(PhysicalReservoirSample::new(types, *sample_options, child))
+                if sample_options.method == roastedduck_ast::SampleMethod::ReservoirSample {
+                    Arc::new(PhysicalReservoirSample::new(types, *sample_options, child))
+                } else {
+                    if !sample_options.is_percentage && system_rows.is_none() {
+                        return Err(Error::parser(
+                            "Sample method Bernoulli cannot be used with a discrete sample count, either switch \
+                             to reservoir sampling or use a sample_size",
+                        ));
                     }
-                    method => {
-                        if !sample_options.is_percentage {
-                            let name = if method == roastedduck_ast::SampleMethod::SystemSample {
-                                "System"
-                            } else {
-                                "Bernoulli"
-                            };
-                            return Err(Error::parser(format!(
-                                "Sample method {name} cannot be used with a discrete sample count, either switch \
-                                 to reservoir sampling or use a sample_size"
-                            )));
-                        }
-                        Arc::new(PhysicalStreamingSample::new(types, &sample_options, child)?)
+                    let sample: PhysicalRef = Arc::new(PhysicalStreamingSample::new(
+                        types.clone(),
+                        &sample_options,
+                        child,
+                        system_rows,
+                    )?);
+                    if let Some(rows) = system_rows {
+                        self.record_estimate(&sample, estimated_cardinality.unwrap_or(0));
+                        self.plan_limit(
+                            types,
+                            BoundLimitNode::ConstantValue(rows),
+                            BoundLimitNode::Unset,
+                            sample,
+                        )?
+                    } else {
+                        sample
                     }
                 }
             }
@@ -1970,7 +2328,21 @@ fn except_or_intersect(
     if left.types() != right.types() {
         return Err(Error::invalid_input("Type mismatch for SET OPERATION"));
     }
-    let column_types = left.types().to_vec();
+    // A collation of either side applies, as for UNION, but it can be missing from an input (when
+    // the projection of a COLLATE was removed) or from the operator, whose types are the left ones.
+    let column_types: Vec<LogicalType> = left
+        .types()
+        .iter()
+        .zip(right.types())
+        .enumerate()
+        .map(|(index, (left, right))| {
+            let ty = LogicalType::force_max_logical_type(left, right);
+            match types.get(index) {
+                Some(result) if result.id() == ty.id() => LogicalType::force_max_logical_type(result, &ty),
+                _ => ty,
+            }
+        })
+        .collect();
     let mut conditions: Vec<JoinCondition> = column_types
         .iter()
         .enumerate()
@@ -1993,8 +2365,8 @@ fn except_or_intersect(
         let mut join_types = types.clone();
         join_types.push(LogicalType::BIGINT);
         (
-            window::partitioned_row_number(client, left)?,
-            window::partitioned_row_number(client, right)?,
+            window::partitioned_row_number(client, &column_types, left)?,
+            window::partitioned_row_number(client, &column_types, right)?,
             join_types,
         )
     } else {
@@ -2186,12 +2558,24 @@ fn perfect_hash_groups(
     Some((minima, required_bits))
 }
 
-fn bind_sorted_aggregate(mut aggregate: BoundAggregateExpression) -> Result<BoundAggregateExpression> {
+fn bind_sorted_aggregate(
+    mut aggregate: BoundAggregateExpression,
+    client: Option<&roastedduck_planner::ClientContext>,
+) -> Result<BoundAggregateExpression> {
     let Some(order_bys) = aggregate.order_bys.take() else {
         return Ok(aggregate);
     };
     if aggregate.children.is_empty() {
         return Ok(aggregate);
+    }
+    // 2.0.1: an exported state is the buffer of values, whose layout was fixed at bind
+    // time and is part of its type. Only an aggregate in `STATE_EXPORT` mode exports it:
+    // `combine_aggr(s ORDER BY g)` also returns an ordered state type, but it is an
+    // ordinary sorted aggregate over the states.
+    if aggregate.function.ops.is_state_export()
+        && let Some(export_layout) = ordered_export_layout(&aggregate.function.return_type)
+    {
+        return bind_sorted_export(aggregate, order_bys.orders, &export_layout, client);
     }
     // `BoundOrderModifier::Simplify`: each ordering is only needed once.
     let mut orders: Vec<BoundOrderByNode> = Vec::with_capacity(order_bys.orders.len());
@@ -2242,6 +2626,96 @@ fn bind_sorted_aggregate(mut aggregate: BoundAggregateExpression) -> Result<Boun
             .extend(orders.into_iter().map(|order| order.expression));
     }
     aggregate.function = binding.function;
+    aggregate.bind_info = Some(binding.bind_data);
+    Ok(aggregate)
+}
+
+/// The buffer types and ORDER BY keys of an ordered aggregate state.
+type OrderedExportLayout = (Vec<LogicalType>, Vec<(usize, OrderModifiers)>);
+
+/// The buffer types and ORDER BY keys of an ordered aggregate's exported state type, if
+/// `ty` is one (2.0.1's `ExportAggregateFunction::GetSortedStateOrders`).
+fn ordered_export_layout(ty: &LogicalType) -> Option<OrderedExportLayout> {
+    if !ty.is_aggregate_state() || ty.id() != roastedduck_types::LogicalTypeId::List {
+        return None;
+    }
+    let orders = ty.extension_info()?.properties.get("order_bys")?;
+    let buffer: Vec<LogicalType> = ty
+        .child_type()?
+        .struct_children()?
+        .iter()
+        .map(|(_, child)| child.clone())
+        .collect();
+    let orders = sorted::parse_state_orders(orders, buffer.len()).ok()?;
+    Some((buffer, orders))
+}
+
+/// `BindSortedAggregate` of an exported ordered aggregate: the arguments and keys are cast
+/// to the buffer types fixed at bind time, the keys are not simplified, and the sorted
+/// wrapper exports its buffer.
+fn bind_sorted_export(
+    mut aggregate: BoundAggregateExpression,
+    mut orders: Vec<BoundOrderByNode>,
+    (buffer, keys): &(Vec<LogicalType>, Vec<(usize, OrderModifiers)>),
+    client: Option<&roastedduck_planner::ClientContext>,
+) -> Result<BoundAggregateExpression> {
+    if keys.len() != orders.len() || aggregate.children.len() > buffer.len() {
+        return Err(Error::internal(format!(
+            "Exported state layout of ordered aggregate {} does not match its ORDER BY",
+            aggregate.function.name
+        )));
+    }
+    // The statistics optimizer may have narrowed the buffered columns since the exported
+    // type was fixed (e.g. INTEGER to UTINYINT): cast them back (the widening preserves the
+    // sort order).
+    let name = Arc::clone(&aggregate.function.name);
+    let cast_to = |expression: Expression, ty: &LogicalType| -> Result<Expression> {
+        if &expression.return_type == ty {
+            return Ok(expression);
+        }
+        let client = client.ok_or_else(|| {
+            Error::internal(format!(
+                "Exported state of ordered aggregate {name} buffers {ty}, got {}",
+                expression.return_type
+            ))
+        })?;
+        roastedduck_planner::function_binder::add_cast_to_type(client, expression, ty, false)
+    };
+    aggregate.children = std::mem::take(&mut aggregate.children)
+        .into_iter()
+        .zip(buffer)
+        .map(|(child, ty)| cast_to(child, ty))
+        .collect::<Result<_>>()?;
+    for (order, &(column, _)) in orders.iter_mut().zip(keys) {
+        let expression = std::mem::replace(
+            &mut order.expression,
+            Expression::constant(Value::null(LogicalType::SQLNULL)),
+        );
+        order.expression = cast_to(expression, &buffer[column])?;
+    }
+    let argument_count = aggregate.children.len();
+    let sorted_orders: Vec<SortedOrder> = keys
+        .iter()
+        .map(|&(column, modifiers)| SortedOrder {
+            ty: buffer[column].clone(),
+            modifiers,
+            argument: (column < argument_count).then_some(column),
+        })
+        .collect();
+    let binding = sorted::bind_sorted_aggregate(
+        aggregate.function.clone(),
+        aggregate.bind_info.take(),
+        &buffer[..argument_count],
+        &sorted_orders,
+    )?;
+    if binding.append_orders {
+        aggregate
+            .children
+            .extend(orders.drain(..).map(|order| order.expression));
+    }
+    let state_type = aggregate.function.return_type.clone();
+    aggregate.function =
+        roastedduck_function::aggregate::export::set_state_export(&binding.function, state_type);
     aggregate.bind_info = Some(binding.bind_data);
     Ok(aggregate)
 }
@@ -2307,6 +2781,13 @@ fn plan_copy_to_file(
     let (threads, preserve_setting) = context.map_or((1, true), |context| {
         (context.threads, context.preserve_insertion_order)
     });
+    let setting_u64 = |name: &str, default: u64| {
+        context
+            .and_then(|context| context.client.function_client.settings())
+            .and_then(|settings| settings.current_setting(name).ok())
+            .and_then(|value| value.as_u64())
+            .unwrap_or(default)
+    };
     let mut preserve_insertion_order =
         order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting);
     let mut supports_batch_index = order_preservation::use_batch_index(child.as_ref(), threads);
@@ -2314,18 +2795,30 @@ fn plan_copy_to_file(
         preserve_insertion_order = preserve;
     }
     if copy.per_thread_output
-        || copy.file_size_bytes.is_some()
-        || copy.rotate
         || copy.partition_output
         || !copy.partition_columns.is_empty()
+        || !copy.order_columns.is_empty()
     {
         if copy.preserve_order == Some(true) {
             return Err(Error::invalid_input(
                 "PRESERVE_ORDER is not supported with these parameters",
             ));
         }
+        // Hive partitioning and per-thread output do not keep the insertion order and do not
+        // support batch indexes.
         preserve_insertion_order = false;
         supports_batch_index = false;
+    } else if copy.file_size_bytes.is_some() || copy.rotate {
+        // Rotated files are written one after another, so a required order is kept across
+        // them: by the batch writer, or by sinking sequentially. An unordered source's
+        // insertion order still writes in parallel.
+        if copy.preserve_order.is_none() {
+            preserve_insertion_order = order_preservation::order_preservation_recursive(child.as_ref())
+                == crate::operator::OrderPreservationType::FixedOrder;
+        }
+        if copy.use_tmp_file || copy.function.copy_to_file_size.is_none() {
+            supports_batch_index = false;
+        }
     }
     let mode = copy.function.execution_mode.as_ref().map_or(
         roastedduck_function::copy::CopyFunctionExecutionMode::RegularCopyToFile,
@@ -2356,6 +2849,15 @@ fn plan_copy_to_file(
             None => roastedduck_common::byte_format!("tmp_{file_path}"),
         };
     }
+    let order_columns = copy
+        .order_columns
+        .into_iter()
+        .map(|order| crate::operators::CopyOrderColumn {
+            expression: order.expression,
+            descending: order.order_type == roastedduck_ast::OrderType::Descending,
+            nulls_first: order.null_order == roastedduck_ast::OrderByNullType::NullsFirst,
+        })
+        .collect();
     let options = crate::operators::CopyToFileOptions {
         file_path,
         use_tmp_file: copy.use_tmp_file,
@@ -2364,22 +2866,27 @@ fn plan_copy_to_file(
         file_extension: copy.file_extension,
         per_thread_output: copy.per_thread_output,
         file_size_bytes: copy.file_size_bytes,
+        batch_size: copy.batch_size,
+        batch_size_bytes: copy.batch_size_bytes,
+        batches_per_file: copy.batches_per_file,
         rotate: copy.rotate,
         partition_output: copy.partition_output,
         partition_columns: copy.partition_columns,
+        order_columns,
+        partition_path: copy.partition_path_expression,
         write_partition_columns: copy.write_partition_columns,
         write_empty_file: copy.write_empty_file,
         hive_file_pattern: copy.hive_file_pattern,
         return_type: copy.return_type,
+        query_names: copy.query_names,
+        query_types: copy.query_types,
         names: copy.names,
         expected_types: copy.expected_types,
+        partitioned_write_flush_threshold: setting_u64("partitioned_write_flush_threshold", 524_288),
+        partitioned_write_max_open_files: setting_u64("partitioned_write_max_open_files", 100),
     };
     let parallel = mode == roastedduck_function::copy::CopyFunctionExecutionMode::ParallelCopyToFile
-        && copy.function.copy_to_sink_local.is_some()
-        && copy.function.copy_to_combine.is_some()
-        && !options.per_thread_output
-        && !options.partition_output
-        && !options.rotate;
+        && !options.partition_output;
     let operator = crate::operators::PhysicalCopyToFile::new(child, copy.function, copy.bind_data, options);
     Ok(Arc::new(if batch {
         operator.with_batches()
@@ -2390,11 +2897,132 @@ fn plan_copy_to_file(
     }))
 }
 
+/// Computes the defaults of the columns an INSERT leaves out
+/// (`PhysicalPlanGenerator::ResolveDefaultsProjection`).
+fn resolve_defaults(insert: &LogicalInsert, child: PhysicalRef) -> Result<PhysicalRef> {
+    if insert.column_index_map.is_empty() {
+        return Ok(child);
+    }
+    let input_types = child.types().to_vec();
+    let expressions = insert
+        .column_index_map
+        .iter()
+        .enumerate()
+        .map(|(column, source)| match source {
+            Some(source) => input_types
+                .get(*source)
+                .map(|ty| Expression::reference("", ty.clone(), *source as u64))
+                .ok_or_else(|| Error::internal("insert column map out of range")),
+            None => insert
+                .bound_defaults
+                .get(column)
+                .cloned()
+                .ok_or_else(|| Error::internal("insert without a default")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let types = expressions.iter().map(|e| e.return_type.clone()).collect();
+    Ok(Arc::new(PhysicalProjection::new(types, expressions, child)))
+}
+
+/// Prepares the scans of a server for a statement that writes to one, and counts them.
+fn prepare_remote_modify(plan: &mut LogicalOperator) -> Result<usize> {
+    let mut scans = 0;
+    if let LogicalKind::Get(get) = &mut plan.kind
+        && let Some(callback) = &get.function.prepare_modify
+        && let Some(data) = &get.bind_data
+    {
+        get.bind_data = Some(callback(data.as_ref())?);
+        scans += 1;
+    }
+    for child in &mut plan.children {
+        scans += prepare_remote_modify(child)?;
+    }
+    Ok(scans)
+}
+
+/// The change of a table that a server owns.
+fn remote_modify(
+    context: &PlanContext,
+    rows: PhysicalRef,
+    table: &CatalogEntry,
+    target: RemoteModifyTarget,
+    buffered: bool,
+) -> Result<PhysicalRef> {
+    let operator = crate::operators::PhysicalRemoteModify::new(
+        rows,
+        table,
+        target,
+        context.transaction.clone(),
+        context.client.function_client.clone(),
+    )?;
+    Ok(Arc::new(operator.with_buffered_input(buffered)))
+}
+
+/// Casts rows to the types in which the server of `catalog` stores them.
+fn cast_to_stored_types(context: &PlanContext, catalog: &Catalog, rows: PhysicalRef) -> Result<PhysicalRef> {
+    let backend = catalog
+        .backend()
+        .ok_or_else(|| Error::internal("a table of a server in a catalog without one"))?;
+    let stored: Vec<_> = rows.types().iter().map(|ty| backend.stored_type(ty)).collect();
+    if stored == rows.types() {
+        return Ok(rows);
+    }
+    let expressions = rows
+        .types()
+        .iter()
+        .zip(&stored)
+        .enumerate()
+        .map(|(column, (ty, stored))| {
+            let value = Expression::reference("", ty.clone(), column as u64);
+            roastedduck_planner::function_binder::add_cast_to_type(&context.client, value, stored, false)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(PhysicalProjection::new(stored, expressions, rows)))
+}
+
+/// The table a `CREATE TABLE` creates.
+fn created_table(info: &roastedduck_ast::CreateInfo) -> Result<&roastedduck_ast::CreateTableInfo> {
+    match &info.kind {
+        roastedduck_ast::CreateInfoKind::Table(table) => Ok(table),
+        _ => Err(Error::internal("expected a table")),
+    }
+}
+
+/// The operator of another system for an INSERT of `rows`.
+fn remote_insert(
+    context: &PlanContext,
+    plan: Box<dyn std::any::Any + Send + Sync>,
+    rows: PhysicalRef,
+) -> Result<PhysicalRef> {
+    let plan = plan
+        .downcast::<crate::operators::RemoteInsertPlan>()
+        .map_err(|_| Error::internal("a catalog with an unknown plan for INSERT"))?;
+    Ok((plan.0)(crate::operators::RemoteInsertInput {
+        order: crate::operators::SinkOrder::of(
+            rows.as_ref(),
+            context.threads,
+            context.preserve_insertion_order,
+        ),
+        rows,
+        client: Arc::clone(&context.client.function_client),
+        transaction: Arc::clone(&context.transaction),
+    }))
+}
+
+/// Whether a table has a foreign key to itself.
+fn refers_to_itself(constraints: &TableConstraints, table: &Arc<DataTable>) -> bool {
+    constraints
+        .foreign_keys
+        .iter()
+        .any(|foreign_key| Arc::ptr_eq(&foreign_key.other, table))
+}
+
 /// The insert DuckDB plans for `child` (`DuckCatalog::PlanInsert`, `PlanCreateTableAs`): a
 /// batch insert when the order must be kept and every source numbers its batches, a
 /// parallel insert when the order does not matter (and there are several threads), a
-/// serial one otherwise. `parallel_ok` is false for `RETURNING` and, unlike DuckDB, for
-/// tables with indexes or foreign keys, which always insert serially here.
+/// serial one otherwise. `parallel_ok` is false for `RETURNING` and, unlike DuckDB, for a
+/// table with a foreign key to itself: its rows may refer to rows inserted before them,
+/// which threads do not see until the insert finishes.
 fn insert_operator(
     context: &PlanContext,
     child: PhysicalRef,
@@ -2416,4 +3044,44 @@ fn insert_operator(
         PhysicalInsert::new(child, target, transaction, constraints, return_chunk)
             .with_parallel(parallel_ok && parallel_streaming && context.threads > 1),
     )
+}
+
+/// `TryCreateLimitedDistinct` looks through at most one projection.
+/// Keep regular aggregation for payloads, grouping sets, dynamic limits
+/// and large hash tables whose worker-local combines would be expensive.
+fn limited_distinct(
+    child: &PhysicalRef,
+    limit: &BoundLimitNode,
+    offset: &BoundLimitNode,
+) -> Option<PhysicalRef> {
+    const THRESHOLD: u64 = 100_000;
+    let BoundLimitNode::ConstantValue(limit) = limit else {
+        return None;
+    };
+    let total = match offset {
+        BoundLimitNode::Unset => *limit,
+        BoundLimitNode::ConstantValue(offset) => limit.checked_add(*offset)?,
+        _ => return None,
+    };
+    if total > THRESHOLD {
+        return None;
+    }
+    let aggregate = |plan: &PhysicalRef| -> Option<PhysicalRef> {
+        let operator = if let Some(hash) = plan.cast::<PhysicalHashAggregate>() {
+            hash.limited(total as usize)?
+        } else {
+            plan.cast::<PhysicalPerfectHashAggregate>()?
+                .limited(total as usize)?
+        };
+        Some(Arc::new(operator))
+    };
+    if let Some(projection) = child.cast::<PhysicalProjection>() {
+        let input = aggregate(projection.children().first()?)?;
+        return Some(Arc::new(PhysicalProjection::new(
+            child.types().to_vec(),
+            projection.select_list().to_vec(),
+            input,
+        )));
+    }
+    aggregate(child)
 }

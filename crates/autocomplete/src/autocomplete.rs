@@ -13,13 +13,12 @@ use roastedduck_common::string_util::{similarity_score, top_n_distances};
 use roastedduck_common::{ByteString, Result};
 use roastedduck_planner::ClientContext;
 
-use crate::matcher::{
-    AutoCompleteCandidate, CandidateType, Grammar, MatchContext, MatchState, MatcherSuggestion,
-    SuggestionState,
-};
-use crate::tokenizer::{
-    MatcherToken, TokenizeState, TokenizerCallbacks, is_string_util_operator, tokenize_input,
-};
+use crate::candidates::{AutoCompleteCandidate, CandidateType, SuggestionState};
+
+/// `StringUtil::CharacterIsOperator`.
+const fn is_string_util_operator(c: u8) -> bool {
+    roastedduck_parser::peg::tokenizer::string_util_is_operator(c)
+}
 
 /// The options of a `sql_auto_complete` call (DuckDB's `AutoCompleteParameters`).
 #[derive(Clone, Copy, Debug)]
@@ -161,9 +160,8 @@ fn compute_suggestions(
     let mut results = Vec::new();
     for mut result in top_n_distances(scores, suggestion_count, 999) {
         let lower_result = result.to_ascii_lowercase();
-        // DuckDB compares the length of the text here (not the number of results):
-        // longer texts are only accepted if they start with the prefix.
-        if result.len() > fuzzy_suggestion_count && !lower_result.starts_with(lower_prefix.as_bytes()) {
+        // Beyond this number, only texts that start with the prefix are suggested.
+        if results.len() > fuzzy_suggestion_count && !lower_result.starts_with(lower_prefix.as_bytes()) {
             break;
         }
         let Some(&index) = matches.get(&lower_result) else {
@@ -204,9 +202,10 @@ fn visible_catalogs(context: &ClientContext) -> impl Iterator<Item = &Arc<Catalo
 }
 
 /// `Catalog::GetAllSchemas`: the schemas of every visible catalog, ordered by catalog
-/// and schema name.
+/// and schema name, without those of a database another connection replaced.
 fn all_schemas(context: &ClientContext) -> Vec<(ByteString, Arc<CatalogEntry>)> {
     let mut schemas: Vec<(ByteString, Arc<CatalogEntry>)> = visible_catalogs(context)
+        .filter(|catalog| context.start_transaction(catalog).unwrap_or(false))
         .flat_map(|catalog| {
             catalog
                 .schemas()
@@ -262,11 +261,9 @@ fn with_extra_char(mut candidate: AutoCompleteCandidate, extra_char: char) -> Au
     candidate
 }
 
-/// `SuggestCatalogName`: every attached database (`DatabaseManager::GetDatabases`).
+/// `SuggestCatalogName`: every attached database but the hidden ones (`GetAllCatalogs`).
 fn suggest_catalog_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
-    context
-        .catalogs
-        .iter()
+    visible_catalogs(context)
         .map(|catalog| {
             with_extra_char(
                 AutoCompleteCandidate::identifier(&*catalog.name(), SuggestionState::CatalogName, 0),
@@ -348,16 +345,17 @@ fn suggest_column_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
             }
             EntryKind::View(view) => {
                 let bonus = if entry.internal { 0 } else { 3 };
-                if view.names.is_empty() {
-                    // Only the aliases.
-                    suggestions.extend(view.aliases.iter().map(|alias| column(alias, bonus)));
-                } else {
+                if let Some(columns) = view.columns.get() {
                     suggestions.extend(
-                        view.names
+                        columns
+                            .names
                             .iter()
                             .enumerate()
                             .map(|(n, name)| column(view.aliases.get(n).unwrap_or(name), bonus)),
                     );
+                } else {
+                    // Only the aliases.
+                    suggestions.extend(view.aliases.iter().map(|alias| column(alias, bonus)));
                 }
             }
             _ => {
@@ -390,8 +388,16 @@ fn suggest_setting_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
         .settings()
         .map(|settings| settings.settings())
         .unwrap_or_default();
-    let names: Vec<String> = settings.iter().map(|setting| setting.name.clone()).collect();
-    let aliases = settings.into_iter().flat_map(|setting| setting.aliases);
+    // `duckdb_settings()` lists every alias as a row of its own.
+    let aliases: Vec<String> = settings
+        .iter()
+        .flat_map(|setting| setting.aliases.iter().cloned())
+        .collect();
+    let names: Vec<String> = settings
+        .into_iter()
+        .map(|setting| setting.name)
+        .filter(|name| !aliases.contains(name))
+        .collect();
     named_candidates(names.into_iter().chain(aliases), SuggestionState::SettingName)
 }
 
@@ -418,10 +424,10 @@ fn suggest_file_name(
     context: &ClientContext,
     prefix: &mut String,
     last_pos: &mut usize,
-) -> Vec<AutoCompleteCandidate> {
+) -> Result<Vec<AutoCompleteCandidate>> {
     if !external_access_enabled(context) {
         // With external access disabled the file system is not searched.
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let is_path_absolute = prefix.starts_with('/') || prefix.starts_with("file:/");
     let mut search_dir = String::new();
@@ -435,10 +441,11 @@ fn suggest_file_name(
     } else {
         roastedduck_function::file_system::expand_path(&search_dir)
     };
+    roastedduck_function::file_system::verify_can_access_directory(&search_dir)?;
     let mut result = Vec::new();
     // `LocalFileSystem::ListFiles`: regular files and directories (following links).
     let Ok(entries) = std::fs::read_dir(roastedduck_function::file_system::expand_path(&search_dir)) else {
-        return result;
+        return Ok(result);
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -467,99 +474,107 @@ fn suggest_file_name(
             extra_char,
         ));
     }
-    result
+    Ok(result)
 }
 
-/// The tokenizer of the query being completed (DuckDB's `AutoCompleteTokenizer`): an
-/// unterminated string at the end suggests file names.
-#[derive(Debug, Default)]
-struct AutoCompleteTokenizer {
-    suggestions: Vec<MatcherSuggestion>,
-    last_word: String,
-    last_pos: usize,
+/// The suggestion state of the parser's PEG matcher as this crate's.
+fn suggestion_state(state: roastedduck_parser::peg::matcher::SuggestionState) -> Option<SuggestionState> {
+    use roastedduck_parser::peg::matcher::SuggestionState as Peg;
+    Some(match state {
+        Peg::Keyword => SuggestionState::Keyword,
+        Peg::CatalogName => SuggestionState::CatalogName,
+        Peg::SchemaName => SuggestionState::SchemaName,
+        Peg::TableName => SuggestionState::TableName,
+        Peg::TypeName => SuggestionState::TypeName,
+        Peg::ColumnName => SuggestionState::ColumnName,
+        Peg::FileName => SuggestionState::FileName,
+        Peg::Directory => SuggestionState::Directory,
+        Peg::ScalarFunctionName => SuggestionState::ScalarFunctionName,
+        Peg::TableFunctionName => SuggestionState::TableFunctionName,
+        Peg::PragmaName => SuggestionState::PragmaName,
+        Peg::SettingName => SuggestionState::SettingName,
+        // variables and bare labels have no suggestions
+        Peg::Variable | Peg::ReservedVariable => SuggestionState::Variable,
+        Peg::BareLabel => return None,
+    })
 }
 
-impl TokenizerCallbacks for AutoCompleteTokenizer {
-    fn on_last_token(
-        &mut self,
-        _: &mut Vec<MatcherToken>,
-        state: TokenizeState,
-        last_word: String,
-        last_pos: usize,
-    ) {
-        if state == TokenizeState::StringLiteral {
-            self.suggestions
-                .push(MatcherSuggestion::Entries(SuggestionState::FileName));
-        }
-        self.last_word = last_word;
-        self.last_pos = last_pos;
+/// A keyword candidate of the parser's PEG matcher as this crate's.
+fn keyword_candidate(candidate: roastedduck_parser::peg::matcher::AutoCompleteCandidate) -> AutoCompleteCandidate {
+    use roastedduck_parser::peg::matcher::CandidateType as Peg;
+    AutoCompleteCandidate {
+        candidate: candidate.candidate.into(),
+        suggestion_type: suggestion_state(candidate.suggestion_type).unwrap_or(SuggestionState::Keyword),
+        score_bonus: candidate.score_bonus,
+        candidate_type: match candidate.candidate_type {
+            Peg::Keyword => CandidateType::Keyword,
+            Peg::Identifier => CandidateType::Identifier,
+            Peg::Literal => CandidateType::Literal,
+        },
+        extra_char: candidate.extra_char,
+        suggestion_pos: candidate.suggestion_pos,
+        score: candidate.score,
     }
 }
 
-/// `GenerateSuggestions`: the completions of the end of `sql`.
+/// `GenerateAutoCompleteSuggestions` (`autocomplete_core.cpp`): the completions of the end
+/// of `sql`, from the suggestions of the 2.0 grammar (`roastedduck_parser::peg`).
 pub fn generate_suggestions(
     sources: &CompletionSources<'_>,
     sql: &str,
     parameters: &mut AutoCompleteParameters,
 ) -> Result<Vec<AutoCompleteSuggestion>> {
     let context = sources.context;
-    let stripped = roastedduck_pg_parser::strip_unicode_spaces(sql);
-    let sql = stripped.as_deref().unwrap_or(sql);
-    let mut tokens = Vec::new();
-    let mut tokenizer = AutoCompleteTokenizer::default();
-    if !tokenize_input(sql, &mut tokens, &mut tokenizer) {
-        return Ok(Vec::new());
-    }
-    let mut suggestions = std::mem::take(&mut tokenizer.suggestions);
-    if suggestions.is_empty() {
-        // Nothing from the tokenizer: run the grammar.
-        let mut ctx = MatchContext::new(&tokens);
-        Grammar::get()?.match_root(&mut ctx, &mut MatchState::default())?;
-        suggestions = ctx.suggestions;
-    }
+    let matched = roastedduck_parser::peg::autocomplete_matches(sql)?;
+    let mut last_word = matched.last_word;
     let mut available = Vec::new();
-    for suggestion in suggestions {
-        let mut suggestion_pos = tokenizer.last_pos;
-        let new_suggestions = match suggestion {
-            MatcherSuggestion::Keyword(candidate) => vec![candidate],
-            // Variables have no suggestions.
-            MatcherSuggestion::Entries(SuggestionState::Variable | SuggestionState::Keyword) => Vec::new(),
-            MatcherSuggestion::Entries(SuggestionState::CatalogName) => suggest_catalog_name(context),
-            MatcherSuggestion::Entries(SuggestionState::SchemaName) => suggest_schema_name(context),
-            MatcherSuggestion::Entries(SuggestionState::TableName) => suggest_table_name(context),
-            MatcherSuggestion::Entries(SuggestionState::ColumnName) => suggest_column_name(context),
-            MatcherSuggestion::Entries(SuggestionState::TypeName) => suggest_type(context),
-            MatcherSuggestion::Entries(SuggestionState::FileName | SuggestionState::Directory) => {
-                if parameters.max_file_suggestion_count > 0 {
-                    parameters.suggestion_contains_files = true;
-                    suggest_file_name(context, &mut tokenizer.last_word, &mut suggestion_pos)
-                } else {
-                    Vec::new()
+    for suggestion in matched.suggestions {
+        let mut suggestion_pos = matched.last_pos;
+        let new_suggestions = if suggestion.ty == roastedduck_parser::peg::matcher::SuggestionState::Keyword {
+            vec![keyword_candidate(suggestion.keyword)]
+        } else {
+            match suggestion_state(suggestion.ty) {
+                None | Some(SuggestionState::Keyword | SuggestionState::Variable) => Vec::new(),
+                Some(SuggestionState::CatalogName) => suggest_catalog_name(context),
+                Some(SuggestionState::SchemaName) => suggest_schema_name(context),
+                Some(SuggestionState::TableName) => suggest_table_name(context),
+                Some(SuggestionState::ColumnName) => suggest_column_name(context),
+                Some(SuggestionState::TypeName) => suggest_type(context),
+                Some(SuggestionState::FileName | SuggestionState::Directory) => {
+                    if parameters.max_file_suggestion_count > 0 {
+                        parameters.suggestion_contains_files = true;
+                        suggest_file_name(context, &mut last_word, &mut suggestion_pos)?
+                    } else {
+                        Vec::new()
+                    }
                 }
+                Some(SuggestionState::ScalarFunctionName) => named_candidates(
+                    all_entries(context, |schema| &schema.functions)
+                        .iter()
+                        .map(|entry| entry.name().to_owned()),
+                    SuggestionState::ScalarFunctionName,
+                ),
+                Some(SuggestionState::TableFunctionName) => named_candidates(
+                    all_entries(context, |schema| &schema.table_functions)
+                        .iter()
+                        .map(|entry| entry.name().to_owned()),
+                    SuggestionState::TableFunctionName,
+                ),
+                Some(SuggestionState::PragmaName) => {
+                    named_candidates((sources.pragma_names)(), SuggestionState::PragmaName)
+                }
+                Some(SuggestionState::SettingName) => suggest_setting_name(context),
             }
-            MatcherSuggestion::Entries(SuggestionState::ScalarFunctionName) => named_candidates(
-                all_entries(context, |schema| &schema.functions)
-                    .iter()
-                    .map(|entry| entry.name().to_owned()),
-                SuggestionState::ScalarFunctionName,
-            ),
-            MatcherSuggestion::Entries(SuggestionState::TableFunctionName) => named_candidates(
-                all_entries(context, |schema| &schema.table_functions)
-                    .iter()
-                    .map(|entry| entry.name().to_owned()),
-                SuggestionState::TableFunctionName,
-            ),
-            MatcherSuggestion::Entries(SuggestionState::PragmaName) => {
-                named_candidates((sources.pragma_names)(), SuggestionState::PragmaName)
-            }
-            MatcherSuggestion::Entries(SuggestionState::SettingName) => suggest_setting_name(context),
         };
         available.extend(new_suggestions.into_iter().map(|mut candidate| {
+            if candidate.extra_char.is_none() {
+                candidate.extra_char = suggestion.extra_char;
+            }
             candidate.suggestion_pos = suggestion_pos;
             candidate
         }));
     }
-    Ok(compute_suggestions(available, &tokenizer.last_word, parameters))
+    Ok(compute_suggestions(available, &last_word, parameters))
 }
 
 #[cfg(test)]

@@ -100,6 +100,9 @@ unsafe fn members(
 /// ARRAY, UNION) have their own constructors and give INVALID here.
 #[unsafe(no_mangle)]
 pub extern "C" fn duckdb_create_logical_type(ty: DuckdbType) -> DuckdbLogicalType {
+    if ty == DUCKDB_TYPE_VARIANT {
+        return wrap_type(LogicalType::variant());
+    }
     let ty = match ty {
         DUCKDB_TYPE_DECIMAL | DUCKDB_TYPE_ENUM | DUCKDB_TYPE_LIST | DUCKDB_TYPE_STRUCT | DUCKDB_TYPE_MAP
         | DUCKDB_TYPE_ARRAY | DUCKDB_TYPE_UNION => DUCKDB_TYPE_INVALID,

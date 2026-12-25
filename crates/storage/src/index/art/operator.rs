@@ -16,22 +16,21 @@ pub(crate) fn lookup(art: &Art, node: Node, key: &[u8], depth: usize) -> Result<
             return Ok(Some(node));
         }
         if node.is(NType::Prefix) {
-            for &byte in art.prefix_bytes(node)? {
-                if key.get(depth) != Some(&byte) {
-                    return Ok(None);
-                }
-                depth += 1;
+            let prefix = art.prefix_bytes(node)?;
+            if !key.get(depth..).is_some_and(|rest| rest.starts_with(prefix)) {
+                return Ok(None);
             }
+            depth += prefix.len();
             node = art.prefix_child(node)?;
             continue;
         }
         let Some(&byte) = key.get(depth) else {
             return Ok(None);
         };
-        let Some(child) = art.get_child(node, byte)? else {
+        let Some((_, child)) = art.find_child(node, byte)? else {
             return Ok(None);
         };
-        node = art.get(child)?;
+        node = child;
         depth += 1;
     }
     Ok(None)
@@ -56,9 +55,9 @@ pub(crate) fn lookup_in_leaf(art: &Art, node: Node, row_id: [u8; ROW_ID_SIZE]) -
                 let Some(&byte) = row_id.get(depth) else {
                     return Ok(false);
                 };
-                match art.get_child(node, byte)? {
-                    Some(child) => {
-                        node = art.get(child)?;
+                match art.find_child(node, byte)? {
+                    Some((_, child)) => {
+                        node = child;
                         depth += 1;
                     }
                     None => return Ok(false),
@@ -95,17 +94,16 @@ pub(crate) fn insert(
     let mut depth = depth;
     let mut status = status;
     let mut active_key: &[u8] = key;
-    if !art.get(slot)?.has_metadata() {
-        if status == GateStatus::Set {
-            art.set(slot, Node::inlined_leaf(super::key::decode_row_id(&row_id)))?;
-            return Ok(ConflictType::NoConflict);
+    let mut node = art.get(slot)?;
+    if !node.has_metadata() {
+        let mut leaf = Node::inlined_leaf(super::key::decode_row_id(&row_id));
+        if status == GateStatus::NotSet {
+            leaf = art.prefixed(&key[depth..], leaf)?;
         }
-        let tail = art.new_prefix_chain(slot, key, depth, key.len() - depth)?;
-        art.set(tail, Node::inlined_leaf(super::key::decode_row_id(&row_id)))?;
+        art.set(slot, leaf)?;
         return Ok(ConflictType::NoConflict);
     }
     loop {
-        let node = art.get(slot)?;
         if !node.has_metadata() {
             return Err(Error::internal("node without metadata in ARTOperator::Insert"));
         }
@@ -131,6 +129,7 @@ pub(crate) fn insert(
             }
             NType::Leaf => {
                 art.transform_to_nested(slot)?;
+                node = art.get(slot)?;
             }
             NType::Node7Leaf | NType::Node15Leaf | NType::Node256Leaf => {
                 // Row ids are unique: the last byte is never present yet.
@@ -142,8 +141,8 @@ pub(crate) fn insert(
                 let byte = *active_key
                     .get(depth)
                     .ok_or_else(|| Error::internal("ART key shorter than its path"))?;
-                if let Some(child) = art.get_child(node, byte)? {
-                    slot = child;
+                if let Some(child) = art.find_child(node, byte)? {
+                    (slot, node) = child;
                     depth += 1;
                     continue;
                 }
@@ -151,15 +150,16 @@ pub(crate) fn insert(
                 return Ok(ConflictType::NoConflict);
             }
             NType::Prefix => {
-                let data = art.prefix_bytes(node)?.to_vec();
-                for (i, &byte) in data.iter().enumerate() {
-                    if active_key.get(depth) != Some(&byte) {
-                        insert_into_prefix(art, slot, active_key, row_id, i, depth, status)?;
-                        return Ok(ConflictType::NoConflict);
-                    }
-                    depth += 1;
+                let prefix = art.prefix_bytes(node)?;
+                let rest = active_key.get(depth..).unwrap_or_default();
+                let equal = prefix.iter().zip(rest).take_while(|(a, b)| a == b).count();
+                depth += equal;
+                if equal < prefix.len() {
+                    insert_into_prefix(art, slot, active_key, row_id, equal, depth, status)?;
+                    return Ok(ConflictType::NoConflict);
                 }
                 slot = art.prefix_child_slot(node);
+                node = art.prefix_child(node)?;
             }
         }
     }
@@ -215,23 +215,7 @@ fn insert_into_node(
         // Inside gates, inlined row ids hang directly below the node.
         return art.insert_child(slot, row_id[depth], leaf);
     }
-    let child = if depth + 1 < key.len() {
-        let pc = usize::from(art.prefix_count);
-        let count = key.len() - depth - 1;
-        // Build the prefix chain bottom-up from its first segment.
-        let first_len = count.min(pc);
-        let head = art.new_prefix(&key[depth + 1..depth + 1 + first_len])?;
-        let tail = art.new_prefix_chain(
-            art.prefix_child_slot(head),
-            key,
-            depth + 1 + first_len,
-            count - first_len,
-        )?;
-        art.set(tail, leaf)?;
-        head
-    } else {
-        leaf
-    };
+    let child = art.prefixed(key.get(depth + 1..).unwrap_or_default(), leaf)?;
     art.insert_child(slot, key[depth], child)
 }
 

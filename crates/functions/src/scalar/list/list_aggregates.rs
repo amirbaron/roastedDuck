@@ -3,12 +3,13 @@
 //! builtin aggregate over each list; the other two collect the values in a histogram
 //! hash map.
 //!
-//! DuckDB returns the distinct values in the iteration order of its `std::unordered_map`
-//! (libc++), keyed by the value for fixed-size types and by the value's sort key otherwise;
-//! [`UnorderedOrder`] reproduces that order.
+//! DuckDB returns the distinct values in the iteration order of its `std::unordered_map`,
+//! keyed by the value for fixed-size types and by the value's sort key otherwise. That order
+//! is another one in each C++ library; [`UnorderedOrder`] has the one of the platform.
 
 use std::sync::Arc;
 
+use roastedduck_common::hash::murmur_hash64;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::aggregate::AggregateInput;
 use roastedduck_function::{
@@ -25,7 +26,7 @@ use roastedduck_types::{
 use crate::scalar::executor::addressable;
 use crate::scalar::nested::{ListInput, all_constant, list_child_type};
 use crate::signature::template;
-use roastedduck_common::libcxx::UnorderedOrder;
+use roastedduck_common::platform_order::UnorderedOrder;
 
 type BindResult = Result<Option<std::sync::Arc<dyn FunctionData>>>;
 
@@ -38,7 +39,9 @@ enum HistogramKey {
     Bytes(Vec<u8>),
 }
 
-/// `std::hash` of a fixed-size value read as `bits` with `float` flags.
+/// DuckDB 2.0.1's `sql_value_map_t` hash (`duckdb::Hash`): `MurmurHash64` of the value
+/// widened to 32 bits (64 for 64-bit types), with -0.0 as 0.0 and every NaN as the quiet
+/// NaN (`FloatingPointEqualityTransform`).
 fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramKey)>>> {
     let physical = child.logical_type().physical_type();
     let read = |row: usize| -> Option<(u64, HistogramKey)> {
@@ -49,25 +52,44 @@ fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramK
         let (hash, key) = match physical {
             PhysicalType::Bool => {
                 let v = u64::from(value.as_bool()?);
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(v), HistogramKey::Fixed(v, None))
             }
-            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64 => {
+            PhysicalType::Int8 | PhysicalType::Int16 | PhysicalType::Int32 => {
                 let v = value.as_i128()? as i64 as u64;
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(u64::from(v as u32)), HistogramKey::Fixed(v, None))
             }
-            PhysicalType::UInt8 | PhysicalType::UInt16 | PhysicalType::UInt32 | PhysicalType::UInt64 => {
+            PhysicalType::Int64 | PhysicalType::UInt64 => {
                 let v = value.as_i128()? as u64;
-                (v, HistogramKey::Fixed(v, None))
+                (murmur_hash64(v), HistogramKey::Fixed(v, None))
+            }
+            PhysicalType::UInt8 | PhysicalType::UInt16 | PhysicalType::UInt32 => {
+                let v = value.as_i128()? as u64;
+                (murmur_hash64(u64::from(v as u32)), HistogramKey::Fixed(v, None))
             }
             PhysicalType::Float => {
                 let v = value.as_f32()?;
-                let hash = if v == 0.0 { 0 } else { u64::from(v.to_bits()) };
-                (hash, HistogramKey::Fixed(0, Some(f64::from(v))))
+                let normalized = if v == 0.0 {
+                    0.0
+                } else if v.is_nan() {
+                    f32::NAN
+                } else {
+                    v
+                };
+                (
+                    murmur_hash64(u64::from(normalized.to_bits())),
+                    HistogramKey::Fixed(0, Some(f64::from(v))),
+                )
             }
             PhysicalType::Double => {
                 let v = value.as_f64()?;
-                let hash = if v == 0.0 { 0 } else { v.to_bits() };
-                (hash, HistogramKey::Fixed(0, Some(v)))
+                let normalized = if v == 0.0 {
+                    0.0
+                } else if v.is_nan() {
+                    f64::NAN
+                } else {
+                    v
+                };
+                (murmur_hash64(normalized.to_bits()), HistogramKey::Fixed(0, Some(v)))
             }
             _ => return None,
         };
@@ -93,7 +115,8 @@ fn fixed_keys(child: &Vector, size: usize) -> Option<Vec<Option<(u64, HistogramK
 fn key_equal(a: &HistogramKey, b: &HistogramKey) -> bool {
     match (a, b) {
         (HistogramKey::Fixed(x, None), HistogramKey::Fixed(y, None)) => x == y,
-        (HistogramKey::Fixed(_, Some(x)), HistogramKey::Fixed(_, Some(y))) => x == y,
+        // SQL equality: NaN equals NaN (`SQLValueEquality`).
+        (HistogramKey::Fixed(_, Some(x)), HistogramKey::Fixed(_, Some(y))) => x == y || (x.is_nan() && y.is_nan()),
         (HistogramKey::Bytes(x), HistogramKey::Bytes(y)) => x == y,
         _ => false,
     }
@@ -294,6 +317,11 @@ pub fn list_distinct_functions() -> Vec<(ScalarFunctionSet, &'static [&'static s
 struct ListAggregateData {
     function: AggregateFunction,
     bind_data: Option<Arc<dyn FunctionData>>,
+    /// The aggregate's trailing arguments (e.g. the separator of `string_agg`), constants
+    /// passed along as constant vectors (DuckDB 2.0.1 keeps them in the argument list);
+    /// `None` for the argument the aggregate's bind derived from its input, evaluated over
+    /// the list elements by the call's lambda.
+    extra: Vec<Option<roastedduck_types::Value>>,
     /// The aggregate as the binder bound it (`aggr_expr`), for serialized plans.
     expression: BoundAggregateFunction,
 }
@@ -321,10 +349,9 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
             ));
         }
     };
-    let Some(name) = &input.constants[1] else {
-        return Err(Error::invalid_input("Aggregate function name must be a constant"));
-    };
-    let name = name.to_varchar()?;
+    let name = input
+        .required_constant(&function.name, 1, "function_name")?
+        .to_varchar()?;
     let Some(child_type) = child_type else {
         function.arguments[0] = LogicalType::simple(LogicalTypeId::Unknown);
         function.return_type = LogicalType::SQLNULL;
@@ -333,12 +360,8 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
     let resolver = input
         .aggregates
         .ok_or_else(|| Error::internal("list_aggregate bound without an aggregate resolver"))?;
-    // The aggregated input is a NULL constant of the element type
-    // (`ListAggregatesBindFunction`).
-    let mut arguments = vec![(
-        child_type.clone(),
-        Some(roastedduck_types::Value::null(child_type)),
-    )];
+    // The aggregated input refers to the list elements (`BindListAggregate`).
+    let mut arguments = vec![(child_type, None)];
     for index in 2..input.argument_types.len() {
         arguments.push((
             input.argument_types[index].clone(),
@@ -355,11 +378,37 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
         *separator = roastedduck_types::Value::varchar(",");
     }
     let bound = resolver.bind_aggregate(&name, &arguments)?;
-    if bound.argument_count > 1 {
-        return Err(Error::invalid_input(format!(
-            "Aggregate function {} is not supported for list_aggr: extra arguments were not removed during bind",
-            bound.display
-        )));
+    // DuckDB 2.0.1: the extra arguments are passed to the aggregate as constant vectors, so
+    // they have to be constant.
+    let mut extra = Vec::new();
+    for index in 1..bound.argument_count {
+        if let Some((derived_index, derived)) = &bound.derived_argument
+            && *derived_index == index
+        {
+            // Derived from the list elements (`ListAggregatesLocalState::derived_executor`).
+            function.derived_lambda = Some(Arc::clone(derived));
+            extra.push(None);
+            continue;
+        }
+        let value = match arguments.get(index) {
+            Some((_, value)) => value.as_ref(),
+            None => bound.function.argument_default(index),
+        };
+        let Some(value) = value else {
+            return Err(Error::invalid_input(format!(
+                "Aggregate function {} is not supported for list_aggr: extra arguments must be constant",
+                bound.display
+            )));
+        };
+        let target = bound
+            .function
+            .arguments
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| value.logical_type().clone());
+        extra.push(Some(roastedduck_function::cast::ValueCast::default_cast_as(
+            value, &target,
+        )?));
     }
     let element = bound
         .function
@@ -374,6 +423,7 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
     Ok(Some(Arc::new(ListAggregateData {
         function: bound.function.clone(),
         bind_data: bound.bind_data.clone(),
+        extra,
         expression: bound,
     })))
 }
@@ -404,7 +454,7 @@ fn serialize_list_aggregate(
 
 /// DuckDB's `ListAggregatesFunction<AggregateFunctor, true>`: one aggregate state per
 /// list, updated with the list's elements in order.
-fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) -> Result<()> {
+fn list_aggregate(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     if args.column(0).logical_type().id() == LogicalTypeId::SqlNull {
         *result = Vector::constant_null(result.logical_type().clone());
         return Ok(());
@@ -415,13 +465,20 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
         .and_then(|data| data.as_any().downcast_ref::<ListAggregateData>())
         .ok_or_else(|| Error::internal("list_aggregate without bind data"))?;
     let ops = &data.function.ops;
-    let aggregate_input = AggregateInput {
-        bind_data: data.bind_data.as_deref(),
-    };
+    let aggregate_input = AggregateInput::with_bind_data(data.bind_data.as_deref());
     let count = args.len();
     let lists = addressable(args.column(0), count);
     let input = ListInput::new(&lists)?;
     let child = input.child.flattened(input.child_size);
+    // The derived argument, computed over every list element.
+    let derived = match &mut state.lambda {
+        Some(lambda) if data.extra.iter().any(Option::is_none) => Some(
+            lambda
+                .execute(&DataChunk::new(vec![child.clone()], input.child_size))?
+                .flattened(input.child_size),
+        ),
+        _ => None,
+    };
     let states = OwnedStates::new(Arc::clone(ops), count);
     let pointers = states.pointers();
     let mut nulls = Vec::new();
@@ -431,9 +488,17 @@ fn list_aggregate(args: &DataChunk, state: &FunctionState, result: &mut Vector) 
         if selection.is_empty() {
             return Ok(());
         }
-        let slice = child.slice(&SelectionVector::new(std::mem::take(selection)));
+        let rows = SelectionVector::new(std::mem::take(selection));
+        let mut inputs = vec![child.slice(&rows)];
+        for value in &data.extra {
+            inputs.push(match (value, &derived) {
+                (Some(value), _) => Vector::constant(value)?,
+                (None, Some(derived)) => derived.slice(&rows),
+                (None, None) => return Err(Error::internal("list_aggregate without its derived argument")),
+            });
+        }
         // SAFETY: every target is a state of `states`, initialised and not yet destroyed.
-        unsafe { ops.update(&[slice], aggregate_input, targets, targets.len())? };
+        unsafe { ops.update(&inputs, aggregate_input, targets, targets.len())? };
         targets.clear();
         Ok(())
     };
@@ -471,7 +536,7 @@ pub fn list_aggregate_functions() -> ScalarFunctionSet {
         "list_aggregate",
         vec![LogicalType::list(LogicalType::ANY), LogicalType::VARCHAR],
         LogicalType::ANY,
-        |args, state, result| list_aggregate(args, state, result),
+        list_aggregate,
     )
     .with_bind(bind_list_aggregate_function)
     .with_serialize(serialize_list_aggregate);
@@ -479,5 +544,5 @@ pub fn list_aggregate_functions() -> ScalarFunctionSet {
     function.varargs = Some(LogicalType::ANY);
     let mut set = ScalarFunctionSet::new("list_aggregate");
     set.add(function);
-    set
+    set.fallible()
 }

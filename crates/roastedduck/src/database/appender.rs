@@ -19,6 +19,7 @@ use roastedduck_function::cast::ValueCast;
 use roastedduck_parser::build;
 use roastedduck_planner::Binder;
 use roastedduck_planner::expression_binder::{ConstantBinder, ExpressionBinder};
+use roastedduck_types::identifier::sql_identifier_bytes;
 use roastedduck_types::{ColumnDataCollection, DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Value};
 
 use super::Connection;
@@ -61,26 +62,27 @@ impl Connection {
         table: impl AsRef<[u8]>,
     ) -> Result<Option<TableDescription>> {
         let (database, schema, table) = (database.as_ref(), schema.as_ref(), table.as_ref());
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let found = (|| {
-            let Some(lookup) = context.get_entry(database, schema, CatalogType::Table, table, true)? else {
+            // The schema is one name (`Identifier`), whatever bytes it holds.
+            let schema_key = roastedduck_ast::SchemaKey::new(schema);
+            let Some(lookup) =
+                context.get_named_entry(database, &schema_key, CatalogType::Table, table, true)?
+            else {
                 return Ok(None);
             };
             let EntryKind::Table(entry) = &lookup.entry.kind else {
                 return Ok(None);
             };
-            let catalog = if database.is_empty() {
-                self.default_catalog()
-            } else {
-                database.into()
-            };
+            // Keep the table's resolved identity even if the client changes
+            // the default catalog before the appender flushes.
             let readonly = self
                 .database
                 .instance()
                 .databases
-                .get(&catalog)
+                .get(&lookup.catalog)
                 .is_some_and(|attached| attached.read_only);
             let columns = entry
                 .columns
@@ -93,9 +95,9 @@ impl Connection {
                 })
                 .collect();
             Ok(Some(TableDescription {
-                database: database.into(),
-                schema: schema.into(),
-                table: table.into(),
+                database: lookup.catalog,
+                schema: lookup.schema.leaf(),
+                table: lookup.entry.name().clone(),
                 readonly,
                 columns,
             }))
@@ -208,7 +210,12 @@ impl Appender {
         let Some(description) = connection.table_info(database, schema, table)? else {
             return Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::Catalog,
-                roastedduck_common::byte_format!("Table \"{database}.{schema}.{table}\" could not be found"),
+                roastedduck_common::byte_format!(
+                    "Table '{}.{}.{}' could not be found",
+                    sql_identifier_bytes(database),
+                    sql_identifier_bytes(schema),
+                    sql_identifier_bytes(table)
+                ),
             ));
         };
         if description.readonly {
@@ -518,13 +525,10 @@ impl Appender {
         if self.collected_rows() == 0 {
             return Ok(());
         }
-        // The rows stay gathered until they are written, as a failed flush keeps them.
-        let collection = ColumnDataCollection::new(self.active_types().to_vec(), self.collection.clone());
-        let statement = self.flush_statement(collection)?;
-        connection.append_statement(statement)?;
-        self.collection.clear();
-        self.column = 0;
-        Ok(())
+        // A flush that fails drops the rows, so that the appender can go on with others.
+        let rows = std::mem::take(&mut self.collection);
+        let collection = ColumnDataCollection::new(self.active_types().to_vec(), rows);
+        connection.append_statement(self.flush_statement(collection)?)
     }
 
     /// Moves the chunk's rows to the rows waiting for a flush, and starts an empty chunk.
@@ -687,11 +691,11 @@ fn parse_with_appended_data(
     *select.from_table = table_ref;
     let cte = CommonTableExpressionInfo {
         aliases: Vec::new(),
-        query: Box::new(build::select_statement(build::query_node(QueryNodeKind::Select(
-            Box::new(select),
-        )))),
+        query_node: Box::new(build::query_node(QueryNodeKind::Select(Box::new(select)))),
         materialized: CteMaterialize::CteMaterializeNever,
         key_targets: Vec::new(),
+        payload_aggregates: Vec::new(),
+        is_trigger_generated: false,
     };
     let cte_map = match &mut statement.kind {
         SqlStatementKind::Insert(insert) => &mut insert.cte_map,

@@ -1,0 +1,36 @@
+# name: conformance/regressions/cross/native_file_modes.write.test
+# description: Grow, checkpoint and reopen one local database across different access modes.
+# group: [regressions]
+
+require skip_reload
+
+require 64bit
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/modes.db' AS mapped (IO_MODE 'mmap', MMAP_RESERVE_SIZE '16MiB', BLOCK_SIZE 16384);
+
+statement ok
+CREATE TABLE mapped.t(id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO mapped.t SELECT i, 'v'||i FROM range(9000) r(i);
+
+statement ok
+CHECKPOINT mapped;
+
+statement ok
+DETACH mapped;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/modes.db' AS direct_db (IO_MODE 'direct_io');
+
+statement ok
+INSERT INTO direct_db.t VALUES (10000,'direct');
+
+statement ok
+CHECKPOINT direct_db;
+
+statement ok
+DETACH direct_db;

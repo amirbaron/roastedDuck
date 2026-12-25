@@ -52,13 +52,11 @@ pub(crate) fn register_macros(system: &Catalog) -> Result<()> {
     ] {
         let mut entry = system.new_entry(
             name,
-            EntryKind::TableMacro(MacroEntry {
-                macros: vec![table_macro(sql, parameters)?],
-            }),
+            EntryKind::TableMacro(MacroEntry::new(vec![table_macro(sql, parameters)?])),
         );
         entry.internal = true;
         entry.temporary = true;
-        system.create_entry_committed("main", entry)?;
+        system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
     }
     Ok(())
 }

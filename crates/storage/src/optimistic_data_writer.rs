@@ -103,9 +103,13 @@ impl OptimisticWriteCollection {
         &self.collection
     }
 
-    /// Replaces the row groups (after an ALTER TABLE rewrote them).
+    /// Replaces the row groups (after an ALTER TABLE rewrote them). The buffered size is
+    /// counted afresh, the new row groups' allocation being unrelated to the old one's
+    /// (`ResetCollectionAccounting`; which row groups were written is kept).
     pub(crate) fn set_collection(&mut self, collection: Arc<RowGroupCollection>) {
         self.collection = collection;
+        self.prev_allocated_size = 0;
+        self.unflushed_data_size = 0;
     }
 
     /// The row groups no append changes any more.
@@ -265,7 +269,7 @@ impl OptimisticDataWriter {
     /// written blocks in their place (`FlushToDisk`). Row groups without rows have
     /// nothing to write.
     fn flush_to_disk(&mut self, row_groups: &mut OptimisticWriteCollection, indexes: &[usize]) -> Result<()> {
-        let Some(blocks) = self.partial_manager.as_mut() else {
+        let Some(blocks) = &self.partial_manager else {
             return Ok(());
         };
         let tree = row_groups.collection.row_groups();
@@ -289,7 +293,7 @@ impl OptimisticDataWriter {
             &row_groups.collection,
             &to_flush,
             blocks,
-            &mut row_groups.partial_block_managers,
+            &row_groups.partial_block_managers,
             config.geometry_minimum_shredding_size,
         )?;
         for (index, row_group) in positions.into_iter().zip(written) {
@@ -300,8 +304,8 @@ impl OptimisticDataWriter {
 
     /// Moves partially filled blocks into this writer's (`Merge`).
     fn merge_manager(&mut self, other: BlockWriter) -> Result<()> {
-        if let Some(manager) = &mut self.partial_manager {
-            return manager.merge(other);
+        if let Some(manager) = &self.partial_manager {
+            return manager.merge(&other);
         }
         self.partial_manager = Some(other);
         Ok(())
@@ -323,7 +327,7 @@ impl OptimisticDataWriter {
     /// Writes the partially filled blocks (`FinalFlush`).
     pub fn final_flush(&mut self) -> Result<()> {
         match self.partial_manager.take() {
-            Some(mut manager) => manager.flush(),
+            Some(manager) => manager.flush(),
             None => Ok(()),
         }
     }

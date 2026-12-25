@@ -86,7 +86,7 @@ fn constraint_violations_report_duckdb_messages() {
     );
     assert_eq!(
         error(&mut con, "INSERT INTO t VALUES (2, -1)"),
-        "Constraint Error: CHECK constraint failed on table t with expression CHECK((k > 0))"
+        "Constraint Error: CHECK constraint failed on table \"t\" with expression CHECK((k > 0))"
     );
     assert_eq!(
         error(&mut con, "INSERT INTO t VALUES (NULL, 1)"),
@@ -94,7 +94,7 @@ fn constraint_violations_report_duckdb_messages() {
     );
     assert_eq!(
         error(&mut con, "UPDATE t SET k = 0"),
-        "Constraint Error: CHECK constraint failed on table t with expression CHECK((k > 0))"
+        "Constraint Error: CHECK constraint failed on table \"t\" with expression CHECK((k > 0))"
     );
     con.query("CREATE TABLE pk(id INT PRIMARY KEY)").unwrap();
     con.query("CREATE TABLE fk(id INT REFERENCES pk(id))").unwrap();
@@ -128,7 +128,7 @@ fn create_table_as_schemas_views_and_drop() {
     assert_eq!(rows(&mut con, "SELECT * FROM v"), vec![vec!["1"]]);
     assert_eq!(
         error(&mut con, "DROP VIEW t"),
-        "Catalog Error: Existing object t is of type Table, trying to drop type View"
+        "Catalog Error: Existing object \"t\" is of type Table, trying to drop type View"
     );
     con.query("DROP VIEW v").unwrap();
     con.query("DROP TABLE t").unwrap();
@@ -139,6 +139,183 @@ fn create_table_as_schemas_views_and_drop() {
         "Catalog Error: Table with name \"nosuch.t\" does not exist because schema \"nosuch\" does not exist."
     );
     con.query("CHECKPOINT").unwrap();
+}
+
+/// A dotted `CREATE SCHEMA` resolves its leading part as a catalog, else as parent schemas, with
+/// DuckDB 2.0.1's messages (`duck_catalog.cpp`); a schema inside an existing one is a nested
+/// schema, refused until they exist.
+#[test]
+fn dotted_create_schema_names_resolve_like_duckdb() {
+    let mut con = connect();
+    for (sql, message) in [
+        (
+            "CREATE SCHEMA a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA IF NOT EXISTS a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA \"x\"\"y\".b",
+            "Catalog Error: \"x\"\"y\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA a.b.c",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+        (
+            "CREATE SCHEMA memory.a.b",
+            "Catalog Error: \"a\" is not a catalog or schema",
+        ),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    con.query("CREATE SCHEMA a").unwrap();
+    assert_eq!(
+        error(&mut con, "CREATE SCHEMA a.b.c"),
+        "Catalog Error: Schema with name b does not exist!"
+    );
+    // A schema nested in `a`.
+    con.query("CREATE SCHEMA a.b").unwrap();
+    // A leading attached database is the catalog.
+    con.query("CREATE SCHEMA memory.s2").unwrap();
+    con.query("ATTACH ':memory:' AS a").unwrap();
+    con.query("CREATE SCHEMA a.b").unwrap();
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT database_name FROM duckdb_schemas() WHERE schema_name IN ('b', 's2') ORDER BY 1"
+        ),
+        vec![vec!["a"], vec!["memory"], vec!["memory"]]
+    );
+}
+
+/// `DROP SCHEMA` resolves its dotted name as DuckDB 2.0.1's binder does (`ResolveCatalog`):
+/// the leading part is the catalog when it names an attached database, otherwise a parent
+/// schema, and the first schema of the path that does not exist is the error. The messages
+/// are C++ 2.0.1's.
+#[test]
+fn dotted_drop_schema_names_resolve_like_duckdb() {
+    let mut con = connect();
+    con.query("CREATE SCHEMA a").unwrap();
+    con.query("CREATE SCHEMA zz").unwrap();
+    for (sql, message) in [
+        (
+            "DROP SCHEMA a.zz",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA a.zz CASCADE",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA x.zz",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA main.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.main.zz",
+            "Catalog Error: Schema with name zz does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.b.zz",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA a.b.c",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA system.x",
+            "Catalog Error: Schema with name x does not exist!",
+        ),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    // `IF EXISTS` drops nothing, and never the top-level schema of the same name.
+    for sql in ["DROP SCHEMA IF EXISTS a.zz", "DROP SCHEMA IF EXISTS x.zz"] {
+        con.query(sql).unwrap();
+    }
+    con.query("ATTACH ':memory:' AS db2").unwrap();
+    con.query("CREATE SCHEMA db2.s").unwrap();
+    con.query("DROP SCHEMA db2.s").unwrap();
+    con.query("DROP SCHEMA memory.a").unwrap();
+    assert_eq!(
+        rows(
+            &mut con,
+            "SELECT database_name, schema_name FROM duckdb_schemas() WHERE schema_name IN ('a', 's', 'zz')"
+        ),
+        vec![vec!["memory", "zz"]]
+    );
+    // Deeper paths name nested schemas: the first one that does not exist is the error
+    // (re-review 2, R7), and `IF EXISTS` drops nothing.
+    for (sql, message) in [
+        (
+            "DROP SCHEMA a.b.c.d",
+            "Catalog Error: Schema with name a does not exist!",
+        ),
+        (
+            "DROP SCHEMA main.b.c.d",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+        (
+            "DROP SCHEMA memory.main.c.d",
+            "Catalog Error: Schema with name c does not exist!",
+        ),
+        (
+            "DROP SCHEMA db2.b.c.d.e",
+            "Catalog Error: Schema with name b does not exist!",
+        ),
+    ] {
+        assert_eq!(error(&mut con, sql), message, "{sql}");
+    }
+    con.query("DROP SCHEMA IF EXISTS a.b.c.d").unwrap();
+    // `temp` and `system` are databases, but a lone qualifier that is also a schema of the
+    // default database is ambiguous (`BindSchemaOrCatalog`).
+    con.query("CREATE SCHEMA temp").unwrap();
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA temp.x"),
+        r#"Binder Error: Ambiguous reference to catalog or schema "temp" - use a fully qualified path like 'memory."temp"'"#
+    );
+    con.query("CREATE SCHEMA db2").unwrap();
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA db2.s"),
+        r#"Binder Error: Ambiguous reference to catalog or schema "db2" - use a fully qualified path like 'memory.db2'"#
+    );
+}
+
+/// `DROP SCHEMA` without CASCADE lists the entries that block it, as DuckDB 2.0.1's
+/// dependency manager does: an index depends on its schema without blocking its drop.
+#[test]
+fn drop_schema_lists_what_blocks_it() {
+    let mut con = connect();
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE s2.t (i INTEGER)",
+        "CREATE INDEX q_expr ON s2.t ((i + 1))",
+        "CREATE INDEX q_plain ON s2.t (i)",
+    ] {
+        con.query(sql).unwrap();
+    }
+    assert_eq!(
+        error(&mut con, "DROP SCHEMA s2"),
+        "Dependency Error: Cannot drop entry \"s2\" because there are entries that depend on it.\n\
+         table \"t\" depends on schema \"s2\".\n\
+         Use DROP...CASCADE to drop all dependents."
+    );
+    con.query("DROP SCHEMA s2 CASCADE").unwrap();
+    assert_eq!(
+        rows(&mut con, "SELECT count(*) FROM duckdb_indexes()"),
+        vec![vec!["0"]]
+    );
 }
 
 #[test]
@@ -206,7 +383,7 @@ fn alter_table() {
     con.query("INSERT INTO t VALUES (1, 2, 'a')").unwrap();
     assert_eq!(
         error(&mut con, "ALTER TABLE t RENAME COLUMN i TO j"),
-        "Catalog Error: Column with name j already exists!"
+        "Catalog Error: Column with name \"j\" already exists!"
     );
     con.query("ALTER TABLE t RENAME COLUMN i TO ii").unwrap();
     con.query("ALTER TABLE t ADD COLUMN l INT DEFAULT 7").unwrap();

@@ -1,0 +1,134 @@
+# name: conformance/regressions/external_resource_stream_close.test
+# description: External resources (M3 part 3) provision as a side effect of the row a
+#              create_external_resource call produces, and the registry is not transactional: a
+#              stream closed after its chunk provisioned once, a rolled-back registration stays,
+#              and CREATE / REGISTER / DESTROY run to their end. The `stream ok <n>` records
+#              (roastedDuck's runner) prepare the statement, run it as the C API's streaming
+#              pending results do, fetch n chunks and destroy the result. (A stream closed before
+#              its first chunk runs nothing in C++ 2.0.1, whose pending result is ready before the
+#              root pipeline runs; roastedDuck runs it to its first chunk, so side effects are
+#              only compared after a fetch.) Expectations are C++ DuckDB 2.0.1's; run on both
+#              engines by scripts/regressions.sh.
+# group: [regressions]
+
+statement ok
+CREATE SEQUENCE provisioned;
+
+statement ok
+CREATE SEQUENCE destroyed;
+
+statement ok
+CREATE MACRO c_create(p) AS TABLE SELECT MAP {'id': 'r' || nextval('provisioned')} AS handle;
+
+statement ok
+CREATE MACRO c_status(h) AS TABLE SELECT 'ready' AS state, MAP {'uri': ':memory:', 'attached_db_type': 'duckdb'} AS result;
+
+statement ok
+CREATE MACRO c_destroy(h) AS TABLE SELECT nextval('destroyed') AS n;
+
+statement ok
+CALL register_external_resource_type('s@local', kind := 'catalog', create_function := 'c_create',
+    status_function := 'c_status', destroy_function := 'c_destroy');
+
+# currval needs a prior nextval in the session; the callbacks' internal connections advance the
+# sequences from here.
+query II
+SELECT nextval('provisioned'), nextval('destroyed');
+----
+1	1
+
+# Closed after its only chunk: provisioned once.
+stream ok 1
+SELECT * FROM create_external_resource('s@local')
+
+query I
+SELECT currval('provisioned');
+----
+2
+
+# Fetched to its end.
+stream ok 2
+SELECT uri, handle FROM create_external_resource('s@local')
+
+query I
+SELECT currval('provisioned');
+----
+3
+
+# A registration streamed and closed after its row is recorded.
+stream ok 1
+CALL register_external_resource('s@local', 'streamed', MAP {'id': 'x'})
+
+query TT
+SELECT name, handle FROM duckdb_external_resources();
+----
+streamed	{id=x}
+
+# The registry is not transactional: a rollback keeps what it registered and provisioned.
+statement ok
+BEGIN;
+
+statement ok
+CREATE EXTERNAL RESOURCE 's@local' AS kept;
+
+statement ok
+ROLLBACK;
+
+query TT rowsort
+SELECT name, handle FROM duckdb_external_resources();
+----
+kept	{id=r4}
+streamed	{id=x}
+
+# The registry listing streams like any table function.
+stream ok 0
+SELECT * FROM duckdb_external_resources()
+
+# DESTROY tears down through the deleter binding the registration recorded.
+statement ok
+DESTROY EXTERNAL RESOURCE kept;
+
+query I
+SELECT currval('destroyed');
+----
+2
+
+statement ok
+CALL deregister_external_resource('streamed');
+
+query I
+SELECT count(*) FROM duckdb_external_resources();
+----
+0
+
+# A resource an attachment owns is torn down when the attachment goes, also when the attach is
+# rolled back with its transaction.
+statement ok
+BEGIN;
+
+statement ok
+ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's@local' AS owned;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name = 'owned';
+----
+0
+
+query II
+SELECT currval('provisioned'), currval('destroyed');
+----
+5	3
+
+statement ok
+ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE 's@local' AS owned;
+
+statement ok
+DETACH owned;
+
+query II
+SELECT currval('provisioned'), currval('destroyed');
+----
+6	4

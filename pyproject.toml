@@ -1,11 +1,12 @@
 [build-system]
 requires = ["maturin==1.16.0"]
-build-backend = "maturin"
+build-backend = "backend"
+backend-path = ["scripts/python-package"]
 
 [project]
 name = "roastedduck"
-version = "1.5.6.post6"
-requires-python = ">=3.10,<3.15"
+version = "2.0.1"
+requires-python = ">=3.11"
 description = "roastedDuck: an independent Rust SQL engine targeting DuckDB compatibility"
 readme = "python/PYPI_README.md"
 license = "MIT"
@@ -16,15 +17,25 @@ keywords = ["sql", "database", "analytics", "rust", "duckdb"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
     "Topic :: Database :: Database Engines/Servers",
+]
+
+[project.optional-dependencies]
+all = [
+    "ipython", # duckdb.query_graph
+    "fsspec", # duckdb.filesystem
+    "numpy",
+    "pandas",
+    "pyarrow",
+    "adbc-driver-manager",
 ]
 
 [project.urls]
@@ -36,12 +47,14 @@ Issues = "https://github.com/amirbaron/roastedDuck/issues"
 sdist-generator = "git"
 manifest-path = "crates/python/Cargo.toml"
 python-source = "python"
+python-packages = ["duckdb", "adbc_driver_duckdb"]
+# `scripts/python-package` moves the module to the top level of the wheel.
 module-name = "duckdb._duckdb"
-features = ["extension-module"]
+# One wheel for CPython 3.12 and every later version, and one for 3.11.
+features = ["extension-module", { feature = "pyo3/abi3-py312", python-version = ">=3.12" }]
 include = [
     { path = "third_party/**", format = "sdist" },
     { path = "rust-toolchain.toml", format = "sdist" },
-    { path = "_duckdb.py", format = "wheel" },
+    { path = ".cargo/config.toml", format = "sdist" },
     { path = "_duckdb-stubs/**/*.pyi", format = "wheel" },
-    { path = "adbc_driver_duckdb/**/*.py", format = "wheel" },
 ]

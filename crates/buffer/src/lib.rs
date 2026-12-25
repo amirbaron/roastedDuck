@@ -36,6 +36,7 @@ mod memory_tag;
 mod os;
 mod pool;
 mod temp_file;
+mod temp_owner;
 mod temporary_memory;
 
 pub use allocator::BlockAllocator;
@@ -46,7 +47,10 @@ pub use bytes::{format_bytes, parse_memory_limit, try_parse_formatted_bytes};
 pub use error::out_of_memory;
 pub use file_buffer::{FileBuffer, FileBufferType};
 pub use manager::{
-    AllocatedData, BufferManager, BufferManagerConfig, MemoryInformation, default_memory_limit,
+    parse_memory_limit_or_percentage, system_available_memory,
+    AllocatedData, BufferManager, BufferManagerConfig, DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE, MemoryInformation, PrefetchRun,
+    TemporaryFileAccess,
+    default_memory_limit,
 };
 pub use memory::MemoryReservation;
 pub use memory_tag::{MEMORY_TAG_COUNT, MemoryTag};

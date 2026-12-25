@@ -4,7 +4,7 @@
 
 use roastedduck_ast::visit::{VisitorMut, walk_query_node};
 use roastedduck_ast::{
-    CreateInfo, CreateInfoKind, ExpressionType, MacroFunctionKind, ParsedExpression, ParsedExpressionKind,
+    CreateInfo, CreateInfoKind, MacroFunctionKind, ParsedExpression, ParsedExpressionKind,
 };
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId};
@@ -19,8 +19,8 @@ use crate::expression_binder::{
     qualify_column_names,
 };
 
-/// The first serialization version that stores macro parameter types (v1.4.0).
-const TYPED_MACRO_VERSION: u64 = 6;
+/// The first storage version that stores macro parameter types.
+const TYPED_MACRO_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_4_0;
 
 /// Whether any expression of a query node has a prepared-statement parameter.
 #[derive(Default)]
@@ -64,7 +64,7 @@ fn can_store_types(scope: &BindScope<'_>, info: &CreateInfo) -> bool {
         .context
         .catalog(catalog)
         .and_then(|catalog| catalog.wal())
-        .is_none_or(|wal| wal.batch().options().compatibility.serialization_version >= TYPED_MACRO_VERSION)
+        .is_none_or(|wal| wal.batch().options().compatibility.storage_version >= TYPED_MACRO_VERSION)
 }
 
 /// DuckDB's `Binder::BindCreateFunctionInfo`.
@@ -128,8 +128,18 @@ fn verify_macro_functions(
         }
 
         // Constant-fold the default values.
+        // The type each default is cast from. An integer literal narrows implicitly when the
+        // parameter type can hold it.
+        let mut default_types: Vec<(roastedduck_common::ByteString, LogicalType)> = Vec::new();
         for (parameter, default) in function.default_parameters.iter_mut() {
-            if default.expression_type == ExpressionType::ValueConstant {
+            if let ParsedExpressionKind::Constant(constant) = &default.kind {
+                let value = constant.value()?;
+                let ty = if value.logical_type().is_integral() && !value.is_null() {
+                    LogicalType::integer_literal(value)
+                } else {
+                    value.logical_type().clone()
+                };
+                default_types.push((parameter.clone(), ty));
                 continue;
             }
             let mut copy = default.clone();
@@ -138,16 +148,17 @@ fn verify_macro_functions(
                 let mut binder = ConstantBinder::new(
                     inner,
                     outer,
-                    roastedduck_common::byte_format!("Default value for parameter '{parameter}'"),
+                    roastedduck_common::byte_format!("Default value for parameter \"{parameter}\""),
                 );
                 binder.bind(&mut copy, false)?
             };
             if !bound.is_foldable() {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "Default value '{default}' for parameter '{parameter}' is not a constant expression."
+                    "Default value '{default}' for parameter \"{parameter}\" is not a constant expression."
                 )));
             }
             let value = scope.context.evaluator.evaluate_scalar(&bound)?;
+            default_types.push((parameter.clone(), bound.return_type.clone()));
             *default = ParsedExpression::constant(value).with_alias(parameter);
         }
 
@@ -165,15 +176,15 @@ fn verify_macro_functions(
                 .map(parameter_name)
                 .unwrap_or_default();
             if let Some(default) = function.default_parameters.get(parameter)
-                && let ParsedExpressionKind::Constant(constant) = &default.kind
-                && scope
-                    .context
-                    .casts
-                    .implicit_cast_cost(constant.value.logical_type(), ty)
-                    < 0
+                && let Some((_, source)) = default_types
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(parameter))
             {
+                if scope.context.casts.implicit_cast_cost(source, ty) >= 0 {
+                    continue;
+                }
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "Default value '{default}' for parameter '{parameter}' cannot be implicitly cast to '{ty}'. \
+                    "Default value '{default}' for parameter \"{parameter}\" cannot be implicitly cast to '{ty}'. \
                      Please add an explicit type cast."
                 )));
             }

@@ -1,0 +1,57 @@
+# name: conformance/regressions/cross/reverted_vector.write.test
+# description: A failed append and an all-deleted tail must leave later inserts visible in older storage.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/reverted_vector.db' AS db (STORAGE_VERSION 'v1.0.0');
+
+statement ok
+CREATE TABLE db.t(id INTEGER PRIMARY KEY, v INTEGER);
+
+statement ok
+INSERT INTO db.t SELECT i, i FROM range(100) r(i);
+
+statement ok
+DELETE FROM db.t WHERE id < 10;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO db.t SELECT i, i FROM range(100, 600) r(i);
+
+statement ok other
+COMMENT ON TABLE db.t IS 'new version';
+
+statement error
+COMMIT;
+----
+another transaction has
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+INSERT INTO db.t VALUES (100, 42);
+
+statement ok
+CREATE TABLE db.tail(id INTEGER PRIMARY KEY);
+
+statement ok
+INSERT INTO db.tail SELECT i FROM range(2148) r(i);
+
+statement ok
+DELETE FROM db.tail WHERE id >= 2048;
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+INSERT INTO db.tail VALUES (3000), (3001);
+
+statement ok
+CHECKPOINT db;

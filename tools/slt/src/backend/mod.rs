@@ -29,6 +29,17 @@ pub enum ColumnClass {
     Other,
 }
 
+/// A user variable (`SET VARIABLE`) as the runner reads it (`ClientConfig::GetUserVariable`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserVariable {
+    Undefined,
+    /// Only reported when the variable is read as a list.
+    Null,
+    /// As a scalar: one value, `Value::ToString()`. As a list: the children of the value cast to
+    /// `VARCHAR[]`.
+    Values(Vec<String>),
+}
+
 /// Settings of the runner's configuration that `require` inspects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequireSetting {
@@ -75,6 +86,11 @@ pub trait Engine: Sync {
     /// `DBConfig::SetOptionByName(name, Value(value))`.
     fn set_option(&self, config: &mut Self::Config, name: &str, value: &str) -> Result<(), String>;
 
+    /// Whether the engine knows the configuration option `name` at all.
+    fn knows_option(&self, _name: &str) -> bool {
+        true
+    }
+
     /// `load ... readonly|readwrite`: sets the access mode (and temporary directory use).
     fn set_read_only(&self, config: &mut Self::Config, read_only: bool);
 
@@ -87,10 +103,22 @@ pub trait Engine: Sync {
     /// Reads a setting from the configuration (booleans are 0/1).
     fn setting(&self, config: &Self::Config, setting: RequireSetting) -> u64;
 
-    /// Opens the database at `path` (`""` is in-memory).
-    fn open(&self, path: &str, config: &Self::Config) -> Result<Self::Database, String>;
+    /// Opens the database at `path` (`""` is in-memory), with the static test extensions of the
+    /// driver installed (`CreateDatabase` up to `LoadStaticExtensions`).
+    fn open(&self, path: &str, config: &mut Self::Config) -> Result<Self::Database, String>;
 
-    /// `ExtensionHelper::LoadExtension`; `Err` carries the exception message.
+    /// `SQLLogicTestRunner::ConfigureDefaultInMemoryTemporaryDirectory`: an in-memory database
+    /// (`path` empty) that would spill to the default `.tmp` uses `temp_directory` instead.
+    fn configure_default_temp_directory(
+        &self,
+        database: &Self::Database,
+        config: &Self::Config,
+        path: &str,
+        temp_directory: &str,
+    ) -> Result<(), String>;
+
+    /// `SQLLogicTestRunner::LoadExtension` (NONE autoloading mode); `Err` carries the exception
+    /// message.
     fn load_extension(&self, database: &Self::Database, name: &str) -> Result<ExtensionLoad, String>;
 
     fn connect(&self, database: &Self::Database) -> Result<Self::Connection, String>;
@@ -98,8 +126,36 @@ pub trait Engine: Sync {
     /// Client options every runner connection uses (progress bar enabled but not printed).
     fn configure_test_client(&self, connection: &mut Self::Connection);
 
+    /// `ExtensionLoader::RefreshSearchPath` after `require` loaded an extension.
+    fn refresh_search_path(&self, connection: &mut Self::Connection);
+
+    /// `ClientConfig::GetUserVariable` on `connection`, as a scalar or as a list of strings.
+    fn user_variable(
+        &self,
+        connection: &mut Self::Connection,
+        name: &str,
+        as_list: bool,
+    ) -> Result<UserVariable, String>;
+
     /// Runs `sql` and materializes the result; errors are reported inside the result.
     fn query(&self, connection: &mut Self::Connection, sql: &str) -> Self::Result;
+
+    /// `Command::ExecuteQuery`: [`Engine::query`] under the runner's `QueryWatchdog`, which
+    /// interrupts the connection once `timeout_seconds` (when positive) have passed. The flag
+    /// reports whether the watchdog fired and the query ended with an INTERRUPT error.
+    fn query_with_timeout(
+        &self,
+        connection: &mut Self::Connection,
+        sql: &str,
+        timeout_seconds: f64,
+    ) -> (Self::Result, bool);
+
+    /// roastedDuck's `stream` record: prepares `sql` and runs it as the C API's streaming
+    /// pending results do (`duckdb_pending_prepared_streaming`, `duckdb_execute_pending`): a query
+    /// that streams by default (`StreamsByDefault`) streams, any other statement runs to
+    /// completion. Fetches up to `chunks` chunks and closes the result before its end, as
+    /// `duckdb_destroy_result` does. The result carries the error, if any, and no rows.
+    fn query_closing_early(&self, connection: &mut Self::Connection, sql: &str, chunks: u64) -> Self::Result;
 
     /// Converts every value of `result` to its sqllogictest string form
     /// (`TestResultHelper::DuckDBConvertResult`), row-major, casting with `context`.

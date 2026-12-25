@@ -1,0 +1,35 @@
+# name: conformance/regressions/recursive_key_delta.test
+# description: USING KEY UNION feeds back only inserted or changed rows, including nullable payloads.
+# group: [regressions]
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET max_execution_time = 5000;
+
+# Returning an unchanged key must terminate, including a NULL payload.
+query II rowsort
+WITH RECURSIVE t(k, v) USING KEY (k) AS (
+    VALUES (1, 0), (2, NULL::INTEGER)
+    UNION
+    SELECT k, v FROM t
+)
+TABLE t;
+----
+1	0
+2	NULL
+
+# A change to just the last field of a payload still triggers another iteration.
+query III rowsort
+WITH RECURSIVE t(k, a, b) USING KEY (k) AS (
+    VALUES (1, 0, 0), (2, 0, 0)
+    UNION
+    SELECT k, CASE WHEN k = 1 THEN 1 ELSE a END,
+           CASE WHEN k = 2 AND b < 2 THEN b + 1 ELSE b END
+    FROM t
+)
+TABLE t;
+----
+1	1	0
+2	0	2

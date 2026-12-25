@@ -636,15 +636,97 @@ fn schema_names_formats_and_flags() {
 }
 
 #[test]
+fn timestamptz_ns_exports_and_imports_as_tsn_with_zone() {
+    // 2.0.1 `arrow_converter.cpp`: TIMESTAMP_TZ_NS is `tsn:<time zone>`; `arrow_duck_schema.cpp`
+    // reads `tsn:<zone>` back as TIMESTAMP_TZ_NS.
+    let options = ClientProperties {
+        time_zone: "Asia/Jerusalem".to_owned(),
+        ..ClientProperties::default()
+    };
+    let mut schema = ArrowSchemaWrapper::default();
+    to_arrow_schema(
+        &mut schema.arrow_schema,
+        &[LogicalType::TIMESTAMP_TZ_NS],
+        &["t".into()],
+        &options,
+    )
+    .unwrap();
+    // SAFETY: the schema was just exported; its strings live as long as it does.
+    let format = unsafe {
+        schema
+            .arrow_schema
+            .child_schemas()
+            .next()
+            .unwrap()
+            .format_str()
+            .to_owned()
+    };
+    assert_eq!(format, "tsn:Asia/Jerusalem");
+    let imported = crate::duck_schema::ArrowType::from_primitive_format(&format)
+        .unwrap()
+        .unwrap();
+    assert_eq!(imported.duck_type(true), LogicalType::TIMESTAMP_TZ_NS);
+}
+
+#[test]
 fn unsupported_types_are_errors() {
     let mut schema = ArrowSchema::empty();
     let error = to_arrow_schema(
         &mut schema,
-        &[LogicalType::variant()],
+        &[LogicalType::ANY],
         &["v".into()],
         &ClientProperties::default(),
     )
     .unwrap_err();
-    assert_eq!(error.raw_message(), "Unsupported Arrow type VARIANT");
+    assert_eq!(error.raw_message(), "Unsupported Arrow type ANY");
     assert!(schema.release.is_none());
+}
+
+#[test]
+fn array_shape_errors_leave_ownership_with_the_caller() {
+    let options = ClientProperties::default();
+    let input = chunk(&[(LogicalType::INTEGER, vec![Value::integer(42)])]);
+    let mut schema = ArrowSchemaWrapper::default();
+    to_arrow_schema(
+        &mut schema.arrow_schema,
+        &[LogicalType::INTEGER],
+        &["i".into()],
+        &options,
+    )
+    .unwrap();
+    let mut table = ArrowTableSchema::default();
+    // SAFETY: the schema has just been exported.
+    unsafe { populate_arrow_table_schema(&mut table, &schema.arrow_schema) }.unwrap();
+    let mut array = to_arrow_array(&input, &options).unwrap();
+    let children = array.children;
+    // SAFETY: the exported struct array has one child.
+    let child = unsafe { *children };
+    let rejected = |array: &mut crate::ffi::ArrowArray| {
+        // SAFETY: the fixture changes only shape metadata and declared
+        // pointers checked by the importer before any buffer is read.
+        assert!(unsafe { data_chunk_from_arrow(array, &table) }.is_err());
+        assert!(array.release.is_some());
+    };
+    array.n_children = 2;
+    rejected(&mut array);
+    array.n_children = 1;
+    array.children = std::ptr::null_mut();
+    rejected(&mut array);
+    array.children = children;
+    // SAFETY: we own the exported array and restore each field before
+    // transferring it. No reference to a child is live during an import.
+    unsafe {
+        *children = std::ptr::null_mut();
+        rejected(&mut array);
+        *children = child;
+        let release = (*child).release.take();
+        rejected(&mut array);
+        (*child).release = release;
+        (*child).length = 0;
+        rejected(&mut array);
+        (*child).length = 1;
+        let output = data_chunk_from_arrow(&mut array, &table).unwrap();
+        assert!(array.release.is_none());
+        assert_eq!(output.column(0).get_value(0), Value::integer(42));
+    }
 }

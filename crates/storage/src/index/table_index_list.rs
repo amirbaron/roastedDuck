@@ -1,13 +1,14 @@
 //! The indexes of a table (DuckDB's `TableIndexList` and `IndexEntry`).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_common::{ByteString, Result};
 use roastedduck_types::DataChunk;
 
 use super::unbound_index::{BufferedIndexReplay, UnboundIndex};
-use super::{Art, BoundIndex};
+use super::{Art, BoundIndex, IndexRemovalType};
 
 /// Which side of a foreign key an index lookup is for (`ForeignKeyType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,21 +29,53 @@ pub struct IndexEntryState {
     pub deleted_rows_in_use: Option<Art>,
 }
 
+/// Stable within a database lifetime. Catalog indexes take the entry OID.
+/// Constraint indexes have no independent catalog entry. Their IDs occupy
+/// a separate namespace and, like catalog OIDs, are rebuilt on recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexId {
+    Catalog(u64),
+    Internal(u64),
+}
+
+impl IndexId {
+    pub fn internal() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::Internal(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// One index of a table.
 #[derive(Debug)]
 pub struct IndexEntry {
+    id: IndexId,
     name: ByteString,
     column_ids: Vec<usize>,
     is_unique: bool,
     is_primary: bool,
     is_foreign: bool,
     state: Mutex<IndexEntryState>,
+    /// DuckDB's `IndexBindState` of the index: one read from storage or replayed from the
+    /// WAL stays unbound in DuckDB until a statement uses it, although this port loads it
+    /// right away. It decides whether a checkpoint's vacuum may move row ids
+    /// (`VacuumIndexStrategy`), so it is tracked: [`BIND_BOUND`], [`BIND_STORED`] or
+    /// [`BIND_REPLAYED`].
+    bind_state: AtomicU8,
 }
 
+/// The index is bound in DuckDB.
+const BIND_BOUND: u8 = 0;
+/// The index was read from storage and is unbound in DuckDB.
+const BIND_STORED: u8 = 1;
+/// As [`BIND_STORED`], with changes replayed from the WAL that DuckDB buffers until the
+/// index is bound (`HasBufferedReplays`), which the next checkpoint does.
+const BIND_REPLAYED: u8 = 2;
+
 impl IndexEntry {
-    fn new(index: impl Into<BoundIndex>) -> Self {
+    fn new(id: IndexId, index: impl Into<BoundIndex>) -> Self {
         let index = index.into();
         Self {
+            id,
             name: index.name().to_owned(),
             column_ids: index.column_ids().to_vec(),
             is_unique: index.is_unique(),
@@ -52,7 +85,17 @@ impl IndexEntry {
                 index,
                 deleted_rows_in_use: None,
             }),
+            bind_state: AtomicU8::new(BIND_BOUND),
         }
+    }
+
+    /// Whether DuckDB has the index bound (`IndexBindState::BOUND`).
+    pub fn is_bound_in_duckdb(&self) -> bool {
+        self.bind_state.load(Ordering::Acquire) == BIND_BOUND
+    }
+
+    pub fn id(&self) -> IndexId {
+        self.id
     }
 
     pub fn name(&self) -> &ByteString {
@@ -103,7 +146,14 @@ pub enum IndexSlot {
 impl IndexSlot {
     /// A bound index staged outside the active list during WAL replay.
     pub fn from_bound(index: impl Into<BoundIndex>) -> Self {
-        Self::Bound(Arc::new(IndexEntry::new(index)))
+        Self::Bound(Arc::new(IndexEntry::new(IndexId::internal(), index)))
+    }
+
+    pub fn id(&self) -> IndexId {
+        match self {
+            Self::Bound(entry) => entry.id(),
+            Self::Unbound(index) => index.id,
+        }
     }
 
     pub fn name(&self) -> &ByteString {
@@ -162,7 +212,11 @@ impl TableIndexList {
 
     /// Adds an index (`AddIndex`).
     pub fn add(&self, index: impl Into<BoundIndex>) -> Arc<IndexEntry> {
-        let entry = Arc::new(IndexEntry::new(index));
+        self.add_with_id(IndexId::internal(), index)
+    }
+
+    pub fn add_with_id(&self, id: IndexId, index: impl Into<BoundIndex>) -> Arc<IndexEntry> {
+        let entry = Arc::new(IndexEntry::new(id, index));
         self.write().push(IndexSlot::Bound(Arc::clone(&entry)));
         entry
     }
@@ -174,23 +228,36 @@ impl TableIndexList {
 
     /// Takes ownership without resetting buffers, to stage a WAL-created index
     /// until its creating transaction has committed.
-    pub fn take_for_replay(&self, name: impl AsRef<[u8]>) -> Option<IndexSlot> {
+    pub fn take_for_replay(&self, id: IndexId) -> Option<IndexSlot> {
         let mut entries = self.write();
         let position = entries
             .iter()
-            .position(|entry| entry.name().as_bytes() == name.as_ref())?;
+            .position(|entry| entry.id() == id)?;
         Some(entries.remove(position))
     }
 
-    /// Publishes the native index after the replayed transaction has committed.
+    /// Publishes the native index after the replayed transaction has committed. DuckDB
+    /// replays it as an `UnboundIndex`.
     pub fn publish_replayed(&self, index: IndexSlot) {
+        if let IndexSlot::Bound(entry) = &index {
+            entry.bind_state.store(BIND_STORED, Ordering::Release);
+        }
         self.write().push(index);
     }
 
     /// Removes the index named `name` and frees its memory (`RemoveIndex`).
     pub fn remove(&self, name: impl AsRef<[u8]>) -> bool {
+        self.remove_matching(|slot| slot.name().as_bytes() == name.as_ref())
+    }
+
+    /// A dropped and a newly created index can share a name until commit.
+    pub fn remove_id(&self, id: IndexId) -> bool {
+        self.remove_matching(|slot| slot.id() == id)
+    }
+
+    fn remove_matching(&self, matches: impl Fn(&IndexSlot) -> bool) -> bool {
         let mut entries = self.write();
-        let Some(pos) = entries.iter().position(|e| e.name().as_bytes() == name.as_ref()) else {
+        let Some(pos) = entries.iter().position(matches) else {
             return false;
         };
         let entry = entries.remove(pos);
@@ -224,6 +291,48 @@ impl TableIndexList {
         self.read().len()
     }
 
+    /// Marks the index `name` as read from storage: DuckDB keeps a stored `CREATE INDEX`
+    /// unbound until a statement binds it (`UnboundIndex`); constraint indexes are bound
+    /// ARTs from the start.
+    pub fn mark_stored(&self, id: IndexId) {
+        if let Some(entry) = self.find_id(id) {
+            entry.bind_state.store(BIND_STORED, Ordering::Release);
+        }
+    }
+
+    /// WAL replay changed the table's rows: DuckDB buffers the changes in its unbound
+    /// indexes (`BufferChunk`).
+    pub fn note_replayed_changes(&self) {
+        for entry in self.entries() {
+            let _ = entry.bind_state.compare_exchange(
+                BIND_STORED,
+                BIND_REPLAYED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// A statement bound the indexes (`DataTableInfo::BindIndexes`).
+    pub fn mark_bound(&self) {
+        for entry in self.entries() {
+            entry.bind_state.store(BIND_BOUND, Ordering::Release);
+        }
+    }
+
+    /// A checkpoint binds the indexes that buffered replayed changes
+    /// (`BindIndexesForCheckpoint`).
+    pub fn bind_replayed(&self) {
+        for entry in self.entries() {
+            let _ = entry.bind_state.compare_exchange(
+                BIND_REPLAYED,
+                BIND_BOUND,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
     /// Whether some index is not bound yet (`unbound_count != 0`).
     pub fn has_unbound(&self) -> bool {
         self.read()
@@ -231,9 +340,25 @@ impl TableIndexList {
             .any(|slot| matches!(slot, IndexSlot::Unbound(_)))
     }
 
+    /// Check after a failed bind: earlier slots may already have applied
+    /// all their pending WAL records.
+    pub fn has_buffered_replays(&self) -> bool {
+        self.read().iter().any(|slot| {
+            matches!(slot, IndexSlot::Unbound(index) if index.has_buffered_replays())
+        })
+    }
+
     /// Whether any index enforces uniqueness.
     pub fn has_unique(&self) -> bool {
         self.read().iter().any(IndexSlot::is_unique)
+    }
+
+    /// Finds the bound copy of this index, including in a transaction-local list.
+    pub fn find_id(&self, id: IndexId) -> Option<Arc<IndexEntry>> {
+        self.read().iter().find_map(|slot| match slot {
+            IndexSlot::Bound(entry) if entry.id() == id => Some(Arc::clone(entry)),
+            _ => None,
+        })
     }
 
     /// The bound index named `name` (`Find`).
@@ -269,8 +394,29 @@ impl TableIndexList {
 
     /// Every physical column needed by bound or unbound indexes, sorted.
     pub fn required_columns(&self) -> Vec<usize> {
+        self.columns_of(|_| true)
+    }
+
+    /// The physical columns that the indexes need to remove rows, sorted.
+    pub(crate) fn columns_for_removal(&self, removal: IndexRemovalType) -> Vec<usize> {
+        self.columns_of(|slot| match slot {
+            IndexSlot::Bound(entry) => {
+                let state = entry.lock();
+                match state.index.as_secondary() {
+                    Some(index) => index.removes_by_value(removal),
+                    None => {
+                        removal != IndexRemovalType::DeletedRowsInUse || state.deleted_rows_in_use.is_some()
+                    }
+                }
+            }
+            IndexSlot::Unbound(_) => true,
+        })
+    }
+
+    fn columns_of(&self, needs_values: impl Fn(&IndexSlot) -> bool) -> Vec<usize> {
         self.read()
             .iter()
+            .filter(|slot| needs_values(slot))
             .flat_map(|slot| slot.column_ids().iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -319,7 +465,7 @@ impl TableIndexList {
             if art.constraint_type() == super::IndexConstraintType::None {
                 continue;
             }
-            list.add(art.delta(false)?);
+            list.add_with_id(entry.id(), art.delta(false)?);
         }
         Ok(list)
     }
@@ -343,7 +489,7 @@ impl TableIndexList {
     /// Binds every unbound index with `bind`, which returns the built index
     /// (`TableIndexList::Bind`). One caller binds at a time; the others wait and find the
     /// indexes bound.
-    pub fn bind(&self, bind: &mut dyn FnMut(&UnboundIndex) -> Result<Art>) -> Result<()> {
+    pub fn bind(&self, bind: &mut dyn FnMut(&UnboundIndex) -> Result<BoundIndex>) -> Result<()> {
         self.bind_matching(&|_| true, bind)
     }
 
@@ -352,7 +498,7 @@ impl TableIndexList {
     pub fn bind_matching(
         &self,
         supported: &dyn Fn(&UnboundIndex) -> bool,
-        bind: &mut dyn FnMut(&UnboundIndex) -> Result<Art>,
+        bind: &mut dyn FnMut(&UnboundIndex) -> Result<BoundIndex>,
     ) -> Result<()> {
         if !self.has_unbound() {
             return Ok(());
@@ -373,7 +519,7 @@ impl TableIndexList {
                 .iter_mut()
                 .find(|slot| matches!(slot, IndexSlot::Unbound(other) if Arc::ptr_eq(other, &unbound)))
             {
-                *slot = IndexSlot::Bound(Arc::new(IndexEntry::new(index)));
+                *slot = IndexSlot::Bound(Arc::new(IndexEntry::new(unbound.id, index)));
             }
         }
     }

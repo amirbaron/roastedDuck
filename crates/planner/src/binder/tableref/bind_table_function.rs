@@ -7,44 +7,23 @@ use roastedduck_ast::{
     ParsedExpressionKind, QueryNode, TableFunctionRef,
 };
 use roastedduck_catalog::{CatalogType, EntryKind};
-use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_function::cast::{CastParameters, ValueCast};
-use roastedduck_function::{TableFunction, TableFunctionBindInput};
+use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
+use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindInput};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::binder::expression::bind_macro;
 use crate::binder::query_node::bind_node;
 use crate::binder::{BindScope, Binding, BindingAlias, BindingKind, BoundStatement};
+use crate::expression::Expression;
 use crate::expression_binder::{ExpressionBinder, TableFunctionBinder, parameter_not_resolved};
-use crate::function_binder::FunctionBinder;
+use crate::function_arguments::ConstantCall;
+use crate::function_binder::{FunctionBinder, requires_cast, resolve_parameter_type};
 use crate::operator::{LogicalGet, LogicalKind, LogicalOperator};
-
-/// `name := value` arguments in the order they were written; a repeated name replaces
-/// the earlier value (DuckDB's `named_parameter_map_t`).
-#[derive(Debug, Default)]
-struct NamedParameters(Vec<(ByteString, Value)>);
-
-impl NamedParameters {
-    fn insert(&mut self, name: ByteString, value: Value) {
-        match self
-            .0
-            .iter_mut()
-            .find(|(existing, _)| existing.eq_ignore_ascii_case(&name))
-        {
-            Some(entry) => entry.1 = value,
-            None => self.0.push((name, value)),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
 
 /// The name a table function's columns are bound under (DuckDB's `GetAlias`).
 fn function_alias(alias: &[u8], function: &FunctionExpression) -> ByteString {
     if alias.is_empty() {
-        function.function_name.clone()
+        function.function_name().clone().clone()
     } else {
         alias.into()
     }
@@ -104,6 +83,7 @@ fn bind_in_out_arguments(scope: &mut BindScope<'_>, children: &[ParsedExpression
                 sample: None,
                 query_location: None,
                 kind: roastedduck_ast::TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -130,13 +110,13 @@ fn bind_in_out_arguments(scope: &mut BindScope<'_>, children: &[ParsedExpression
     Ok(bound)
 }
 
-/// Binds the arguments: positional argument types and values, and named parameters
-/// (DuckDB's `BindTableFunctionParameters` for standard table functions).
+/// Binds the arguments (DuckDB's `BindTableFunctionParameters` for standard table
+/// functions).
 fn bind_parameters(
     scope: &mut BindScope<'_>,
     function_name: &str,
     children: &mut [ParsedExpression],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
     table_parameters: bool,
     table_parameter_function: Option<&roastedduck_function::TableFunctionSet>,
 ) -> Result<BoundParameters> {
@@ -163,9 +143,8 @@ fn bind_parameters(
             "table in-out functions and table parameters",
         ));
     }
-    let mut arguments = Vec::new();
-    let mut parameters = Vec::new();
-    let mut named = NamedParameters::default();
+    let mut arguments: Vec<Expression> = Vec::with_capacity(children.len());
+    let mut names: Vec<ByteString> = Vec::with_capacity(children.len());
     let mut subquery: Option<BoundStatement> = None;
     for child in children.iter_mut() {
         let mut parameter_name = ByteString::new();
@@ -201,7 +180,7 @@ fn bind_parameters(
                     ErrorKind::Invalid,
                     "Table function can have at most one subquery parameter",
                 )
-                .with_position(location));
+                .with_location(location));
             }
             let mut binder = scope.binder.child()?;
             binder.can_contain_nulls = true;
@@ -217,45 +196,42 @@ fn bind_parameters(
             }
             scope.binder.move_correlated_expressions(&mut binder);
             subquery = Some(bound);
-            arguments.push(LogicalType::simple(LogicalTypeId::Table));
-            parameters.push(Value::default());
+            let mut argument = Expression::constant(Value::default());
+            argument.return_type = LogicalType::simple(LogicalTypeId::Table);
+            arguments.push(argument);
+            names.push(ByteString::new());
             continue;
         }
-        let bound = {
+        // Even in legacy mode a bare NULL argument matches any overload.
+        // Restore the surrounding SELECT's policy before propagating errors.
+        let previous = scope.binder.can_contain_nulls;
+        scope.binder.can_contain_nulls = true;
+        let result = {
             let (inner, outer) = scope.split();
             let mut binder = TableFunctionBinder::new(inner, outer, function_name, "Table function");
-            binder.bind(child, true)?
+            binder.bind(child, true)
         };
+        scope.binder.can_contain_nulls = previous;
+        let bound = result?;
         if bound.has_parameter() {
             return Err(parameter_not_resolved());
         }
         if !bound.is_scalar() {
             return Err(Error::internal("Table function requires a constant parameter"));
         }
-        let sql_type = bound.return_type.clone();
-        let constant = scope.context.evaluator.evaluate_scalar(&bound)?;
-        if parameter_name.is_empty() {
-            if !named.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::Invalid,
-                    "Unnamed parameters cannot come after named parameters",
-                )
-                .with_position(location));
-            }
-            arguments.push(if constant.is_null() {
-                LogicalType::SQLNULL
-            } else {
-                sql_type
-            });
-            parameters.push(constant);
-        } else {
-            named.insert(parameter_name, constant);
+        if parameter_name.is_empty() && names.last().is_some_and(|name| !name.is_empty()) {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "Unnamed parameters cannot come after named parameters",
+            )
+            .with_location(location));
         }
+        arguments.push(bound);
+        names.push(parameter_name);
     }
     Ok(BoundParameters {
         arguments,
-        parameters,
-        named,
+        names,
         subquery,
     })
 }
@@ -263,45 +239,11 @@ fn bind_parameters(
 /// The bound arguments of a table function call (`BindTableFunctionParameters`); a
 /// table parameter function also has the subquery of its `TABLE` argument.
 struct BoundParameters {
-    arguments: Vec<LogicalType>,
-    parameters: Vec<Value>,
-    named: NamedParameters,
+    /// Folded to constants once the overload is chosen.
+    arguments: Vec<Expression>,
+    /// Parallel to `arguments`; empty for an argument passed by position.
+    names: Vec<ByteString>,
     subquery: Option<BoundStatement>,
-}
-
-/// Checks and casts named parameters (DuckDB's `Binder::BindNamedParameters`).
-pub(crate) fn bind_named_parameters(
-    declared: &[(String, LogicalType)],
-    values: &mut [(ByteString, Value)],
-    location: Option<u64>,
-    function_name: &str,
-) -> Result<()> {
-    for (name, value) in values {
-        let Some((_, ty)) = declared
-            .iter()
-            .find(|(declared, _)| declared.as_bytes().eq_ignore_ascii_case(name.as_bytes()))
-        else {
-            let mut ordered: Vec<&(String, LogicalType)> = declared.iter().collect();
-            ordered.sort_by(|a, b| a.0.cmp(&b.0));
-            let named = ordered.iter().fold(ByteString::new(), |mut named, (name, ty)| {
-                let _ = roastedduck_common::byte_write!(named, "    {name} {ty}\n");
-                named
-            });
-            let message = if named.is_empty() {
-                ByteString::from("Function does not accept any named parameters.")
-            } else {
-                roastedduck_common::byte_format!("Candidates:\n{named}")
-            };
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Invalid named parameter \"{name}\" for function {function_name}\n{message}"
-            ))
-            .with_position(location));
-        };
-        if ty.id() != LogicalTypeId::Any {
-            *value = value.default_cast_as(ty)?;
-        }
-    }
-    Ok(())
 }
 
 /// The input row of an in-out table function (DuckDB's `input_table_types` and
@@ -316,11 +258,13 @@ struct InputTable {
 fn bind_table_function_internal(
     scope: &mut BindScope<'_>,
     function: TableFunction,
-    function_name: &[u8],
+    alias: &ByteString,
+    has_explicit_alias: bool,
     reference: &TableFunctionRef,
     parameters: Vec<Value>,
     named_parameters: Vec<(ByteString, Value)>,
     input_table: InputTable,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let InputTable {
         types: input_table_types,
@@ -334,13 +278,17 @@ fn bind_table_function_internal(
         )));
     };
     let context = std::sync::Arc::clone(&scope.context);
-    let output = bind(&TableFunctionBindInput {
+    let input = TableFunctionBindInput {
         inputs: &parameters,
         named_parameters: &named_parameters,
         input_table_types: &input_table_types,
         input_table_names: &input_table_names,
         binder: Some(context.as_ref() as &dyn std::any::Any),
-    })?;
+        bind_info,
+    };
+    let output = scope
+        .binder
+        .bind_or_reuse(&function, &input, |input| bind(input))?;
     let column_name_alias = &reference.column_name_alias;
     let mut return_types = output.return_types;
     let mut names = output.names;
@@ -377,6 +325,14 @@ fn bind_table_function_internal(
             function.name
         )));
     }
+    // PostgreSQL names the single column of a set-returning function after the function's
+    // alias; the original name stays usable (`ApplyPostgresSetofAliasCompatibility`).
+    // Ordinality on a correlated call is a second column by now, as in DuckDB.
+    let original_name = (function.set_returning
+        && has_explicit_alias
+        && column_name_alias.is_empty()
+        && names.len() == 1)
+        .then(|| std::mem::replace(&mut names[0], alias.clone()));
     for (name, alias) in names.iter_mut().zip(column_name_alias) {
         name.clone_from(alias);
     }
@@ -386,12 +342,22 @@ fn bind_table_function_internal(
         }
     }
     let shared_column_ids = crate::operator::SharedColumnIds::default();
-    if function.in_out {
+    if function.in_out || function.in_out_function.is_some() {
         // In-out functions produce all their columns.
         shared_column_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend((0..return_types.len() as u64).map(crate::operator::ColumnIndex::new));
+    }
+    if output
+        .bind_data
+        .as_deref()
+        .is_some_and(|data| !data.supports_statement_cache())
+    {
+        scope.binder.set_always_require_rebind();
+    }
+    if output.bind_data.as_deref().is_some_and(FunctionData::reads_database) {
+        scope.binder.register_database_read();
     }
     // DuckDB's `get_virtual_columns`: `filename` and similar columns of the call.
     let virtual_columns = function
@@ -403,6 +369,7 @@ fn bind_table_function_internal(
         table_index: bind_index,
         function,
         bind_data: output.bind_data,
+        process_local: bind_info.is_some(),
         returned_types: return_types.clone(),
         names: names.clone(),
         column_ids: Vec::new(),
@@ -414,6 +381,7 @@ fn bind_table_function_internal(
         projected_input: Vec::new(),
         ordinality_index,
         shared_column_ids: Some(std::sync::Arc::clone(&shared_column_ids)),
+        scan_transaction: std::sync::Weak::new(),
         table: None,
         table_schema: None,
         table_filters: roastedduck_storage::TableFilterSet::default(),
@@ -424,17 +392,21 @@ fn bind_table_function_internal(
         is_create_index: false,
     };
     // DuckDB's `AddTableFunction`: a table binding tracking the columns used.
-    scope.binder.bind_context.add_binding(Binding::new(
+    let mut binding = Binding::new(
         BindingKind::Table {
             bound_column_ids: shared_column_ids,
             entry: None,
             virtual_columns,
         },
-        BindingAlias::new(function_name),
+        BindingAlias::new(alias),
         return_types.clone(),
         names.clone(),
         bind_index,
-    )?);
+    )?;
+    if let Some(name) = original_name {
+        binding.add_column_alias(name, 0);
+    }
+    scope.binder.bind_context.add_binding(binding);
     let get = LogicalOperator::new(LogicalKind::Get(Box::new(get)));
     if !with_ordinality || correlated {
         return Ok(BoundStatement::new(get, names, return_types));
@@ -450,7 +422,7 @@ fn bind_table_function_internal(
     return_types.push(LogicalType::BIGINT);
     scope.binder.bind_context.add_generic_binding(
         window_index,
-        function_name,
+        alias,
         vec![ordinality_alias],
         vec![LogicalType::BIGINT],
     )?;
@@ -465,34 +437,41 @@ pub fn bind_table_function(
     scope: &mut BindScope<'_>,
     function_ref: &mut TableFunctionRef,
     alias: &[u8],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let ParsedExpressionKind::Function(function) = &mut function_ref.function.kind else {
         return Err(Error::internal(
             "table function reference without a function call",
         ));
     };
-    if !function.schema.is_empty()
-        && function.catalog.is_empty()
-        && scope.context.catalog(&function.schema).is_some()
-    {
-        function.catalog = std::mem::take(&mut function.schema);
+    let schema = function.schema();
+    if !schema.is_empty() {
+        let (catalog, schema) = scope.context.bind_schema_or_catalog(function.catalog(), &schema)?;
+        let name = function.function_name().clone();
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog, &schema, name);
     }
     let context = scope.context.clone();
     let entry = context
         .get_entry(
-            &function.catalog,
-            &function.schema,
+            function.catalog(),
+            &function.schema(),
             CatalogType::TableFunction,
-            &function.function_name,
+            function.function_name().clone(),
             false,
         )
         .map_err(|error| crate::context::position_missing_entry(error, location))?
         .ok_or_else(|| Error::internal("table function lookup returned nothing"))?;
     if let EntryKind::TableMacro(macro_entry) = &entry.entry.kind {
-        let macros = macro_entry.macros.clone();
-        let location = function_ref.function.query_location;
-        return bind_table_macro_ref(scope, function_ref, entry.entry.name(), &macros, alias, location);
+        if !entry.entry.internal {
+            scope.binder.register_database_read();
+        }
+        // Expanding the macro copies, walks, binds and drops its query, as deep as the
+        // query nests: on a stack that fits it.
+        return roastedduck_common::stack::grow_to(macro_entry.depth.stack_size(), || {
+            let macros = macro_entry.macros.clone();
+            bind_table_macro_ref(scope, function_ref, &entry.entry, &macros, alias, location)
+        });
     }
     let EntryKind::TableFunction(functions) = &entry.entry.kind else {
         return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -509,21 +488,23 @@ pub fn bind_table_function(
             .iter()
             .any(|argument| argument.id() == LogicalTypeId::Table)
     });
+    // A macro body can itself contain lateral table-function inputs.
+    // Bind the argument subquery in that scope just as at the call site.
     if !has_table_parameter
-        && scope.binder.macro_binding.is_none()
         && functions
             .functions
             .iter()
             .any(|candidate| candidate.in_out_function.is_some())
-        && !function.children.iter_mut().all(is_scalar_expression)
+        && !function.children_mut().all(is_scalar_expression)
     {
         return bind_in_out_function(
             scope,
             functions,
-            &function.children.clone(),
+            &function.children().cloned().collect::<Vec<_>>(),
             function_ref,
             alias,
             location,
+            bind_info,
         );
     }
     // DuckDB's `TableFunctionBindType`: in-out and table-parameter functions take
@@ -535,37 +516,50 @@ pub fn bind_table_function(
                 .iter()
                 .any(|argument| argument.id() == LogicalTypeId::Table)
     });
+    if has_table_parameter
+        && scope.binder.macro_binding.is_none()
+        && function.children_mut().all(is_scalar_expression)
+    {
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "Table function \"{function_name}\" requires a subquery as its TABLE parameter"
+        )));
+    }
+    let mut argument_children: Vec<ParsedExpression> = function
+        .arguments
+        .iter()
+        .map(|argument| (*argument.expression).clone())
+        .collect();
     let BoundParameters {
         arguments,
-        mut parameters,
-        mut named,
+        names,
         subquery,
     } = bind_parameters(
         scope,
         &function_name,
-        &mut function.children,
+        &mut argument_children,
         location,
         table_parameters,
         has_table_parameter.then_some(functions),
     )
-    .map_err(|error| error.with_position(location))?;
-    let function_binder = FunctionBinder::new(&context);
-    let table_function = function_binder
-        .bind_table_function_overload(functions, &arguments)?
-        .map_err(|error| error.with_position(location))?;
-    bind_named_parameters(
-        &table_function.named_parameters,
-        &mut named.0,
-        location,
-        &table_function.name,
-    )?;
+    .map_err(|error| error.with_location(location))?;
+    for (argument, child) in function.arguments.iter_mut().zip(argument_children) {
+        *argument.expression = child;
+    }
+    let ConstantCall {
+        overload,
+        parameters,
+        named_parameters,
+    } = FunctionBinder::new(&context)
+        .bind_constant_call(functions.name.as_bytes(), &functions.functions, &arguments, &names)?
+        .map_err(|error| error.with_location(location))?;
+    let table_function = functions.functions[overload].clone();
     let input_table = if let Some(subquery) = &subquery {
         InputTable {
             types: subquery.types.clone(),
             names: subquery.names.clone(),
         }
     } else if table_function.in_out {
-        // The constant arguments are the input row (typed before the casts below).
+        // The constant arguments are the input row.
         let types: Vec<LogicalType> = parameters
             .iter()
             .map(|value| value.logical_type().clone())
@@ -575,48 +569,41 @@ pub fn bind_table_function(
     } else {
         InputTable::default()
     };
-    // Cast the arguments to the overload's types.
-    for (i, parameter) in parameters.iter_mut().enumerate() {
-        let target = table_function
-            .arguments
-            .get(i)
-            .or(table_function.varargs.as_ref())
-            .cloned()
-            .unwrap_or(LogicalType::ANY);
-        if !matches!(
-            target.id(),
-            LogicalTypeId::Any | LogicalTypeId::Pointer | LogicalTypeId::List | LogicalTypeId::Table
-        ) {
-            let mut cast_parameters = CastParameters::new();
-            *parameter = parameter
-                .cast_with(&context.casts, &target, &mut cast_parameters)
-                .map_err(|error| {
-                    if error.kind() == ErrorKind::Conversion {
-                        Error::invalid_input(roastedduck_common::byte_format!(
-                            "Failed to cast value: {}",
-                            error.raw_message()
-                        ))
-                    } else {
-                        error
-                    }
-                })?;
-        }
-    }
-    if let Some(bind_replace) = table_function.bind_replace.clone() {
-        let replacement = bind_replace(&TableFunctionBindInput {
+    if table_function.bind_replace_select.is_some() || table_function.bind_replace.is_some() {
+        let bind_input = TableFunctionBindInput {
             inputs: &parameters,
-            named_parameters: &named.0,
+            named_parameters: &named_parameters,
             input_table_types: &input_table.types,
             input_table_names: &input_table.names,
             binder: Some(context.as_ref() as &dyn std::any::Any),
-        })
-        .map_err(|error| error.caught().with_position(location))?;
-        if let Some(replacement) = replacement {
+            bind_info,
+        };
+        let select = if let Some(replace) = &table_function.bind_replace_select {
+            replace(&bind_input).map_err(|error| error.caught().with_location(location))?
+        } else if let Some(replace) = &table_function.bind_replace
+            && let Some(replacement) = replace(&bind_input).map_err(|error| error.caught().with_location(location))?
+        {
             // The query replaces the call, keeping the reference's aliases.
-            let mut statements = roastedduck_parser::parse(&replacement.query)?;
+            // `ParseSubquery` parses with the client's parser options.
+            let mut statements =
+                roastedduck_parser::parse_bytes_with_options(&replacement.query, &client_parser_options(&context))?;
             let (Some(statement), true) = (statements.pop(), statements.is_empty()) else {
-                return Err(Error::parser(replacement.error));
+                return Err(Error::parser(replacement.error).with_location(location));
             };
+            // A parameter that only appears inside the string is invisible to the prepared
+            // statement and never gets a value.
+            if scope.binding_mode() == crate::binder::BindingMode::Prepare
+                && let Some((name, _)) = statement
+                    .named_param_map
+                    .iter()
+                    .find(|(name, _)| !scope.statement_has_parameter(name.as_ref()))
+            {
+                return Err(Error::binder(byte_format!(
+                    "Prepared statement parameter \"${name}\" only appears inside query(): declare it in the outer \
+                     statement as well, or use getvariable() to read a variable"
+                ))
+                .with_location(location));
+            }
             let select = match statement.kind {
                 roastedduck_ast::SqlStatementKind::Select(select) => select,
                 // A PIVOT that creates enum types (`ParseSubquery`).
@@ -624,30 +611,39 @@ pub fn bind_table_function(
                     return Err(Error::parser(
                         "PIVOT statements without explicit IN clauses are not supported in query() function. \
                          Please specify the pivot values explicitly, e.g.: PIVOT ... ON col IN (val1, val2, ...)",
-                    ));
+                    )
+                    .with_location(location));
                 }
-                _ => return Err(Error::parser(replacement.error)),
+                _ => return Err(Error::parser(replacement.error).with_location(location)),
             };
+            Some(select)
+        } else {
+            None
+        };
+        if let Some(select) = select {
             let mut subquery = roastedduck_ast::SubqueryRef {
                 subquery: Box::new(select),
                 column_name_alias: function_ref.column_name_alias.clone(),
             };
-            // Errors in the replacement point at the call (`error.AddQueryLocation(ref)`).
+            // A failing replacement already points into the inner query. Add
+            // the call site only when the inner error has no source location.
             return super::bind_subquery_ref(scope, &mut subquery, alias)
-                .map_err(|error| error.caught().with_position_override(location));
+                .map_err(|error| error.caught().with_location(location));
         }
     }
-    let alias = function_alias(alias, function);
+    let call_alias = function_alias(alias, function);
     let mut get = bind_table_function_internal(
         scope,
         table_function,
-        &alias,
+        &call_alias,
+        !alias.is_empty(),
         function_ref,
         parameters,
-        named.0,
+        named_parameters,
         input_table,
+        bind_info,
     )
-    .map_err(|error| error.caught().with_position(location))?;
+    .map_err(|error| error.caught().with_location(location))?;
     if let Some(subquery) = subquery {
         attach_input(&mut get, subquery)?;
     }
@@ -678,14 +674,15 @@ fn bind_in_out_function(
     children: &[ParsedExpression],
     function_ref: &TableFunctionRef,
     alias: &[u8],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let mut subquery =
-        bind_in_out_arguments(scope, children).map_err(|error| error.with_position(location))?;
+        bind_in_out_arguments(scope, children).map_err(|error| error.with_location(location))?;
     let context = std::sync::Arc::clone(&scope.context);
     let table_function = FunctionBinder::new(&context)
         .bind_table_function_overload(functions, &subquery.types)?
-        .map_err(|error| error.with_position(location))?;
+        .map_err(|error| error.with_location(location))?;
     // The input columns take the overload's types (DuckDB casts them in a projection when
     // planning; here the arguments' projection casts them).
     let types: Vec<LogicalType> = subquery
@@ -699,13 +696,10 @@ fn bind_in_out_function(
                 .or(table_function.varargs.as_ref())
                 .cloned()
                 .unwrap_or(LogicalType::ANY);
-            if matches!(
-                target.id(),
-                LogicalTypeId::Any | LogicalTypeId::Pointer | LogicalTypeId::List
-            ) {
+            if target.id() == LogicalTypeId::Pointer || !requires_cast(ty, &target) {
                 ty.clone()
             } else {
-                target
+                resolve_parameter_type(&target, ty)
             }
         })
         .collect();
@@ -716,7 +710,7 @@ fn bind_in_out_function(
             {
                 let original = std::mem::replace(
                     expression,
-                    crate::expression::Expression::constant(Value::null(LogicalType::SQLNULL)),
+                    Expression::constant(Value::null(LogicalType::SQLNULL)),
                 );
                 *expression = crate::function_binder::add_cast_to_type(&context, original, target, false)?;
             }
@@ -733,17 +727,19 @@ fn bind_in_out_function(
             "table function reference without a function call",
         ));
     };
-    let alias = function_alias(alias, function);
+    let call_alias = function_alias(alias, function);
     let mut get = bind_table_function_internal(
         scope,
         table_function,
-        &alias,
+        &call_alias,
+        !alias.is_empty(),
         function_ref,
         Vec::new(),
         Vec::new(),
         input_table,
+        bind_info,
     )
-    .map_err(|error| error.caught().with_position(location))?;
+    .map_err(|error| error.caught().with_location(location))?;
     // The subquery is the input of the scan at the bottom of the (linear) plan.
     attach_input(&mut get, subquery)?;
     Ok(get)
@@ -752,15 +748,15 @@ fn bind_in_out_function(
 /// The query of a table macro call with the parameters replaced by the arguments
 /// (DuckDB's `Binder::BindTableMacro`).
 fn bind_table_macro(
-    binder: &mut crate::binder::Binder,
+    scope: &mut BindScope<'_>,
     function: &mut FunctionExpression,
     name: &[u8],
     macros: &[MacroFunction],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<QueryNode> {
-    let arguments = match bind_macro::bind_macro_function(binder, macros, name, function, 0)? {
+    let arguments = match bind_macro::bind_macro_function(scope, macros, name, function, 0)? {
         Ok(arguments) => arguments,
-        Err(message) => return Err(Error::binder(message).with_position(location)),
+        Err(message) => return Err(Error::binder(message).with_location(location)),
     };
     let definition = &macros[arguments.index];
     let MacroFunctionKind::Table(table) = &definition.kind else {
@@ -773,23 +769,26 @@ fn bind_table_macro(
 }
 
 /// `FROM m(args)` of a table macro (the `TABLE_MACRO_ENTRY` case of DuckDB's
-/// `Binder::Bind(TableFunctionRef &)`): the macro's query is bound like a subquery.
+/// `Binder::Bind(TableFunctionRef &)`): the macro's query is bound like a subquery, by a
+/// binder that refuses to expand the same macro again.
 fn bind_table_macro_ref(
     scope: &mut BindScope<'_>,
     function_ref: &mut TableFunctionRef,
-    name: &[u8],
+    entry: &std::sync::Arc<roastedduck_catalog::CatalogEntry>,
     macros: &[MacroFunction],
     alias: &[u8],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BoundStatement> {
+    let call = function_ref.function.location();
     let ParsedExpressionKind::Function(function) = &mut function_ref.function.kind else {
         return Err(Error::internal(
             "table function reference without a function call",
         ));
     };
-    let mut node = bind_table_macro(scope.binder, function, name, macros, location)?;
+    let mut node = bind_table_macro(scope, function, entry.name(), macros, call)?;
     let mut binder = scope.binder.child()?;
     binder.can_contain_nulls = true;
+    binder.add_bound_table_macro(entry)?;
     binder.alias = if alias.is_empty() {
         ByteString::from("unnamed_query")
     } else {
@@ -800,7 +799,8 @@ fn bind_table_macro_ref(
             binder: &mut binder,
             outer: Some(&mut *scope),
         };
-        bind_node(&mut child_scope, &mut node).map_err(|error| error.caught().with_position(location))?
+        bind_node(&mut child_scope, &mut node)
+            .map_err(|error| error.caught().with_location_override(location))?
     };
     let bind_index = bound.plan.root_index()?;
     let subquery_alias = if alias.is_empty() {
@@ -817,4 +817,27 @@ fn bind_table_macro_ref(
     )?;
     scope.binder.move_correlated_expressions(&mut binder);
     Ok(bound)
+}
+
+/// `ClientContext::GetParserOptions`: the parser options of the session's settings.
+pub(crate) fn client_parser_options(context: &crate::context::ClientContext) -> roastedduck_parser::ParserOptions {
+    let mut options = roastedduck_parser::ParserOptions {
+        max_expression_depth: context.config.max_expression_depth,
+        ..roastedduck_parser::ParserOptions::default()
+    };
+    if let Some(settings) = context.function_client.settings() {
+        let flag = |name: &str| settings.current_setting(name).ok().and_then(|value| value.as_bool());
+        if let Some(mode) = settings
+            .current_setting("preserve_identifier_case")
+            .ok()
+            .and_then(|value| value.to_varchar().ok())
+        {
+            options.preserve_identifier_case = !mode.eq_ignore_ascii_case("lowercase");
+            options.uppercase_identifiers = mode.eq_ignore_ascii_case("uppercase");
+        }
+        if let Some(integer_division) = flag("integer_division") {
+            options.integer_division = integer_division;
+        }
+    }
+    options
 }

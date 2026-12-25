@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use roastedduck_catalog::checkpoint::{checkpoint_in_memory, load_checkpoint, write_checkpoint};
 use roastedduck_catalog::{Catalog, Transaction};
-use roastedduck_common::profiling::MetricType;
+use roastedduck_common::profiling::metric;
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::{StorageCompatibility, StorageVersion};
 use roastedduck_storage::storage_manager::{InMemoryStorageManager, StorageManager, StorageOptions};
 use roastedduck_types::Value;
 
@@ -44,12 +44,25 @@ fn option<'a>(config: &'a Config, name: &str) -> Option<&'a Value> {
 }
 
 /// The attach options of the database opened at start-up.
-pub(crate) fn startup_options(config: &Config) -> AttachOptions {
+pub(crate) fn startup_options(config: &Config, path: &[u8]) -> AttachOptions {
+    // `default_block_size` only applies to a new file (`SingleFileStorageManager::
+    // LoadDatabase`): an existing file keeps its own block size.
+    let new_file = path.is_empty()
+        || path == b":memory:"
+        || !roastedduck_storage::file_system::DatabaseFileSystem::for_path(path)
+            .exists(path)
+            .unwrap_or(true);
     AttachOptions {
+        file_io: roastedduck_storage::database_io::FileIoOptions::default(),
         access: config.access_mode,
         hidden: false,
-        storage_version: option(config, "storage_compatibility_version").cloned(),
-        block_size: option(config, "default_block_size").cloned(),
+        storage_version: None,
+        default_storage_version: option(config, "storage_compatibility_version").cloned(),
+        block_size: if new_file {
+            option(config, "default_block_size").cloned()
+        } else {
+            None
+        },
         row_group_size: None,
         kept: Vec::new(),
         default_table: None,
@@ -60,6 +73,7 @@ pub(crate) fn startup_options(config: &Config) -> AttachOptions {
         encryption_key: None,
         encryption_cipher: roastedduck_crypto::CipherType::Invalid,
         encryption_version: roastedduck_crypto::EncryptionVersion::None,
+        storage_error: None,
     }
 }
 
@@ -94,15 +108,19 @@ pub(crate) fn verify_block_alloc_size(size: u64) -> Result<()> {
 }
 
 /// The storage options of an attach.
-fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
+pub(crate) fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
     let mut options = StorageOptions {
+        file_io: attach.file_io,
         read_only: attach.read_only(),
         ..StorageOptions::default()
     };
     if let Some(version) = &attach.storage_version {
         let name = version.to_varchar()?;
-        options.storage_version =
-            Some(SerializationCompatibility::from_version_name(&name)?.serialization_version);
+        options.storage_version = Some(StorageCompatibility::from_version_name(&name)?.storage_version);
+    }
+    if let Some(version) = &attach.default_storage_version {
+        let name = version.to_varchar()?;
+        options.default_storage_version = StorageCompatibility::from_version_name(&name)?.storage_version;
     }
     if let Some(size) = &attach.block_size {
         let size = unsigned(size, "block_size")?;
@@ -162,7 +180,7 @@ pub(crate) fn open_storage(
         )));
     }
     let row_group_size = storage.io().row_group_size();
-    if row_group_size > 122_880 && storage.block_manager().storage_version() < 4 {
+    if row_group_size > 122_880 && storage.block_manager().storage_version() < StorageVersion::V1_2_0 {
         return Err(Error::invalid_input(format!(
             "Unsupported row group size {row_group_size} - row group sizes >= 122_880 are only supported with \
              STORAGE_VERSION '1.2.0' or above.\nExplicitly specify a newer storage version when creating the \
@@ -170,7 +188,7 @@ pub(crate) fn open_storage(
         )));
     }
     // `SingleFileStorageManager::LoadDatabase` times loading the checkpoint.
-    let timer = roastedduck_common::profiling::start_timer(MetricType::AttachLoadStorageLatency);
+    let timer = roastedduck_common::profiling::start_timer(metric::STORAGE_ATTACH_LOAD_STORAGE_LATENCY);
     load_checkpoint(catalog, &storage)?;
     drop(timer);
     Ok(Arc::new(storage))
@@ -201,7 +219,7 @@ pub(crate) fn checkpoint(
     }
     // A committed transaction with updates or catalog changes that older transactions
     // still need holds the checkpoint lock (`recently_committed_transactions`).
-    if !force && transactions.retains_changes(current.transaction_id, database.name()) {
+    if !force && transactions.retains_changes(current.transaction_id, database.catalog.locks().database) {
         return Err(Error::new(
             ErrorKind::Transaction,
             "Cannot CHECKPOINT: there are other write transactions active. Try using FORCE CHECKPOINT to wait \
@@ -245,6 +263,7 @@ pub(crate) enum CheckpointMode {
 /// commit holds.
 pub(crate) fn create_checkpoint(
     catalog: &Catalog,
+    logger: &crate::logging::LogManager,
     storage: &StorageManager,
     mode: CheckpointMode,
     transactions: Option<&roastedduck_catalog::TransactionManager>,
@@ -298,8 +317,7 @@ pub(crate) fn create_checkpoint(
     // A database that closes waits for a checkpoint that runs.
     let _running = storage.checkpoint_running();
     let replace_in_memory = exclusive.is_some()
-        && transactions
-            .is_none_or(|transactions| transactions.last_commit() < transactions.lowest_active_start());
+        && transactions.is_none_or(|transactions| transactions.all_see_last_commit(locks.database));
     // A full checkpoint only vacuums when no transaction inserting or deleting rows runs
     // (`TryGetVacuumLock`; otherwise it is a concurrent one), and no committed
     // transaction is being cleaned up (see `vacuum_allowed`).
@@ -308,35 +326,38 @@ pub(crate) fn create_checkpoint(
     } else {
         None
     };
-    if !always && with_wal(wal, &mut held_wal, |guard| guard.size()) == 0 {
+    // Only a WAL with entries is checkpointed, unless `force_checkpoint` is on.
+    if !always && !storage.checkpoint_config().force && with_wal(wal, &mut held_wal, |guard| guard.size()) == 0 {
         return Ok(());
     }
     let mut has_wal = false;
     // `SingleFileStorageManager::CreateCheckpoint` times writing the checkpoint.
-    let mut timer = roastedduck_common::profiling::start_timer(MetricType::CheckpointLatency);
-    let written = write_checkpoint(
-        catalog,
-        storage,
-        &Transaction::system(),
-        &mut |meta_block, hold_off_commits| {
-            // `WALStartCheckpoint`: the checkpoint includes the commits before commits
-            // switch to the checkpoint WAL.
-            with_wal(wal, &mut held_wal, |guard| {
-                let checkpoint_id =
-                    transactions.map_or(u64::MAX, roastedduck_catalog::TransactionManager::last_commit);
-                storage.io().set_active_checkpoint(Some(checkpoint_id));
-                hold_off_commits();
-                has_wal = guard.start_checkpoint(meta_block)?;
-                Ok(checkpoint_id)
-            })
-        },
-        replace_in_memory,
-        vacuum_lock.is_some(),
-        transactions.map_or(
-            u64::MAX,
-            roastedduck_catalog::TransactionManager::lowest_active_start,
-        ),
-    );
+    let mut timer = roastedduck_common::profiling::start_timer(metric::STORAGE_CHECKPOINT_LATENCY);
+    let written = guard_panics(|| {
+        write_checkpoint(
+            catalog,
+            storage,
+            &Transaction::system(),
+            &mut |meta_block, hold_off_commits| {
+                // `WALStartCheckpoint`: the checkpoint includes the commits before commits
+                // switch to the checkpoint WAL.
+                with_wal(wal, &mut held_wal, |guard| {
+                    let checkpoint_id =
+                        transactions.map_or(u64::MAX, roastedduck_catalog::TransactionManager::last_commit);
+                    logger.log_checkpoint_start(&catalog.name(), checkpoint_id);
+                    storage.io().set_active_checkpoint(Some(checkpoint_id));
+                    hold_off_commits();
+                    has_wal = guard.start_checkpoint(meta_block)?;
+                    Ok(checkpoint_id)
+                })
+            },
+            replace_in_memory,
+            vacuum_lock.is_some(),
+            transactions.map_or(u64::MAX, |transactions| {
+                transactions.lowest_active_start(locks.database)
+            }),
+        )
+    });
     drop(vacuum_lock);
     #[expect(
         clippy::redundant_closure_for_method_calls,
@@ -358,6 +379,22 @@ pub(crate) fn create_checkpoint(
     }
     timer.end();
     Ok(())
+}
+
+/// Runs `checkpoint`, turning a panic into an internal error: `SingleFileStorageManager::
+/// CreateCheckpoint` invalidates the database on any exception, since a checkpoint that
+/// stopped half-way may have remapped index row ids or replaced table data. The caller
+/// handles the error as any other failure of the checkpoint: it invalidates the database
+/// and reports the error.
+fn guard_panics(checkpoint: impl FnOnce() -> Result<()>) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(checkpoint)).unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_owned());
+        Err(Error::internal(format!("checkpoint panicked: {message}")))
+    })
 }
 
 /// The locks a commit that checkpoints instead of logging its changes holds through the
@@ -414,32 +451,33 @@ pub(crate) fn create_in_memory_checkpoint(
     }
     // `TryGetVacuumLock`: no transaction inserts or deletes rows.
     let vacuum_lock = exclusive.as_ref().and_then(|_| locks.vacuum.try_exclusive());
-    if vacuum_lock.is_none() || storage.wal_size() == 0 {
+    if vacuum_lock.is_none() || (storage.wal_size() == 0 && !storage.checkpoint_config().force) {
         return Ok(());
     }
     let full_checkpoint = vacuum_allowed(transactions)
-        && transactions
-            .is_none_or(|transactions| transactions.last_commit() < transactions.lowest_active_start());
+        && transactions.is_none_or(|transactions| transactions.all_see_last_commit(locks.database));
     // Committed updates older transactions must not see hold the checkpoint lock in
     // DuckDB (`recently_committed_transactions`): compressing would fold them in.
     if !full_checkpoint
-        && transactions.is_some_and(|transactions| transactions.retains_changes(u64::MAX, catalog.name()))
+        && transactions
+            .is_some_and(|transactions| transactions.retains_changes(u64::MAX, catalog.locks().database))
     {
         return Ok(());
     }
     let vacuum_only = mode == CheckpointMode::Automatic && !storage.compression_is_enabled();
     // `SingleFileStorageManager::CreateCheckpoint` times writing the checkpoint.
-    let mut timer = roastedduck_common::profiling::start_timer(MetricType::CheckpointLatency);
-    checkpoint_in_memory(
-        catalog,
-        storage,
-        full_checkpoint,
-        vacuum_only,
-        transactions.map_or(
-            u64::MAX,
-            roastedduck_catalog::TransactionManager::lowest_active_start,
-        ),
-    )
+    let mut timer = roastedduck_common::profiling::start_timer(metric::STORAGE_CHECKPOINT_LATENCY);
+    guard_panics(|| {
+        checkpoint_in_memory(
+            catalog,
+            storage,
+            full_checkpoint,
+            vacuum_only,
+            transactions.map_or(u64::MAX, |transactions| {
+                transactions.lowest_active_start(locks.database)
+            }),
+        )
+    })
     .map_err(failed)?;
     timer.end();
     Ok(())
@@ -448,6 +486,18 @@ pub(crate) fn create_in_memory_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic while a checkpoint is written is a failure of the checkpoint, which the
+    /// caller turns into an invalidated database (re-review 2, R9).
+    #[test]
+    fn a_panicking_checkpoint_fails_like_any_other() {
+        let error = guard_panics(|| panic!("remapped half-way")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Internal);
+        assert_eq!(error.raw_message(), "checkpoint panicked: remapped half-way");
+        let error = guard_panics(|| std::panic::panic_any(7_u8)).unwrap_err();
+        assert!(error.to_string().contains("unknown panic"), "{error}");
+        assert!(guard_panics(|| Ok(())).is_ok());
+    }
 
     #[test]
     fn database_names_follow_duckdb() {

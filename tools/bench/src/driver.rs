@@ -263,11 +263,11 @@ impl<'a, E: Engine> BenchmarkRun<'a, E> {
             progress.setup_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
             progress.setup_peak_rss_bytes = self_peak_rss_bytes();
             progress.result_check = match (&self.benchmark.result, self.benchmark.result_mode) {
-                (_, ResultMode::Arrow { .. }) => ResultCheck::NotChecked,
+                (_, mode) if mode.is_arrow() => ResultCheck::NotChecked,
                 (Some(_), _) => ResultCheck::Passed,
                 (None, _) => ResultCheck::None,
             };
-            if self.benchmark.result_mode == ResultMode::Streaming {
+            if matches!(self.benchmark.result_mode, ResultMode::Streaming { .. }) {
                 progress
                     .notes
                     .push("resultmode streaming measured as a materialized result".to_owned());
@@ -420,7 +420,7 @@ impl<'a, E: Engine> BenchmarkRun<'a, E> {
 
     /// `InterpretedBenchmark::Verify`.
     fn check_result(&mut self, result: &E::Result) -> Result<(), Failure> {
-        if matches!(self.benchmark.result_mode, ResultMode::Arrow { .. }) {
+        if self.benchmark.result_mode.is_arrow() {
             return Ok(());
         }
         let Some(expected) = &self.benchmark.result else {
@@ -513,7 +513,7 @@ impl<'a, E: Engine> BenchmarkRun<'a, E> {
     fn fingerprint(&self, result: &E::Result) -> Result<(), Failure> {
         let rows = result.row_count() as u64;
         lock(self.progress).result_rows = Some(rows);
-        if matches!(self.benchmark.result_mode, ResultMode::Arrow { .. }) {
+        if self.benchmark.result_mode.is_arrow() {
             return Ok(());
         }
         let cells = rows.saturating_mul(result.column_count() as u64);

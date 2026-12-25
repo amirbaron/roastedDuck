@@ -116,21 +116,13 @@ impl StructReader {
             .ok_or_else(|| Error::internal("No projected columns in struct?"))?
             .group_rows_available()
     }
-
-    pub fn total_compressed_size(&self) -> u64 {
-        self.children
-            .iter()
-            .flatten()
-            .map(ColumnReader::total_compressed_size)
-            .sum()
-    }
 }
 
 /// `TypeHasExactRowCount`.
 fn type_has_exact_row_count(ty: &LogicalType) -> bool {
     match ty.id() {
         LogicalTypeId::List | LogicalTypeId::Map => false,
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| type_has_exact_row_count(child))),
         _ => true,
@@ -141,6 +133,8 @@ fn type_has_exact_row_count(ty: &LogicalType) -> bool {
 #[derive(Debug)]
 pub struct ListReader {
     logical_type: LogicalType,
+    /// The name of the list's schema element.
+    name: roastedduck_common::ByteString,
     child_type: LogicalType,
     max_define: u8,
     max_repeat: u8,
@@ -162,6 +156,7 @@ impl ListReader {
             .unwrap_or(LogicalType::SQLNULL);
         Self {
             logical_type: schema.logical_type.clone(),
+            name: schema.name.clone(),
             read_vector: Vector::flat(child_type.clone(), STANDARD_VECTOR_SIZE),
             child_type,
             max_define: schema.max_define,
@@ -187,21 +182,24 @@ impl ListReader {
         &mut self.child
     }
 
+    /// `InitializeRead`. C++ creates the column readers anew for each row group
+    /// (`ParquetReader::InitializeScan` runs per row group), so a reader starts a row group
+    /// without skips or child values left from the previous one; this reader is reused across
+    /// row groups and drops them here. Skips registered for the rest of the previous row group
+    /// (a filter that ruled out its last vectors) must not apply to the next one.
     pub fn initialize_read(
         &mut self,
         row_group_index: usize,
         row_group: &RowGroup,
         context: &ReaderContext,
     ) -> Result<()> {
+        self.pending_skips = 0;
+        self.overflow_child_count = 0;
         self.child.initialize_read(row_group_index, row_group, context)
     }
 
     pub fn group_rows_available(&self) -> Result<u64> {
         Ok(self.child.group_rows_available()? + self.overflow_child_count as u64)
-    }
-
-    pub fn total_compressed_size(&self) -> u64 {
-        self.child.total_compressed_size()
     }
 
     pub fn skip(&mut self, num_values: usize) {
@@ -267,8 +265,12 @@ impl ListReader {
             while child_index < child_count {
                 if self.child_repeats[child_index] == self.max_repeat {
                     if result_offset == 0 {
-                        return Err(crate::decode::runtime_error(
-                            "Parquet file is likely corrupted, repetition level without a list",
+                        return Err(Error::new_bytes(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Corrupt Parquet file: a value in list column \"{}\" repeats a list before any list started",
+                                self.name
+                            ),
                         ));
                     }
                     if let Some(entry) = entries.get_mut(result_offset - 1) {

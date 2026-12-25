@@ -1,9 +1,9 @@
 //! A horizontal partition of a table of up to 122,880 rows (DuckDB's `RowGroup`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::PerColumnMetadataBlocks;
@@ -11,8 +11,10 @@ use super::chunk_info::{DeletedRows, DeletedScanType, InsertedScanType, ScanOpti
 use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
+use super::column_segment::{SharedSuballocation, SuballocationBlock};
 use super::row_version_manager::RowVersionManager;
-use super::scan_state::{CollectionScanState, ScanFilterInfo, StorageIndex};
+use super::row_versions::RowVersions;
+use super::scan_state::{CollectionScanState, ScanFilterInfo, ScanSampling, StorageIndex};
 use super::segment_tree::Segment;
 use crate::VECTOR_SIZE;
 use crate::checkpoint::pointers::{PersistentColumnData, PersistentRowGroupData};
@@ -181,12 +183,23 @@ pub struct RowGroup {
     columns: Vec<OnceLock<Arc<ColumnData>>>,
     /// What the columns not built yet are made from.
     unloaded: Option<Box<UnloadedColumns>>,
-    version_info: Mutex<Option<Arc<RowVersionManager>>>,
+    versions: Arc<RowVersions>,
     /// Where the columns' metadata is on disk.
     metadata: Mutex<RowGroupMetadata>,
     /// Set when the row group was copied for an ALTER TABLE or moved to another
     /// collection: it has to be written again (`has_changes`).
     has_changes: AtomicBool,
+    /// The block the row group's small transient segments are carved from (`transient`).
+    transient: Mutex<Option<SharedSuballocation>>,
+}
+
+/// Where a column of a row group derived by an ALTER comes from.
+#[derive(Debug)]
+pub enum ColumnSource {
+    /// Column `index` of the original row group.
+    Kept(usize),
+    /// A column the ALTER built.
+    New(Arc<ColumnData>),
 }
 
 /// The stored segments of a row group's columns, until each column is first used.
@@ -206,6 +219,12 @@ struct UnloadedColumns {
     /// Per column, its segments as just written by a checkpoint; taken when the column is
     /// built.
     data: Vec<Mutex<Option<Box<PersistentColumnData>>>>,
+    /// Per column, the statistics DuckDB's in-memory column has after the checkpoint that
+    /// wrote it (`RowGroup::CheckpointColumn` merges the checkpoint's statistics into the
+    /// column it keeps), which the column takes when built; `None` for a column read
+    /// from the file, whose statistics are its segments'. A column with them counts as
+    /// loaded for the next checkpoint's statistics.
+    statistics: Vec<Option<BaseStatistics>>,
 }
 
 impl Segment for RowGroup {
@@ -231,9 +250,10 @@ impl RowGroup {
             count: AtomicU64::new(count),
             columns: columns.into_iter().map(OnceLock::from).collect(),
             unloaded: None,
-            version_info: Mutex::default(),
+            versions: Arc::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
@@ -247,11 +267,13 @@ impl RowGroup {
         types: Arc<[LogicalType]>,
         data: Vec<PersistentColumnData>,
         metadata: RowGroupMetadata,
+        statistics: Vec<Option<BaseStatistics>>,
     ) -> Self {
-        let row_group = Self::from_persistent(io, types, data, self.count());
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        let mut row_group = Self::from_persistent(io, types, data, self.count());
+        if let Some(unloaded) = &mut row_group.unloaded {
+            unloaded.statistics = statistics;
+        }
+        row_group.versions = Arc::clone(&self.versions);
         row_group.set_metadata(metadata);
         row_group
     }
@@ -276,10 +298,8 @@ impl RowGroup {
                     .map(Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        let row_group = Self::from_columns(columns, self.count());
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        let mut row_group = Self::from_columns(columns, self.count());
+        row_group.versions = Arc::clone(&self.versions);
         Ok(row_group)
     }
 
@@ -302,10 +322,8 @@ impl RowGroup {
                     .map(Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        let row_group = Self::from_columns(columns, self.count());
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        let mut row_group = Self::from_columns(columns, self.count());
+        row_group.versions = Arc::clone(&self.versions);
         Ok(row_group)
     }
 
@@ -329,25 +347,29 @@ impl RowGroup {
                     .into_iter()
                     .map(|column| Mutex::new(Some(Box::new(column))))
                     .collect(),
+                statistics: Vec::new(),
             })),
-            version_info: Mutex::default(),
+            versions: Arc::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
     }
 
     /// A row group of `count` rows stored in the database file whose columns' data is
     /// read from the metadata at `stored.column_pointers` when first used (DuckDB's
     /// `RowGroup` built from a `RowGroupPointer`); `stored` is kept for checkpoints to
-    /// reuse.
+    /// reuse. The deletes at `deletes` are read when first used, too.
     pub fn from_metadata(
         io: Arc<TableIoManager>,
         types: Arc<[LogicalType]>,
         metadata: Arc<MetadataManager>,
         stored: RowGroupMetadata,
         count: u64,
+        deletes: Vec<MetaBlockPointer>,
     ) -> Self {
         let pointers = Arc::clone(&stored.column_pointers);
+        let versions = Arc::new(RowVersions::stored(Arc::clone(&metadata), deletes));
         Self {
             count: AtomicU64::new(count),
             columns: (0..pointers.len()).map(|_| OnceLock::new()).collect(),
@@ -357,11 +379,79 @@ impl RowGroup {
                 metadata: Some(metadata),
                 data: (0..pointers.len()).map(|_| Mutex::new(None)).collect(),
                 pointers,
+                statistics: Vec::new(),
             })),
-            version_info: Mutex::default(),
+            versions,
             metadata: Mutex::new(stored),
             has_changes: AtomicBool::new(false),
+            transient: Mutex::default(),
         }
+    }
+
+    /// A row group sharing this one's versions whose columns are `sources` (ALTER TABLE's
+    /// `AddColumn`, `RemoveColumn` and `AlterType`): kept columns stay as they are, built or
+    /// not, so that an ALTER loads only the column it changes (`is_loaded`); it has changes.
+    pub fn with_column_sources(&self, types: &[LogicalType], sources: Vec<ColumnSource>) -> Result<Self> {
+        let Some(unloaded) = &self.unloaded else {
+            let columns = sources
+                .into_iter()
+                .map(|source| match source {
+                    ColumnSource::Kept(index) => self.column(index).map(Arc::clone),
+                    ColumnSource::New(column) => Ok(column),
+                })
+                .collect::<Result<_>>()?;
+            return Ok(self.with_columns(columns));
+        };
+        let mut columns = Vec::with_capacity(sources.len());
+        let mut pointers = Vec::with_capacity(sources.len());
+        let mut data = Vec::with_capacity(sources.len());
+        let mut statistics = Vec::with_capacity(sources.len());
+        for source in sources {
+            match source {
+                ColumnSource::Kept(index) => {
+                    // `RowGroup::column` builds the column and drops the data under this lock.
+                    let stored = unloaded.data[index]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    columns.push(
+                        self.columns[index]
+                            .get()
+                            .map_or_else(OnceLock::new, |column| OnceLock::from(Arc::clone(column))),
+                    );
+                    pointers.push(
+                        unloaded
+                            .pointers
+                            .get(index)
+                            .copied()
+                            .unwrap_or_else(MetaBlockPointer::invalid),
+                    );
+                    data.push(Mutex::new(stored.clone()));
+                    statistics.push(unloaded.statistics.get(index).cloned().flatten());
+                }
+                ColumnSource::New(column) => {
+                    columns.push(OnceLock::from(column));
+                    pointers.push(MetaBlockPointer::invalid());
+                    data.push(Mutex::new(None));
+                    statistics.push(None);
+                }
+            }
+        }
+        Ok(Self {
+            count: AtomicU64::new(self.count()),
+            columns,
+            unloaded: Some(Box::new(UnloadedColumns {
+                io: Arc::clone(&unloaded.io),
+                types: types.iter().cloned().collect(),
+                metadata: unloaded.metadata.clone(),
+                pointers: pointers.into(),
+                data,
+                statistics,
+            })),
+            versions: Arc::clone(&self.versions),
+            metadata: Mutex::default(),
+            has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
+        })
     }
 
     /// A row group sharing this one's columns and versions, with `columns` replaced
@@ -372,9 +462,10 @@ impl RowGroup {
             count: AtomicU64::new(self.count()),
             columns: columns.into_iter().map(OnceLock::from).collect(),
             unloaded: None,
-            version_info: Mutex::new(self.version_info_lock().clone()),
+            versions: Arc::clone(&self.versions),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
+            transient: Mutex::default(),
         }
     }
 
@@ -407,6 +498,29 @@ impl RowGroup {
         self.columns.get(index).is_some_and(|slot| slot.get().is_some())
     }
 
+    /// Whether DuckDB would have column `index` loaded (`ColumnIsLoaded`): built here, or
+    /// left by a checkpoint, whose result row group keeps the column objects it wrote or
+    /// kept loaded (they are built again here only when first used).
+    pub fn column_object_exists(&self, index: usize) -> bool {
+        self.column_is_loaded(index)
+            || self
+                .unloaded
+                .as_ref()
+                .is_some_and(|unloaded| matches!(unloaded.statistics.get(index), Some(Some(_))))
+    }
+
+    /// The statistics of column `index` if DuckDB would have the column loaded: a built
+    /// column's, or those a checkpoint left for it (`ColumnIsLoaded` and `GetStatistics`).
+    pub fn loaded_column_statistics(&self, index: usize) -> Result<Option<BaseStatistics>> {
+        if self.column_is_loaded(index) {
+            return self.column(index)?.statistics().map(Some);
+        }
+        Ok(self
+            .unloaded
+            .as_ref()
+            .and_then(|unloaded| unloaded.statistics.get(index).cloned().flatten()))
+    }
+
     /// Whether anything must be written again: the row group was copied or moved,
     /// deletes were committed since the last checkpoint, or a built column has changes
     /// (`HasChanges`; columns not built yet never have changes).
@@ -414,8 +528,10 @@ impl RowGroup {
         if self.has_changes.load(Ordering::Acquire) {
             return true;
         }
+        // Deletes that were not read have not changed.
         if self
-            .version_info()
+            .versions
+            .if_loaded()
             .is_some_and(|info| info.has_unserialized_changes())
         {
             return true;
@@ -484,22 +600,37 @@ impl RowGroup {
         }
         let ty = &unloaded.types[index];
         let read;
-        let stored = match (
+        let (stored, from_file) = match (
             data.as_ref(),
             unloaded.metadata.as_ref(),
             unloaded.pointers.get(index),
         ) {
-            (Some(stored), _, _) => stored,
+            (Some(stored), _, _) => (&**stored, false),
             (None, Some(metadata), Some(pointer)) => {
                 read = read_column(metadata, *pointer, ty)?;
-                &read
+                (&read, true)
             }
             (None, _, _) => return Err(Error::internal("row group column stored data already taken")),
         };
         let column = ColumnData::from_persistent(Arc::clone(&unloaded.io), index, ty.clone(), stored)?;
+        if let Some(Some(statistics)) = unloaded.statistics.get(index) {
+            column.replace_statistics(statistics.clone())?;
+        }
+        let column_count = column.count();
         let _ = slot.set(Arc::new(column));
         *data = None;
         drop(data);
+        // `RowGroup::GetColumn` of a lazily loaded column: the column stays loaded.
+        if from_file && column_count != self.count() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "Corrupted database - loaded column with index {index}, count {column_count} did not match \
+                     count of row group {}",
+                    self.count()
+                ),
+            ));
+        }
         slot.get()
             .ok_or_else(|| Error::internal("row group column was not built"))
     }
@@ -528,23 +659,56 @@ impl RowGroup {
         self.loaded_columns().map(|column| column.allocation_size()).sum()
     }
 
-    fn version_info_lock(&self) -> MutexGuard<'_, Option<Arc<RowVersionManager>>> {
-        self.version_info.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The version info, if any row has version information; reads the deletes stored in
+    /// the file when they were not yet.
+    pub fn version_info(&self) -> Result<Option<&Arc<RowVersionManager>>> {
+        self.versions.get()
     }
 
-    /// The version info, if any row has version information.
-    pub fn version_info(&self) -> Option<Arc<RowVersionManager>> {
-        self.version_info_lock().clone()
+    /// The version info, if any row has version information and it is in memory.
+    pub fn version_info_if_loaded(&self) -> Option<&Arc<RowVersionManager>> {
+        self.versions.if_loaded()
     }
 
-    pub fn set_version_info(&self, info: Arc<RowVersionManager>) {
-        *self.version_info_lock() = Some(info);
+    /// Whether the file has deletes of the row group that were not read yet.
+    pub fn has_unloaded_deletes(&self) -> bool {
+        self.versions.has_unloaded_deletes()
+    }
+
+    /// The metadata blocks the deletes were last written to.
+    pub(crate) fn deletes_pointers(&self) -> Vec<MetaBlockPointer> {
+        match self.versions.unloaded_pointers() {
+            Some(pointers) => pointers.to_vec(),
+            None => self
+                .versions
+                .if_loaded()
+                .map(|info| info.storage_pointers())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Writes the deletes committed as of `checkpoint_id`, or keeps the stored ones when
+    /// they did not change; returns their metadata blocks (`CheckpointDeletes`).
+    pub(crate) fn checkpoint_deletes(
+        &self,
+        metadata: &MetadataManager,
+        checkpoint_id: u64,
+        count: u64,
+    ) -> Result<Vec<MetaBlockPointer>> {
+        if let Some(pointers) = self.versions.unloaded_pointers() {
+            metadata.clear_modified_blocks(pointers)?;
+            return Ok(pointers.to_vec());
+        }
+        match self.versions.if_loaded() {
+            Some(info) => info.checkpoint(metadata, checkpoint_id, count),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// The version info, created if needed, for a change; its per-row ids are charged to
     /// the buffer manager.
-    fn get_or_create_version_info(&self) -> Arc<RowVersionManager> {
-        let info = Arc::clone(self.version_info_lock().get_or_insert_with(Arc::default));
+    fn get_or_create_version_info(&self) -> Result<&Arc<RowVersionManager>> {
+        let info = self.versions.get_or_create()?;
         let io = self.unloaded.as_ref().map(|unloaded| &unloaded.io).or_else(|| {
             self.columns
                 .iter()
@@ -553,7 +717,7 @@ impl RowGroup {
         if let Some(io) = io {
             info.track_memory(io.buffer_manager());
         }
-        info
+        Ok(info)
     }
 
     // ----------------------------------------------------------------------------------
@@ -563,25 +727,58 @@ impl RowGroup {
     /// Checks the filters against the row group's statistics; returns `false` if the row
     /// group can be skipped. Filters proven true are disabled for this row group
     /// (`CheckZonemap`).
-    fn check_zonemap(&self, filters: &mut ScanFilterInfo, row_start: u64) -> bool {
+    pub(super) fn check_zonemap(
+        &self,
+        filters: &mut ScanFilterInfo,
+        column_ids: &[StorageIndex],
+        row_start: u64,
+    ) -> bool {
+        // An unavailable statistic only disables this hint. It must
+        // never suppress the row-level predicate or a scan error.
+        for filter in &filters.row_group_filters {
+            let inputs = filter
+                .columns()
+                .iter()
+                .map(|&index| {
+                    let id = column_ids.get(index)?;
+                    if id.is_virtual() {
+                        return None;
+                    }
+                    let column = self.column(id.primary_index()).ok()?;
+                    if column.update_statistics().is_some() {
+                        return None;
+                    }
+                    let stats = column.statistics().ok()?;
+                    if id.pushdown_extract {
+                        stats.pushdown_extract(id.children.first()?)
+                    } else {
+                        Some(stats)
+                    }
+                })
+                .collect::<Option<Vec<_>>>();
+            if inputs.is_some_and(|stats| filter.can_skip(&stats)) {
+                return false;
+            }
+        }
         filters.check_all_filters();
         let mut always_true = Vec::new();
         for (index, entry) in filters.filters().iter().enumerate() {
             let result = if entry.table_column_index.is_row_id() {
                 check_row_id_filter(&entry.filter, row_start, row_start + self.count())
-            } else if entry.table_column_index.pushdown_extract {
-                // The statistics are those of the whole column, not the extracted field.
-                FilterPropagateResult::NoPruningPossible
             } else {
                 match self.column(entry.table_column_index.primary_index()) {
-                    Ok(column) => column.check_zonemap_column(&entry.filter),
+                    Ok(column) => column.check_zonemap_column(&entry.table_column_index, &entry.filter),
                     Err(_) => FilterPropagateResult::NoPruningPossible,
                 }
             };
-            if result == FilterPropagateResult::FilterAlwaysFalse {
+            if result.matches_nothing() {
                 return false;
             }
-            if entry.filter.is_optional() || result == FilterPropagateResult::FilterAlwaysTrue {
+            // 2.0.1 `IsRootNonSelectivityOptionalFilter`: optional filters only prune row
+            // groups; selectivity-optional ones (join runtime filters) also filter rows.
+            if matches!(entry.filter, TableFilter::Optional(_))
+                || result == FilterPropagateResult::FilterAlwaysTrue
+            {
                 always_true.push(index);
             }
         }
@@ -602,7 +799,7 @@ impl RowGroup {
         row_start: u64,
         vector_offset: usize,
     ) -> Result<bool> {
-        if !self.check_zonemap(filters, row_start) {
+        if !self.check_zonemap(filters, column_ids, row_start) {
             return Ok(false);
         }
         state.vector_index = vector_offset;
@@ -616,7 +813,7 @@ impl RowGroup {
         }
         let row = vector_offset as u64 * VECTOR_SIZE;
         for (column_id, column_state) in column_ids.iter().zip(&mut state.column_scans) {
-            if column_id.is_row_id() {
+            if column_id.is_virtual() {
                 continue;
             }
             let column = self.column(column_id.primary_index())?;
@@ -629,7 +826,7 @@ impl RowGroup {
     fn next_vector(&self, state: &mut CollectionScanState, column_ids: &[StorageIndex]) -> Result<()> {
         state.vector_index += 1;
         for (column_id, column_state) in column_ids.iter().zip(&mut state.column_scans) {
-            if column_id.is_row_id() {
+            if column_id.is_virtual() {
                 continue;
             }
             self.column(column_id.primary_index())?
@@ -646,18 +843,41 @@ impl RowGroup {
         vector_index: usize,
         sel: &mut Vec<u32>,
         max_count: usize,
-    ) -> usize {
+    ) -> Result<usize> {
         if options.insert_type == InsertedScanType::AllRows
             && options.delete_type == DeletedScanType::IncludeAllDeleted
         {
             sel.clear();
-            return max_count;
+            return Ok(max_count);
         }
-        if let Some(info) = self.version_info() {
-            return info.sel_vector(options, vector_index, sel, max_count);
+        if let Some(info) = self.version_info()? {
+            return Ok(info.sel_vector(options, vector_index, sel, max_count));
         }
         sel.clear();
-        max_count
+        Ok(max_count)
+    }
+
+    /// How many of the `rows` rows from vector `vector` on the transaction sees
+    /// (`GetVisibleRowCount`), using the vector boundaries of a scan.
+    pub(crate) fn visible_row_count(
+        &self,
+        transaction: TransactionData,
+        mut vector: usize,
+        mut rows: u64,
+    ) -> Result<u64> {
+        let Some(info) = self.version_info()? else {
+            return Ok(rows);
+        };
+        let options = ScanOptions::new(transaction);
+        let mut sel = Vec::new();
+        let mut visible = 0;
+        while rows > 0 {
+            let count = rows.min(VECTOR_SIZE);
+            visible += info.sel_vector(options, vector, &mut sel, count as usize) as u64;
+            vector += 1;
+            rows -= count;
+        }
+        Ok(visible)
     }
 
     /// Skips vectors whose segments' zone maps rule out a filter; returns `false` if the
@@ -676,18 +896,10 @@ impl RowGroup {
             }
             let column = self.column(entry.table_column_index.primary_index())?;
             let column_state = &mut state.column_scans[entry.scan_column_index];
-            if column.check_zonemap(column_state, &entry.filter) != FilterPropagateResult::FilterAlwaysFalse {
-                continue;
-            }
-            // skip to the end of the current segment
-            let Some(segment) = column
-                .segments()
-                .find(column_state.offset_in_column)
-                .map(|(_, node)| node)
-            else {
+            let Some(end) = column.excluded_segment_end(column_state, &entry.filter) else {
                 continue;
             };
-            let segment_end = (row_start + segment.row_end()).min(state.max_row);
+            let segment_end = (row_start + end).min(state.max_row);
             let target = ((segment_end.saturating_sub(row_start)) / VECTOR_SIZE) as usize;
             target_vector = Some(target_vector.map_or(target, |current| current.max(target)));
         }
@@ -722,9 +934,8 @@ impl RowGroup {
                 return Ok(());
             }
             let max_count = (state.max_row_group_row - current_row).min(VECTOR_SIZE) as usize;
-            // SYSTEM sampling skips whole vectors.
-            if let Some(sampling) = &mut state.sampling
-                && sampling.random.next_random() > sampling.sample_rate
+            if let Some(ScanSampling::Percentage { rate, random }) = &mut state.sampling
+                && random.next_random() > *rate
             {
                 self.next_vector(state, column_ids)?;
                 continue;
@@ -733,21 +944,43 @@ impl RowGroup {
                 continue;
             }
             let mut valid_sel = std::mem::take(&mut state.valid_sel);
-            let count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count);
+            let mut count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count)?;
+            let row_id_start = row_start + current_row;
+            if let Some(ScanSampling::Rows(sample)) = state.sampling.as_ref()
+                && !sample.includes_all()
+            {
+                // Intersect the systematic selection with MVCC visibility.
+                // Deleted rows still occupy their original sample positions.
+                let selected = |i: &u32| sample.includes(row_id_start + u64::from(*i));
+                if count == max_count {
+                    valid_sel.clear();
+                    valid_sel.extend((0..max_count as u32).filter(selected));
+                } else {
+                    valid_sel.truncate(count);
+                    valid_sel.retain(selected);
+                }
+                count = valid_sel.len();
+            }
             if count == 0 {
                 state.valid_sel = valid_sel;
                 self.next_vector(state, column_ids)?;
                 continue;
             }
             state.rows_scanned += count as u64;
+            let first_number = state.row_number_base + 1;
+            state.row_number_base += count as u64;
             let vector_index = state.vector_index;
-            let row_id_start = row_start + current_row;
             let has_filters = filters.has_filters();
             if count == max_count && !has_filters {
                 for (index, column_id) in column_ids.iter().enumerate() {
                     let vector = result.column_mut(index);
-                    if column_id.is_row_id() {
-                        *vector = row_id_vector(row_id_start, max_count);
+                    if column_id.is_virtual() {
+                        let start = if column_id.is_row_number() {
+                            first_number
+                        } else {
+                            row_id_start
+                        };
+                        *vector = row_id_vector(start, max_count);
                         continue;
                     }
                     let column_state = &mut state.column_scans[index];
@@ -822,7 +1055,7 @@ impl RowGroup {
             if sel.is_empty() {
                 // every row was filtered out: skip the vector in the columns not scanned yet
                 for (index, column_id) in column_ids.iter().enumerate() {
-                    if (has_filters && filters.column_has_filters(index)) || column_id.is_row_id() {
+                    if (has_filters && filters.column_has_filters(index)) || column_id.is_virtual() {
                         continue;
                     }
                     self.column(column_id.primary_index())?
@@ -840,8 +1073,13 @@ impl RowGroup {
                         continue;
                     }
                     let vector = result.column_mut(index);
-                    if column_id.is_row_id() {
-                        *vector = row_id_vector(row_id_start, max_count);
+                    if column_id.is_virtual() {
+                        let start = if column_id.is_row_number() {
+                            first_number
+                        } else {
+                            row_id_start
+                        };
+                        *vector = row_id_vector(start, max_count);
                         continue;
                     }
                     let column_state = &mut state.column_scans[index];
@@ -865,6 +1103,11 @@ impl RowGroup {
                 let vector = result.column_mut(index);
                 if has_filters && filters.column_has_filters(index) {
                     *vector = vector.slice(&selection);
+                    continue;
+                }
+                if column_id.is_row_number() {
+                    // Visibility has already removed holes in the physical row ids.
+                    *vector = row_id_vector(first_number, sel.len());
                     continue;
                 }
                 if column_id.is_row_id() {
@@ -901,34 +1144,46 @@ impl RowGroup {
             ));
         }
         Ok(self
-            .version_info()
+            .version_info()?
             .is_none_or(|info| info.fetch(transaction, row)))
     }
 
-    /// Reads row `row` of the columns `column_ids` into `result[result_index]`
-    /// (`FetchRow`).
-    pub fn fetch_row(
+    /// Keeps the rows of `rows` (within the row group) that are visible to the transaction.
+    pub(crate) fn retain_visible(&self, transaction: TransactionData, rows: &mut Vec<u64>) -> Result<()> {
+        if let Some(versions) = self.version_info()? {
+            versions.retain_visible(transaction, rows);
+        }
+        Ok(())
+    }
+
+    /// Reads the rows `rows` of the columns `column_ids` into `result[result_index..]`
+    /// (`FetchRows`).
+    pub fn fetch_rows(
         &self,
         transaction: TransactionData,
         column_ids: &[StorageIndex],
-        row: u64,
+        rows: &[u64],
         row_start: u64,
         result: &mut DataChunk,
         result_index: usize,
     ) -> Result<()> {
+        let end = result_index + rows.len();
         for (index, column_id) in column_ids.iter().enumerate() {
             let vector = result.column_mut(index);
-            if vector.row_capacity() <= result_index {
-                vector.resize((result_index + 1).max(vector.row_capacity() * 2));
+            if vector.row_capacity() < end {
+                vector.resize(end.max(vector.row_capacity() * 2));
             }
             if column_id.is_row_id() {
-                vector.values_mut::<i64>()[result_index] = (row_start + row) as i64;
+                let targets = &mut vector.values_mut::<i64>()[result_index..end];
+                for (target, &row) in targets.iter_mut().zip(rows) {
+                    *target = (row_start + row) as i64;
+                }
                 continue;
             }
-            self.column(column_id.primary_index())?.fetch_row_index(
+            self.column(column_id.primary_index())?.fetch_rows(
                 transaction,
                 column_id,
-                row,
+                rows,
                 vector,
                 result_index,
             )?;
@@ -940,43 +1195,100 @@ impl RowGroup {
     // Appends
     // ----------------------------------------------------------------------------------
 
+    /// The rows `rows` of a vector of a column with the committed updates.
+    pub(crate) fn select_committed(
+        &self,
+        column: usize,
+        vector_index: usize,
+        rows: &SelectionVector,
+    ) -> Result<Vector> {
+        let column = self.column(column)?;
+        let mut state = ColumnScanState::for_type(column.logical_type());
+        column.initialize_scan_with_offset(&mut state, vector_index as u64 * VECTOR_SIZE)?;
+        state.keep_cached();
+        let mut vector = Vector::flat(column.logical_type().clone(), STANDARD_VECTOR_SIZE);
+        column.select(
+            TransactionData::latest_committed(),
+            vector_index,
+            &mut state,
+            &mut vector,
+            rows,
+        )?;
+        vector.flatten(rows.len());
+        Ok(vector)
+    }
+
     /// Prepares appending to every column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<RowGroupAppendState> {
+        let transient = Arc::clone(
+            self.transient
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert_with(SharedSuballocation::default),
+        );
         Ok(RowGroupAppendState {
             states: self
                 .columns()?
                 .iter()
-                .map(|column| column.initialize_append())
+                .map(|column| column.initialize_append_in(Some(Arc::clone(&transient))))
                 .collect::<Result<_>>()?,
             offset_in_row_group: self.count(),
         })
     }
 
+    /// Hands the block of small transient segments to the row group the append continues
+    /// into (`InitializeNextAppend`), so that its segments fill the rest of the block.
+    pub fn pass_transient_to(&self, next: &Self) {
+        let transient = self
+            .transient
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        *next.transient.lock().unwrap_or_else(PoisonError::into_inner) = transient;
+    }
+
     /// Appends the first `count` rows of `chunk` (`Append`). The rows only become part of
     /// the row group with [`RowGroup::append_version_info`].
-    pub fn append(&self, state: &mut RowGroupAppendState, chunk: &DataChunk, count: usize) -> Result<()> {
+    /// Appends `count` rows of `chunk`; returns the statistics of the appended rows of each
+    /// column.
+    pub fn append(
+        &self,
+        state: &mut RowGroupAppendState,
+        chunk: &DataChunk,
+        count: usize,
+    ) -> Result<Vec<BaseStatistics>> {
+        let mut append_stats = Vec::with_capacity(chunk.columns().len());
         for ((column, column_state), vector) in
             self.columns()?.iter().zip(&mut state.states).zip(chunk.columns())
         {
-            column.append(column_state, vector, count)?;
+            append_stats.push(column.append(column_state, vector, count)?);
         }
         state.offset_in_row_group += count as u64;
-        Ok(())
+        Ok(append_stats)
     }
 
     /// Publishes `count` appended rows as inserted by the transaction, up to the row group
     /// size (`AppendVersionInfo`).
-    pub fn append_version_info(&self, transaction: TransactionData, count: u64, row_group_size: u64) {
+    pub fn append_version_info(
+        &self,
+        transaction: TransactionData,
+        count: u64,
+        row_group_size: u64,
+    ) -> Result<()> {
         let start = self.count();
         let end = (start + count).min(row_group_size);
-        self.get_or_create_version_info()
+        self.get_or_create_version_info()?
             .append_version_info(transaction, start, end);
         self.set_count(end);
+        Ok(())
     }
 
+    /// Stamps rows published by [`RowGroup::append_version_info`], which created their
+    /// version info, as committed (`CommitAppend`).
     pub fn commit_append(&self, commit_id: u64, start: u64, count: u64) {
-        self.get_or_create_version_info()
-            .commit_append(commit_id, start, count);
+        if let Some(info) = self.versions.if_loaded() {
+            info.commit_append(commit_id, start, count);
+        }
     }
 
     /// Truncates the row group to `new_count` rows (`RevertAppend`).
@@ -984,17 +1296,23 @@ impl RowGroup {
         if new_count > self.count() {
             return Err(Error::internal("RowGroup::RevertAppend new_count out of range"));
         }
-        self.get_or_create_version_info().revert_append(new_count);
+        self.get_or_create_version_info()?.revert_append(new_count);
         for column in self.loaded_columns() {
             column.revert_append(new_count)?;
+        }
+        // `*transient = SuballocationBlock()`: segments after the revert start a new block.
+        if let Some(transient) = &*self.transient.lock().unwrap_or_else(PoisonError::into_inner) {
+            *transient.lock().unwrap_or_else(PoisonError::into_inner) = SuballocationBlock::default();
         }
         self.set_count(new_count);
         Ok(())
     }
 
+    /// Drops the insert versions of rows every transaction sees (`CleanupAppend`).
     pub fn cleanup_append(&self, lowest_transaction: u64, start: u64, count: u64) {
-        self.get_or_create_version_info()
-            .cleanup_append(lowest_transaction, start, count);
+        if let Some(info) = self.versions.if_loaded() {
+            info.cleanup_append(lowest_transaction, start, count);
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1011,7 +1329,7 @@ impl RowGroup {
         row_group_start: u64,
         records: &mut Vec<DeleteRecord>,
     ) -> Result<u64> {
-        let info = self.get_or_create_version_info();
+        let info = self.get_or_create_version_info()?;
         let mut deleted = 0;
         let mut current: Option<usize> = None;
         let mut rows: Vec<u16> = Vec::new();
@@ -1026,7 +1344,7 @@ impl RowGroup {
                     .enumerate()
                     .all(|(index, &row)| usize::from(row) == index);
                 records.push(DeleteRecord {
-                    version_info: Arc::clone(&info),
+                    version_info: Arc::clone(info),
                     vector_index: vector,
                     base_row: row_group_start + vector as u64 * VECTOR_SIZE,
                     rows: if consecutive {
@@ -1061,15 +1379,16 @@ impl RowGroup {
 
     /// Updates the sub-column at `column_path` (top-level column first) of rows `ids` (all
     /// in one vector) to `update` (`RowGroup::UpdateColumn`).
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         update: &Vector,
         ids: &[i64],
         column_path: &[usize],
         row_group_start: u64,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let (&column_index, rest) = column_path
             .split_first()
             .ok_or_else(|| Error::internal("empty column path"))?;
@@ -1096,15 +1415,16 @@ impl RowGroup {
 
     /// Updates `count` rows starting at `offset` of `ids`/`updates` (all in one vector)
     /// (`RowGroup::Update`).
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         updates: &DataChunk,
         ids: &[i64],
         column_ids: &[usize],
         row_group_start: u64,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         for (vector, &column_index) in updates.columns().iter().zip(column_ids) {
             let column = self.column(column_index)?;
             let mut registrations = Vec::new();
@@ -1126,10 +1446,11 @@ impl RowGroup {
     // ----------------------------------------------------------------------------------
 
     /// Rows whose delete is not committed.
-    pub fn committed_row_count(&self) -> u64 {
+    pub fn committed_row_count(&self) -> Result<u64> {
         let count = self.count();
-        self.version_info()
-            .map_or(count, |info| count - info.committed_deleted_count(count))
+        Ok(self
+            .version_info()?
+            .map_or(count, |info| count - info.committed_deleted_count(count)))
     }
 
     pub fn column_statistics(&self, column: usize) -> Result<BaseStatistics> {
@@ -1220,7 +1541,7 @@ impl RowGroup {
         column_ids
             .iter()
             .map(|column_id| {
-                if column_id.is_row_id() {
+                if column_id.is_virtual() {
                     return Ok(ColumnScanState::default());
                 }
                 let ty = types.get(column_id.primary_index()).cloned().unwrap_or_default();
@@ -1261,7 +1582,8 @@ fn check_row_id_filter(filter: &TableFilter, start: u64, end: u64) -> FilterProp
     stats.set_has_no_null_fast();
     if let Some(numeric) = stats.numeric_mut() {
         numeric.min = Some(crate::statistics::NumericValue::I64(start as i64));
-        numeric.max = Some(crate::statistics::NumericValue::I64(end as i64));
+        // The range supplied by the row group is half open.
+        numeric.max = Some(crate::statistics::NumericValue::I64(end.saturating_sub(1) as i64));
     }
     filter.check_statistics(&stats)
 }

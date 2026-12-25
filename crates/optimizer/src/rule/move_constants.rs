@@ -156,7 +156,17 @@ pub fn move_constants(
             }
             match try_cast(outer_value / inner_value, &constant_type) {
                 Some(value) => value,
-                None => return impossible(function, false),
+                None if matches!(
+                    comparison_type,
+                    ExpressionType::CompareEqual | ExpressionType::CompareNotequal
+                ) =>
+                {
+                    return impossible(function, comparison_type == ExpressionType::CompareNotequal);
+                }
+                // Division by -1 can move the constant above the type's
+                // maximum. An ordered comparison must keep its direction
+                // and still raise any overflow of the original product.
+                None => return Ok(RuleOutcome::Unchanged),
             }
         }
     };
@@ -164,5 +174,110 @@ pub fn move_constants(
     *outer = Expression::constant(result_value);
     *arithmetic = arithmetic_child;
     expression.expression_type = new_comparison;
+    Ok(RuleOutcome::Changed)
+}
+
+/// DuckDB's `MoveUnaryMinusRule`. Move a negation to the constant side and
+/// reverse the ordering. NaN sorts last even after negation.
+pub fn move_unary_minus(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    _: bool,
+) -> Result<RuleOutcome> {
+    use ExpressionType as E;
+    use roastedduck_types::LogicalTypeId as L;
+    let op = expression.expression_type;
+    let ExpressionKind::Comparison(comparison) = &mut expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let (outer, negation, oriented) = if comparison.left.as_constant().is_some() {
+        (&mut comparison.left, &mut comparison.right, flip_comparison(op))
+    } else {
+        (&mut comparison.right, &mut comparison.left, op)
+    };
+    let (Some(value), ExpressionKind::Function(function)) = (outer.as_constant(), &mut negation.kind) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*function.function.name != b"-"
+        || !negation.return_type.is_numeric()
+        || matches!(
+            negation.return_type.id(),
+            L::UTinyInt | L::USmallInt | L::UInteger | L::UBigInt | L::UHugeInt
+        )
+    {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let [input] = function.children.as_slice() else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if value.is_null() {
+        return Ok(
+            if matches!(op, E::CompareDistinctFrom | E::CompareNotDistinctFrom) {
+                RuleOutcome::Unchanged
+            } else {
+                RuleOutcome::Replaced(Expression::constant(Value::null(LogicalType::BOOLEAN)))
+            },
+        );
+    }
+    let ty = value.logical_type();
+    let mut guard = None;
+    let negated = if let Some(number) = value.as_f64() {
+        if flip_comparison(op) != op {
+            // Duplicating a volatile or throwing expression to test for NaN is unsafe.
+            if number.is_nan()
+                || !matches!(
+                    input.kind,
+                    ExpressionKind::ColumnRef(_) | ExpressionKind::Reference(_)
+                )
+            {
+                return Ok(RuleOutcome::Unchanged);
+            }
+            let isnan =
+                crate::optimizer::bind_scalar_function(context.client, "isnan", vec![input.clone()], false)?;
+            guard = Some(
+                if matches!(oriented, E::CompareGreaterthan | E::CompareGreaterthanorequalto) {
+                    (E::ConjunctionOr, isnan)
+                } else {
+                    (
+                        E::ConjunctionAnd,
+                        Expression::operator(E::OperatorNot, LogicalType::BOOLEAN, vec![isnan]),
+                    )
+                },
+            );
+        }
+        let Ok(result) = Value::double(-number).try_cast(ty) else {
+            return Ok(RuleOutcome::Unchanged);
+        };
+        result
+    } else {
+        let Some(number) = value.as_i128().and_then(i128::checked_neg) else {
+            return Ok(RuleOutcome::Unchanged);
+        };
+        if ty.id() == L::Decimal {
+            let Some((width, scale)) = ty.decimal_properties() else {
+                return Ok(RuleOutcome::Unchanged);
+            };
+            Value::decimal(number, width, scale)
+        } else if let Some(result) = try_cast(number, ty) {
+            result
+        } else if matches!(op, E::CompareEqual | E::CompareNotequal) {
+            return Ok(RuleOutcome::Replaced(constant_or_null(
+                context.client,
+                vec![input.clone()],
+                Value::boolean(op == E::CompareNotequal),
+            )?));
+        } else {
+            return Ok(RuleOutcome::Unchanged);
+        }
+    };
+    *outer = Expression::constant(negated);
+    *negation = function.children.swap_remove(0);
+    expression.expression_type = flip_comparison(op);
+    if let Some((conjunction, predicate)) = guard {
+        return Ok(RuleOutcome::Replaced(Expression::conjunction(
+            conjunction,
+            vec![expression.clone(), predicate],
+        )));
+    }
     Ok(RuleOutcome::Changed)
 }

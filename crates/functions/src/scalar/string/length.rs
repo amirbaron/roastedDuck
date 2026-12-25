@@ -13,18 +13,28 @@ use crate::scalar::string::utf8::{char_count, grapheme_count};
 
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
-fn string_length_function(name: &str, argument: LogicalType, length: fn(&[u8]) -> i64) -> ScalarFunction {
-    ScalarFunction::new(
-        name,
-        vec![argument],
-        LogicalType::BIGINT,
-        move |args, _, result| {
-            unary::<Str, i64>(args, result, |input, out| {
-                *out = length(input);
-                Ok(true)
-            })
-        },
-    )
+fn string_length_function(
+    name: &str,
+    argument: LogicalType,
+    length: impl Fn(&[u8]) -> i64 + Copy + Send + Sync + 'static,
+) -> ScalarFunction {
+    ScalarFunction::new(name, vec![argument], LogicalType::BIGINT, length_kernel(length))
+}
+
+fn length_kernel(
+    length: impl Fn(&[u8]) -> i64 + Copy + Send + Sync + 'static,
+) -> impl Fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()> + Send + Sync + 'static {
+    move |args, _, result| {
+        unary::<Str, i64>(args, result, |input, out| {
+            *out = length(input);
+            Ok(true)
+        })
+    }
+}
+
+/// The length of a string without unicode, and `strlen`: the size in bytes.
+fn byte_length(input: &[u8]) -> i64 {
+    input.len() as i64
 }
 
 fn bit_string_length(bits: &[u8]) -> i64 {
@@ -115,17 +125,28 @@ fn bind_length_dimension(function: &mut ScalarFunction, input: &BindInput<'_>) -
                     .map(|data| data.0.clone())
                     .ok_or_else(|| Error::internal("array_length without bind data"))?;
                 let max = dimensions.len() as i64;
-                // Only the dimension column decides the result (the array itself may be NULL).
-                let dimension = DataChunk::new(vec![args.column(1).clone()], args.len());
-                unary::<i64, i64>(&dimension, result, |dimension, out| {
+                let array = args.column(0);
+                let dimension = args.column(1);
+                let constant = array.is_constant() && dimension.is_constant();
+                let rows = if constant { 1 } else { args.len() };
+                let values = dimension.unified::<i64>();
+                result.reset_flat(rows);
+                for row in 0..rows {
+                    let Some(dimension) = values.get(row).filter(|_| !array.is_null(row)) else {
+                        result.set_null(row);
+                        continue;
+                    };
                     if dimension < 1 || dimension > max {
                         return Err(Error::out_of_range(format!(
                             "array_length dimension '{dimension}' out of range (min: '1', max: '{max}')"
                         )));
                     }
-                    *out = dimensions[(dimension - 1) as usize];
-                    Ok(true)
-                })
+                    result.values_mut::<i64>()[row] = dimensions[(dimension - 1) as usize];
+                }
+                if constant {
+                    result.make_constant();
+                }
+                Ok(())
             });
             Ok(Some(Arc::new(ArrayDimensions(dimensions))))
         }
@@ -161,9 +182,10 @@ fn unbound(name: &str, arguments: Vec<LogicalType>) -> ScalarFunction {
 /// `length` (DuckDB's `LengthFun`).
 pub fn length_functions(name: &str) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
-    set.add(string_length_function(name, LogicalType::VARCHAR, |input| {
-        char_count(input) as i64
-    }));
+    set.add(
+        string_length_function(name, LogicalType::VARCHAR, |input| char_count(input) as i64)
+            .with_ascii_kernel(length_kernel(byte_length)),
+    );
     set.add(string_length_function(name, LogicalType::BIT, bit_string_length));
     set.add(unbound(name, vec![any_list()]).with_bind(bind_length));
     set
@@ -172,11 +194,12 @@ pub fn length_functions(name: &str) -> ScalarFunctionSet {
 /// `length_grapheme` (DuckDB's `LengthGraphemeFun`).
 pub fn length_grapheme_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("length_grapheme");
-    set.add(string_length_function(
-        "length_grapheme",
-        LogicalType::VARCHAR,
-        |input| grapheme_count(input) as i64,
-    ));
+    set.add(
+        string_length_function("length_grapheme", LogicalType::VARCHAR, |input| {
+            grapheme_count(input) as i64
+        })
+        .with_ascii_kernel(length_kernel(byte_length)),
+    );
     set
 }
 
@@ -185,15 +208,17 @@ pub fn array_length_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("array_length");
     set.add(unbound("array_length", vec![any_list()]).with_bind(bind_length));
     set.add(unbound("array_length", vec![any_list(), LogicalType::BIGINT]).with_bind(bind_length_dimension));
-    set
+    set.fallible()
 }
 
 /// `strlen`: the size in bytes.
 pub fn strlen_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("strlen");
-    set.add(string_length_function("strlen", LogicalType::VARCHAR, |input| {
-        input.len() as i64
-    }));
+    set.add(string_length_function(
+        "strlen",
+        LogicalType::VARCHAR,
+        byte_length,
+    ));
     set
 }
 

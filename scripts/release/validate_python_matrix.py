@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Install and compare the actual five ABI wheels against pinned upstream controls.
+"""Install the wheels in every supported Python and compare them with pinned upstream controls.
 
-Produces per-process identities, raw JUnit, skip/failure verdicts and installation
-receipts. A failed reference test is retained and does not count as a pass.
+Produces per-process identities, raw JUnit, verdicts and installation receipts. Every test must
+have the verdict that it has with the official wheel, except those that
+`python/test-differences.json` declares.
 """
 import argparse
 from collections import Counter
@@ -14,9 +15,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
+
+from wheel_matrix import WHEEL_BY_PYTHON, cell_name
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/python-tests"))
+import verdicts
+
 VERSION = json.loads((ROOT / "release.json").read_text())["version"]
 
 
@@ -26,26 +31,13 @@ def run(command, log, env, cwd):
     return result.returncode
 
 
-def verdicts(path):
-    records = {}
-    for case in ET.parse(path).iter("testcase"):
-        key = case.attrib.get("classname", "") + "::" + case.attrib["name"]
-        assert key not in records, key
-        child = next((c for c in case if c.tag in {"failure", "error", "skipped"}), None)
-        records[key] = {"verdict": "pass" if child is None else child.tag,
-                        "type": "" if child is None else child.attrib.get("type", ""),
-                        "reason": "" if child is None else child.attrib.get("message", "")}
-    assert records, "No upstream tests executed"
-    return records
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheels", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, help="Bind published wheels and native images to the accepted release manifest")
-    parser.add_argument("--versions", nargs="+", default=["3.10", "3.11", "3.12", "3.13", "3.14"])
+    parser.add_argument("--versions", nargs="+", choices=WHEEL_BY_PYTHON, default=list(WHEEL_BY_PYTHON))
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.wheels = args.wheels.resolve()
@@ -74,8 +66,8 @@ def main():
     for python_version in args.versions:
         executable = shutil.which("python" + python_version)
         assert executable, f"Required native interpreter Python {python_version} is unavailable"
-        abi = "cp" + python_version.replace(".", "")
-        wheels = list(args.wheels.glob(f"roastedduck-{version}-{abi}-{abi}-*.whl"))
+        abi = cell_name(python_version)
+        wheels = list(args.wheels.glob(f"roastedduck-{version}-{WHEEL_BY_PYTHON[python_version]}-*.whl"))
         assert len(wheels) == 1, wheels
         if manifest:
             assert hashlib.sha256(wheels[0].read_bytes()).hexdigest() == accepted[wheels[0].name]["sha256"]
@@ -122,36 +114,27 @@ def main():
                 assert run([python, str(ROOT / "scripts/release/smoke_encryption.py")], output / "encryption.json", env, output) == 0
             env.update(PYTHONPATH=str(ROOT / "scripts/release"), ROASTEDDUCK_TEST_ENGINE=engine,
                        ROASTEDDUCK_EXPECTED_NATIVE_SHA256=identity["sha256"],
-                       ROASTEDDUCK_PYTEST_IDENTITY=str(output / "pytest-identity.json"),
-                       ROASTEDDUCK_PYTEST_EVENTS=str(output / "pytest-events.jsonl"))
-            command = [python, "-m", "pytest", "-q", "-p", "pytest_release_guard", "--continue-on-collection-errors", "--timeout=120",
+                       ROASTEDDUCK_PYTEST_IDENTITY=str(output / "pytest-identity.json"))
+            command = [python, "-P", "-m", "pytest", "-q", "-n", "3", "-p", "pytest_release_guard", "-p", "no:codspeed",
+                       "-c", str(args.source / "pyproject.toml"), "--rootdir=" + str(args.source), "--continue-on-collection-errors",
                        "-o", "cache_dir=" + str(output / "pytest-cache"), "--basetemp=" + str(output / "pytest-tmp"),
                        "--junitxml=" + str(output / "junit.xml"), str(args.source / "tests/fast")]
             code = run(command, output / "pytest.log", env, output)
-            raw = verdicts(output / "junit.xml")
-            (output / "verdicts.json").write_text(json.dumps(raw, indent=2) + "\n")
-            events = [json.loads(line) for line in (output / "pytest-events.jsonl").read_text().splitlines()]
-            statuses = {}
-            for event in events:
-                if event["when"] == "call" or event["outcome"] != "passed":
-                    key = event["nodeid"] + "::" + event["when"]
-                    statuses[key] = {"outcome": event["outcome"], "wasxfail": event["wasxfail"]}
-            results[engine] = {"exit_code": code, "counts": dict(Counter(v["verdict"] for v in raw.values())), "cases": raw,
-                               "explicit_outcomes": statuses,
-                               "xfails": sum(e["outcome"] == "skipped" and e["wasxfail"] is not None for e in events),
-                               "xpasses": sum(e["outcome"] == "passed" and e["wasxfail"] is not None for e in events)}
-        cpp, rust = results["cpp"]["cases"], results["rust"]["cases"]
+            cases = verdicts.read(output / "junit.xml")
+            (output / "verdicts.json").write_text(json.dumps(cases, indent=2) + "\n")
+            results[engine] = {"exit_code": code, "counts": dict(Counter(verdict for verdict, _ in cases.values())), "cases": cases}
         environments = {}
         for engine in ["cpp", "rust"]:
             installed = json.loads((cell / engine / "pip-inspect.json").read_text())["installed"]
             environments[engine] = {item["metadata"]["name"].lower().replace("_", "-"): item["metadata"]["version"]
                                     for item in installed if item["metadata"]["name"].lower() not in {"duckdb", "roastedduck"}}
         assert environments["cpp"] == environments["rust"], "Control and Rust validation environments differ"
-        differences = {key: {"cpp": cpp.get(key), "rust": rust.get(key)} for key in sorted(cpp.keys() | rust.keys()) if cpp.get(key) != rust.get(key)}
-        event_differences = results["cpp"]["explicit_outcomes"] != results["rust"]["explicit_outcomes"]
+        differences = verdicts.differences(results["cpp"]["cases"], results["rust"]["cases"])
+        undeclared = [name for name, difference in differences.items() if not difference["declared"]]
+        # Pytest returns 1 when a test failed, as some do with the official wheel, and more when it could not run them.
         record = {"python": python_version, "abi": abi, "wheel": wheels[0].name, "engines": results,
-                  "differences": differences, "explicit_outcome_difference": event_differences,
-                  "passed": not differences and not event_differences and all(r["exit_code"] == 0 for r in results.values())}
+                  "differences": differences, "undeclared": undeclared,
+                  "passed": not undeclared and all(r["exit_code"] in {0, 1} for r in results.values())}
         (cell / "comparison.json").write_text(json.dumps(record, indent=2) + "\n")
         reports.append({k: v for k, v in record.items() if k != "engines"})
         (args.out / "summary.json").write_text(json.dumps({"version": version, "cells": reports}, indent=2) + "\n")

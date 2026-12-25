@@ -52,13 +52,18 @@ impl Emitter<'_> {
             let _ = write!(fields, "{}", Self::field_doc(member));
             let _ = writeln!(fields, "    pub {}: {ty},", member.rust_name);
             let stmt = self.write_property_member(member, pass)?;
+            if (member.status, member.version) == (MemberStatus::Existing, 1) {
+                let _ = writeln!(body, "        {stmt}");
+                continue;
+            }
+            let version = format!("{}::{}", self.serde("StorageVersion"), member.version_constant);
             let _ = match (member.status, member.version) {
                 (MemberStatus::Existing, 1) => writeln!(body, "        {stmt}"),
-                (MemberStatus::Existing, version) => writeln!(
+                (MemberStatus::Existing, _) => writeln!(
                     body,
                     "        if serializer.should_serialize({version}) {{\n            {stmt}\n        }}"
                 ),
-                (_, version) => writeln!(
+                (_, _) => writeln!(
                     body,
                     "        if !serializer.should_serialize({version}) {{\n            {stmt}\n        }}"
                 ),
@@ -129,7 +134,9 @@ impl Emitter<'_> {
                 }
             }
             CppType::String => ("&'a str".to_owned(), Pass::Reference),
+            CppType::Identifier => ("&'a roastedduck_common::ByteString".to_owned(), Pass::Reference),
             CppType::OptionalIdx => ("Option<u64>".to_owned(), Pass::Value),
+            CppType::Optional(inner) => (format!("Option<{}>", self.element_type(inner)?), Pass::Value),
             CppType::Named(name) if self.model.is_enum(name) => (self.data_path(name)?, Pass::Value),
             CppType::Named(name) => (format!("&'a {}", self.data_path(name)?), Pass::Reference),
             CppType::Vector(inner) | CppType::IndexVector(inner) => {
@@ -138,9 +145,8 @@ impl Emitter<'_> {
             CppType::Set(_)
             | CppType::Map(..)
             | CppType::CaseInsensitiveMap(_)
-            | CppType::CaseInsensitiveSet => {
-                (format!("&'a {}", self.element_type(&member.ty)?), Pass::Reference)
-            }
+            | CppType::CaseInsensitiveSet
+            | CppType::IdentifierSet => (format!("&'a {}", self.element_type(&member.ty)?), Pass::Reference),
             CppType::Pair(..) => (self.element_type(&member.ty)?, Pass::Value),
             scalar => (self.element_type(scalar)?, Pass::Value),
         })
@@ -163,6 +169,8 @@ impl Emitter<'_> {
             CppType::I128 => "i128".into(),
             CppType::U128 => "u128".into(),
             CppType::String => "String".into(),
+            CppType::Identifier => "roastedduck_common::ByteString".into(),
+            CppType::Optional(inner) => format!("Option<{}>", self.element_type(inner)?),
             CppType::Named(name) => self.data_path(name)?,
             CppType::Pointer(inner) => self.element_type(inner)?,
             CppType::Vector(inner) | CppType::IndexVector(inner) => {
@@ -181,6 +189,9 @@ impl Emitter<'_> {
                 )
             }
             CppType::CaseInsensitiveSet => "roastedduck_common::CaseInsensitiveSet".into(),
+            CppType::IdentifierSet => {
+                "roastedduck_common::CaseInsensitiveSet<roastedduck_common::ByteString>".into()
+            }
             CppType::Pair(a, b) => format!("({}, {})", self.element_type(a)?, self.element_type(b)?),
         })
     }
@@ -271,9 +282,10 @@ impl Emitter<'_> {
             other => return Err(format!("unsupported default {other}").into()),
         };
         let expr = match text {
-            "true" | "false" => text.to_owned(),
+            "true" | "false" | "0" => text.to_owned(),
             "optional_idx()" => return Ok(Some(DefaultExpr::InvalidIndex)),
             "Value()" => return Ok(Some(DefaultExpr::NullValue)),
+            "vector<Identifier>()" => return Ok(None),
             // Compared with the borrowed `str`.
             _ if text.starts_with('"') => format!("*{text}"),
             _ => match text.split_once("::") {

@@ -1,0 +1,44 @@
+# name: conformance/regressions/variant_render_nested.test
+# description: VARIANT text (2.0.1 ValueConverter and NestedToVarcharCast::WrapChildCast): an object
+#              whose only key is '' is a MAP ({''=1}), strings inside mixed-type arrays are quoted like
+#              strings, and an object with keys that differ only by case fails like the STRUCT cast
+#              (review M4 part 2, backlog 7; expectations from C++ 2.0.1).
+# group: [regressions]
+
+require json
+
+query TTT
+SELECT '{"": 1}'::JSON::VARIANT::VARCHAR, '[{"": 1}]'::JSON::VARIANT::VARCHAR, '{"": 1, "x": 2}'::JSON::VARIANT::VARCHAR;
+----
+{''=1}	[{''=1}]	{'': 1, 'x': 2}
+
+query T
+SELECT '[false, "agdc1b2  ", " lead", "", "a,b", "q''x", [1], {"k": 2}, null]'::JSON::VARIANT::VARCHAR;
+----
+[false, 'agdc1b2  ', ' lead', '', 'a,b', 'q\'x', [1], {'k': 2}, NULL]
+
+query T
+SELECT ['agdc1b2  ', ' x']::VARIANT::VARCHAR;
+----
+['agdc1b2  ', ' x']
+
+statement error
+SELECT '{"a": 1, "A": 2}'::JSON::VARIANT::VARCHAR;
+----
+Not implemented Error: Error while casting - duplicate name "a" in struct
+
+# Elements whose types only differ by the case of the names have the names of the first one.
+query T
+SELECT v::JSON::VARIANT::VARCHAR FROM (VALUES
+  (1, '[{"a": 1}, {"A": 2}]'),
+  (2, '[{"x": [{"a": 1}]}, {"X": [{"A": 2}, {"a": 3}]}]'),
+  (3, '[{"a": 1}, {"A": "b"}]')) t(i, v) ORDER BY i;
+----
+[{'a': 1}, {'a': 2}]
+[{'x': [{'a': 1}]}, {'x': [{'a': 2}, {'a': 3}]}]
+[{'a': 1}, {'A': b}]
+
+query T
+SELECT '[{"a": 1}, {"A": 2}]'::JSON::VARIANT::JSON;
+----
+[{"a":1},{"A":2}]

@@ -8,7 +8,7 @@ use roastedduck_types::{DataChunk, Date, Interval, LogicalType, NativeType, Time
 use super::date_part::Part;
 use crate::operator::subtract_overflow;
 use crate::scalar::executor::{Str, binary, ternary};
-use crate::temporal::timestamp_from_datetime;
+use crate::temporal::{difference_in_units, timestamp_from_datetime};
 
 /// The units `date_diff` and `date_sub` count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,13 +200,13 @@ impl Difference for Timestamp {
             Unit::Decade => sub_months(start, end)? / 120,
             Unit::Century => sub_months(start, end)? / 1_200,
             Unit::Millennium => sub_months(start, end)? / 12_000,
-            Unit::Day => subtract_micros(start, end)? / Interval::MICROS_PER_DAY,
-            Unit::Week => subtract_micros(start, end)? / (Interval::MICROS_PER_DAY * 7),
+            Unit::Day => difference_in_units(start.0, end.0, Interval::MICROS_PER_DAY)?,
+            Unit::Week => difference_in_units(start.0, end.0, Interval::MICROS_PER_DAY * 7)?,
             Unit::Microsecond => subtract_micros(start, end)?,
-            Unit::Millisecond => subtract_micros(start, end)? / Interval::MICROS_PER_MSEC,
-            Unit::Second => subtract_micros(start, end)? / Interval::MICROS_PER_SEC,
-            Unit::Minute => subtract_micros(start, end)? / Interval::MICROS_PER_MINUTE,
-            Unit::Hour => subtract_micros(start, end)? / Interval::MICROS_PER_HOUR,
+            Unit::Millisecond => difference_in_units(start.0, end.0, Interval::MICROS_PER_MSEC)?,
+            Unit::Second => difference_in_units(start.0, end.0, Interval::MICROS_PER_SEC)?,
+            Unit::Minute => difference_in_units(start.0, end.0, Interval::MICROS_PER_MINUTE)?,
+            Unit::Hour => difference_in_units(start.0, end.0, Interval::MICROS_PER_HOUR)?,
         })
     }
 }
@@ -315,12 +315,12 @@ fn difference_set(name: &str, function: &'static str, sub: bool) -> ScalarFuncti
 
 /// `date_diff`.
 pub fn date_diff_functions() -> ScalarFunctionSet {
-    difference_set("date_diff", "DATEDIFF", false)
+    difference_set("date_diff", "DATEDIFF", false).fallible()
 }
 
 /// `date_sub`.
 pub fn date_sub_functions() -> ScalarFunctionSet {
-    difference_set("date_sub", "DATESUB", true)
+    difference_set("date_sub", "DATESUB", true).fallible()
 }
 
 const NORMAL_DAYS: [i64; 13] = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -407,7 +407,7 @@ impl roastedduck_function::FunctionData for ClientData {
 /// `age(timestamp)` and `age(timestamp, timestamp)`.
 pub fn age_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("age");
-    let mut current = ScalarFunction::new(
+    let current = ScalarFunction::new(
         "age",
         vec![LogicalType::TIMESTAMP],
         LogicalType::INTERVAL,
@@ -429,7 +429,6 @@ pub fn age_functions() -> ScalarFunctionSet {
                 as std::sync::Arc<dyn roastedduck_function::FunctionData>,
         ))
     });
-    current.stability = roastedduck_function::Stability::ConsistentWithinQuery;
     set.add(current);
     set.add(ScalarFunction::new(
         "age",

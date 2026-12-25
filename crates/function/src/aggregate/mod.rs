@@ -14,10 +14,13 @@
 //!   states, for aggregates over strings, nested values or several arguments.
 
 mod binary;
-mod export;
+pub mod export;
+mod memory;
 mod owned;
+pub mod state_export;
 mod typed;
 mod unary;
+mod window;
 
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -26,15 +29,22 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, ValidityMask, Value, Vector};
+use roastedduck_types::{LogicalType, Value, Vector};
 
 use crate::{BindInput, FunctionData, NullHandling};
 
 pub use binary::{Binary, BinaryAggregate};
-pub use export::export_aggregate;
+pub use export::{
+    AGGREGATE_STATE_ALIAS, aggregate_state_type, export_aggregate, sorted_aggregate_state_type,
+};
+pub use memory::StateMemory;
 pub use owned::AggregateState;
+pub use state_export::{ExportableState, StateExport, StateImport, StateLayout, StateScalar, StateTypeInput};
 pub use typed::{Aggregate, States, Typed};
 pub use unary::{Unary, UnaryAggregate};
+pub use window::{
+    WindowAggregate, WindowFrame, WindowFrames, WindowPartitionInput, WindowStates, rows_not_in,
+};
 
 /// A pointer to one aggregate state inside caller-owned memory.
 ///
@@ -47,12 +57,64 @@ pub struct StatePtr(NonNull<u8>);
 impl StatePtr {
     /// # Safety
     /// `ptr` must point to memory suitable for the aggregate's state layout.
+    #[inline]
     pub unsafe fn new(ptr: NonNull<u8>) -> Self {
         Self(ptr)
     }
 
+    #[inline]
     pub fn as_ptr(self) -> *mut u8 {
         self.0.as_ptr()
+    }
+}
+
+/// Whether an aggregate can add the rows of a group together, and when that pays off.
+///
+/// The state is in registers meanwhile, but every row waits for the one before it. Added one by
+/// one, the rows of other groups are computed at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunUpdate {
+    /// [`AggregateOps::update_runs`] is not implemented.
+    Unsupported,
+    /// It pays off if there are few groups, or if the rows of a run follow each other in the input:
+    /// their updates wait for each other in any case.
+    FewGroups,
+    /// It pays off with any number of groups, because adding a row takes only a cycle or two.
+    ManyGroups,
+}
+
+/// A state and where the rows to add to it are in [`StateRuns`].
+#[derive(Clone, Copy, Debug)]
+pub struct StateRun {
+    pub state: StatePtr,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Input rows gathered by the state they are added to (DuckDB's `ClusteredAggr`).
+#[derive(Clone, Copy, Debug)]
+pub struct StateRuns<'a> {
+    runs: &'a [StateRun],
+    rows: &'a [u32],
+    count: usize,
+}
+
+impl<'a> StateRuns<'a> {
+    /// The runs of `rows`, which are rows of an input of `count` rows.
+    pub fn new(runs: &'a [StateRun], rows: &'a [u32], count: usize) -> Self {
+        Self { runs, rows, count }
+    }
+
+    /// The number of rows of the input.
+    pub fn count(self) -> usize {
+        self.count
+    }
+
+    /// Every run's state and rows. A state can have several runs, in the order of their rows.
+    pub fn iter(self) -> impl Iterator<Item = (StatePtr, &'a [u32])> {
+        self.runs
+            .iter()
+            .map(move |run| (run.state, &self.rows[run.start as usize..run.end as usize]))
     }
 }
 
@@ -66,9 +128,30 @@ unsafe impl Sync for StatePtr {}
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AggregateInput<'a> {
     pub bind_data: Option<&'a dyn FunctionData>,
+    /// The memory of the states' owner (DuckDB's `allocator`); `None` leaves growth
+    /// uncharged.
+    pub memory: Option<&'a StateMemory>,
 }
 
 impl<'a> AggregateInput<'a> {
+    /// The input of an aggregate called with `bind_data` and no state memory.
+    pub const fn with_bind_data(bind_data: Option<&'a dyn FunctionData>) -> Self {
+        Self {
+            bind_data,
+            memory: None,
+        }
+    }
+
+    /// Charges `bytes` a state allocated to the owner's memory (DuckDB allocates them from
+    /// the owner's arena); fails when they do not fit in `memory_limit`.
+    #[inline]
+    pub fn charge(&self, bytes: usize) -> Result<()> {
+        match self.memory {
+            Some(memory) => memory.charge(bytes),
+            None => Ok(()),
+        }
+    }
+
     /// The bind data downcast to `T`, or an internal error if it is missing or of
     /// another type.
     pub fn bind_data<T: FunctionData>(&self) -> Result<&'a T> {
@@ -128,6 +211,12 @@ pub trait AggregateOps: Send + Sync + 'static {
         true
     }
 
+    /// Whether the aggregate finalizes into its exported state (DuckDB's
+    /// `AggregateStateExportMode::STATE_EXPORT`), which its text shows as `EXPORT_STATE`.
+    fn is_state_export(&self) -> bool {
+        false
+    }
+
     /// Size and alignment of one state.
     fn state_layout(&self) -> Layout;
 
@@ -145,6 +234,17 @@ pub trait AggregateOps: Send + Sync + 'static {
     /// # Safety
     /// `state` points to uninitialised memory of the state layout.
     unsafe fn initialize(&self, state: StatePtr);
+
+    /// Writes an empty state to each of `states`.
+    ///
+    /// # Safety
+    /// As [`AggregateOps::initialize`] for every state.
+    unsafe fn initialize_all(&self, states: &[StatePtr]) {
+        for &state in states {
+            // SAFETY: forwarded under the caller's contract.
+            unsafe { self.initialize(state) };
+        }
+    }
 
     /// Adds input row `i` (of `count`) to `states[i]`.
     ///
@@ -170,26 +270,25 @@ pub trait AggregateOps: Send + Sync + 'static {
         count: usize,
     ) -> Result<()>;
 
-    /// Whether [`AggregateOps::update_selection`] is implemented.
-    fn supports_update_selection(&self) -> bool {
-        false
+    /// Whether [`AggregateOps::update_runs`] is implemented (DuckDB's
+    /// `HasStateClusterUpdateCallback`), and when to use it.
+    fn run_update(&self) -> RunUpdate {
+        RunUpdate::Unsupported
     }
 
-    /// Adds input rows `sel` (in order) to one state. The result is the state that
-    /// [`AggregateOps::update`] leaves when those rows all point at `state`, so a grouped
-    /// aggregate may add the rows of one group at a time.
+    /// Adds the rows of every run to its state, in order. The states are those that
+    /// [`AggregateOps::update`] leaves with the state of each row.
     ///
     /// # Safety
-    /// See the trait-level contract; every entry of `sel` is a row of `inputs`.
-    unsafe fn update_selection(
+    /// See the trait-level contract; `runs` holds rows of `inputs`.
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         input: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
-        let _ = (inputs, input, state, sel);
-        Err(Error::internal("aggregate without a selection update"))
+        let _ = (inputs, input, runs);
+        Err(Error::internal("aggregate without an update of runs"))
     }
 
     /// Merges `source[i]` into `target[i]`.
@@ -202,6 +301,29 @@ pub trait AggregateOps: Send + Sync + 'static {
         target: &[StatePtr],
         input: AggregateInput<'_>,
     ) -> Result<()>;
+
+    /// [`AggregateOps::combine`] where the sources are not used again but to be destroyed,
+    /// so a state may take over a source's memory instead of copying it (DuckDB's
+    /// `AggregateCombineType::ALLOW_DESTRUCTIVE`).
+    ///
+    /// # Safety
+    /// As [`AggregateOps::combine`].
+    unsafe fn combine_destructive(
+        &self,
+        source: &[StatePtr],
+        target: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.combine(source, target, input) }
+    }
+
+    /// Whether the states charge their growth to a hash table's state memory.
+    /// BIT buffers, t-digests and repeated combines opt in. Other states
+    /// still require spill support before enabling this across all aggregates.
+    fn charges_hash_table_memory(&self) -> bool {
+        false
+    }
 
     /// Writes the result of `states[i]` into row `offset + i` of `result`.
     ///
@@ -227,84 +349,69 @@ pub trait AggregateOps: Send + Sync + 'static {
         true
     }
 
-    /// The function's own windowed evaluation, if it has one (DuckDB's `window` and
+    /// The function's own windowed evaluation, if it has one (DuckDB's `window_batch` and
     /// `window_init` callbacks, used for holistic aggregates such as `quantile`).
     fn window(&self) -> Option<&dyn WindowAggregate> {
         None
     }
-}
 
-/// One subframe `[start, end)` of the rows of a window partition (DuckDB's `FrameBounds`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WindowFrame {
-    pub start: usize,
-    pub end: usize,
-}
-
-/// Bounds on how far a frame boundary lies from the current row (DuckDB's `FrameDelta`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FrameDelta {
-    pub begin: i64,
-    pub end: i64,
-}
-
-/// A window partition as seen by a [`WindowAggregate`] (DuckDB's `WindowPartitionInput`).
-#[derive(Clone, Copy, Debug)]
-pub struct WindowPartitionInput<'a> {
-    /// The argument columns, one flat vector per argument holding every row.
-    pub inputs: &'a [Vector],
-    /// Rows in the partition data.
-    pub count: usize,
-    /// Per argument: whether no value is NULL.
-    pub all_valid: &'a [bool],
-    /// Rows that pass the aggregate's `FILTER` clause.
-    pub filter_mask: &'a ValidityMask,
-    /// Estimated ranges of the frame start and end relative to the current row.
-    pub stats: [FrameDelta; 2],
-}
-
-/// A custom windowed evaluation of an aggregate (DuckDB's `aggregate_window_t` and
-/// `aggregate_wininit_t`).
-///
-/// # Safety (for every method taking `StatePtr`s)
-/// Each state must have been initialised with [`AggregateOps::initialize`] of the same
-/// function and not be accessed concurrently.
-pub trait WindowAggregate: Send + Sync {
-    /// Whether [`WindowAggregate::window_init`] builds a state shared by all rows.
-    fn has_window_init(&self) -> bool {
-        false
+    /// DuckDB 2.0.1's `RepeatedCombine` (`combine_aggr` with multiplicities): merges
+    /// `source` into `target` `count` times, for aggregates that have a specialized one;
+    /// `None` makes the caller combine by doubling (`GenericRepeatedCombine`).
+    ///
+    /// # Safety
+    /// See the trait-level contract; `source` and `target` are distinct states.
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        let _ = (source, target, input, count);
+        None
     }
 
-    /// Builds the shared state `global` for a partition (e.g. a sorted index).
+    /// DuckDB 2.0.1's `get_state_type` callback: the logical shape of an exported state
+    /// for the bound types, or `None` when the aggregate cannot export its state
+    /// (`EXPORT_STATE`, `finalize`, `combine`, `combine_aggr`, `to_aggregate_state`).
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let _ = input;
+        None
+    }
+
+    /// Writes `states` as values of the state type into rows `offset..` of `result`
+    /// (`AggregateStateSerialization::SerializeStates`, or the aggregate's
+    /// `export_aggregate_state` callback).
     ///
     /// # Safety
     /// See the trait-level contract.
-    unsafe fn window_init(
+    unsafe fn export_states(
         &self,
+        states: &[StatePtr],
         input: AggregateInput<'_>,
-        partition: &WindowPartitionInput<'_>,
-        global: StatePtr,
-    ) -> Result<()> {
-        let _ = (input, partition, global);
-        Ok(())
-    }
-
-    /// Computes the aggregate over `frames` into row `row` of `result`; `local` is a
-    /// per-thread scratch state kept across rows, `global` the shared state if any.
-    ///
-    /// # Safety
-    /// See the trait-level contract.
-    #[allow(clippy::too_many_arguments, reason = "mirrors DuckDB's aggregate_window_t")]
-    unsafe fn window(
-        &self,
-        input: AggregateInput<'_>,
-        partition: &WindowPartitionInput<'_>,
-        global: Option<StatePtr>,
-        local: StatePtr,
-        frames: &[WindowFrame],
         result: &mut Vector,
-        row: usize,
-    ) -> Result<()>;
+        offset: usize,
+    ) -> Result<()> {
+        let _ = (states, input, result, offset);
+        Err(state_export::no_state_export())
+    }
+
+    /// Loads row `i` of `values` (of the state type) into the initialised state
+    /// `states[i]`; NULL rows keep the empty state
+    /// (`AggregateStateSerialization::DeserializeStates`, or `import_aggregate_state`).
+    ///
+    /// # Safety
+    /// See the trait-level contract; the states are distinct.
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        let _ = (values, states, input);
+        Err(state_export::no_state_export())
+    }
 }
 
 /// Placeholder operations of overloads that are always replaced by their bind callback
@@ -378,24 +485,43 @@ pub enum AggregateCollation {
     /// Arguments are used as they are.
     #[default]
     None,
-    /// A VARCHAR argument at this index is compared collated (`arg_min`/`arg_max`).
+    /// The argument at this index is compared collated (`arg_min`/`arg_max`).
     Argument(usize),
-    /// `BindMinMax`: a collated VARCHAR input turns `min(x)`/`max(x)` into
-    /// `arg_min(x, collated x)`/`arg_max(x, collated x)`.
+    /// `BindMinMax` / `MinMaxNBind`: an input with a collation (`MinMaxUsesCollation`) turns
+    /// `min(x[, n])`/`max(x[, n])` into `arg_min(x, collated x[, n])`/`arg_max(...)`.
     MinMax,
+    /// 2.0.1 `FunctionCollationHandling::PUSH_DISTINCT_COLLATIONS` (`count`): a DISTINCT call
+    /// takes its arguments' comparison keys instead of the values, so values that compare
+    /// equal (collated strings, VARIANTs) count once; other calls keep their arguments.
+    PushDistinct,
+}
+
+/// Ordinary aggregates implemented through per-value frequencies.
+/// Their direct kernels remain available for windows and list aggregates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrequencyAggregate {
+    Mode,
+    Entropy,
+    Histogram,
 }
 
 /// One overload of an aggregate function.
 #[derive(Clone)]
 pub struct AggregateFunction {
+    pub frequency: Option<FrequencyAggregate>,
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
+    /// Constants for the optional suffix of the declared signature.
+    pub trailing_defaults: Vec<Value>,
     pub varargs: Option<LogicalType>,
     pub return_type: LogicalType,
     pub ops: Arc<dyn AggregateOps>,
     pub null_handling: NullHandling,
     pub order_dependence: OrderDependence,
     pub distinct_dependence: DistinctDependence,
+    /// Whether the aggregate can raise a runtime error (DuckDB's `errors`, set by
+    /// `SetFallible`); `list_aggregate` of a fallible aggregate is fallible.
+    pub errors: crate::FunctionErrors,
     /// Called once per call site after overload resolution.
     pub bind: Option<AggregateBind>,
     /// How collations of the arguments are applied before `bind`.
@@ -419,7 +545,15 @@ pub struct AggregateFunction {
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback).
     pub serialize: Option<AggregateSerialize>,
+    /// Restores typed state for aggregates whose bind data is serialized.
+    pub deserialize: Option<AggregateDeserialize>,
 }
+
+pub type AggregateDeserialize = fn(
+    &mut dyn roastedduck_serde::Deserializer,
+    &mut AggregateFunction,
+    &LogicalType,
+) -> Result<Option<Arc<dyn FunctionData>>>;
 
 /// See [`AggregateFunction::serialize`] (DuckDB's `aggregate_serialize_t`).
 pub type AggregateSerialize = Arc<
@@ -448,13 +582,16 @@ impl AggregateFunction {
     ) -> Self {
         Self {
             name: name.into(),
+            frequency: None,
             arguments,
+            trailing_defaults: Vec::new(),
             varargs: None,
             return_type,
             ops: Arc::new(ops),
             null_handling: NullHandling::Default,
             order_dependence: OrderDependence::default(),
             distinct_dependence: DistinctDependence::default(),
+            errors: crate::FunctionErrors::CannotError,
             bind: None,
             collation: AggregateCollation::None,
             has_state_destructor: false,
@@ -463,6 +600,7 @@ impl AggregateFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             serialize: None,
+            deserialize: None,
         }
         .with_state_destructor_of_ops()
     }
@@ -482,6 +620,12 @@ impl AggregateFunction {
         self.set_catalog_entry(&empty, &empty);
     }
 
+    /// The constant substituted for an omitted parameter, if optional.
+    pub fn argument_default(&self, index: usize) -> Option<&Value> {
+        let required = self.arguments.len().checked_sub(self.trailing_defaults.len())?;
+        self.trailing_defaults.get(index.checked_sub(required)?)
+    }
+
     /// Removes argument `index`, which the bind consumed, keeping the arguments as they
     /// were before the first removal (DuckDB's `Function::EraseArgument`).
     pub fn erase_argument(&mut self, index: usize) {
@@ -489,6 +633,41 @@ impl AggregateFunction {
             self.original_arguments.clone_from(&self.arguments);
         }
         self.arguments.remove(index);
+    }
+
+    /// The bound signature as DuckDB 2.0.1 keeps it: the bound arguments followed by the
+    /// constant arguments the bind consumed (2.0.1 keeps e.g. `string_agg`'s separator in
+    /// the expression, where the Rust binds erase it), an `ANY` with a target type as that
+    /// type. Exported state types record it.
+    pub fn signature_arguments(&self) -> Vec<LogicalType> {
+        let mut arguments = self.arguments.clone();
+        if self.original_arguments.len() > arguments.len() {
+            for ty in &self.original_arguments[arguments.len()..] {
+                let resolved = match ty.info() {
+                    Some(roastedduck_types::TypeInfo::Any(info))
+                        if ty.id() == roastedduck_types::LogicalTypeId::Any
+                            && info.target_type.id() != roastedduck_types::LogicalTypeId::Invalid =>
+                    {
+                        info.target_type.clone()
+                    }
+                    _ => ty.clone(),
+                };
+                arguments.push(resolved);
+            }
+        }
+        arguments
+    }
+
+    /// Marks the aggregate as able to raise a runtime error (DuckDB's `SetFallible`).
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        self.errors = crate::FunctionErrors::CanThrowRuntimeError;
+        self
+    }
+
+    /// Whether the aggregate can raise a runtime error.
+    pub fn can_throw(&self) -> bool {
+        self.errors == crate::FunctionErrors::CanThrowRuntimeError
     }
 
     fn with_state_destructor_of_ops(mut self) -> Self {
@@ -627,6 +806,15 @@ impl AggregateFunctionSet {
         set
     }
 
+    /// Marks every overload as able to raise a runtime error (DuckDB's `SetFallible`).
+    #[must_use]
+    pub fn fallible(mut self) -> Self {
+        for function in &mut self.functions {
+            function.errors = crate::FunctionErrors::CanThrowRuntimeError;
+        }
+        self
+    }
+
     pub fn add(&mut self, function: AggregateFunction) {
         self.functions.push(function);
     }
@@ -662,7 +850,7 @@ impl OwnedStates {
         let layout = Layout::from_size_align(stride * count.max(1), state.align())
             .unwrap_or_else(|_| Layout::new::<u128>());
         // SAFETY: the layout has a non-zero size.
-        let memory = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
+        let memory = NonNull::new(unsafe { std::alloc::alloc(layout) })
             .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
         let states = Self {
             ops,
@@ -671,10 +859,8 @@ impl OwnedStates {
             stride,
             count,
         };
-        for state in states.pointers() {
-            // SAFETY: `state` points to uninitialised memory of the state layout.
-            unsafe { states.ops.initialize(state) };
-        }
+        // SAFETY: the states point to uninitialised memory of the state layout.
+        unsafe { states.ops.initialize_all(&states.pointers()) };
         states
     }
 
@@ -722,14 +908,39 @@ pub(crate) unsafe fn state_mut<'a, S>(state: StatePtr) -> &'a mut S {
 
 /// Marks rows of a result vector NULL (finalize helpers).
 pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
-    if rows.is_empty() {
-        return;
-    }
     let capacity = result.capacity();
-    let validity = result.validity_mut();
-    for &row in rows {
-        validity.set_invalid(row, capacity);
+    result
+        .validity_mut()
+        .set_all_invalid(rows.iter().copied(), capacity);
+}
+
+/// The aggregate inputs with sequence vectors flattened over their first `count()` rows:
+/// DuckDB's `ToUnifiedFormat` reads a sequence vector as its values, while roastedDuck's
+/// unified access needs them materialized (e.g. `range` columns of a decorrelated
+/// subquery). `count` is only evaluated when there is a sequence vector, so that the
+/// common case costs one check per input.
+#[inline]
+pub(crate) fn flat_inputs(
+    inputs: &[Vector],
+    count: impl FnOnce() -> usize,
+) -> std::borrow::Cow<'_, [Vector]> {
+    use roastedduck_types::VectorKind;
+    if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
+        return std::borrow::Cow::Borrowed(inputs);
     }
+    let count = count();
+    std::borrow::Cow::Owned(
+        inputs
+            .iter()
+            .map(|input| {
+                if input.kind() == VectorKind::Sequence {
+                    input.flattened(count)
+                } else {
+                    input.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]

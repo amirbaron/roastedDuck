@@ -1,262 +1,284 @@
-//! PostgreSQL index definitions are catalog metadata; the server owns their storage.
-use super::{PgCatalog, identifier, text_parameter, utf8};
-use roastedduck_ast::{CreateIndexInfo, CreateInfo, CreateInfoKind, IndexConstraintType};
-use roastedduck_catalog::IndexEntry;
-use roastedduck_catalog::backend::CatalogBackend;
-use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind, Transaction};
+//! The statements that change the server's catalog. Their text is that of the C++ extension,
+//! as it shows in the server's log.
+use roastedduck_ast::visit::{VisitorMut, walk_expression};
+use roastedduck_ast::{
+    ColumnDefinition, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, CreateTableInfo,
+    CreateViewInfo, ForeignKeyType, IndexConstraintType, OnCreateConflict, ParsedExpression,
+    ParsedExpressionKind, SchemaKey, TableColumnType,
+};
+use roastedduck_catalog::{CatalogType, IndexEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
-use roastedduck_function::FunctionClient;
-use std::fmt::Write as _;
-use std::sync::Arc;
+use roastedduck_postgres::types::{stored_type, type_sql};
+use roastedduck_types::LogicalType;
+use std::collections::HashSet;
 
+use super::utf8;
+use crate::postgres::{identifier, literal, short_identifier};
+
+/// `schema` is empty for a schema.
+pub(super) fn drop_entry(
+    kind: CatalogType,
+    schema: &str,
+    name: &str,
+    if_exists: bool,
+    cascade: bool,
+) -> Result<String> {
+    let keyword = match kind {
+        CatalogType::Schema => "Schema",
+        CatalogType::Table => "Table",
+        CatalogType::View => "View",
+        CatalogType::Type => "Type",
+        CatalogType::Index => "Index",
+        _ => {
+            return Err(Error::not_implemented(
+                "This DROP operation is not implemented for Postgres",
+            ));
+        }
+    };
+    let condition = if if_exists { " IF EXISTS " } else { "" };
+    let qualifier = if kind == CatalogType::Schema || schema.is_empty() {
+        String::new()
+    } else {
+        format!("{}.", identifier(schema))
+    };
+    let cascade = if cascade { " CASCADE" } else { "" };
+    Ok(format!(
+        "DROP {keyword} {condition}{qualifier}{}{cascade}",
+        identifier(name)
+    ))
+}
+
+pub(super) fn create_schema(name: &str, if_not_exists: bool) -> String {
+    let condition = if if_not_exists { " IF NOT EXISTS" } else { "" };
+    format!("CREATE SCHEMA {condition}{}", identifier(name))
+}
+
+/// The type goes into the schema that is first in the connection's search path.
+pub(super) fn create_type(name: &str, ty: &LogicalType) -> Result<String> {
+    let definition = if let Some(values) = ty.enum_values() {
+        let values = values
+            .iter()
+            .map(|value| utf8(value).map(literal))
+            .collect::<Result<Vec<_>>>()?;
+        format!("ENUM({})", values.join(", "))
+    } else if let Some(fields) = ty.struct_children() {
+        let fields = fields
+            .iter()
+            .map(|(name, ty)| Ok(format!("{} {}", identifier(utf8(name)?), type_sql(ty)?)))
+            .collect::<Result<Vec<_>>>()?;
+        format!("({})", fields.join(", "))
+    } else {
+        return Err(Error::binder("Unsupported type for CREATE TYPE in Postgres"));
+    };
+    Ok(format!("CREATE TYPE {} AS {definition}", identifier(name)))
+}
+
+pub(super) fn create_view(schema: &str, view: &CreateViewInfo) -> Result<String> {
+    let mut sql = format!(
+        "CREATE VIEW {}.{} ",
+        short_identifier(schema),
+        short_identifier(utf8(&view.view_name)?)
+    );
+    if !view.aliases.is_empty() {
+        let aliases = view.aliases.iter().map(|name| utf8(name).map(short_identifier));
+        sql += &format!("({}) ", aliases.collect::<Result<Vec<_>>>()?.join(", "));
+    }
+    Ok(sql + &format!("AS {}", view.query))
+}
+
+/// Gives the columns the types that the server has for them, and returns the statement.
+pub(in crate::postgres) fn create_table(
+    schema: &str,
+    info: &mut CreateTableInfo,
+    on_conflict: OnCreateConflict,
+) -> Result<String> {
+    for column in &mut info.columns.columns {
+        column.logical_type = stored_type(&column.logical_type);
+    }
+    let condition = if on_conflict == OnCreateConflict::IgnoreOnConflict {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
+    Ok(format!(
+        "CREATE TABLE {condition}{}.{}({});",
+        identifier(schema),
+        identifier(utf8(&info.table)?),
+        columns(info)?
+    ))
+}
+
+/// The columns and constraints of a table (`PostgresColumnsToSQL`).
+fn columns(info: &CreateTableInfo) -> Result<String> {
+    let mut not_null = HashSet::new();
+    let mut primary = HashSet::new();
+    let mut unique = HashSet::new();
+    let mut in_primary_key = HashSet::new();
+    // What is not about one column comes after all of them.
+    let mut extra = Vec::new();
+    for constraint in &info.constraints {
+        match constraint {
+            Constraint::NotNull(constraint) => {
+                not_null.insert(constraint.index.0);
+            }
+            Constraint::Unique(constraint) if constraint.index.0 != u64::MAX => {
+                let columns = if constraint.is_primary_key {
+                    &mut primary
+                } else {
+                    &mut unique
+                };
+                columns.insert(constraint.index.0);
+            }
+            Constraint::Unique(constraint) => {
+                let keyword = if constraint.is_primary_key {
+                    in_primary_key.extend(constraint.columns.iter());
+                    "PRIMARY KEY"
+                } else {
+                    "UNIQUE"
+                };
+                extra.push(format!("{keyword}({})", identifiers(&constraint.columns)?));
+            }
+            // The table on the other side of a foreign key has a note of it, which is no
+            // constraint of its own.
+            Constraint::ForeignKey(constraint)
+                if !matches!(
+                    constraint.fk_type,
+                    ForeignKeyType::FkTypeForeignKeyTable | ForeignKeyType::FkTypeSelfReferenceTable
+                ) => {}
+            _ => extra.push(utf8(&constraint.to_sql())?.to_owned()),
+        }
+    }
+    let mut parts = Vec::with_capacity(info.columns.columns.len() + extra.len());
+    for (index, column) in info.columns.columns.iter().enumerate() {
+        let index = index as u64;
+        let mut sql = format!(
+            "{} {}",
+            identifier(utf8(&column.name)?),
+            type_sql(&column.logical_type)?
+        );
+        if not_null.contains(&index) && !primary.contains(&index) && !in_primary_key.contains(&column.name) {
+            sql += " NOT NULL";
+        }
+        if primary.contains(&index) {
+            sql += " PRIMARY KEY";
+        }
+        if unique.contains(&index) {
+            sql += " UNIQUE";
+        }
+        if let Some(expression) = &column.expression {
+            sql += &if column.category == TableColumnType::Generated {
+                format!(" GENERATED ALWAYS AS({expression})")
+            } else {
+                format!(" DEFAULT({expression})")
+            };
+        }
+        parts.push(sql);
+    }
+    parts.extend(extra);
+    Ok(parts.join(", "))
+}
+
+fn identifiers(names: &[ByteString]) -> Result<String> {
+    let names = names
+        .iter()
+        .map(|name| utf8(name).map(identifier))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(names.join(", "))
+}
+
+pub(super) fn rename_table(new_name: &str) -> String {
+    format!(" RENAME TO {}", identifier(new_name))
+}
+
+pub(super) fn rename_column(name: &str, new_name: &str) -> String {
+    format!(" RENAME COLUMN  {} TO {}", identifier(name), identifier(new_name))
+}
+
+pub(super) fn drop_column(name: &str, if_exists: bool) -> String {
+    let condition = if if_exists { "IF EXISTS " } else { "" };
+    format!(" DROP COLUMN  {condition}{}", identifier(name))
+}
+
+pub(super) fn add_column(column: &ColumnDefinition, if_not_exists: bool) -> Result<String> {
+    let condition = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    let mut sql = format!(
+        " ADD COLUMN  {condition}{} {}",
+        identifier(utf8(&column.name)?),
+        column.logical_type
+    );
+    if let Some(expression) = &column.expression {
+        let ParsedExpressionKind::Constant(value) = &expression.kind else {
+            return Err(Error::binder(
+                "Unsupported ALTER TABLE DEFAULT expression type - only constant DEFAULT expressions are supported",
+            ));
+        };
+        sql += " DEFAULT ";
+        sql += utf8(&value.value()?.try_to_sql_string()?)?;
+    }
+    Ok(sql)
+}
+
+/// The server knows the columns of an index without the name of their table.
 struct Unqualify;
-impl roastedduck_ast::visit::VisitorMut for Unqualify {
-    fn visit_expression(&mut self, expression: &mut roastedduck_ast::ParsedExpression) {
-        if let roastedduck_ast::ParsedExpressionKind::ColumnRef(column) = &mut expression.kind {
-            if let Some(name) = column.column_names.last().cloned() {
+
+impl VisitorMut for Unqualify {
+    fn visit_expression(&mut self, expression: &mut ParsedExpression) {
+        if let ParsedExpressionKind::ColumnRef(column) = &mut expression.kind {
+            if let Some(name) = column.column_names.pop() {
                 column.column_names = vec![name];
             }
             return;
         }
-        roastedduck_ast::visit::walk_expression(self, expression);
+        walk_expression(self, expression);
     }
 }
 
-impl PgCatalog {
-    pub(super) fn index(
-        &self,
-        client: &Arc<FunctionClient>,
-        transaction: &Transaction,
-        schema: &str,
-        name: &str,
-    ) -> Result<Option<Arc<CatalogEntry>>> {
-        let Some(schema_entry) =
-            self.lookup(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
-        else {
-            return Ok(None);
-        };
-        let schema = utf8(schema_entry.name())?;
-        let pg = self.transaction(client, transaction)?;
-        let rows = pg.metadata("SELECT tablename::text,indexname::text FROM pg_catalog.pg_indexes WHERE schemaname=$1::text AND lower(indexname)=lower($2::text) ORDER BY indexname=$2::text DESC,indexname", &[text_parameter(schema), text_parameter(name)])?;
-        let Some(row) = rows.first() else {
-            return Ok(None);
-        };
-        let table = row[0].to_varchar()?;
-        let name = row[1].to_varchar()?;
-        // Pinned upstream reloads names only: no reconstructed key expressions or
-        // uniqueness flags, even when PostgreSQL knows them.
-        let info = CreateIndexInfo {
-            name: name.as_str().into(),
-            table: table.into(),
-            constraint_type: IndexConstraintType::None,
-            parsed_expressions: vec![],
-            scan_types: vec![],
-            names: vec![],
-            column_ids: vec![],
-            options: CaseInsensitiveMap::default(),
-            index_type_name: ByteString::default(),
-        };
-        let mut entry = self.native()?.new_entry(
-            name,
-            EntryKind::Index(IndexEntry {
-                info,
-                schema: schema.into(),
-                storage: None,
-            }),
-        );
-        entry.internal = schema_entry.internal;
-        Ok(Some(Arc::new(entry)))
+pub(super) fn create_index(schema: &str, table: &str, info: &mut CreateIndexInfo) -> Result<String> {
+    let mut expressions = Vec::with_capacity(info.parsed_expressions.len());
+    for expression in &mut info.parsed_expressions {
+        Unqualify.visit_expression(expression);
+        expressions.push(utf8(&expression.to_sql_bytes())?.to_owned());
     }
+    let unique = if info.constraint_type == IndexConstraintType::Unique {
+        " UNIQUE"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "CREATE{unique} INDEX {} ON {}.{}({})",
+        short_identifier(utf8(&info.name)?),
+        short_identifier(schema),
+        short_identifier(table),
+        expressions.join(", ")
+    ))
+}
 
-    pub(super) fn create_index(
-        &self,
-        client: &Arc<FunctionClient>,
-        transaction: &Transaction,
-        info: &CreateInfo,
-    ) -> Result<Arc<CatalogEntry>> {
-        use roastedduck_ast::visit::VisitorMut;
-        let CreateInfoKind::Index(index) = &info.kind else {
-            return Err(Error::internal(
-                "Postgres index creation without an index definition",
-            ));
-        };
-        if info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
-            && let Some(existing) =
-                self.lookup(client, transaction, CatalogType::Index, &info.schema, &index.name)?
-        {
-            return Ok(existing);
-        }
-        let table = self
-            .lookup(
-                client,
-                transaction,
-                CatalogType::Table,
-                &info.schema,
-                &index.table,
-            )?
-            .ok_or_else(|| Error::catalog("Postgres index table does not exist"))?;
-        let mut index = index.as_ref().clone();
-        for expression in &mut index.parsed_expressions {
-            Unqualify.visit_expression(expression);
-        }
-        table.name().clone_into(&mut index.table);
-        let expressions = index
-            .parsed_expressions
-            .iter()
-            .map(|e| {
-                e.to_sql_bytes()
-                    .into_string()
-                    .map_err(|_| Error::invalid_input("Invalid UTF-8 in Postgres index expression"))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join(", ");
-        let sql = format!(
-            "CREATE {}INDEX {} ON {}.{} ({expressions})",
-            if index.constraint_type == IndexConstraintType::Unique {
-                "UNIQUE "
-            } else {
-                ""
-            },
-            identifier(utf8(&index.name)?),
-            identifier(utf8(&info.schema)?),
-            identifier(utf8(table.name())?)
-        );
-        self.mark_write(transaction)?;
-        self.transaction(client, transaction)?.execute(&sql, true)?;
-        let mut entry = self.native()?.new_entry(
-            index.name.clone(),
-            EntryKind::Index(IndexEntry {
-                info: index,
-                schema: info.schema.clone(),
-                storage: None,
-            }),
-        );
-        entry.internal = table.internal;
-        let entry = Arc::new(entry);
-        let schema = utf8(&info.schema)?.to_owned();
-        self.remember_entry(
-            (CatalogType::Index, schema, utf8(entry.name())?.to_owned(), 0),
-            entry.clone(),
-        )?;
-        Ok(entry)
+/// An index of which only the name is known.
+pub(super) fn named_index(schema: &str, table: &str, name: &str) -> IndexEntry {
+    let info = CreateIndexInfo {
+        name: name.into(),
+        table: table.into(),
+        constraint_type: IndexConstraintType::None,
+        parsed_expressions: Vec::new(),
+        scan_types: Vec::new(),
+        names: Vec::new(),
+        column_ids: Vec::new(),
+        options: CaseInsensitiveMap::default(),
+        index_type_name: ByteString::default(),
+    };
+    IndexEntry {
+        info,
+        schema: SchemaKey::new(schema),
+        storage: None,
+        sql: ByteString::new(),
     }
 }
 
-/// PostgreSQL identifiers must retain their spelling even when DuckDB's SQL
-/// renderer would omit quotes. Expressions keep the pinned upstream rendering.
-pub(super) fn create_sql(info: &CreateInfo) -> Result<Option<String>> {
-    use roastedduck_ast::{Constraint, ForeignKeyType, TableColumnType};
-    let schema = identifier(utf8(&info.schema)?);
-    Ok(Some(match &info.kind {
-        CreateInfoKind::Schema => format!("CREATE SCHEMA {schema}"),
-        CreateInfoKind::View(view) => {
-            let aliases = view
-                .aliases
-                .iter()
-                .map(|name| utf8(name).map(identifier))
-                .collect::<Result<Vec<_>>>()?;
-            let aliases = if aliases.is_empty() {
-                String::new()
-            } else {
-                format!("({}) ", aliases.join(", "))
-            };
-            format!(
-                "CREATE VIEW {schema}.{} {aliases}AS {}",
-                identifier(utf8(&view.view_name)?),
-                view.query
-            )
-        }
-        CreateInfoKind::Type(ty) if ty.logical_type.enum_values().is_some() => {
-            let values = ty
-                .logical_type
-                .enum_values()
-                .unwrap_or_default()
-                .iter()
-                .map(|v| utf8(v).map(super::super::literal))
-                .collect::<Result<Vec<_>>>()?;
-            format!(
-                "CREATE TYPE {schema}.{} AS ENUM ({})",
-                identifier(utf8(&ty.name)?),
-                values.join(", ")
-            )
-        }
-        CreateInfoKind::Table(table) => {
-            let mut not_null = std::collections::BTreeSet::new();
-            let mut primary = std::collections::BTreeSet::new();
-            let mut unique = std::collections::BTreeSet::new();
-            let mut multi_primary = Vec::new();
-            let mut extra = Vec::new();
-            for constraint in &table.constraints {
-                match constraint {
-                    Constraint::NotNull(c) => {
-                        not_null.insert(c.index.0);
-                    }
-                    Constraint::Unique(c) if c.index.0 != u64::MAX => {
-                        if c.is_primary_key {
-                            primary.insert(c.index.0);
-                        } else {
-                            unique.insert(c.index.0);
-                        }
-                    }
-                    Constraint::Unique(c) => {
-                        if c.is_primary_key {
-                            multi_primary.extend(c.columns.iter().cloned());
-                        }
-                        let columns = c
-                            .columns
-                            .iter()
-                            .map(|name| utf8(name).map(identifier))
-                            .collect::<Result<Vec<_>>>()?;
-                        extra.push(format!(
-                            "{}({})",
-                            if c.is_primary_key { "PRIMARY KEY" } else { "UNIQUE" },
-                            columns.join(", ")
-                        ));
-                    }
-                    Constraint::ForeignKey(c)
-                        if !matches!(
-                            c.fk_type,
-                            ForeignKeyType::FkTypeForeignKeyTable | ForeignKeyType::FkTypeSelfReferenceTable
-                        ) => {}
-                    _ => extra.push(utf8(&constraint.to_sql())?.to_owned()),
-                }
-            }
-            let mut columns = Vec::new();
-            for (index, column) in table.columns.columns.iter().enumerate() {
-                let index = index as u64;
-                let mut sql = format!(
-                    "{} {}",
-                    identifier(utf8(&column.name)?),
-                    roastedduck_postgres::copy::type_sql(&column.logical_type)?
-                );
-                if not_null.contains(&index)
-                    && !primary.contains(&index)
-                    && !multi_primary.contains(&column.name)
-                {
-                    sql.push_str(" NOT NULL");
-                }
-                if primary.contains(&index) {
-                    sql.push_str(" PRIMARY KEY");
-                }
-                if unique.contains(&index) {
-                    sql.push_str(" UNIQUE");
-                }
-                if let Some(expression) = &column.expression {
-                    if column.category == TableColumnType::Generated {
-                        let _ = write!(sql, " GENERATED ALWAYS AS({expression})");
-                    } else {
-                        let _ = write!(sql, " DEFAULT({expression})");
-                    }
-                }
-                columns.push(sql);
-            }
-            columns.extend(extra);
-            format!(
-                "CREATE TABLE {schema}.{}({});",
-                identifier(utf8(&table.table)?),
-                columns.join(", ")
-            )
-        }
-        _ => return Ok(None),
-    }))
+/// What a Postgres database cannot create.
+pub(super) fn unsupported(info: &CreateInfo) -> Error {
+    let what = match &info.kind {
+        CreateInfoKind::Sequence(_) => "sequences",
+        _ => "functions",
+    };
+    Error::binder(format!("Postgres databases do not support creating {what}"))
 }

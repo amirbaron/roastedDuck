@@ -28,26 +28,35 @@ pub mod interval;
 pub mod kernels;
 mod logical_type;
 mod native;
+pub mod parquet_variant;
 mod physical_type;
+mod row_order;
+pub mod schema_key;
 mod selection;
+mod string_builder;
 mod string_t;
 pub mod time;
 pub mod timestamp;
 mod type_info;
+mod typed_variants;
 mod unbound;
 pub mod uuid;
 mod validity;
 mod value;
 pub mod variant;
-pub mod variant_value;
+pub mod variant_comparison;
+mod variant_encoder;
+pub mod variant_normalizer;
+pub mod variant_shredding;
+pub mod variant_text;
 pub mod variant_vector;
 mod vector;
 pub mod vector_ops;
 
 pub use cast_rules::implicit_cast_cost;
 pub use chunk::DataChunk;
-pub use column_data_collection::ColumnDataCollection;
-pub use column_index::{ColumnIndex, ColumnIndexType};
+pub use column_data_collection::{ColumnDataCollection, SharedChunks, StoredChunks};
+pub use column_index::{ColumnIndex, ColumnIndexType, VIRTUAL_COLUMN_START};
 pub use date::{Date, DateParseError, ParsedDate};
 pub use generated::enums::{ExtraTypeInfoType, GeometryStorageType, LogicalTypeId};
 pub use generated::interval::Interval;
@@ -61,16 +70,21 @@ pub use logical_type::LogicalType;
 pub use native::NativeType;
 pub use physical_type::PhysicalType;
 pub use roastedduck_common::STANDARD_VECTOR_SIZE;
-pub use selection::{Sel, SelectionVector, append_where, partition_rows};
+pub use schema_key::SchemaKey;
+pub use selection::{Gather, Sel, SelectionVector, append_where, partition_rows};
+pub use string_builder::StringVectorBuilder;
 pub use string_t::StringT;
 pub use time::{ParsedTime, Time, TimeNs, TimeTz};
 pub use timestamp::{ParsedTimestamp, Timestamp, TimestampParseError};
+pub use typed_variants::{MergedVariants, TypedVariants};
 pub use type_info::{CoordinateReferenceSystem, EnumTypeInfo};
 pub use unbound::{
-    TypeParameter, TypeParameterValue, UnboundTypeInfo, builtin_type_has_bind_function, builtin_type_id,
-    builtin_type_names, expression_ids,
+    TypeParameter, TypeParameterValue, TypeSignature, UnboundTypeInfo, builtin_type_has_bind_function,
+    builtin_type_id, builtin_type_names, builtin_type_signatures, expression_ids, is_builtin_type_name,
 };
 pub use uuid::Uuid;
 pub use validity::ValidityMask;
 pub use value::Value;
-pub use vector::{DictionaryInfo, ListEntry, StringHeap, Unified, Vector, VectorKind};
+pub use vector::{
+    DictionaryInfo, ListEntry, ShreddedVariant, StringHeap, Unified, Vector, VectorKind, copy_string,
+};

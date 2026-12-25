@@ -1,5 +1,10 @@
 # Query progress publication and shell activation
 
+For DuckDB 2.0.1, see the [current signed C API comparison](v2.0-cte-progress.md#evidence-and-reproduction).
+The older measurements below describe the 1.5.6 line. Version 2.0.1
+excludes the root collector from the estimate and resets public progress
+on close. Shell display and cancellation still require separate checks.
+
 The real progress display probe in `shell-argv-20261025/progress-journey-2.jsonl`
 verifies six fixed-frame/cancel/reuse journeys, but consistently records an extra
 Rust progress frame for the following SELECT42. C++ prints one frame for the long

@@ -6,6 +6,7 @@
 
 #ifndef ARROW_C_DATA_INTERFACE
 #define ARROW_C_DATA_INTERFACE
+#define ARROW_FLAG_NULLABLE 2
 
 struct ArrowSchema {
 	const char *format;

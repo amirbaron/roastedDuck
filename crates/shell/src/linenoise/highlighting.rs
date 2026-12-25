@@ -2,7 +2,7 @@
 //! `tools/shell/linenoise/highlighting.cpp`): the tokens of SQL or a dot command, extra
 //! highlighting (search matches, completion characters), and the colored text.
 
-use roastedduck_parser::highlight::{HighlightTokenType, tokenize_query};
+use roastedduck_parser::highlight::{HighlightTokenType, tokenize_input};
 
 use crate::highlight::{self, HighlightElementType, PrintIntensity, RESET_TERMINAL_CODE};
 
@@ -75,7 +75,7 @@ pub fn is_enabled() -> bool {
 /// `GetParseTokens`: the tokens of SQL, starting at its first byte.
 fn parse_tokens(buf: &[u8]) -> Vec<HighlightToken> {
     let sql = String::from_utf8_lossy(buf);
-    let mut tokens: Vec<HighlightToken> = tokenize_query(&sql)
+    let mut tokens: Vec<HighlightToken> = tokenize_input(&sql)
         .into_iter()
         .map(|token| {
             let token_type = match token.kind {
@@ -84,6 +84,7 @@ fn parse_tokens(buf: &[u8]) -> Vec<HighlightToken> {
                 HighlightTokenType::Operator => TokenType::Operator,
                 HighlightTokenType::Keyword => TokenType::Keyword,
                 HighlightTokenType::Comment => TokenType::Comment,
+                HighlightTokenType::Error => TokenType::Error,
                 _ => TokenType::Identifier,
             };
             HighlightToken::new(token_type, token.start)

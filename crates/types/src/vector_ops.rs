@@ -1,6 +1,8 @@
 //! Copying rows between vectors of any type (DuckDB's `VectorOperations::Copy` and
 //! `ListVector::Append`), used to assemble nested values from their children.
 
+use std::ops::Range;
+
 use crate::{ListEntry, PhysicalType, StringT, Vector, VectorKind};
 use roastedduck_common::{Error, Result};
 
@@ -24,20 +26,9 @@ pub fn copy_rows(
         dst.resize(dst_start + count);
     }
     // Validity first: nested copies below may set child NULLs themselves.
-    if !src.validity().is_all_valid() {
-        let capacity = dst.capacity().max(dst_start + count);
-        for row in 0..count {
-            if src.validity().is_valid(src_start + row) {
-                dst.validity_mut().set_valid(dst_start + row);
-            } else {
-                dst.validity_mut().set_invalid(dst_start + row, capacity);
-            }
-        }
-    } else if !dst.validity().is_all_valid() {
-        for row in 0..count {
-            dst.validity_mut().set_valid(dst_start + row);
-        }
-    }
+    let (rows, capacity) = (src_start..src_start + count, dst.capacity());
+    dst.validity_mut()
+        .copy_rows(src.validity(), rows, dst_start, capacity);
     match src.logical_type().physical_type() {
         PhysicalType::Varchar => {
             let values = &src.values::<StringT>()[src_start..src_start + count];
@@ -62,35 +53,37 @@ pub fn copy_rows(
             let (src_child, _) = src
                 .list_child()
                 .ok_or_else(|| Error::internal("LIST vector without a child"))?;
-            let entries: Vec<ListEntry> = src.values::<ListEntry>()[src_start..src_start + count].to_vec();
-            let mut size = dst.list_child().map_or(0, |(_, size)| size);
-            let total: usize = entries
-                .iter()
-                .enumerate()
-                .filter(|(row, _)| src.validity().is_valid(src_start + row))
-                .map(|(_, entry)| entry.length as usize)
-                .sum();
-            {
-                let dst_child = dst
-                    .list_child_mut()
-                    .ok_or_else(|| Error::internal("LIST vector without a child"))?;
-                if dst_child.capacity() < size + total {
-                    dst_child.resize((size + total).max(dst_child.capacity() * 2));
-                }
-            }
+            let entries = &src.values::<ListEntry>()[src_start..src_start + count];
+            let start = dst.list_child().map_or(0, |(_, size)| size);
+            let mut size = start;
             let mut new_entries = Vec::with_capacity(count);
+            // The elements to copy; lists that follow each other in `src` are one range.
+            let mut ranges: Vec<Range<usize>> = Vec::new();
             for (row, entry) in entries.iter().enumerate() {
+                let (offset, length) = (entry.offset as usize, entry.length as usize);
                 if !src.validity().is_valid(src_start + row) {
                     new_entries.push(ListEntry::default());
                     continue;
                 }
-                let length = entry.length as usize;
-                let dst_child = dst
-                    .list_child_mut()
-                    .ok_or_else(|| Error::internal("LIST vector without a child"))?;
-                copy_rows(src_child, entry.offset as usize, length, dst_child, size)?;
                 new_entries.push(ListEntry::new(size, length));
                 size += length;
+                match ranges.last_mut() {
+                    Some(range) if range.end == offset => range.end += length,
+                    _ if length > 0 => ranges.push(offset..offset + length),
+                    _ => {}
+                }
+            }
+            let dst_child = dst
+                .list_child_mut()
+                .ok_or_else(|| Error::internal("LIST vector without a child"))?;
+            if dst_child.row_capacity() < size {
+                dst_child.resize(size.max(dst_child.row_capacity() * 2));
+            }
+            let mut position = start;
+            for range in ranges {
+                let length = range.len();
+                copy_rows(src_child, range.start, length, dst_child, position)?;
+                position += length;
             }
             dst.set_list_size(size);
             dst.values_mut::<ListEntry>()[dst_start..dst_start + count].copy_from_slice(&new_entries);
@@ -142,7 +135,7 @@ pub fn list_append(list: &mut Vector, src: &Vector, count: usize) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LogicalType, Value};
+    use crate::{LogicalType, SelectionVector, Value};
 
     #[test]
     fn copies_nested_rows() {
@@ -162,5 +155,40 @@ mod tests {
         assert_eq!(dst.get_value(1), value("a string longer than inline"));
         assert!(dst.get_value(2).is_null());
         assert_eq!(dst.get_value(3), value("x"));
+    }
+
+    #[test]
+    fn copies_lists_that_are_adjacent_scattered_empty_and_null() {
+        let ints = |values: &[i32]| {
+            Value::list(
+                LogicalType::INTEGER,
+                values.iter().map(|&value| Value::integer(value)).collect(),
+            )
+        };
+        let ty = LogicalType::list(LogicalType::INTEGER);
+        let rows = [
+            ints(&[1, 2]),
+            ints(&[]),
+            ints(&[3]),
+            Value::null(ty.clone()),
+            ints(&[4, 5, 6]),
+        ];
+        let mut src = Vector::flat(ty.clone(), rows.len());
+        for (row, value) in rows.iter().enumerate() {
+            src.set_value(row, value).unwrap();
+        }
+        // Row 4 before row 0, so that the element ranges go backwards too.
+        let src = src.slice(&SelectionVector::new(vec![4, 0, 1, 2, 3])).flattened(5);
+        let mut dst = Vector::flat(ty.clone(), 12);
+        dst.set_value(6, &Value::null(ty)).unwrap();
+        copy_rows(&src, 0, 5, &mut dst, 0).unwrap();
+        copy_rows(&src, 1, 4, &mut dst, 6).unwrap();
+        let expected = [4, 0, 1, 2, 3].map(|row: usize| rows[row].clone());
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(&dst.get_value(row), value, "row {row}");
+        }
+        for (row, value) in expected[1..].iter().enumerate() {
+            assert_eq!(&dst.get_value(6 + row), value, "row {}", 6 + row);
+        }
     }
 }

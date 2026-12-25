@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_serde::Serializer;
-use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::{ParsedExpression, ParsedExpressionKind, PivotColumn, PivotColumnEntry};
 
@@ -23,6 +23,16 @@ impl ExternalDependency {
     pub fn is_empty(&self) -> bool {
         self.owner.is_none()
     }
+
+    /// The attached value.
+    pub fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.owner.as_deref()
+    }
+
+    /// The attached value, if it is a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.owner.as_deref()?.downcast_ref()
+    }
 }
 impl std::fmt::Debug for ExternalDependency {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,61 +46,6 @@ impl PartialEq for ExternalDependency {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
-}
-
-/// Retain external references injected while binding a copy, leaving the original
-/// expressions, sampling and other syntax intact for later rebinding.
-pub fn retain_external_replacements(
-    original: &mut crate::SelectStatement,
-    bound: &mut crate::SelectStatement,
-) {
-    use crate::TableRef;
-    use crate::visit::{VisitorMut, walk_table_ref};
-    #[derive(Default)]
-    struct Collector(std::collections::HashMap<u64, TableRef>);
-    impl VisitorMut for Collector {
-        fn visit_table_ref(&mut self, table: &mut TableRef) {
-            if !table.external_dependency.is_empty()
-                && let Some(location) = table.query_location
-            {
-                self.0.entry(location).or_insert_with(|| table.clone());
-            }
-            walk_table_ref(self, table);
-        }
-    }
-    let mut collect = Collector::default();
-    collect.visit_query_node(&mut bound.node);
-    retain_external_replacement_list(original, collect.0.into_values());
-}
-
-/// Apply replacements captured before binding consumes scalar subquery/CTE trees.
-pub fn retain_external_replacement_list(
-    original: &mut crate::SelectStatement,
-    replacements: impl IntoIterator<Item = crate::TableRef>,
-) {
-    use crate::visit::{VisitorMut, walk_table_ref};
-    use crate::{TableRef, TableRefKind};
-    struct Retain(std::collections::HashMap<u64, TableRef>);
-    impl VisitorMut for Retain {
-        fn visit_table_ref(&mut self, table: &mut TableRef) {
-            if matches!(table.kind, TableRefKind::BaseTable(_))
-                && let Some(replacement) = table.query_location.and_then(|location| self.0.get(&location))
-            {
-                let sample = table.sample.clone();
-                *table = replacement.clone();
-                table.sample = sample;
-                return;
-            }
-            walk_table_ref(self, table);
-        }
-    }
-    let mut by_location = std::collections::HashMap::new();
-    for replacement in replacements {
-        if let Some(location) = replacement.query_location {
-            by_location.entry(location).or_insert(replacement);
-        }
-    }
-    Retain(by_location).visit_query_node(&mut original.node);
 }
 
 /// One output column group of a pivot: the pivot values it stands for and its name
@@ -111,7 +66,7 @@ pub struct BoundPivotSpec {
 }
 
 /// From this version on, PIVOT entries may hold arbitrary expressions.
-const PIVOT_EXPRESSION_VERSION: u64 = 7;
+const PIVOT_EXPRESSION_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// The entries of a pivot column as written for the target version
 /// (DuckDB's `PivotColumn::GetEntriesForSerialization`): older versions only know constant
@@ -161,8 +116,8 @@ fn fold_entry(expr: &ParsedExpression, values: &mut Vec<Value>) -> Result<bool> 
             }
             _ => Ok(false),
         },
-        ParsedExpressionKind::Function(function) if function.function_name == "row" => {
-            for child in &function.children {
+        ParsedExpressionKind::Function(function) if function.function_name().as_bytes() == b"row" => {
+            for child in function.children() {
                 if !fold_entry(child, values)? {
                     return Ok(false);
                 }
@@ -185,12 +140,12 @@ fn fold_entry(expr: &ParsedExpression, values: &mut Vec<Value>) -> Result<bool> 
 /// are not ported yet.
 fn fold_constant(expr: &ParsedExpression) -> Result<Option<Value>> {
     match &expr.kind {
-        ParsedExpressionKind::Constant(constant) => Ok(Some(constant.value.clone())),
-        ParsedExpressionKind::Function(function) => match function.function_name.as_bytes() {
+        ParsedExpressionKind::Constant(constant) => Ok(Some(constant.literal.to_value()?)),
+        ParsedExpressionKind::Function(function) => match function.function_name().as_bytes() {
             b"struct_pack" => {
                 let mut names = BTreeSet::new();
-                let mut fields = Vec::with_capacity(function.children.len());
-                for child in &function.children {
+                let mut fields = Vec::with_capacity(function.arguments.len());
+                for child in function.children() {
                     if !names.insert(child.alias.as_bytes()) {
                         return Ok(None);
                     }
@@ -202,14 +157,16 @@ fn fold_constant(expr: &ParsedExpression) -> Result<Option<Value>> {
                 Ok(Some(Value::struct_value(fields)))
             }
             b"list_value" => {
-                let Some(values) = fold_all(&function.children)? else {
+                let children: Vec<ParsedExpression> = function.children().cloned().collect();
+                let Some(values) = fold_all(&children)? else {
                     return Ok(None);
                 };
                 let child_type = common_type(&values)?;
                 Ok(Some(Value::list(child_type, values)))
             }
             b"map" => {
-                let [keys, values] = function.children.as_slice() else {
+                let children: Vec<&ParsedExpression> = function.children().collect();
+                let [keys, values] = children.as_slice() else {
                     return Ok(None);
                 };
                 let (Some(keys), Some(values)) = (fold_constant(keys)?, fold_constant(values)?) else {
@@ -223,12 +180,8 @@ fn fold_constant(expr: &ParsedExpression) -> Result<Option<Value>> {
             let Some(value) = fold_constant(&cast.child)? else {
                 return Ok(None);
             };
-            let target = match cast.cast_type.info() {
-                Some(TypeInfo::Unbound(unbound)) => match unbound.default_bind() {
-                    Ok(target) => target,
-                    Err(_) => return Ok(None),
-                },
-                _ => cast.cast_type.clone(),
+            let Ok(target) = cast.target_type().try_default_bind() else {
+                return Ok(None);
             };
             if matches!(target.id(), LogicalTypeId::Invalid | LogicalTypeId::Unbound) {
                 return Ok(None);
@@ -313,4 +266,102 @@ fn map_value(keys: &Value, values: &Value) -> Option<Value> {
         .map(|(key, value)| Value::from_children(entry_type.clone(), vec![key.clone(), value.clone()]))
         .collect();
     Some(Value::from_children(map_type, entries))
+}
+
+/// `JoinRef::SerializedRefType`: NEAREST joins need storage version v2.0.0 (their
+/// properties are new); refuse to write them for older versions rather than dropping them.
+pub(crate) fn serialized_ref_type(
+    join: &crate::JoinRef,
+    serializer: &dyn roastedduck_serde::Serializer,
+) -> roastedduck_serde::Result<crate::JoinRefType> {
+    if join.ref_type == crate::JoinRefType::Nearest
+        && !serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0)
+    {
+        return Err(roastedduck_serde::Error::serialization(format!(
+            "Cannot serialize a NEAREST BY join to storage version \"{}\" - NEAREST BY requires storage version \
+             \"v2.0.0\" or newer",
+            serializer.options().compatibility.duckdb_version
+        )));
+    }
+    Ok(join.ref_type)
+}
+
+impl crate::BaseTableRef {
+    /// A reference to `catalog.schema.table` (empty parts are absent).
+    pub fn new(
+        catalog: impl Into<roastedduck_common::ByteString>,
+        schema: &crate::SchemaKey,
+        table: impl Into<roastedduck_common::ByteString>,
+    ) -> Self {
+        Self {
+            column_name_alias: Vec::new(),
+            at_clause: None,
+            qualified_name: crate::QualifiedName::from_parts(catalog, schema, table),
+        }
+    }
+
+    /// `GetTableName()`.
+    pub fn table_name(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.name()
+    }
+
+    /// `GetSchemaName()`: the schema qualification as a schema key (the whole schema path
+    /// of a name deeper than `catalog.schema.table`), or empty.
+    pub fn schema_name(&self) -> crate::SchemaKey {
+        self.qualified_name.schema_key()
+    }
+
+    /// `GetCatalogName()`: the catalog qualification, or empty.
+    pub fn catalog_name(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.catalog()
+    }
+
+    /// Replaces the table name, keeping the qualification.
+    pub fn set_table_name(&mut self, name: impl Into<roastedduck_common::ByteString>) {
+        self.qualified_name = self.qualified_name.with_name(name);
+    }
+
+    /// Replaces the catalog and schema, keeping the table name.
+    pub fn set_qualification(
+        &mut self,
+        catalog: impl Into<roastedduck_common::ByteString>,
+        schema: &crate::SchemaKey,
+    ) {
+        self.qualified_name =
+            crate::QualifiedName::from_parts(catalog, schema, self.qualified_name.name().clone());
+    }
+}
+
+impl crate::ShowRef {
+    /// `GetTableName()`.
+    pub fn table_name(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.name()
+    }
+
+    /// The schema qualification as a schema key, or empty.
+    pub fn schema_name(&self) -> crate::SchemaKey {
+        self.qualified_name.schema_key()
+    }
+
+    /// The catalog qualification, or empty.
+    pub fn catalog_name(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.catalog()
+    }
+}
+
+impl crate::CopyInfo {
+    /// The table copied from or to (`GetTableName`).
+    pub fn table(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.name()
+    }
+
+    /// Its schema as a schema key, or empty.
+    pub fn schema(&self) -> crate::SchemaKey {
+        self.qualified_name.schema_key()
+    }
+
+    /// Its catalog, or empty.
+    pub fn catalog(&self) -> &roastedduck_common::ByteString {
+        self.qualified_name.catalog()
+    }
 }

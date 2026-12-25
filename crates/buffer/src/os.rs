@@ -65,6 +65,24 @@ pub(crate) unsafe fn unmap(ptr: NonNull<u8>, size: usize) {
     }
 }
 
+/// Whether a process runs (DuckDB's `ProcessUtil::ProcessIsRunning`); true if unknown.
+#[cfg(unix)]
+pub(crate) fn process_is_running(process: u64) -> bool {
+    let Ok(process @ 1..) = libc::pid_t::try_from(process) else {
+        // Not the id of a process: signalling 0 would reach our own process group.
+        return true;
+    };
+    // SAFETY: signal 0 only checks whether the process exists.
+    let found = unsafe { libc::kill(process, 0) } == 0;
+    // EPERM: it exists and belongs to somebody else.
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_is_running(_: u64) -> bool {
+    true
+}
+
 /// Total physical memory of the machine, if it can be determined.
 #[cfg(unix)]
 pub fn physical_memory() -> Option<u64> {

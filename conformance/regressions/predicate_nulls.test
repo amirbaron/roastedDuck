@@ -1,0 +1,59 @@
+# name: conformance/regressions/predicate_nulls.test
+# description: A projected disjunction preserves UNKNOWN, and list membership distinguishes an absent empty string.
+# group: [regressions]
+
+statement ok
+CREATE TABLE pairs AS SELECT * FROM (VALUES (0,NULL::INT),(1,1),(2,3),(NULL,NULL)) t(a,b);
+
+statement ok
+CREATE TABLE items AS SELECT * FROM (VALUES (1,['a','b']),(2,['','a']),(3,[]),(4,NULL)) t(id,l);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query III
+SELECT a, a=b OR (a IS NULL AND b IS NULL), NOT ((b IS NULL AND a IS NULL) OR a=b)
+FROM pairs ORDER BY a NULLS LAST;
+----
+0	NULL	NULL
+1	true	false
+2	false	true
+NULL	true	false
+
+query I
+SELECT count(*) FROM pairs WHERE (a=b OR (a IS NULL AND b IS NULL)) IS NULL;
+----
+1
+
+query I
+SELECT count(*) FROM pairs WHERE a=b OR (a IS NULL AND b IS NULL);
+----
+2
+
+query I
+SELECT count(*) FROM pairs JOIN (VALUES (false)) r(c) ON (a=b OR (a IS NULL AND b IS NULL))=r.c;
+----
+1
+
+query II
+SELECT id,contains(l,'') FROM items ORDER BY id;
+----
+1	false
+2	true
+3	false
+4	NULL
+
+query TT
+SELECT s||'', ''||s FROM (VALUES ('ß'),(NULL)) t(s) ORDER BY s NULLS LAST;
+----
+ß	ß
+NULL	NULL
+
+query T
+SELECT CASE WHEN false THEN ''||CAST('bad' AS INT) END;
+----
+NULL
+
+endloop

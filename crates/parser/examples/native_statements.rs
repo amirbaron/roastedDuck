@@ -1,4 +1,6 @@
 //! Compare full native SQL input, statement serialization/source, and `ErrorData` JSON.
+#[path = "support/error_json.rs"]
+mod error_json;
 #[path = "support/native_statements.rs"]
 mod codec;
 use std::io::{self, BufRead};

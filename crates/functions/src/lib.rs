@@ -48,3 +48,24 @@ pub fn parameter_not_resolved() -> Error {
         "Parameter types could not be resolved",
     )
 }
+
+/// DuckDB 2.0.1's `BindFunctionInput::GetConstant(arg_idx, accept_null)` for an argument
+/// named `parameter` (`function.cpp`): unresolved arguments defer the bind, a non-foldable
+/// one is "must be a constant expression" and a NULL one (unless `accept_null`) "must not
+/// be NULL".
+pub fn constant_argument(
+    input: &roastedduck_function::BindInput<'_>,
+    index: usize,
+    parameter: &str,
+    function: &str,
+    accept_null: bool,
+) -> Result<roastedduck_types::Value> {
+    let value = input.required_constant(function, index, parameter)?;
+    if !accept_null && value.is_null() {
+        return Err(input.argument_error(
+            index,
+            format!("The \"{parameter}\" argument in function \"{function}\" must not be NULL"),
+        ));
+    }
+    Ok(value.clone())
+}

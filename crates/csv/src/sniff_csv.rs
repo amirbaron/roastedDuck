@@ -13,9 +13,9 @@ use roastedduck_function::{
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::buffer::CsvBufferManager;
-use crate::multi_file::{MultiFileOptions, glob_file_list};
+use crate::multi_file::{MultiFileOptions, glob_file_list, multi_file_parameters};
 use crate::options::{CsvReaderOptions, FormatType};
-use crate::read_csv::{client_context, read_csv_parameters, transform_string_to_logical_type};
+use crate::read_csv::{client_context, single_csv_parameters, transform_string_to_logical_type};
 use crate::sniffer::CsvSniffer;
 
 /// The bind data of `sniff_csv` (DuckDB's `CSVSniffFunctionData`).
@@ -46,7 +46,7 @@ fn sniff_columns() -> Vec<(&'static str, LogicalType)> {
         ("Escape", LogicalType::VARCHAR),
         ("NewLineDelimiter", LogicalType::VARCHAR),
         ("Comment", LogicalType::VARCHAR),
-        ("SkipRows", LogicalType::UINTEGER),
+        ("SkipRows", LogicalType::UBIGINT),
         ("HasHeader", LogicalType::BOOLEAN),
         ("Columns", LogicalType::list(column)),
         ("DateFormat", LogicalType::VARCHAR),
@@ -84,6 +84,8 @@ fn sniff_csv_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBin
                     ));
                 }
             }
+            // The options of a scan's columns, which the sniffer does not read.
+            b"schema" | b"file_row_number" => {}
             b"force_match" => force_match = value.as_bool().unwrap_or(true),
             _ => parameters.push((key, value)),
         }
@@ -180,7 +182,7 @@ fn sniff_csv_row(data: &CsvSniffFunctionData) -> Result<Vec<Value>> {
         Value::varchar(sm.escape.format_value()),
         Value::varchar(new_line),
         Value::varchar(sm.comment.format_value()),
-        Value::uinteger(u32::try_from(options.dialect_options.skip_rows.value()).unwrap_or(u32::MAX)),
+        Value::ubigint(options.dialect_options.skip_rows.value()),
         Value::boolean(has_header),
     ];
     let mut columns = ByteString::from("{");
@@ -326,7 +328,8 @@ pub fn sniff_csv_functions() -> Vec<TableFunctionSet> {
     let mut function = TableFunction::new("sniff_csv", vec![LogicalType::VARCHAR])
         .with_bind(sniff_csv_bind)
         .with_scan(sniff_csv_scan);
-    function.named_parameters = read_csv_parameters();
+    function.named_parameters = single_csv_parameters();
+    function.named_parameters.extend(multi_file_parameters());
     function
         .named_parameters
         .push(("force_match".to_owned(), LogicalType::BOOLEAN));

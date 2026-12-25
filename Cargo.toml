@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 exclude = ["third_party/tokio-postgres", "third_party/rustls-webpki"]
-members = ["crates/*", "tools/bench", "tools/bindcheck", "tools/codegen", "tools/corpus", "tools/slt"]
+members = ["crates/*", "tools/bench", "tools/bindcheck", "tools/codegen", "tools/corpus", "tools/httpfs-unittest", "tools/slt"]
 
 [workspace.package]
-version = "1.5.6"
+version = "2.0.1"
 edition = "2024"
 license = "MIT"
 rust-version = "1.99"
@@ -39,11 +39,23 @@ cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
 cast_lossless = "allow"
+# Flags, signatures and matches that follow DuckDB's.
+struct_excessive_bools = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+option_option = "allow"
+match_same_arms = "allow"
+# A matter of taste.
+items_after_statements = "allow"
+single_match_else = "allow"
+large_enum_variant = "allow"
+verbose_bit_mask = "allow"
+default_trait_access = "allow"
+needless_pass_by_value = "allow"
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
-debug = "line-tables-only"
 panic = "unwind"
 
 [profile.dev]

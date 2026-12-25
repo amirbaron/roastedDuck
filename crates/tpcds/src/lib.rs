@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    FunctionClient, FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+    TableFunctionSet,
 };
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector, implicit_cast_cost};
@@ -35,8 +36,9 @@ struct DsdgenFunctionData {
     suffix: roastedduck_common::ByteString,
     overwrite: bool,
     keys: bool,
-    /// The number of threads of the connection (`TaskScheduler::NumberOfThreads`).
-    threads: usize,
+    /// The connection: its scheduler runs the generation tasks
+    /// (`TaskScheduler::GetScheduler(context)`), and its interrupts stop them.
+    client: Arc<FunctionClient>,
 }
 
 impl FunctionData for DsdgenFunctionData {
@@ -57,23 +59,13 @@ fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&'a ClientCo
         .ok_or_else(|| Error::internal("tpcds function bound without a client context"))
 }
 
-/// The number of threads queries of `context` run on.
-fn thread_count(context: &ClientContext) -> usize {
-    context
-        .function_client
-        .settings()
-        .and_then(|settings| settings.current_setting("threads").ok())
-        .and_then(|threads| threads.as_i128())
-        .and_then(|threads| usize::try_from(threads).ok())
-        .unwrap_or(1)
-}
-
 /// `DsdgenBind`.
 fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
     let context = client_context(input)?;
     // The current catalog and schema.
     let mut catalog = context.default_catalog();
-    let mut schema = roastedduck_common::ByteString::from(context.default_schema());
+    let mut schema = context.default_schema();
+    let mut schema_argument = None;
     let mut sf = 0.0;
     let mut suffix = roastedduck_common::ByteString::new();
     let mut overwrite = false;
@@ -85,7 +77,7 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
         match name.as_bytes() {
             b"sf" => sf = value.as_f64().unwrap_or_default(),
             b"catalog" => catalog = value.to_varchar_bytes()?,
-            b"schema" => schema = value.to_varchar_bytes()?,
+            b"schema" => schema_argument = Some(value.to_varchar_bytes()?),
             b"suffix" => suffix = value.to_varchar_bytes()?,
             b"overwrite" => overwrite = value.as_bool().unwrap_or_default(),
             b"keys" => keys = value.as_bool().unwrap_or_default(),
@@ -98,6 +90,10 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
             "Catalog \"{catalog}\" does not exist!"
         ))
     })?;
+    // `Catalog::ResolveSchema`: a dotted argument names a nested schema when one exists.
+    if let Some(argument) = schema_argument {
+        schema = catalog.resolve_schema_argument(&context.transaction, &argument)?;
+    }
     let data = DsdgenFunctionData {
         finished: AtomicBool::new(false),
         sf,
@@ -109,7 +105,7 @@ fn dsdgen_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOu
         suffix,
         overwrite,
         keys,
-        threads: thread_count(context),
+        client: Arc::clone(&context.function_client),
     };
     Ok(TableFunctionBindOutput {
         return_types: vec![LogicalType::BOOLEAN],
@@ -128,7 +124,7 @@ fn dsdgen_function(bind_data: Option<&dyn FunctionData>, chunk: &mut DataChunk) 
         return Ok(false);
     }
     dsdgen::create_tpcds_schema(&data.target, &data.suffix, data.keys, data.overwrite)?;
-    dsdgen::dsdgen(&data.target, data.sf, &data.suffix, data.threads)?;
+    dsdgen::dsdgen(&data.target, data.sf, &data.suffix, &data.client)?;
     Ok(false)
 }
 
@@ -288,6 +284,11 @@ pub fn pragma_tpcds_query(parameters: &[Value]) -> Result<String> {
             )));
         }
     };
+    if parameter.is_null() {
+        return Err(Error::invalid_input(
+            "Cannot use NULL as argument for the TPC-DS query number",
+        ));
+    }
     let value = parameter
         .default_cast_as(&LogicalType::BIGINT)?
         .as_i64()

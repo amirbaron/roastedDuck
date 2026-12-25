@@ -85,6 +85,10 @@ pub(crate) struct Transformer<'a> {
     pivot_entries: Vec<PivotEntry>,
     /// The current nesting depth (`stack_depth`).
     depth: u64,
+    /// The deepest nesting and the most operands of one set operation in the statement
+    /// transformed so far, its [`roastedduck_ast::StatementDepth`].
+    deepest: u64,
+    widest_set_operation: usize,
     /// The state of the root transformer.
     root: Frame<'a>,
     /// The states of the child transformers, innermost last.
@@ -105,6 +109,8 @@ impl<'a> Transformer<'a> {
             last_param_type: ParamType::Invalid,
             pivot_entries: Vec::new(),
             depth: 0,
+            deepest: 0,
+            widest_set_operation: 0,
             root: Frame::default(),
             children: Vec::new(),
             query,
@@ -118,9 +124,24 @@ impl<'a> Transformer<'a> {
         let mut statements = Vec::with_capacity(tree.len());
         for raw in tree {
             self.clear();
+            self.deepest = 0;
+            self.widest_set_operation = 0;
             let mut statement = self.transform_raw_statement(raw)?;
             if !self.pivot_entries.is_empty() {
                 statement = self.create_pivot_statement(statement)?;
+            }
+            // Binding and what follows recurse along the statement, as for the PEG
+            // parser's statements (`StatementDepth`): every level of this transformer
+            // counts as an expression level.
+            statement.depth = roastedduck_ast::StatementDepth {
+                parse_tree: 0,
+                expressions: self.deepest,
+                set_operation_operands: self.widest_set_operation,
+                // Joins nest through `nested`, counted as expression levels.
+                join_tables: 0,
+            };
+            if let SqlStatementKind::Prepare(prepare) = &mut statement.kind {
+                prepare.statement.depth = statement.depth;
             }
             statements.push(statement);
         }
@@ -225,8 +246,11 @@ impl<'a> Transformer<'a> {
     // ------------------------------------------------------------------------------
 
     /// `StackCheck(extra)` without keeping the depth: fails when the depth would reach
-    /// `max_expression_depth`.
-    pub(crate) fn check_depth(&self, extra: u64) -> Result<()> {
+    /// `max_expression_depth`. A chain the transformer builds in a loop (array bounds,
+    /// subscripts, a `FROM` list) nests `extra` levels below the current one, which the
+    /// statement's depth counts.
+    pub(crate) fn check_depth(&mut self, extra: u64) -> Result<()> {
+        self.deepest = self.deepest.max(self.depth + extra);
         if self.depth + extra >= self.options.max_expression_depth {
             return Err(Error::parser(roastedduck_common::byte_format!(
                 "Max expression depth limit of {} exceeded. Use \"SET max_expression_depth TO x\" to increase the \
@@ -237,13 +261,23 @@ impl<'a> Transformer<'a> {
         Ok(())
     }
 
-    /// Runs `body` one level deeper (`auto stack_checker = StackCheck()`).
+    /// Runs `body` one level deeper (`auto stack_checker = StackCheck()`). Every recursion
+    /// of the transformer passes here, so it grows the stack here when it runs low
+    /// ([`roastedduck_common::stack::grow`]): the depth of the statement is only known
+    /// once it is transformed.
     pub(crate) fn nested<R>(&mut self, body: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
         self.check_depth(1)?;
         self.depth += 1;
-        let result = body(self);
+        self.deepest = self.deepest.max(self.depth);
+        let result = roastedduck_common::stack::grow(|| body(self));
         self.depth -= 1;
         result
+    }
+
+    /// Records a set operation of `operands` operands, which binding and planning turn into
+    /// a chain of that length.
+    pub(crate) fn record_set_operation(&mut self, operands: usize) {
+        self.widest_set_operation = self.widest_set_operation.max(operands);
     }
 
     // ------------------------------------------------------------------------------

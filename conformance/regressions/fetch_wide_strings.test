@@ -1,0 +1,31 @@
+# name: conformance/regressions/fetch_wide_strings.test
+# description: Rows with wide strings that an index finds are fetched from every string encoding.
+# group: [regressions]
+
+load {TEST_DIR}/fetch_wide_strings.db
+
+foreach method uncompressed dict_fsst zstd
+
+statement ok
+PRAGMA force_compression = '${method}';
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i * 7919 % 50021 k, CASE WHEN i % 7 > 0 THEN repeat('row ' || i || ' ', 20 + i % 300) END s, i::VARCHAR n FROM range(50000) r(i);
+
+statement ok
+CREATE INDEX t_k ON t (k);
+
+statement ok
+CHECKPOINT;
+
+query IIIII
+SELECT count(*), count(s), sum(length(s)), sum(hash(s)::HUGEINT % 1000003), sum(n::BIGINT) FROM t WHERE k IN (SELECT 5 * i FROM range(100) r(i));
+----
+100	84	136446	40373938	2450451
+
+query III
+SELECT k, md5(s), n FROM t WHERE k = 4711;
+----
+4711	ea9d5a1b59292d44ea592239e706db34	42328
+
+endloop

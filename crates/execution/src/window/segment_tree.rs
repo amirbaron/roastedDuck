@@ -369,6 +369,7 @@ impl SegmentTreeGlobalState {
         aggregator: &WindowAggregator,
         inputs: &[Vector],
         filter_mask: &WindowMask,
+        partition_mask: &WindowMask,
         group_count: usize,
     ) -> Result<Self> {
         // The node count of every level; level 0 is the data itself.
@@ -401,6 +402,7 @@ impl SegmentTreeGlobalState {
             filter_mask,
             levels: &tree,
         };
+        let mut span = TREE_FANOUT;
         for level in 0..tree.levels_flat_start.len() {
             let level_size = if level == 0 {
                 group_count
@@ -411,6 +413,17 @@ impl SegmentTreeGlobalState {
                 break;
             }
             for build_idx in 0..level_size.div_ceil(TREE_FANOUT) {
+                // No frame can use a node that straddles a partition.
+                // Combining those rows can mix incompatible aggregate
+                // parameters, e.g. two partition-local values of n in min(x,n).
+                let start = build_idx * span;
+                let end = group_count.min(start.saturating_add(span));
+                if !partition_mask.is_all_valid()
+                    && start + 1 < end
+                    && partition_mask.count_valid(start + 1, end) > 0
+                {
+                    continue;
+                }
                 let pos = build_idx * TREE_FANOUT;
                 let target = tree
                     .levels_flat_native
@@ -425,10 +438,14 @@ impl SegmentTreeGlobalState {
                 )?;
                 if level > 0 {
                     buffer.flush_combines(aggregator)?;
-                } else {
-                    buffer.flush_updates(aggregator, inputs)?;
                 }
             }
+            // Updates to distinct leaf states share a vector. Flush the
+            // tail before the next level reads those states.
+            if level == 0 {
+                buffer.flush_updates(aggregator, inputs)?;
+            }
+            span = span.saturating_mul(TREE_FANOUT);
         }
         Ok(tree)
     }

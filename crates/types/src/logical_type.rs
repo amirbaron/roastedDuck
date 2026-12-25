@@ -120,10 +120,14 @@ impl LogicalType {
     pub const TIMESTAMP_MS: Self = Self::simple(LogicalTypeId::TimestampMs);
     pub const TIMESTAMP_NS: Self = Self::simple(LogicalTypeId::TimestampNs);
     pub const TIMESTAMP_TZ: Self = Self::simple(LogicalTypeId::TimestampTz);
+    pub const TIMESTAMP_TZ_NS: Self = Self::simple(LogicalTypeId::TimestampTzNs);
     pub const UUID: Self = Self::simple(LogicalTypeId::Uuid);
     pub const BIT: Self = Self::simple(LogicalTypeId::Bit);
     pub const BIGNUM: Self = Self::simple(LogicalTypeId::Bignum);
     pub const POINTER: Self = Self::simple(LogicalTypeId::Pointer);
+
+    /// Maximum number of members in a tagged union.
+    pub const MAX_UNION_MEMBERS: usize = 255;
 
     /// DuckDB's maximum DECIMAL width.
     pub const MAX_DECIMAL_WIDTH: u8 = 38;
@@ -160,14 +164,62 @@ impl LogicalType {
         )
     }
 
-    /// `STRUCT(name type, ...)`.
+    /// `STRUCT(name type, ...)`; a struct without any member names is a TUPLE
+    /// (`LogicalType::STRUCT`).
     pub fn struct_type(children: Vec<(ByteString, Self)>) -> Self {
+        let id = if all_unnamed(&children) {
+            LogicalTypeId::Tuple
+        } else {
+            LogicalTypeId::Struct
+        };
         Self::with_info(
-            LogicalTypeId::Struct,
+            id,
             TypeInfo::Struct(StructTypeInfo {
                 child_types: children,
             }),
         )
+    }
+
+    /// `TUPLE(type, ...)`: an unnamed struct, its members' names are empty
+    /// (`LogicalType::TUPLE`).
+    pub fn tuple(children: Vec<Self>) -> Self {
+        Self::with_info(
+            LogicalTypeId::Tuple,
+            TypeInfo::Struct(StructTypeInfo {
+                child_types: children
+                    .into_iter()
+                    .map(|child| (ByteString::new(), child))
+                    .collect(),
+            }),
+        )
+    }
+
+    /// A STRUCT or TUPLE like this one, with other children (a TUPLE drops their names).
+    #[must_use]
+    pub fn with_struct_children(&self, children: Vec<(ByteString, Self)>) -> Self {
+        if self.id == LogicalTypeId::Tuple {
+            Self::tuple(children.into_iter().map(|(_, child)| child).collect())
+        } else {
+            Self::struct_type(children)
+        }
+    }
+
+    /// The members of a TUPLE named `element1`, `element2`, ... (a STRUCT's as they are;
+    /// `TupleType::NamedChildren`).
+    pub fn named_struct_children(&self) -> Vec<(ByteString, Self)> {
+        self.struct_children()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(index, (name, ty))| {
+                let name = if name.is_empty() {
+                    ByteString::from(format!("element{}", index + 1))
+                } else {
+                    name.clone()
+                };
+                (name, ty.clone())
+            })
+            .collect()
     }
 
     /// `AGGREGATE_STATE<function(arguments)::return_type>`: the exported state of an
@@ -178,7 +230,7 @@ impl LogicalType {
         bound_argument_types: Vec<Self>,
     ) -> Self {
         Self::with_info(
-            LogicalTypeId::AggregateState,
+            LogicalTypeId::LegacyAggregateState,
             TypeInfo::AggregateState(crate::AggregateStateTypeInfo {
                 function_name: function_name.into(),
                 return_type,
@@ -325,6 +377,134 @@ impl LogicalType {
         Self::from_parts(self.id, Some(info))
     }
 
+    /// This type with extension metadata (`LogicalType::WithExtensionInfo`).
+    #[must_use]
+    pub fn with_extension_info(self, extension: crate::ExtensionTypeInfo) -> Self {
+        let mut info = self.info.map_or_else(
+            || ExtraTypeInfo {
+                alias: ByteString::new(),
+                extension_info: None,
+                kind: TypeInfo::Generic,
+            },
+            Info::into_inner,
+        );
+        info.extension_info = Some(Box::new(extension));
+        Self::from_parts(self.id, Some(info))
+    }
+
+    /// The extension metadata, if any (`LogicalType::GetExtensionInfo`).
+    pub fn extension_info(&self) -> Option<&crate::ExtensionTypeInfo> {
+        self.extra_info().and_then(|info| info.extension_info.as_deref())
+    }
+
+    /// Whether this is a DuckDB 2.0.1 aggregate state type: any type aliased
+    /// `AGGREGATE_STATE` (`LogicalType::IsAggregateState`).
+    pub fn is_aggregate_state(&self) -> bool {
+        self.alias()
+            .is_some_and(|alias| alias.as_bytes() == b"AGGREGATE_STATE")
+    }
+
+    /// Logical equality for comparison keys. Ordinary type equality omits
+    /// VARCHAR collations, including those nested in container types.
+    pub fn equals_including_collation(&self, other: &Self) -> bool {
+        fn collation(ty: &LogicalType) -> &[u8] {
+            match ty.info() {
+                Some(TypeInfo::String(info)) => info.collation.as_bytes(),
+                _ => b"",
+            }
+        }
+        if self != other {
+            return false;
+        }
+        let mut pending = Vec::new();
+        let mut next = Some((self, other));
+        while let Some((left, right)) = next {
+            if left.id() == LogicalTypeId::Varchar && collation(left) != collation(right) {
+                return false;
+            }
+            if let Some(pair) = left.child_type().zip(right.child_type()) {
+                next = Some(pair);
+                continue;
+            }
+            if let Some((lhs, rhs)) = left.struct_children().zip(right.struct_children()) {
+                pending.extend(lhs.iter().zip(rhs).map(|(l, r)| (&l.1, &r.1)));
+            }
+            next = pending.pop();
+        }
+        true
+    }
+
+    /// DuckDB's `TypeVisitor::Contains`, visiting logical children in declaration order.
+    /// MAP's entry struct and UNION's tag are physical details.
+    pub fn contains_type(&self, mut predicate: impl FnMut(&Self) -> bool) -> bool {
+        use LogicalTypeId as L;
+        let mut pending = Vec::new();
+        let mut next = Some(self);
+        while let Some(ty) = next {
+            if predicate(ty) {
+                return true;
+            }
+            match ty.id() {
+                L::List | L::Array => pending.extend(ty.child_type()),
+                L::Struct | L::Tuple | L::Union => {
+                    let fields = if ty.id() == L::Union {
+                        ty.union_members()
+                    } else {
+                        ty.struct_children()
+                    };
+                    pending.extend(fields.unwrap_or_default().iter().rev().map(|(_, field)| field));
+                }
+                L::Map => {
+                    if let Some((key, value)) = ty.map_key_value() {
+                        pending.extend([value, key]);
+                    }
+                }
+                _ => {}
+            }
+            next = pending.pop();
+        }
+        false
+    }
+
+    /// Whether the type contains no incomplete type: no INVALID, UNKNOWN, ANY or
+    /// template, and every nested or DECIMAL type has its parameters
+    /// (`LogicalType::IsComplete`).
+    pub fn is_complete(&self) -> bool {
+        use LogicalTypeId as L;
+        match self.id {
+            L::Invalid | L::Unknown | L::Any | L::Template => false,
+            L::List | L::Map | L::Array => self.child_type().is_some_and(Self::is_complete),
+            // Empty STRUCTs and TUPLEs are complete.
+            L::Struct | L::Tuple => self
+                .struct_children()
+                .is_some_and(|children| children.iter().all(|(_, child)| child.is_complete())),
+            L::Union => self.struct_children().is_some_and(|children| {
+                !children.is_empty() && children.iter().all(|(_, child)| child.is_complete())
+            }),
+            L::Decimal => self.decimal_properties().is_some_and(|(width, scale)| {
+                (1..=Self::MAX_DECIMAL_WIDTH).contains(&width) && scale <= width
+            }),
+            L::Enum => self.info().is_some(),
+            _ => true,
+        }
+    }
+
+    /// The type without its alias and extension metadata (the state layout of an
+    /// aggregate state type).
+    #[must_use]
+    pub fn without_alias(&self) -> Self {
+        match self.info.as_ref().map(Info::get) {
+            Some(info) if !info.alias.is_empty() || info.extension_info.is_some() => {
+                if matches!(info.kind, TypeInfo::Generic) {
+                    Self::simple(self.id)
+                } else {
+                    Self::with_info(self.id, info.kind.clone())
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
     /// The type id.
     pub const fn id(&self) -> LogicalTypeId {
         self.id
@@ -345,6 +525,11 @@ impl LogicalType {
         self.extra_info()
             .map(|info| &info.alias)
             .filter(|alias| !alias.is_empty())
+    }
+
+    /// Whether this is the JSON type: VARCHAR with the `JSON` alias (`LogicalType::IsJSONType`).
+    pub fn is_json_type(&self) -> bool {
+        self.id() == LogicalTypeId::Varchar && self.alias().is_some_and(|alias| alias == "JSON")
     }
 
     /// `(width, scale)` of a DECIMAL type.
@@ -380,11 +565,14 @@ impl LogicalType {
         }
     }
 
-    /// Whether this is a STRUCT whose fields have no names (`ROW(1, 2)`).
-    pub fn is_unnamed_struct(&self) -> bool {
-        self.struct_children()
-            .and_then(<[_]>::first)
-            .is_some_and(|(name, _)| name.is_empty())
+    /// Whether this is a TUPLE: an unnamed struct (`ROW(1, 2)`, `StructType::IsUnnamed`).
+    pub const fn is_unnamed_struct(&self) -> bool {
+        matches!(self.id, LogicalTypeId::Tuple)
+    }
+
+    /// Whether this is a STRUCT or a TUPLE (`StructType::IsStruct`).
+    pub const fn is_struct(&self) -> bool {
+        matches!(self.id, LogicalTypeId::Struct | LogicalTypeId::Tuple)
     }
 
     /// The members of a UNION (without the tag field).
@@ -452,14 +640,14 @@ impl LogicalType {
         use LogicalTypeId as L;
         if matches!(
             self.id,
-            L::Struct | L::Union | L::Variant | L::List | L::Map | L::Array | L::Decimal
+            L::Struct | L::Tuple | L::Union | L::Variant | L::List | L::Map | L::Array | L::Decimal
         ) && self.info().is_none()
         {
             return false;
         }
         match self.id {
             L::Any | L::Invalid | L::Unknown => false,
-            L::Struct | L::Union => self
+            L::Struct | L::Tuple | L::Union => self
                 .struct_children()
                 .is_none_or(|children| children.iter().all(|(_, ty)| ty.is_valid())),
             L::List | L::Map | L::Array => self.child_type().is_none_or(Self::is_valid),
@@ -486,7 +674,8 @@ impl LogicalType {
             | L::TimestampNs
             | L::TimestampMs
             | L::TimeTz
-            | L::TimestampTz => PhysicalType::Int64,
+            | L::TimestampTz
+            | L::TimestampTzNs => PhysicalType::Int64,
             L::UBigInt | L::Pointer => PhysicalType::UInt64,
             L::UHugeInt => PhysicalType::UInt128,
             L::HugeInt | L::Uuid => PhysicalType::Int128,
@@ -506,9 +695,9 @@ impl LogicalType {
             | L::Bit
             | L::Type
             | L::Geometry
-            | L::AggregateState => PhysicalType::Varchar,
+            | L::LegacyAggregateState => PhysicalType::Varchar,
             L::Interval => PhysicalType::Interval,
-            L::Union | L::Variant | L::Struct => PhysicalType::Struct,
+            L::Union | L::Variant | L::Struct | L::Tuple => PhysicalType::Struct,
             L::List | L::Map => PhysicalType::List,
             L::Array => PhysicalType::Array,
             L::Validity => PhysicalType::Bit,
@@ -560,6 +749,7 @@ impl LogicalType {
                 | L::Timestamp
                 | L::TimeTz
                 | L::TimestampTz
+                | L::TimestampTzNs
                 | L::TimestampSec
                 | L::TimestampMs
                 | L::TimestampNs
@@ -584,14 +774,20 @@ impl LogicalType {
         )
     }
 
-    /// Whether this is a LIST, MAP, STRUCT, UNION, ARRAY or VARIANT.
+    /// Whether this is a LIST, MAP, STRUCT, TUPLE, UNION, ARRAY or VARIANT.
     pub const fn is_nested(&self) -> bool {
         use LogicalTypeId as L;
         matches!(
             self.id,
-            L::List | L::Map | L::Struct | L::Union | L::Array | L::Variant
+            L::List | L::Map | L::Struct | L::Tuple | L::Union | L::Array | L::Variant
         )
     }
+}
+
+/// Whether a struct's members all lack names: such a struct is a TUPLE
+/// (`StructType::AllUnnamed`; an empty struct is not).
+pub fn all_unnamed(children: &[(ByteString, LogicalType)]) -> bool {
+    !children.is_empty() && children.iter().all(|(name, _)| name.is_empty())
 }
 
 /// Whether `info` is a STRING or GENERIC info, whose contents do not take part in equality
@@ -687,9 +883,10 @@ impl LogicalType {
                 write!(f, "{}[ANY]", info.child_type)
             }
             (L::Array, Some(TypeInfo::Array(info))) => write!(f, "{}[{}]", info.child_type, info.size),
-            (L::Struct, Some(TypeInfo::Struct(info))) => {
-                f.write_bytes("STRUCT(")?;
-                write_fields(f, &info.child_types, !self.is_unnamed_struct())
+            (L::Struct | L::Tuple, Some(TypeInfo::Struct(info))) if !info.child_types.is_empty() => {
+                let tuple = self.id == L::Tuple;
+                f.write_bytes(if tuple { "TUPLE(" } else { "STRUCT(" })?;
+                write_fields(f, &info.child_types, !tuple)
             }
             (L::Union, Some(TypeInfo::Struct(info))) => {
                 f.write_bytes("UNION(")?;
@@ -708,7 +905,7 @@ impl LogicalType {
             (L::Template, Some(TypeInfo::Template(info))) => f.write_bytes(&info.name),
             (L::Template, None) => f.write_bytes("T"),
             // `AggregateStateType::GetTypeName`.
-            (L::AggregateState, Some(TypeInfo::AggregateState(info))) => {
+            (L::LegacyAggregateState, Some(TypeInfo::AggregateState(info))) => {
                 write!(f, "AGGREGATE_STATE<{}(", info.function_name)?;
                 for (i, argument) in info.bound_argument_types.iter().enumerate() {
                     if i > 0 {
@@ -718,7 +915,7 @@ impl LogicalType {
                 }
                 write!(f, ")::{}>", info.return_type)
             }
-            (L::AggregateState, None) => f.write_bytes("AGGREGATE_STATE<?>"),
+            (L::LegacyAggregateState, None) => f.write_bytes("AGGREGATE_STATE<?>"),
             (L::Geometry, Some(TypeInfo::Geo(info))) if !info.crs.definition.is_empty() => {
                 write!(f, "GEOMETRY({})", write_quoted(&info.crs.definition, '\''))
             }
@@ -750,8 +947,11 @@ impl roastedduck_common::byte_format::NativeByteFormat for LogicalType {
 }
 impl fmt::Display for LogicalType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A name read from a file can be any bytes: shown lossily rather than failing (a
+        // `Display` error makes `to_string` and `format!` panic). Byte-exact text comes
+        // from `to_bytes`.
         let bytes = self.to_bytes();
-        f.write_str(bytes.to_str().map_err(|_| fmt::Error)?)
+        f.write_str(&String::from_utf8_lossy(bytes.as_bytes()))
     }
 }
 

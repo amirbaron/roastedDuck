@@ -33,6 +33,8 @@ def main():
         return function
 
     free = fn("free", None, pointer)
+    # the extension directory is named after the engine version (`GetVersionDirectoryName`)
+    version_directory = fn("library_version", C.c_char_p)().decode()
     destroy = fn("destroy_result", None, C.POINTER(Result))
     quote = lambda path: str(path).replace("'", "''")
     cases = []
@@ -80,7 +82,7 @@ def main():
                 destroy(C.byref(result))
 
         def destination(directory):
-            return directory / "v1.5.6" / args.platform / "c_only_probe.duckdb_extension"
+            return directory / version_directory / args.platform / "c_only_probe.duckdb_extension"
 
         def stage(directory, version="v1", corrupt=False):
             path = destination(directory)

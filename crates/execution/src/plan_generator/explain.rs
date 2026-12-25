@@ -140,6 +140,7 @@ impl RenderSource for PhysicalRenderNode<'_> {
                 if !plain && let Some(delim) = info.delim_joins.get(&operator_key(op)) {
                     // DuckDB's `PhysicalDelimJoin::ParamsToString`.
                     params.insert("Delim Index".to_owned(), delim.delim_index.to_string());
+                    crate::operator::set_estimated_cardinality(&mut params, estimate);
                     return RenderTreeNode::new(delim.name.to_owned(), params);
                 }
                 RenderTreeNode::new(op.explain_name(), params)
@@ -196,7 +197,14 @@ fn render_physical_plan(
         delim_joins,
     };
     let tree = RenderTree::create(&PhysicalRenderNode::operator(root, info));
-    render(renderer_kind(format), tree)
+    render(renderer_kind(format), tree, &client_renderer_config())
+}
+
+/// The text renderer's options of the client running the statement.
+pub(crate) fn client_renderer_config() -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
+    let client = roastedduck_function::file_system::opener();
+    let settings = client.as_ref().and_then(|client| client.settings());
+    roastedduck_function::text_renderer_config(settings.as_deref())
 }
 
 impl PlanGenerator {
@@ -230,7 +238,14 @@ impl PlanGenerator {
         child: LogicalOperator,
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
-        let logical_plan_opt = child.to_explain_string(explain_format)?;
+        let analyze = explain_type == ExplainType::ExplainAnalyze;
+        let single_plan = explain_format.renders_single_plan();
+        // The optimized plan is rendered only when it is shown.
+        let logical_plan_opt = if analyze || single_plan {
+            roastedduck_common::ByteString::new()
+        } else {
+            child.to_explain_string(explain_format, &client_renderer_config())?
+        };
         let mut child = child;
         if let roastedduck_planner::LogicalKind::Execute { .. } = &child.kind
             && let Some(prepared) = child.children.pop()
@@ -242,19 +257,8 @@ impl PlanGenerator {
             Some(name) => Arc::new(PhysicalUtility { name }),
             None => self.plan(child)?,
         };
-        if explain_type == ExplainType::ExplainAnalyze {
-            let query = self
-                .context
-                .as_ref()
-                .map(|context| context.query.clone())
-                .unwrap_or_default();
-            return Ok(Arc::new(PhysicalExplainAnalyze::new(
-                types,
-                explain_format,
-                query,
-                plan,
-                self.delim_explain.clone(),
-            )));
+        if analyze {
+            return Ok(Arc::new(PhysicalExplainAnalyze::new(types, explain_format, plan)));
         }
         let physical_plan = render_physical_plan(
             plan.as_ref(),
@@ -267,6 +271,7 @@ impl PlanGenerator {
             .as_ref()
             .map_or(ExplainOutput::default(), |context| context.explain_output);
         let rows: Vec<(&str, roastedduck_common::ByteString)> = match output {
+            _ if single_plan => vec![("physical_plan", physical_plan)],
             ExplainOutput::OptimizedOnly => vec![("logical_opt", logical_plan_opt)],
             ExplainOutput::PhysicalOnly => vec![("physical_plan", physical_plan)],
             ExplainOutput::All => vec![

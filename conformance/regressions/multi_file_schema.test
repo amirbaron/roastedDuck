@@ -1,0 +1,59 @@
+# name: conformance/regressions/multi_file_schema.test
+# description: Text reader mappings distinguish absent columns from nulls and survive file pruning.
+# group: [regressions]
+
+require json
+
+statement ok
+COPY (SELECT 1 AS a, 'x' AS b UNION ALL SELECT NULL, 'z') TO '{TEST_DIR}/with.csv';
+
+statement ok
+COPY (SELECT 'd' AS b) TO '{TEST_DIR}/without.csv';
+
+query II
+SELECT id, label FROM read_csv(['{TEST_DIR}/with.csv', '{TEST_DIR}/without.csv'],
+    schema=MAP {'A':{name:'id',type:'INTEGER',default_value:42}, 'b':{name:'label',type:'VARCHAR',default_value:NULL}})
+ORDER BY label;
+----
+42	d
+1	x
+NULL	z
+
+query I
+SELECT * FROM read_csv('{TEST_DIR}/with.csv', schema=MAP {0:{name:'id',type:'INTEGER',default_value:42}});
+----
+42
+42
+
+statement ok
+COPY (SELECT 1 AS a, 'x' AS b UNION ALL SELECT NULL, 'z') TO '{TEST_DIR}/with.json';
+
+statement ok
+COPY (SELECT 'd' AS b) TO '{TEST_DIR}/without.json';
+
+statement ok
+CREATE VIEW mapped AS SELECT id, label, filename FROM read_json(['{TEST_DIR}/with.json','{TEST_DIR}/without.json'],
+    schema=MAP {'a':{name:'id',type:'INTEGER',default_value:42}, 'b':{name:'label',type:'VARCHAR',default_value:NULL}},
+    filename=true);
+
+query II
+SELECT id, label FROM mapped ORDER BY label;
+----
+42	d
+1	x
+NULL	z
+
+query I
+SELECT id FROM mapped WHERE filename = '{TEST_DIR}/without.json';
+----
+42
+
+query II
+COPY (SELECT 1 AS a, 'x' AS a, 3 AS a_1) TO '{TEST_DIR}/duplicates.json' (RETURN_COLUMN_TYPES);
+----
+1	[{'name': a, 'type': INTEGER}, {'name': a_1, 'type': VARCHAR}, {'name': a_1_1, 'type': INTEGER}]
+
+query III
+SELECT a, a_1, a_1_1 FROM read_json('{TEST_DIR}/duplicates.json');
+----
+1	x	3

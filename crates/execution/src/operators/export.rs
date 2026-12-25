@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roastedduck_ast::keyword::write_optionally_quoted_bytes as write_optionally_quoted;
 
 use roastedduck_catalog::{Catalog, Transaction};
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_planner::operator::LogicalExport;
 use roastedduck_types::{DataChunk, LogicalType, Value};
@@ -54,15 +55,20 @@ impl PhysicalExport {
     /// `WriteCatalogEntries`.
     fn schema_sql(&self) -> Result<ByteString> {
         let mut result = ByteString::new();
-        for info in roastedduck_catalog::checkpoint::export_create_infos(
+        for mut info in roastedduck_catalog::checkpoint::export_create_infos(
             &self.catalog,
             &self.transaction,
             &self.client,
         )? {
-            if let Some(sql) = info.to_sql() {
-                result.push_bytes(&sql);
-                result.push_bytes(";\n");
-            }
+            // Rendering grows the stack itself; dropping the copied trees recurses along them.
+            let stack = roastedduck_ast::visit::create_info_depth(&mut info).stack_size();
+            roastedduck_common::stack::grow_to(stack, || {
+                if let Some(sql) = info.to_sql() {
+                    result.push_bytes(&sql);
+                    result.push_bytes(";\n");
+                }
+                drop(info);
+            });
         }
         result.push(b'\n');
         Ok(result)
@@ -74,9 +80,13 @@ impl PhysicalExport {
         let mut result = ByteString::new();
         for table in &export.tables {
             result.push_bytes("COPY ");
-            if table.schema_name != "main" && !table.schema_name.is_empty() {
-                result.push_bytes(write_optionally_quoted(&table.schema_name));
-                result.push(b'.');
+            // The table by its schema path (`QualifiedName::ToString` without the catalog and
+            // the default schema).
+            if table.schema_name != roastedduck_ast::SchemaKey::main() && !table.schema_name.is_empty() {
+                for schema in table.schema_name.path() {
+                    result.push_bytes(write_optionally_quoted(&schema));
+                    result.push(b'.');
+                }
             }
             let file_path = table.file_path.replace_byte(b'\\', b"/");
             let _ = byte_write!(
@@ -87,7 +97,14 @@ impl PhysicalExport {
                 export.format
             );
             let mut options = export.options.clone();
-            if export.format == "csv" {
+            if export.format.eq_ignore_ascii_case(b"csv") {
+                // The writer quotes empty strings, leaving SQL NULL unquoted.
+                if !options
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("allow_quoted_nulls"))
+                {
+                    result.push_bytes(", allow_quoted_nulls false");
+                }
                 options.retain(|(name, _)| !name.eq_ignore_ascii_case("force_not_null"));
                 if !table.not_null_columns.is_empty() {
                     options.push((
@@ -125,17 +142,7 @@ impl PhysicalExport {
 
 fn write_file(path: &[u8], contents: &[u8]) -> Result<()> {
     roastedduck_function::file_system::verify_can_write(path)?;
-    if roastedduck_function::registered_files::lookup(path).is_none() {
-        return std::fs::write(roastedduck_function::file_system::native_path(path)?, contents).map_err(
-            |error| {
-                Error::new_bytes(
-                    ErrorKind::Io,
-                    roastedduck_common::byte_format!("Cannot open file \"{path}\": {error}"),
-                )
-            },
-        );
-    }
-    let mut output = roastedduck_function::registered_files::Output::create(path)?;
+    let mut output = roastedduck_function::registered_files::Output::create(path, Some(FileLock::Write))?;
     output
         .write_all(contents)
         .and_then(|()| output.flush())

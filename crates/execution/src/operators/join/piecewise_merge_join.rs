@@ -6,10 +6,11 @@ use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::join_filter::RangeFilters;
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
 use roastedduck_row::sort::{ExternalBlockIteratorState, SortKey, SortedRun};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, ValidityMask};
@@ -32,10 +33,12 @@ use crate::{
 /// A range join through sorted inputs; see the module docs.
 #[derive(Debug)]
 pub struct PhysicalPiecewiseMergeJoin {
+    filters: Vec<JoinFilter>,
     types: Vec<LogicalType>,
     join_type: JoinType,
     /// The conditions, range conditions first.
     conditions: Vec<JoinCondition>,
+    predicate: Option<Expression>,
     /// Whether the first condition sorts descending (`>`/`>=`).
     descending: bool,
     left_types: Vec<LogicalType>,
@@ -53,7 +56,18 @@ impl PhysicalPiecewiseMergeJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
-        let conditions = reorder_range_conditions(conditions);
+        Self::with_filters(types, join_type, conditions, left, right, Vec::new())
+    }
+
+    pub(crate) fn with_filters(
+        types: Vec<LogicalType>,
+        join_type: JoinType,
+        conditions: Vec<JoinCondition>,
+        left: PhysicalRef,
+        right: PhysicalRef,
+        mut filters: Vec<JoinFilter>,
+    ) -> Result<Self> {
+        let conditions = reorder_range_conditions(conditions, &mut filters);
         let mut descending = false;
         for (index, condition) in conditions.iter().enumerate() {
             match condition.comparison {
@@ -73,13 +87,20 @@ impl PhysicalPiecewiseMergeJoin {
         }
         Ok(Self {
             types,
+            filters,
             join_type,
             conditions,
+            predicate: None,
             descending,
             left_types: left.types().to_vec(),
             right_types: right.types().to_vec(),
             children: [left, right],
         })
+    }
+
+    pub(crate) fn with_predicate(mut self, predicate: Option<Expression>) -> Self {
+        self.predicate = predicate;
+        self
     }
 
     fn left_expressions(&self) -> Vec<Expression> {
@@ -197,6 +218,7 @@ impl PhysicalPiecewiseMergeJoin {
                     payload,
                     output,
                     Some(&found_match),
+                    None,
                     rhs.has_null.load(Ordering::Relaxed) > 0,
                 );
             }
@@ -329,6 +351,15 @@ impl PhysicalPiecewiseMergeJoin {
                         select_join_tail(self.conditions[index].comparison, &left, &right, sel.len())?;
                     sel = passing.iter().map(|&i| sel[i as usize]).collect();
                 }
+            }
+            if let Some(predicate) = &mut state.predicate {
+                super::range_join::filter_candidate_pairs(
+                    predicate,
+                    &state.lhs_payload,
+                    Some(&state.lsel),
+                    &rhs_input,
+                    &mut sel,
+                )?;
             }
             let left_rows: Vec<u32> = sel.iter().map(|&i| state.lsel[i as usize]).collect();
             for &row in &left_rows {
@@ -474,6 +505,10 @@ fn merge_join_complex_blocks<K: SortKey>(
 }
 
 impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
+    fn join_filters(&self) -> &[JoinFilter] {
+        &self.filters
+    }
+
     fn name(&self) -> &'static str {
         "PIECEWISE_MERGE_JOIN"
     }
@@ -482,6 +517,9 @@ impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
     }
     fn children(&self) -> &[PhysicalRef] {
         &self.children
+    }
+    fn preallocate_output(&self) -> bool {
+        false
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
@@ -503,28 +541,38 @@ impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.predicate.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 
 /// The sorted right side (DuckDB's `MergeJoinGlobalState`).
 #[derive(Debug)]
 pub struct MergeJoinGlobalState {
+    filters: std::sync::Mutex<RangeFilters>,
     table: SortedTable,
 }
 
 impl Sink for PhysicalPiecewiseMergeJoin {
     type Global = MergeJoinGlobalState;
-    type Local = LocalSortedTable;
+    type Local = (LocalSortedTable, RangeFilters);
 
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<MergeJoinGlobalState> {
         Ok(MergeJoinGlobalState {
+            filters: std::sync::Mutex::new(RangeFilters::new(&self.filters)),
             table: self.sorted_table(ctx, &self.right_types)?,
         })
     }
 
     fn local_sink_state(&self, _: &ExecutionContext, global: &MergeJoinGlobalState) -> Result<Self::Local> {
-        Ok(LocalSortedTable::new(&global.table, self.right_expressions()))
+        Ok((
+            LocalSortedTable::new(&global.table, self.right_expressions()),
+            RangeFilters::new(&self.filters),
+        ))
     }
 
     fn sink(
@@ -534,15 +582,22 @@ impl Sink for PhysicalPiecewiseMergeJoin {
         global: &MergeJoinGlobalState,
         local: &mut Self::Local,
     ) -> Result<SinkResult> {
-        local.sink(&global.table, chunk, &self.conditions)?;
+        local.0.sink(&global.table, chunk, &self.conditions)?;
+        local.1.update(&self.filters, &local.0.keys);
         Ok(SinkResult::NeedMoreInput)
     }
 
     fn combine(&self, _: &ExecutionContext, global: &MergeJoinGlobalState, local: Self::Local) -> Result<()> {
-        global.table.combine(local)
+        local.1.combine(&global.filters);
+        global.table.combine(local.0)
     }
 
     fn finalize(&self, _: &ExecutionContext, global: &mut MergeJoinGlobalState) -> Result<SinkFinalize> {
+        global
+            .filters
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publish(&self.filters, &self.conditions, std::ptr::from_ref(self).addr())?;
         global.table.finalize()?;
         if propagates_build_side(self.join_type) {
             // FULL/RIGHT OUTER joins mark every right row's matches.
@@ -591,12 +646,17 @@ pub struct MergeJoinProbeState {
     lsel: Vec<u32>,
     rsel: Vec<u32>,
     rhs_executor: ExpressionExecutor,
+    predicate: Option<ExpressionExecutor>,
     decode_buffer: Vec<u8>,
 }
 
 impl Operator for PhysicalPiecewiseMergeJoin {
     type Global = SinkState;
     type Local = MergeJoinProbeState;
+
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
 
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal("merge join probe requires its sink state"))
@@ -637,6 +697,10 @@ impl Operator for PhysicalPiecewiseMergeJoin {
             lsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             rsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             rhs_executor: ExpressionExecutor::new(self.right_expressions()),
+            predicate: self
+                .predicate
+                .clone()
+                .map(|expr| ExpressionExecutor::new(vec![expr])),
             decode_buffer: Vec::new(),
         })
     }

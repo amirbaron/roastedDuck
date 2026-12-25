@@ -1,7 +1,7 @@
 //! The compressed materialization functions (DuckDB's
 //! `function/scalar/compressed_materialization`): `__internal_compress_integral_*`,
-//! `__internal_decompress_integral_*`, `__internal_compress_string_*` and
-//! `__internal_decompress_string`.
+//! `__internal_decompress_integral_*`, `__internal_compress_string_*`,
+//! `__internal_decompress_string` and the POINT geometry codecs.
 //!
 //! The optimizer inserts them around materializing operators to shrink integers (by
 //! subtracting the column minimum) and short strings (packed into an unsigned integer
@@ -438,6 +438,77 @@ fn string_decompress_set() -> ScalarFunctionSet {
     set
 }
 
+const POINT_HEADER: [u8; 5] = [1, 1, 0, 0, 0];
+
+/// A WKB POINT-XY has a constant little-endian header followed by the
+/// coordinate bytes. Treat those bytes as a big-endian unsigned integer
+/// so integer ordering matches the original byte order, including NaNs.
+fn pack_point(bytes: &[u8]) -> Result<u128> {
+    bytes.strip_prefix(&POINT_HEADER)
+        .and_then(|v| <[u8; 16]>::try_from(v).ok())
+        .map(u128::from_be_bytes)
+        .ok_or_else(|| Error::invalid_input(
+            "Expected only 2D POINT geometries based on the column statistics, but encountered a different geometry - the statistics might be corrupt",
+        ))
+}
+
+fn unpack_point(value: u128) -> [u8; 21] {
+    let mut bytes = [0; 21];
+    bytes[..5].copy_from_slice(&POINT_HEADER);
+    bytes[5..].copy_from_slice(&value.to_be_bytes());
+    bytes
+}
+
+fn geometry_functions() -> [ScalarFunctionSet; 2] {
+    let name = "__internal_compress_geometry_point";
+    let mut compress = ScalarFunctionSet::new(name);
+    compress.add(internal(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::GEOMETRY],
+            LogicalType::UHUGEINT,
+            |args, _, out| {
+                let input = args.column(0);
+                out.reset_flat(args.len());
+                for i in 0..args.len() {
+                    if input.is_null(i) {
+                        out.set_null(i);
+                    } else {
+                        out.values_mut::<u128>()[i] = pack_point(input.string_bytes(i))?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .fallible(),
+        Arc::new(serialize_compress),
+    ));
+    let name = "__internal_decompress_geometry_point";
+    let mut decompress = ScalarFunctionSet::new(name);
+    decompress.add(internal(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::UHUGEINT],
+            LogicalType::GEOMETRY,
+            |args, _, out| {
+                let input = args.column(0).unified::<u128>();
+                out.reset_flat(args.len());
+                for i in 0..args.len() {
+                    if let Some(value) = input.get(i) {
+                        let point = out.add_string(&unpack_point(value));
+                        out.values_mut::<StringT>()[i] = point;
+                    } else {
+                        out.set_null(i);
+                    }
+                }
+                Ok(())
+            },
+        ),
+        Arc::new(serialize_compress),
+    ));
+    [compress, decompress]
+}
+
 /// Every compressed materialization function set.
 pub fn compressed_materialization_functions() -> Vec<ScalarFunctionSet> {
     let mut sets = Vec::new();
@@ -472,6 +543,7 @@ pub fn compressed_materialization_functions() -> Vec<ScalarFunctionSet> {
         sets.push(integral_decompress_set(&result));
     }
     sets.push(string_decompress_set());
+    sets.extend(geometry_functions());
     sets
 }
 
@@ -497,6 +569,25 @@ mod tests {
             8 => decompress_string::<8>(value, heap),
             _ => decompress_string::<16>(value, heap),
         }
+    }
+
+    #[test]
+    fn point_round_trip_checks_shape_and_preserves_byte_order() -> Result<()> {
+        for key in [0, 1, 256, u128::MAX, 0x0000_0000_0000_f87f_0000_0000_0000_f87f] {
+            let bytes = unpack_point(key);
+            assert_eq!(pack_point(&bytes)?, key);
+            if key < u128::MAX {
+                assert!(bytes < unpack_point(key + 1));
+            }
+        }
+        let mut bytes = unpack_point(0);
+        assert!(pack_point(&bytes[..20]).is_err());
+        bytes[1] = 2;
+        assert!(pack_point(&bytes).is_err());
+        bytes[1] = 1;
+        bytes[0] = 0;
+        assert!(pack_point(&bytes).is_err());
+        Ok(())
     }
 
     #[test]

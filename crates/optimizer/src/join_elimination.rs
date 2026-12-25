@@ -37,6 +37,15 @@ impl PipeInfo {
             ref_table_ids: self.ref_table_ids.clone(),
         }
     }
+
+    /// Adds the tables whose columns the expressions of `op` read.
+    fn reference_columns(&mut self, op: &mut LogicalOperator) {
+        op.for_each_expression_mut(|expression| {
+            visit_column_refs(expression, &mut |column| {
+                self.ref_table_ids.insert(column.binding.table_index);
+            });
+        });
+    }
 }
 
 /// Where a pipe's walk stopped at a comparison join: its depth below the pipe's root and
@@ -83,18 +92,14 @@ fn walk_chain(
 ) {
     if op.operator_type() == LogicalOperatorType::LogicalComparisonJoin {
         if depth > 0 {
-            *join_point = Some(JoinPoint {
-                depth,
-                inherited: info.child(),
-            });
+            // The joins below must keep the columns this join's conditions read.
+            let mut inherited = info.child();
+            inherited.reference_columns(op);
+            *join_point = Some(JoinPoint { depth, inherited });
         }
         return;
     }
-    op.for_each_expression_mut(|expression| {
-        visit_column_refs(expression, &mut |column| {
-            info.ref_table_ids.insert(column.binding.table_index);
-        });
-    });
+    info.reference_columns(op);
     match &op.kind {
         LogicalKind::Distinct {
             distinct_type: DistinctType::Distinct,
@@ -132,10 +137,22 @@ fn walk_chain(
             }
         }
         LogicalKind::Get(get) if !get.table_filters.is_empty() => info.has_filter = true,
+        // Row selection and window results depend on multiplicity before
+        // any DISTINCT above this operator can remove duplicates.
+        LogicalKind::Limit { .. }
+        | LogicalKind::TopN { .. }
+        | LogicalKind::Sample { .. }
+        | LogicalKind::Window { .. } => info.distinct_groups.clear(),
         _ => {}
     }
     if op.children.len() == 1 {
+        // UNNEST may emit several rows for one key. Only uniqueness
+        // established above it remains valid for its parent.
+        let above = matches!(op.kind, LogicalKind::Unnest { .. }).then(|| info.distinct_groups.clone());
         walk_chain(&mut op.children[0], info, depth + 1, join_point);
+        if let Some(groups) = above {
+            info.distinct_groups = groups;
+        }
     } else {
         for child in &mut op.children {
             process_pipe(child, info.child());

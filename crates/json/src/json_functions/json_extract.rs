@@ -88,16 +88,22 @@ pub(crate) fn read_overloads(
 
 /// `JSONFunctions::GetExtractFunction`.
 pub(crate) fn extract_functions() -> ScalarFunctionSet {
-    read_overloads("json_extract", &json_type(), extract, extract_many, true)
+    crate::json_functions::fallible_unless_json_at_index(read_overloads(
+        "json_extract",
+        &json_type(),
+        extract,
+        extract_many,
+        true,
+    ))
 }
 
 /// `JSONFunctions::GetExtractStringFunction`.
 pub(crate) fn extract_string_functions() -> ScalarFunctionSet {
-    read_overloads(
+    crate::json_functions::fallible_unless_json_at_index(read_overloads(
         "json_extract_string",
         &LogicalType::VARCHAR,
         extract_string,
         extract_string_many,
         true,
-    )
+    ))
 }

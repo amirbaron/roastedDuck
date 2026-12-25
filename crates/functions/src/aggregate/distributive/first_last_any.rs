@@ -6,7 +6,10 @@
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, Vector};
 
@@ -99,7 +102,14 @@ impl<K: StoredKind, const LAST: bool, const SKIP_NULLS: bool> Aggregate for Firs
     }
 
     fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
-        if source.is_set && (LAST || !target.is_set) {
+        if K::FIXED_SIZE {
+            // DuckDB's `FirstFunction::Combine` (fixed-size values): a target that is set
+            // is kept, for `last` too (`combine_aggr` of `last` states keeps the first).
+            if !target.is_set {
+                target.clone_from(source);
+            }
+        } else if source.is_set && (LAST || !target.is_set) {
+            // `FirstFunctionStringBase::Combine` (strings and sort keys)
             target.clone_from(source);
         }
         Ok(())
@@ -118,6 +128,42 @@ impl<K: StoredKind, const LAST: bool, const SKIP_NULLS: bool> Aggregate for Firs
             result.set_null(row);
             Ok(())
         }
+    }
+
+    // 2.0.1 `FirstState::STATE_TYPE = OptionalStateType<StructStateType<OptionalStateType<
+    // StateTypedValue<T, StateReturnType>>>>`: NULL before the first row, then
+    // `{'value': v}` with a possibly NULL value of the return type.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(LogicalType::struct_type(vec![(
+            "value".into(),
+            input.return_type.clone(),
+        )])))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        K::export(states, &mut struct_fields_mut(result)?[0], |state| {
+            state.value.as_ref()
+        })?;
+        states.null_unless(result, |state| state.is_set);
+        Ok(())
+    }
+
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        let fields = states.fields(values)?;
+        K::import(states, &fields[0], |state, value| {
+            state.is_set = true;
+            state.value = value;
+        })
     }
 }
 

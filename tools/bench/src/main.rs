@@ -19,7 +19,7 @@
 //! a fresh `bench-driver` process (peak RSS from `wait4`); caches (`CALL dbgen(...)`
 //! databases, generated files) are built first in a separate, unmeasured process.
 //! Generated data lives under `target/bench` (`--work-dir`, `ROASTEDDUCK_BENCH_DIR`); the
-//! DuckDB tree defaults to `.context/duckdb-download/duckdb-1.5.6` (`--duckdb-src`,
+//! DuckDB tree defaults to `.context/artifacts/duckdb-src/duckdb-2.0.1` (`--duckdb-src`,
 //! `DUCKDB_SRC`).
 
 use std::collections::BTreeMap;
@@ -118,7 +118,7 @@ struct Selector {
     /// Benchmark argument overrides (DuckDB's `--<name> <value>`), e.g. `--arg sf=10`.
     #[arg(long = "arg", value_parser = parse_key_value)]
     arguments: Vec<(String, String)>,
-    /// The DuckDB 1.5.6 source tree with a release build.
+    /// The DuckDB 2.0.1 source tree with a release build.
     #[arg(long, env = "DUCKDB_SRC")]
     duckdb_src: Option<PathBuf>,
     /// Scratch directory for generated data, downloads and logs.
@@ -207,7 +207,7 @@ impl Selector {
         let src = self
             .duckdb_src
             .clone()
-            .unwrap_or_else(|| repo_root().join(".context/duckdb-download/duckdb-1.5.6"));
+            .unwrap_or_else(|| repo_root().join(".context/artifacts/duckdb-src/duckdb-2.0.1"));
         if src.join("benchmark").is_dir() {
             Ok(src)
         } else {

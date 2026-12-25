@@ -32,13 +32,57 @@ pub struct BloomFilter {
 }
 
 impl BloomFilter {
+    /// The bits of a filter for `rows` keys (`GetNumberOfSectors` times 64), the budget
+    /// of a prefix-range filter in its place (`BloomFilterBitBudget`).
+    pub fn bit_budget(rows: u64) -> u64 {
+        rows.saturating_mul(MIN_NUM_BITS_PER_KEY)
+            .clamp(MIN_NUM_BITS, MAX_NUM_SECTORS << LOG_SECTOR_SIZE)
+            .next_power_of_two()
+    }
+
     /// A filter sized for `rows` keys (`BloomFilter::Initialize`).
     pub fn new(rows: u64) -> Self {
-        let min_bits = MIN_NUM_BITS.max(rows.saturating_mul(MIN_NUM_BITS_PER_KEY));
-        let num_sectors = (min_bits.next_power_of_two() >> LOG_SECTOR_SIZE).min(MAX_NUM_SECTORS);
+        let num_sectors = Self::bit_budget(rows) >> LOG_SECTOR_SIZE;
         Self {
             sectors: (0..num_sectors).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    /// DuckDB 2.0.1's `BloomFilter::Seal`. Fold spare sectors into
+    /// their lower-bit aliases only while the estimated false positive
+    /// rate stays within the original target. Do not publish a saturated
+    /// filter. Exclusive access ensures all writers have finished.
+    #[allow(clippy::cast_precision_loss, reason = "ratio of set bits")]
+    pub(crate) fn seal(&mut self) -> bool {
+        let bits_set: u64 = self
+            .sectors
+            .iter()
+            .map(|s| u64::from(s.load(Ordering::Relaxed).count_ones()))
+            .sum();
+        let mut size = self.sectors.len();
+        let mut density = bits_set as f64 / ((size as u64) << LOG_SECTOR_SIZE) as f64;
+        if density > 0.0 {
+            let target = 1.0 - (-f64::from(N_BITS) / MIN_NUM_BITS_PER_KEY as f64).exp();
+            while size as u64 > MIN_NUM_BITS >> LOG_SECTOR_SIZE {
+                let folded = 1.0 - (1.0 - density).powi(2);
+                if folded > target {
+                    break;
+                }
+                density = folded;
+                size /= 2;
+            }
+            if size < self.sectors.len() {
+                let mut sectors = std::mem::take(&mut self.sectors).into_vec();
+                for i in size..sectors.len() {
+                    let bits = *sectors[i].get_mut();
+                    *sectors[i & (size - 1)].get_mut() |= bits;
+                }
+                sectors.truncate(size);
+                self.sectors = sectors.into_boxed_slice();
+            }
+        }
+        density.powf(f64::from(N_BITS))
+            < f64::from(roastedduck_storage::table_filter::SelectivityOptionalFilter::BF_THRESHOLD)
     }
 
     /// The bits of `hash` within its sector (`GetMask`): the low six bits of each of the
@@ -210,5 +254,39 @@ impl ExpressionFilter for BloomTableFilter {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealing_preserves_keys_across_folded_sectors() {
+        let mut filter = BloomFilter::new(1_000_000);
+        let keys = (0..256_u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect::<Vec<_>>();
+        for &key in &keys {
+            filter.insert(key);
+        }
+        let original = filter.sectors.len();
+        assert!(filter.seal());
+        assert!(filter.sectors.len().is_power_of_two());
+        assert!(filter.sectors.len() < original);
+        assert!(keys.iter().all(|&key| filter.lookup(key)));
+    }
+
+    #[test]
+    fn saturated_filters_are_not_published_and_estimates_cannot_overflow() {
+        let mut filter = BloomFilter::new(1);
+        for sector in &mut filter.sectors {
+            *sector.get_mut() = u64::MAX;
+        }
+        assert!(!filter.seal());
+        assert_eq!(
+            BloomFilter::bit_budget(u64::MAX),
+            MAX_NUM_SECTORS << LOG_SECTOR_SIZE
+        );
     }
 }

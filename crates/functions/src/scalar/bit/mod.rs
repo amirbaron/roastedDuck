@@ -1,5 +1,5 @@
 //! Bit string functions (DuckDB's `core_functions/scalar/bit/bitstring.cpp`):
-//! `bitstring`, `get_bit`, `set_bit` and `bit_position`.
+//! `bitstring`, `bitstring_byte_comparable`, `get_bit`, `set_bit` and `bit_position`.
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{ScalarFunction, ScalarFunctionSet};
@@ -7,7 +7,7 @@ use roastedduck_types::LogicalType;
 use roastedduck_types::bit::{bit_length, text_stored_len};
 
 use crate::bitstring::{finalize, get_bit, set_bit, zeros};
-use crate::scalar::executor::{Str, StrOut, binary, ternary};
+use crate::scalar::executor::{Str, StrOut, binary, ternary, unary};
 
 /// Validates `n` as a bit index of `bits` (DuckDB's range check in `GetBitOperator`).
 fn bit_index(bits: &[u8], n: i32) -> Result<usize> {
@@ -64,25 +64,17 @@ fn bitstring_from_bits(input: &[u8], n: i32, out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
-/// The 1-based position of `substring` in `bits`, or 0 (DuckDB's `Bit::BitPosition`).
-/// Like DuckDB the scan does not backtrack after a partial match.
+/// The 1-based position of the first occurrence of `substring` in `bits`, or 0 (2.0.1
+/// `Bit::BitPosition`).
 fn bit_position(substring: &[u8], bits: &[u8]) -> i32 {
-    if substring.len() > bits.len() {
+    let substring_length = bit_length(substring);
+    let bits_length = bit_length(bits);
+    if substring_length > bits_length {
         return 0;
     }
-    let substring_length = bit_length(substring);
-    let mut matched = 0;
-    for i in 0..bit_length(bits) {
-        if get_bit(bits, i) == get_bit(substring, matched) {
-            matched += 1;
-            if matched == substring_length {
-                return i32::try_from(i + 2 - substring_length).unwrap_or(i32::MAX);
-            }
-        } else {
-            matched = 0;
-        }
-    }
-    0
+    (0..=bits_length - substring_length)
+        .find(|&start| (0..substring_length).all(|i| get_bit(bits, start + i) == get_bit(substring, i)))
+        .map_or(0, |start| i32::try_from(start + 1).unwrap_or(i32::MAX))
 }
 
 /// `bitstring(VARCHAR|BIT, INTEGER) -> BIT`.
@@ -105,6 +97,31 @@ pub fn bitstring_functions() -> ScalarFunctionSet {
             },
         ));
     }
+    set.fallible()
+}
+
+/// The key bytes of a zero and a one bit: above the BLOB escape range while keeping 0 < 1
+/// (2.0.1 `BIT_SORT_KEY_ZERO` / `BIT_SORT_KEY_ONE`).
+const SORT_KEY_ZERO: u8 = 2;
+const SORT_KEY_ONE: u8 = 3;
+
+/// `bitstring_byte_comparable(BIT) -> BLOB`: one key byte per bit, so bit strings compare
+/// bit by bit with a shorter prefix first (2.0.1 `BitStringSortKeyFun`, the BIT collation).
+pub fn bitstring_byte_comparable_functions() -> ScalarFunctionSet {
+    let mut set = ScalarFunctionSet::new("bitstring_byte_comparable");
+    set.add(ScalarFunction::new(
+        "bitstring_byte_comparable",
+        vec![LogicalType::BIT],
+        LogicalType::BLOB,
+        |args, _, result| {
+            unary::<Str, StrOut>(args, result, |bits, out| {
+                let len = bit_length(bits);
+                out.reserve(len);
+                out.extend((0..len).map(|i| if get_bit(bits, i) { SORT_KEY_ONE } else { SORT_KEY_ZERO }));
+                Ok(true)
+            })
+        },
+    ));
     set
 }
 
@@ -122,7 +139,7 @@ pub fn get_bit_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `set_bit(BIT, INTEGER, INTEGER) -> BIT`.
@@ -145,7 +162,7 @@ pub fn set_bit_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// `bit_position(BIT, BIT) -> INTEGER`.
@@ -196,9 +213,12 @@ mod tests {
     }
 
     #[test]
-    fn bit_position_does_not_backtrack() {
+    fn bit_position_finds_the_first_occurrence() {
         assert_eq!(bit_position(&parse("0"), &parse("10")), 2);
         assert_eq!(bit_position(&parse("11"), &parse("0111")), 2);
         assert_eq!(bit_position(&parse("011"), &parse("0010110")), 4);
+        // 2.0.1 backtracks after a partial match.
+        assert_eq!(bit_position(&parse("0011"), &parse("000011")), 3);
+        assert_eq!(bit_position(&parse("0001"), &parse("1")), 0);
     }
 }

@@ -14,7 +14,9 @@ use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
 use crate::aggregate_hashtable::GroupedAggregateHashTable;
-use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef};
+use crate::operator::{
+    ErasedOperator, OrderPreservationType, PhysicalOperator, PhysicalRef, set_estimated_cardinality,
+};
 use crate::window::WindowExpression;
 use crate::window::aggregate_states::WindowAggregateStates;
 use crate::window::collection::copy_into;
@@ -61,46 +63,46 @@ struct LeadLagParameters {
 impl LeadLagParameters {
     const MAX_BUFFER: i64 = STANDARD_VECTOR_SIZE as i64;
 
-    fn compute(wexpr: &WindowExpression) -> Result<Option<Self>> {
+    fn compute(wexpr: &WindowExpression) -> Option<Self> {
         let window = &wexpr.window;
         let mut offset = 1;
         if let Some(expression) = &window.offset_expr {
-            if !expression.is_foldable() {
-                return Ok(None);
+            if expression.has_parameter() || !expression.is_foldable() {
+                return None;
             }
-            let value = ExpressionExecutor::evaluate_scalar(expression)?;
-            if value.is_null() {
-                return Ok(None);
+            // Streamability is speculative. A failing expression must
+            // only raise if a row reaches the window.
+            let value = ExpressionExecutor::evaluate_scalar(expression)
+                .ok()?
+                .default_cast_as(&LogicalType::BIGINT)
+                .ok()?
+                .as_i128()
+                .and_then(|value| i64::try_from(value).ok())?;
+            if value == i64::MIN {
+                return None;
             }
-            let Ok(value) = value.default_cast_as(&LogicalType::BIGINT) else {
-                return Ok(None);
-            };
-            let Some(value) = value.as_i128().and_then(|value| i64::try_from(value).ok()) else {
-                return Ok(None);
-            };
             offset = value;
         }
         // Only offsets within one vector can be streamed.
         if wexpr.expression_type == ExpressionType::WindowLead {
-            offset = offset.wrapping_neg();
+            offset = -offset;
         }
         if offset.unsigned_abs() >= Self::MAX_BUFFER.unsigned_abs() {
-            return Ok(None);
+            return None;
         }
         let default = match &window.default_expr {
             None => Value::null(wexpr.return_type.clone()),
             Some(expression) => {
-                if !expression.is_foldable() {
-                    return Ok(None);
+                if expression.has_parameter() || !expression.is_foldable() {
+                    return None;
                 }
-                let value = ExpressionExecutor::evaluate_scalar(expression)?;
-                match value.default_cast_as(&wexpr.return_type) {
-                    Ok(value) => value,
-                    Err(_) => return Ok(None),
-                }
+                ExpressionExecutor::evaluate_scalar(expression)
+                    .ok()?
+                    .default_cast_as(&wexpr.return_type)
+                    .ok()?
             }
         };
-        Ok(Some(Self { offset, default }))
+        Some(Self { offset, default })
     }
 }
 
@@ -125,6 +127,56 @@ struct LeadLagState {
     prev: Vector,
 }
 
+/// Running `NTH_VALUE` needs only the number of qualifying rows still
+/// missing and the value to repeat after that row arrives. A selected
+/// NULL is final when the call respects NULLs.
+#[derive(Debug)]
+struct NthValueState {
+    remaining: u64,
+    value: Vector,
+    executor: ExpressionExecutor,
+}
+
+impl NthValueState {
+    fn index(wexpr: &WindowExpression) -> Option<u64> {
+        let index = wexpr.window.children.get(1)?;
+        if index.has_parameter() || !index.is_foldable() {
+            return None;
+        }
+        let value = ExpressionExecutor::evaluate_scalar(index).ok()?;
+        u64::try_from(value.as_i128()?.max(0)).ok()
+    }
+
+    fn execute(&mut self, input: &DataChunk, ignore_nulls: bool) -> Result<Vector> {
+        if self.remaining == 0 {
+            return Ok(self.value.clone());
+        }
+        let count = input.len();
+        if !ignore_nulls && self.remaining > count as u64 {
+            self.remaining -= count as u64;
+            return Ok(self.value.clone());
+        }
+        let mut values = DataChunk::default();
+        self.executor.execute(input, &mut values)?;
+        let argument = values.column(0);
+        for row in 0..count {
+            if ignore_nulls && argument.is_null(row) {
+                continue;
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                self.value = Vector::constant(&argument.get_value(row))?;
+                // Split the chunk containing the Nth value. Earlier rows
+                // stay NULL, including those before the first non-NULL.
+                let mut rows = vec![Some(row as u32); count];
+                rows[..row].fill(None);
+                return Ok(argument.select_rows(&rows));
+            }
+        }
+        Ok(self.value.clone())
+    }
+}
+
 /// The state of one function.
 #[derive(Debug)]
 enum FunctionState {
@@ -132,6 +184,7 @@ enum FunctionState {
     Constant(Vector),
     Aggregate(Box<AggregateState>),
     LeadLag(LeadLagState),
+    NthValue(Box<NthValueState>),
     /// Computed from the chunk alone (`row_number`, `last_value`).
     Stateless,
 }
@@ -195,10 +248,28 @@ impl PhysicalStreamingWindow {
             | ExpressionType::WindowRankDense
             | ExpressionType::WindowRowNumber => true,
             // Ignoring NULLs streams only for running frames.
-            ExpressionType::WindowFirstValue => !window.ignore_nulls || running,
-            ExpressionType::WindowLastValue => running,
+            ExpressionType::WindowFirstValue => {
+                // With a moving start even a non-NULL first value may
+                // leave the frame. A preceding end can leave it empty.
+                !expression.is_volatile()
+                    && window.start == WindowBoundary::UnboundedPreceding
+                    && (running
+                        || (!window.ignore_nulls
+                            && matches!(
+                                window.end,
+                                WindowBoundary::CurrentRowRange
+                                    | WindowBoundary::CurrentRowGroups
+                                    | WindowBoundary::UnboundedFollowing
+                            )))
+            }
+            ExpressionType::WindowLastValue => !expression.is_volatile() && running,
+            ExpressionType::WindowNthValue => {
+                running && !expression.is_volatile() && NthValueState::index(&wexpr).is_some()
+            }
             ExpressionType::WindowLag | ExpressionType::WindowLead => {
-                !window.ignore_nulls && LeadLagParameters::compute(&wexpr)?.is_some()
+                !window.ignore_nulls
+                    && LeadLagParameters::compute(&wexpr)
+                        .is_some_and(|params| params.offset >= 0 || !expression.is_volatile())
             }
             _ => false,
         })
@@ -252,10 +323,18 @@ impl PhysicalStreamingWindow {
                         distinct,
                     }))
                 }
+                ExpressionType::WindowNthValue => FunctionState::NthValue(Box::new(NthValueState {
+                    remaining: NthValueState::index(wexpr)
+                        .ok_or_else(|| Error::internal("non-streamable NTH_VALUE in streaming window"))?,
+                    value: Vector::constant_null(wexpr.return_type.clone()),
+                    executor: ExpressionExecutor::new(
+                        window.children.iter().take(1).cloned().collect::<Vec<_>>(),
+                    ),
+                })),
                 ExpressionType::WindowFirstValue | ExpressionType::WindowLastValue => {
                     // The first row's value.
                     let mut executor =
-                        ExpressionExecutor::new(window.children.iter().take(1).cloned().collect());
+                        ExpressionExecutor::new(window.children.iter().take(1).cloned().collect::<Vec<_>>());
                     let mut values = DataChunk::default();
                     executor.execute(input, &mut values)?;
                     FunctionState::Constant(Vector::constant(&values.column(0).get_value(0))?)
@@ -267,7 +346,7 @@ impl PhysicalStreamingWindow {
                     FunctionState::Constant(Vector::constant(&Value::bigint(1))?)
                 }
                 ExpressionType::WindowLag | ExpressionType::WindowLead => {
-                    let parameters = LeadLagParameters::compute(wexpr)?
+                    let parameters = LeadLagParameters::compute(wexpr)
                         .ok_or_else(|| Error::internal("non-streamable LEAD/LAG in a streaming window"))?;
                     let buffered = parameters.offset.unsigned_abs() as usize;
                     if parameters.offset < 0 {
@@ -277,7 +356,9 @@ impl PhysicalStreamingWindow {
                     FunctionState::LeadLag(LeadLagState {
                         offset: parameters.offset,
                         buffered,
-                        executor: ExpressionExecutor::new(window.children.iter().take(1).cloned().collect()),
+                        executor: ExpressionExecutor::new(
+                            window.children.iter().take(1).cloned().collect::<Vec<_>>(),
+                        ),
                         prev,
                     })
                 }
@@ -325,6 +406,7 @@ impl PhysicalStreamingWindow {
                     }
                     result
                 }
+                (_, FunctionState::NthValue(nth)) => nth.execute(&input, wexpr.ignore_nulls())?,
                 (_, FunctionState::LeadLag(lead_lag)) => lead_lag.execute(wexpr, &input, delayed)?,
                 (other, _) => {
                     return Err(Error::not_implemented(format!(
@@ -346,7 +428,8 @@ impl PhysicalStreamingWindow {
         }
         // Ignoring NULLs after a NULL start: look for the first non-NULL value.
         let count = input.len();
-        let mut executor = ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect());
+        let mut executor =
+            ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect::<Vec<_>>());
         let mut values = DataChunk::default();
         executor.execute(input, &mut values)?;
         let argument = values.column(0);
@@ -366,7 +449,8 @@ impl PhysicalStreamingWindow {
 
     fn last_value(wexpr: &WindowExpression, prev: &mut Vector, input: &DataChunk) -> Result<Vector> {
         let count = input.len();
-        let mut executor = ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect());
+        let mut executor =
+            ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect::<Vec<_>>());
         let mut values = DataChunk::default();
         executor.execute(input, &mut values)?;
         let argument = values.column(0).flattened(count);
@@ -406,9 +490,9 @@ impl AggregateState {
             .aggregate
             .as_ref()
             .ok_or_else(|| Error::internal("window aggregate without a function"))?;
-        let bind = roastedduck_function::aggregate::AggregateInput {
-            bind_data: wexpr.window.bind_info.as_deref(),
-        };
+        let bind = roastedduck_function::aggregate::AggregateInput::with_bind_data(
+            wexpr.window.bind_info.as_deref(),
+        );
         // The FILTER mask.
         let mut passes = vec![true; count];
         let mut filtered: Vec<u32> = (0..count as u32).collect();
@@ -554,14 +638,18 @@ impl PhysicalOperator for PhysicalStreamingWindow {
     fn as_operator(&self) -> Option<&dyn ErasedOperator> {
         Some(self)
     }
+    fn operator_order(&self) -> OrderPreservationType {
+        OrderPreservationType::FixedOrder
+    }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
-        let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.alias.as_bytes()).collect();
+        let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.name.as_bytes()).collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projections, b"\n"),
         );
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }

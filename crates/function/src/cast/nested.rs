@@ -9,10 +9,12 @@ use std::borrow::Cow;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_types::format::{NestedQuoting, write_nested_string};
+use roastedduck_types::variant::VariantAccess;
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, ValidityMask, Vector, VectorKind};
 
 use super::executor::cast_rows_to_string;
-use super::{BoundCastInfo, CastFunctionSet, CastParameters};
+use super::{BoundCastInfo, CastFunctionSet, CastParameters, map_keys};
 
 /// A nested source made addressable by row.
 pub(super) struct NestedInput<'a> {
@@ -36,7 +38,7 @@ impl<'a> NestedInput<'a> {
                 rows: count,
                 constant: false,
             },
-            VectorKind::Dictionary | VectorKind::Sequence => Self {
+            VectorKind::Dictionary | VectorKind::Sequence | VectorKind::Shredded => Self {
                 vector: Cow::Owned(source.flattened(count)),
                 rows: count,
                 constant: false,
@@ -79,6 +81,76 @@ pub(super) fn child_quoting(child: &LogicalType) -> Option<NestedQuoting> {
     (!child.is_nested()).then_some(NestedQuoting::Value)
 }
 
+/// 2.0.1 `NestedToVarcharCast::WrapChildCast` (`QuotedChildCast`): the cast of a UNION or VARIANT child
+/// of a nested value to VARCHAR quotes each value's text like a string, unless the value is
+/// NULL, an OBJECT or an ARRAY, whose text is nested already. Other child casts are kept.
+pub(super) fn wrap_child_cast(child_cast: BoundCastInfo, child_type: &LogicalType) -> BoundCastInfo {
+    if !matches!(child_type.id(), LogicalTypeId::Variant | LogicalTypeId::Union) {
+        return child_cast;
+    }
+    BoundCastInfo::new(move |source, result, count, params| {
+        let mut text = Vector::flat(LogicalType::VARCHAR, count.max(1));
+        let all_converted = child_cast.execute(source, &mut text, count, params)?;
+        let text = text.flattened(count);
+        let unquoted = if source.logical_type().id() == LogicalTypeId::Union {
+            union_unquoted_rows(source, count)?
+        } else {
+            variant_unquoted_rows(source, count)?
+        };
+        let written = cast_rows_to_string(&text, result, count, params, |row, out| {
+            let bytes = text.string_bytes(row);
+            if unquoted[row] {
+                out.extend_from_slice(bytes);
+            } else {
+                write_nested_string(bytes, NestedQuoting::Value, out);
+            }
+            Ok(())
+        })?;
+        Ok(all_converted && written)
+    })
+}
+
+/// A UNION member is quoted according to its active type and validity.
+fn union_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
+    let fields = source
+        .struct_children()
+        .ok_or_else(|| missing_child(source.logical_type()))?;
+    let tags = fields
+        .first()
+        .ok_or_else(|| missing_child(source.logical_type()))?;
+    let mut unquoted = vec![true; count];
+    for (row, flag) in unquoted.iter_mut().enumerate() {
+        let slot = source.sel().slot(row);
+        if source.is_null(row) || tags.is_null(slot) {
+            continue;
+        }
+        let tag = usize::from(tags.values::<u8>()[tags.sel().slot(slot)]);
+        let member = fields
+            .get(tag + 1)
+            .ok_or_else(|| Error::internal("invalid UNION member tag"))?;
+        *flag = member.logical_type().is_nested() || member.is_null(slot);
+    }
+    Ok(unquoted)
+}
+
+/// `GetUnquotedRows` of a VARIANT vector: the rows written as they are (NULLs, VARIANT NULLs,
+/// OBJECTs and ARRAYs).
+fn variant_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
+    use roastedduck_types::variant::VariantLogicalType as V;
+    let view = VariantVectorView::new(source)?;
+    (0..count)
+        .map(|row| {
+            let Some(variant) = view.row(row) else {
+                return Ok(true);
+            };
+            Ok(matches!(
+                variant.type_id(0)?,
+                V::VariantNull | V::Object | V::Array
+            ))
+        })
+        .collect()
+}
+
 /// Appends row `row` of the VARCHAR vector `text` as an element of a nested value's text.
 pub(super) fn write_element(text: &Vector, row: usize, quoting: Option<NestedQuoting>, out: &mut Vec<u8>) {
     if text.is_null(row) {
@@ -92,7 +164,23 @@ pub(super) fn write_element(text: &Vector, row: usize, quoting: Option<NestedQuo
     }
 }
 
-/// LIST -> LIST (and MAP -> MAP): the entries are kept, the child vector is cast.
+/// Whether the valid lists hold all `size` child elements exactly once and in order.
+fn covers_child(entries: &[ListEntry], validity: &ValidityMask, size: usize) -> bool {
+    let mut next = 0;
+    for (row, entry) in entries.iter().enumerate() {
+        if validity.is_valid(row) {
+            let elements = entry.range();
+            if elements.start != next {
+                return false;
+            }
+            next = elements.end;
+        }
+    }
+    next == size
+}
+
+/// LIST -> LIST (and MAP -> MAP): the child vector is cast; the entries are kept when they
+/// cover it, and otherwise point at the cast copies of their elements.
 pub(super) fn list_to_list(
     child_cast: &BoundCastInfo,
     source: &Vector,
@@ -104,17 +192,30 @@ pub(super) fn list_to_list(
     let target = result.logical_type().clone();
     let child_type = target.child_type().ok_or_else(|| missing_child(&target))?;
     let (child, size) = input.vector.list_child().ok_or_else(|| missing_child(&target))?;
-    let (new_child, converted) = cast_child(child_cast, child, child_type, size, params)?;
+    let entries = &input.vector.values::<ListEntry>()[..input.rows];
+    let validity = input.vector.validity();
     let mut out = Vector::flat(target.clone(), input.rows);
-    for (entry, source_entry) in out
-        .values_mut::<ListEntry>()
-        .iter_mut()
-        .zip(input.vector.values::<ListEntry>())
-    {
-        *entry = *source_entry;
-    }
-    out.set_validity(input.vector.validity().clone());
-    out.set_list_child(new_child, size);
+    out.set_validity(validity.clone());
+    let converted = if covers_child(entries, validity, size) {
+        let (new_child, converted) = cast_child(child_cast, child, child_type, size, params)?;
+        out.values_mut::<ListEntry>()[..input.rows].copy_from_slice(entries);
+        out.set_list_child(new_child, size);
+        converted
+    } else {
+        // Only elements of a list are cast: the others would cost work and could raise errors.
+        let mut selection = Vec::new();
+        for (row, entry) in out.values_mut::<ListEntry>()[..input.rows].iter_mut().enumerate() {
+            if validity.is_valid(row) {
+                let elements = entries[row].range();
+                *entry = ListEntry::new(selection.len(), elements.len());
+                selection.extend(elements.map(|element| Some(element as u32)));
+            }
+        }
+        let selected = child.select_rows(&selection);
+        let (new_child, converted) = cast_child(child_cast, &selected, child_type, selection.len(), params)?;
+        out.set_list_child(new_child, selection.len());
+        converted
+    };
     *result = input.finish(out);
     Ok(converted)
 }
@@ -217,7 +318,10 @@ fn from_list(
             })
         }
         LogicalTypeId::Varchar => {
-            let child_cast = set.get_cast_function(source_child, &LogicalType::VARCHAR)?;
+            let child_cast = wrap_child_cast(
+                set.get_cast_function(source_child, &LogicalType::VARCHAR)?,
+                source_child,
+            );
             BoundCastInfo::new(move |source, result, count, params| {
                 list_to_varchar(&child_cast, source, result, count, params)
             })
@@ -306,7 +410,7 @@ fn array_to_list(
     Ok(converted)
 }
 
-/// ARRAY -> VARCHAR: `[a, b]`; unlike LIST, elements are never quoted.
+/// ARRAY -> VARCHAR uses the same nested element quoting as LIST.
 fn array_to_varchar(
     child_cast: &BoundCastInfo,
     source: &Vector,
@@ -315,6 +419,10 @@ fn array_to_varchar(
     params: &mut CastParameters,
 ) -> Result<bool> {
     let size = source.logical_type().array_child().map_or(0, |(_, size)| size);
+    let quoting = source
+        .logical_type()
+        .array_child()
+        .and_then(|(ty, _)| child_quoting(ty));
     let mut text = Vector::flat(LogicalType::array(LogicalType::VARCHAR, size), count);
     array_to_array(child_cast, source, &mut text, count, params)?;
     let size = size as usize;
@@ -327,7 +435,7 @@ fn array_to_varchar(
             if i > 0 {
                 out.extend_from_slice(b", ");
             }
-            write_element(child, slot * size + i, None, out);
+            write_element(child, slot * size + i, quoting, out);
         }
         out.push(b']');
         Ok(())
@@ -343,7 +451,10 @@ fn from_array(
     let (source_child, _) = source.array_child().ok_or_else(|| missing_child(source))?;
     Ok(Some(match target.id() {
         LogicalTypeId::Varchar => {
-            let child_cast = set.get_cast_function(source_child, &LogicalType::VARCHAR)?;
+            let child_cast = wrap_child_cast(
+                set.get_cast_function(source_child, &LogicalType::VARCHAR)?,
+                source_child,
+            );
             BoundCastInfo::new(move |source, result, count, params| {
                 array_to_varchar(&child_cast, source, result, count, params)
             })
@@ -424,20 +535,56 @@ fn from_map(
         LogicalTypeId::Map => {
             let target_entry = target.child_type().ok_or_else(|| missing_child(target))?;
             let entry_cast = set.get_cast_function(source_entry, target_entry)?;
+            // Keys keep the validity of the source map unless they are converted.
+            let converts_keys =
+                source.map_key_value().map(|(key, _)| key) != target.map_key_value().map(|(key, _)| key);
             BoundCastInfo::new(move |source, result, count, params| {
-                list_to_list(&entry_cast, source, result, count, params)
+                let converted = list_to_list(&entry_cast, source, result, count, params)?;
+                if converts_keys {
+                    Ok(verify_converted_map(result, count, params)? && converted)
+                } else {
+                    Ok(converted)
+                }
             })
         }
         LogicalTypeId::Varchar => {
             let text_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
             let text_entry = text_type.child_type().ok_or_else(|| missing_child(&text_type))?;
-            let entry_cast = set.get_cast_function(source_entry, text_entry)?;
+            // The key and value casts quote VARIANT text (`WrapChildCast` on the entry fields).
+            let plan = super::structs::StructCastPlan::bind(set, source_entry, text_entry)?
+                .wrap_child_casts_for_varchar(source_entry);
+            let entry_cast = BoundCastInfo::new(move |source, result, count, params| {
+                plan.execute(source, result, count, params)
+            });
             BoundCastInfo::new(move |source, result, count, params| {
                 map_to_varchar(&entry_cast, source, result, count, params)
             })
         }
         _ => return Ok(None),
     }))
+}
+
+/// Distinct source keys can convert to one key, and under `TRY_CAST` to NULL. `result` is the
+/// flat or constant vector written by [`list_to_list`].
+fn verify_converted_map(result: &mut Vector, count: usize, params: &mut CastParameters) -> Result<bool> {
+    let rows = if result.kind() == VectorKind::Constant {
+        1
+    } else {
+        count
+    };
+    let mut validity = result.validity().clone();
+    let (entries, _) = result
+        .list_child()
+        .ok_or_else(|| missing_child(result.logical_type()))?;
+    let keys = entries
+        .struct_children()
+        .and_then(|fields| fields.first())
+        .ok_or_else(|| missing_child(result.logical_type()))?;
+    let valid = map_keys::verify(keys, &result.values::<ListEntry>()[..rows], &mut validity, params)?;
+    if !valid {
+        result.set_validity(validity);
+    }
+    Ok(valid)
 }
 
 /// Casts whose source is LIST, ARRAY or MAP.

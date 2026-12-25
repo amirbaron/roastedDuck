@@ -2,9 +2,9 @@
 //! the same canonical form (table indexes renumbered, aliases dropped) that end in an
 //! aggregate or are selective joins become one materialized CTE read by CTE scans.
 //!
-//! DuckDB compares the binary serialization of each canonicalized operator; here the
-//! canonical form of an operator (without its children) is rendered as text, and
-//! subplans are identified by that text and the identities of their children's subplans.
+//! Subplans are identified by a canonical operator key without children and the
+//! ordered identities of their child subplans. Inline data uses binary serialization
+//! so allocation details and vector representations cannot affect equality.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -39,6 +39,7 @@ struct Subplan {
     /// The node id of the operator that was at the subplan's position when found.
     slot: u64,
     canonical_bindings: Vec<ColumnBinding>,
+    expanded_bindings: Vec<ColumnBinding>,
 }
 
 /// The occurrences of one subplan signature (DuckDB's `SubplanInfo`).
@@ -63,10 +64,16 @@ struct Signature {
     operator_count: usize,
 }
 
+#[derive(Eq, PartialEq, Hash)]
+enum OperatorKey {
+    Text(String),
+    Chunk(Vec<u8>),
+}
+
 #[derive(Default)]
 struct CommonSubplanFinder {
-    /// Interned signatures: (canonical operator text, child signatures) to id.
-    signature_ids: HashMap<(String, Vec<usize>), usize>,
+    /// Interned signatures: (canonical operator key, child signatures) to id.
+    signature_ids: HashMap<(OperatorKey, Vec<usize>), usize>,
     signatures: Vec<Signature>,
     /// For every table index of an operator with a signature: its column renumbering
     /// (scans: column position to table column), empty for other operators (DuckDB's
@@ -79,6 +86,8 @@ struct CommonSubplanFinder {
     subplan_index: HashMap<usize, usize>,
     /// Original table index to the canonical one of its subplan.
     to_canonical_table_index: HashMap<u64, u64>,
+    /// Readers of a previously materialized child keep its canonical identities.
+    generated_bindings: HashMap<ColumnBinding, ColumnBinding>,
     /// The operator now at each position, by the operator that was there when found:
     /// rewrites replace the contents of positions (DuckDB keeps references to the
     /// `unique_ptr` slots).
@@ -131,13 +140,15 @@ impl CommonSubplanFinder {
             for (table_index, canonical) in table_indexes.iter().zip(canonical) {
                 self.to_canonical_table_index.insert(*table_index, canonical);
             }
-            let canonical_bindings = self.canonical_bindings(op);
+            let canonical_bindings = self.canonical_bindings(op.column_bindings());
+            let expanded_bindings = self.canonical_bindings(expanded_bindings(op));
             let lowest_common_ancestor =
                 self.lowest_common_ancestor(self.subplans[position].lowest_common_ancestor, op.node_id());
             let info = &mut self.subplans[position];
             info.subplans.push(Subplan {
                 slot: op.node_id(),
                 canonical_bindings,
+                expanded_bindings,
             });
             info.lowest_common_ancestor = lowest_common_ancestor;
         } else {
@@ -147,7 +158,8 @@ impl CommonSubplanFinder {
                 canonical_table_indexes.push(canonical);
                 self.to_canonical_table_index.insert(table_index, canonical);
             }
-            let canonical_bindings = self.canonical_bindings(op);
+            let canonical_bindings = self.canonical_bindings(op.column_bindings());
+            let expanded_bindings = self.canonical_bindings(expanded_bindings(op));
             self.subplan_index.insert(signature, self.subplans.len());
             self.subplans.push(SubplanInfo {
                 signature,
@@ -155,6 +167,7 @@ impl CommonSubplanFinder {
                 subplans: vec![Subplan {
                     slot: op.node_id(),
                     canonical_bindings,
+                    expanded_bindings,
                 }],
                 lowest_common_ancestor: op.node_id(),
             });
@@ -168,30 +181,30 @@ impl CommonSubplanFinder {
         for child in &op.children {
             child_signatures.push(self.operator_infos.get(&child.node_id())?.signature?);
         }
-        let text = self.canonical_operator(op)?;
+        let key = self.canonical_operator(op)?;
         let operator_count = 1 + child_signatures
             .iter()
             .map(|&signature| self.signatures[signature].operator_count)
             .sum::<usize>();
         let next = self.signatures.len();
-        let id = *self.signature_ids.entry((text, child_signatures)).or_insert(next);
+        let id = *self.signature_ids.entry((key, child_signatures)).or_insert(next);
         if id == next {
             self.signatures.push(Signature { operator_count });
         }
         Some(id)
     }
 
-    /// The canonical text of an operator without its children (DuckDB's
+    /// The canonical key of an operator without its children (DuckDB's
     /// `PlanSignature::Create`: `Convert<TO_CANONICAL>` then `Serialize`); `None` if it is
     /// not supported or cannot be materialized.
-    fn canonical_operator(&mut self, op: &LogicalOperator) -> Option<String> {
+    fn canonical_operator(&mut self, op: &LogicalOperator) -> Option<OperatorKey> {
         if !operator_is_supported(op) {
             return None;
         }
         // The children's tables, numbered in order of appearance.
         let mut to_canonical: HashMap<u64, u64> = HashMap::new();
         for child in &op.children {
-            for binding in child.column_bindings() {
+            for binding in expanded_bindings(child) {
                 let next = to_canonical.len() as u64;
                 to_canonical.entry(binding.table_index).or_insert(next);
             }
@@ -208,16 +221,7 @@ impl CommonSubplanFinder {
         set_table_indexes(&mut canonical.kind, |position| base + position);
 
         // Projection maps only drop columns.
-        match &mut canonical.kind {
-            LogicalKind::ComparisonJoin(join) => {
-                join.left_projection_map.clear();
-                join.right_projection_map.clear();
-            }
-            LogicalKind::Filter { projection_map } | LogicalKind::Order { projection_map, .. } => {
-                projection_map.clear();
-            }
-            _ => {}
-        }
+        clear_projection(&mut canonical.kind);
 
         // A scan reads all columns; references name table columns.
         if let LogicalKind::Get(get) = &mut canonical.kind {
@@ -226,6 +230,17 @@ impl CommonSubplanFinder {
             get.column_ids = (0..get.names.len() as u64).map(ColumnIndex::new).collect();
             if get.is_native_table() {
                 get.column_ids.push(ColumnIndex::new(COLUMN_IDENTIFIER_ROW_ID));
+            }
+            for (position, filter) in std::mem::take(&mut get.table_filters.filters) {
+                let index = column_ids.get(position).map(|column| column.index);
+                match get
+                    .column_ids
+                    .iter()
+                    .position(|column| Some(column.index) == index)
+                {
+                    Some(position) => get.table_filters.push_filter(position, filter),
+                    None => can_materialize = false,
+                }
             }
             if column_ids
                 .iter()
@@ -248,6 +263,25 @@ impl CommonSubplanFinder {
             }
         }
 
+        // Likewise for a collection: pruning does not change the scan's signature.
+        if let LogicalKind::ChunkGet {
+            chunk_types,
+            column_ids,
+            ..
+        } = &mut canonical.kind
+        {
+            let all_column_ids = (0..chunk_types.len() as u64).collect();
+            let column_ids = std::mem::replace(column_ids, all_column_ids);
+            let mut selected = HashSet::with_capacity(column_ids.len());
+            if !column_ids.iter().all(|column_id| selected.insert(*column_id)) {
+                return None;
+            }
+            if let Some(&table_index) = own_indexes.first() {
+                let map = self.table_index_map.entry(table_index).or_default();
+                map.extend((0..).zip(column_ids));
+            }
+        }
+
         // References to the children's tables, without aliases or locations.
         let table_index_map = &self.table_index_map;
         let mut valid = true;
@@ -263,14 +297,23 @@ impl CommonSubplanFinder {
         if !valid || !can_materialize {
             return None;
         }
-        Some(operator_text(&canonical))
+        if matches!(canonical.kind, LogicalKind::ChunkGet { .. }) {
+            use roastedduck_serde::{SerializationOptions, binary::BinarySerializer};
+            return BinarySerializer::serialize(&canonical, SerializationOptions::default())
+                .ok()
+                .map(OperatorKey::Chunk);
+        }
+        Some(OperatorKey::Text(operator_text(&canonical)))
     }
 
     /// The canonical bindings of an operator's output (DuckDB's `GetCanonicalBindings`).
-    fn canonical_bindings(&self, op: &LogicalOperator) -> Vec<ColumnBinding> {
-        op.column_bindings()
+    fn canonical_bindings(&self, bindings: Vec<ColumnBinding>) -> Vec<ColumnBinding> {
+        bindings
             .into_iter()
             .map(|binding| {
+                if let Some(&generated) = self.generated_bindings.get(&binding) {
+                    return generated;
+                }
                 let table_index = self
                     .to_canonical_table_index
                     .get(&binding.table_index)
@@ -330,7 +373,7 @@ impl CommonSubplanFinder {
                 let parent = &self.subplans[parent_position];
                 let subplan_count = info.subplans.len() * operator_count;
                 let parent_count = parent.subplans.len() * self.signatures[parent.signature].operator_count;
-                if parent_count >= subplan_count {
+                if parent.subplans.len() > 1 && parent_count >= subplan_count {
                     to_remove.insert(position);
                 }
             }
@@ -339,15 +382,9 @@ impl CommonSubplanFinder {
             if to_remove.contains(&position) {
                 continue;
             }
-            // The occurrence with the most columns goes first.
-            let mut max_subplan = 0;
-            for (index, subplan) in info.subplans.iter().enumerate() {
-                if subplan.canonical_bindings.len() > info.subplans[max_subplan].canonical_bindings.len() {
-                    max_subplan = index;
-                }
-            }
-            info.subplans.swap(0, max_subplan);
-            if !columns_line_up(&info.subplans) {
+            if let Some(primary) = select_primary(&info.subplans) {
+                info.subplans.swap(0, primary);
+            } else {
                 to_remove.insert(position);
             }
         }
@@ -386,13 +423,45 @@ impl CommonSubplanFinder {
                 // Earlier materializations made it not worth it.
                 continue;
             }
+            if !self.select_primary_again(plan, position)? {
+                // Occurrences that now read earlier materializations no longer have the columns.
+                continue;
+            }
             let cte_index = optimizer.generate_table_index();
             let cte_name = format!("__common_subplan_{cte_number}");
             cte_number += 1;
             let min_cte_index = *min_cte_index.get_or_insert(cte_index);
             self.convert_subplan(optimizer, plan, position, cte_index, &cte_name, min_cte_index)?;
         }
+        if min_cte_index.is_some() {
+            // Positional maps above the replacements are stale. The second
+            // column-lifetime pass computes them from the new child schemas.
+            clear_projection_maps(plan);
+        }
         Ok(())
+    }
+
+    /// Selects the primary occurrence from what the occurrences can expose now: earlier
+    /// materializations replaced parts of them by scans of fewer columns.
+    fn select_primary_again(&mut self, plan: &LogicalOperator, position: usize) -> Result<bool> {
+        let expanded = self.subplans[position]
+            .subplans
+            .iter()
+            .map(|subplan| {
+                let path = find_path(plan, self.resolve(subplan.slot))
+                    .ok_or_else(|| Error::internal("CommonSubplanOptimizer: subplan not found"))?;
+                Ok(self.canonical_bindings(expanded_bindings(node_at(plan, &path)?)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let subplans = &mut self.subplans[position].subplans;
+        for (subplan, expanded) in subplans.iter_mut().zip(expanded) {
+            subplan.expanded_bindings = expanded;
+        }
+        let Some(primary) = select_primary(subplans) else {
+            return Ok(false);
+        };
+        subplans.swap(0, primary);
+        Ok(true)
     }
 
     /// Materializes one subplan as a CTE above its occurrences.
@@ -415,23 +484,51 @@ impl CommonSubplanFinder {
             .collect::<Result<_>>()?;
         let lca_path = find_path(plan, self.resolve(info.lowest_common_ancestor)).ok_or_else(missing)?;
 
-        // The materialized columns: the primary occurrence's.
-        let primary = node_at(plan, &paths[0])?;
-        let types = primary.types.clone();
+        // Snapshot each reader before removing any maps on the producer. Keep
+        // exactly the union of the requested columns in first-use order.
+        let old_bindings = paths
+            .iter()
+            .map(|path| node_at(plan, path).map(LogicalOperator::column_bindings))
+            .collect::<Result<Vec<_>>>()?;
+        let mut primary_index = HashMap::new();
+        let mut required = Vec::new();
+        for subplan in &info.subplans {
+            for &binding in &subplan.canonical_bindings {
+                primary_index.entry(binding).or_insert_with(|| {
+                    required.push(binding);
+                    required.len() - 1
+                });
+            }
+        }
+        let primary = node_at_mut(plan, &paths[0])?;
+        if required.len() != info.subplans[0].canonical_bindings.len() {
+            clear_projection_maps(primary);
+            primary.resolve_operator_types()?;
+        }
+        let bindings = primary.column_bindings();
+        let available: HashMap<_, _> = self
+            .canonical_bindings(bindings.clone())
+            .into_iter()
+            .enumerate()
+            .map(|(i, binding)| (binding, i))
+            .collect();
+        let mut types = Vec::with_capacity(required.len());
+        let mut materialized_bindings = Vec::with_capacity(required.len());
+        for binding in required {
+            let &index = available
+                .get(&binding)
+                .ok_or_else(|| Error::internal("CommonSubplanOptimizer: missing materialized column"))?;
+            types.push(primary.types[index].clone());
+            materialized_bindings.push(bindings[index]);
+        }
         let column_names: Vec<roastedduck_common::ByteString> = (1..=types.len())
             .map(|i| roastedduck_common::byte_format!("{cte_name}_col_{i}"))
-            .collect();
-        let primary_index: HashMap<ColumnBinding, usize> = info.subplans[0]
-            .canonical_bindings
-            .iter()
-            .enumerate()
-            .map(|(i, binding)| (*binding, i))
             .collect();
 
         // The CTE scans replacing the occurrences, projected to each occurrence's columns.
         let mut cte_refs = Vec::with_capacity(info.subplans.len());
         let mut replacer = ColumnBindingReplacer::default();
-        for (subplan, path) in info.subplans.iter().zip(&paths) {
+        for ((subplan, path), old) in info.subplans.iter().zip(&paths).zip(old_bindings) {
             let occurrence = node_at(plan, path)?;
             let mut needs_projection = subplan.canonical_bindings.len() != types.len();
             let mut cte_columns = Vec::with_capacity(subplan.canonical_bindings.len());
@@ -467,11 +564,12 @@ impl CommonSubplanFinder {
                     .collect();
                 cte_ref = LogicalOperator::projection(optimizer.generate_table_index(), select_list, cte_ref);
             }
-            for (old, new) in occurrence
-                .column_bindings()
+            for ((old, new), &canonical) in old
                 .into_iter()
                 .zip(cte_ref.column_bindings())
+                .zip(&subplan.canonical_bindings)
             {
+                self.generated_bindings.insert(new, canonical);
                 replacer
                     .replacement_bindings
                     .push(ReplacementBinding::new(old, new));
@@ -494,7 +592,6 @@ impl CommonSubplanFinder {
             self.slots.insert(slot, new_id);
         }
         let materialized = materialized.ok_or_else(missing)?;
-        let materialized_bindings = materialized.column_bindings();
         let select_list = materialized_bindings
             .iter()
             .zip(&types)
@@ -512,6 +609,7 @@ impl CommonSubplanFinder {
             column_count: types.len() as u64,
             materialize: CteMaterialize::CteMaterializeDefault,
             correlated_columns: roastedduck_planner::binder::CorrelatedColumns::default(),
+            filter_dependency: None,
         })
         .with_children(vec![materialized_projection, remainder]);
         let cte_id = cte.node_id();
@@ -572,23 +670,100 @@ impl CommonSubplanFinder {
     }
 }
 
-/// Whether every occurrence's columns are distinct and among the primary occurrence's
-/// (the bail-outs of DuckDB's `FilterSubplans`).
-fn columns_line_up(subplans: &[Subplan]) -> bool {
-    let mut primary = HashSet::new();
-    for binding in &subplans[0].canonical_bindings {
-        if !primary.insert(*binding) {
-            // A nested duplicate subplan.
-            return false;
+/// The producer must be able to expose every column after removing positional
+/// projection maps. A pruned scan may no longer have all the required columns.
+fn select_primary(subplans: &[Subplan]) -> Option<usize> {
+    let mut required = HashSet::new();
+    for subplan in subplans {
+        let mut seen = HashSet::new();
+        for &binding in &subplan.canonical_bindings {
+            if !seen.insert(binding) {
+                return None;
+            }
+            required.insert(binding);
         }
     }
-    subplans[1..].iter().all(|subplan| {
-        let mut seen = HashSet::new();
-        subplan
-            .canonical_bindings
-            .iter()
-            .all(|binding| seen.insert(*binding) && primary.contains(binding))
-    })
+    let mut best = None;
+    let mut width = 0;
+    for (i, subplan) in subplans.iter().enumerate() {
+        if (best.is_none() || subplan.canonical_bindings.len() > width)
+            && required
+                .iter()
+                .all(|binding| subplan.expanded_bindings.contains(binding))
+        {
+            best = Some(i);
+            width = subplan.canonical_bindings.len();
+        }
+    }
+    best
+}
+
+/// Bindings that would be visible after clearing projection maps. Projections
+/// and actual scan pruning still define a hard boundary.
+fn expanded_bindings(op: &LogicalOperator) -> Vec<ColumnBinding> {
+    match &op.kind {
+        LogicalKind::Filter { .. }
+        | LogicalKind::Order { .. }
+        | LogicalKind::Limit { .. }
+        | LogicalKind::TopN { .. }
+        | LogicalKind::Distinct { .. } => expanded_bindings(&op.children[0]),
+        LogicalKind::Window { window_index: index } | LogicalKind::Unnest { unnest_index: index } => {
+            let mut bindings = expanded_bindings(&op.children[0]);
+            bindings.extend((0..op.expressions.len() as u64).map(|i| ColumnBinding::new(*index, i)));
+            bindings
+        }
+        LogicalKind::ComparisonJoin(_)
+        | LogicalKind::AnyJoin { .. }
+        | LogicalKind::CrossProduct
+        | LogicalKind::PositionalJoin => {
+            let mut left = expanded_bindings(&op.children[0]);
+            match op.join_type() {
+                Some(JoinType::Semi | JoinType::Anti) => return left,
+                Some(JoinType::RightSemi | JoinType::RightAnti) => return expanded_bindings(&op.children[1]),
+                Some(JoinType::Mark) => {
+                    let mark = match &op.kind {
+                        LogicalKind::ComparisonJoin(join) => join.mark_index,
+                        LogicalKind::AnyJoin { mark_index, .. } => *mark_index,
+                        _ => unreachable!(),
+                    };
+                    left.push(ColumnBinding::new(mark, 0));
+                    return left;
+                }
+                _ => {}
+            }
+            left.extend(expanded_bindings(&op.children[1]));
+            left
+        }
+        _ => op.column_bindings(),
+    }
+}
+
+fn clear_projection(kind: &mut LogicalKind) {
+    match kind {
+        LogicalKind::ComparisonJoin(join) => {
+            join.left_projection_map.clear();
+            join.right_projection_map.clear();
+        }
+        LogicalKind::AnyJoin {
+            left_projection_map,
+            right_projection_map,
+            ..
+        } => {
+            left_projection_map.clear();
+            right_projection_map.clear();
+        }
+        LogicalKind::Filter { projection_map } | LogicalKind::Order { projection_map, .. } => {
+            projection_map.clear();
+        }
+        _ => {}
+    }
+}
+
+fn clear_projection_maps(op: &mut LogicalOperator) {
+    clear_projection(&mut op.kind);
+    for child in &mut op.children {
+        clear_projection_maps(child);
+    }
 }
 
 /// The base tables of a subplan and the largest's estimate (DuckDB's `GetSubplanStats`).
@@ -621,11 +796,15 @@ fn operator_is_supported(op: &LogicalOperator) -> bool {
     match &op.kind {
         LogicalKind::ChunkGet { collection, .. } => {
             // Large inline data is not worth comparing.
-            collection
-                .iter()
-                .map(roastedduck_types::DataChunk::len)
-                .sum::<usize>()
-                < 1000
+            collection.row_count() < 1000
+        }
+        LogicalKind::Get(get) => {
+            // The arguments of a call identify what it reads, unless there are none.
+            let identified =
+                get.bind_data.is_none() || get.function.serialize.is_some() || !get.parameters.is_empty();
+            // A function that writes but cannot read its bind data fails to serialize.
+            let serializable = get.function.serialize.is_some() == get.function.deserialize.is_some();
+            op.supports_serialization() && (get.is_native_table() || identified && serializable)
         }
         LogicalKind::Projection { .. }
         | LogicalKind::Filter { .. }
@@ -637,7 +816,6 @@ fn operator_is_supported(op: &LogicalOperator) -> bool {
         | LogicalKind::TopN { .. }
         | LogicalKind::Distinct { .. }
         | LogicalKind::Pivot { .. }
-        | LogicalKind::Get(_)
         | LogicalKind::ExpressionGet { .. }
         | LogicalKind::DummyScan { .. }
         | LogicalKind::AnyJoin { .. }
@@ -705,6 +883,7 @@ fn canonicalize_expression(
     }
     expression.alias.clear();
     expression.query_location = None;
+    expression.query_location_length = 0;
     if expression.is_volatile() {
         *can_materialize = false;
     }

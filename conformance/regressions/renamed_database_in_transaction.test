@@ -1,0 +1,120 @@
+# name: conformance/regressions/renamed_database_in_transaction.test
+# description: Names find the right database after it was renamed, detached or replaced in a transaction
+# group: [regressions]
+
+require skip_reload
+
+foreach replace true false
+
+statement ok
+ATTACH '__TEST_DIR__/renamed_${replace}_new.db' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 'new' AS s
+
+statement ok
+DETACH e
+
+statement ok
+ATTACH '__TEST_DIR__/renamed_${replace}_old.db' AS d
+
+statement ok
+CREATE TABLE d.t AS SELECT 'old' AS s
+
+statement ok
+BEGIN
+
+query I
+FROM d.t
+----
+old
+
+statement ok
+ALTER DATABASE d SET ALIAS TO e
+
+query I
+FROM e.t
+----
+old
+
+onlyif replace=true
+statement ok
+ATTACH OR REPLACE '__TEST_DIR__/renamed_true_new.db' AS e
+
+onlyif replace=false
+statement ok
+DETACH e
+
+onlyif replace=false
+statement ok
+ATTACH '__TEST_DIR__/renamed_false_new.db' AS e
+
+query I
+FROM e.t
+----
+new
+
+statement ok
+INSERT INTO e.t VALUES ('added')
+
+statement ok
+COMMIT
+
+query I
+FROM e.t
+----
+new
+added
+
+statement ok
+DETACH e
+
+statement ok
+ATTACH '__TEST_DIR__/renamed_${replace}_old.db' AS d
+
+query I
+FROM d.t
+----
+old
+
+statement ok
+DETACH d
+
+endloop
+
+# another connection replaces a database that is in use
+statement ok
+ATTACH ':memory:' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 1 AS i
+
+statement ok reader
+BEGIN
+
+query I reader
+FROM e.t
+----
+1
+
+statement ok
+DETACH e
+
+statement ok
+ATTACH ':memory:' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 2 AS i
+
+query I reader
+FROM E.t
+----
+1
+
+statement ok reader
+COMMIT
+
+query I reader
+FROM e.t
+----
+2

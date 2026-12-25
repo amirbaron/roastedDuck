@@ -154,7 +154,8 @@ impl VariantStats {
         }
     }
 
-    fn make_inconsistent(&mut self) {
+    /// Forgets how the values are shredded: the statistics do not cover all of them.
+    pub(crate) fn make_inconsistent(&mut self) {
         self.shredding_state = VariantShreddingState::Inconsistent;
         self.shredded = None;
     }
@@ -315,7 +316,7 @@ pub fn is_fully_shredded(stats: &BaseStatistics) -> bool {
 }
 
 /// `VariantShreddedStats::FindChildStats`: the statistics of the element (by index) or
-/// field (by name, case-insensitively) of a shredded level.
+/// field (by exact key) of a shredded level.
 pub fn find_child_stats<'a>(
     stats: &'a BaseStatistics,
     component: &VariantPathComponent,
@@ -339,10 +340,77 @@ pub fn find_child_stats<'a>(
             let fields = typed.logical_type().struct_children()?;
             let index = fields
                 .iter()
-                .position(|(name, _)| name.eq_ignore_ascii_case(key))?;
+                .position(|(name, _)| name == key)?;
             typed.struct_children()?.get(index)
         }
     }
+}
+
+/// `TryBuildShreddingStats`: the shredding statistics of values of `ty` with statistics
+/// `input`, or `None` when the type has no single consistent shredding (an empty STRUCT, a
+/// MAP, UNION, ENUM or JSON).
+fn try_build_shredding_stats(ty: &LogicalType, input: &BaseStatistics) -> Option<BaseStatistics> {
+    match ty.id() {
+        LogicalTypeId::Struct => {
+            let fields = ty.struct_children()?;
+            if fields.is_empty() {
+                return None;
+            }
+            let inputs = input.struct_children()?;
+            let mut typed_children = Vec::with_capacity(fields.len());
+            let mut child_stats = Vec::with_capacity(fields.len());
+            for ((name, field_type), field_input) in fields.iter().zip(inputs) {
+                let child = try_build_shredding_stats(field_type, field_input)?;
+                typed_children.push((name.clone(), child.logical_type().clone()));
+                child_stats.push(child);
+            }
+            let mut typed = BaseStatistics::create_empty(LogicalType::struct_type(typed_children));
+            if let Some(children) = typed.struct_children_mut() {
+                for (slot, child) in children.iter_mut().zip(child_stats) {
+                    *slot = child;
+                }
+            }
+            typed.set_validity(input.can_have_null(), input.can_have_no_null());
+            Some(wrap_typed_value(typed, None))
+        }
+        LogicalTypeId::List | LogicalTypeId::Array => {
+            let child_type = ty.child_type()?;
+            let child = try_build_shredding_stats(child_type, input.child()?)?;
+            // A variant stores LISTs and fixed-size ARRAYs alike as (variable length) arrays.
+            let mut typed = BaseStatistics::create_empty(LogicalType::list(child.logical_type().clone()));
+            if let Some(slot) = typed.child_mut() {
+                *slot = child;
+            }
+            typed.set_validity(input.can_have_null(), input.can_have_no_null());
+            Some(wrap_typed_value(typed, None))
+        }
+        _ => {
+            if ty.is_nested() || ty.id() == LogicalTypeId::Enum || ty.is_json_type() {
+                // MAP, UNION, ENUM, ... are not stored in their source representation.
+                return None;
+            }
+            Some(input.clone())
+        }
+    }
+}
+
+/// `VariantStats::StatisticsPropagateToVariant`: a cast to VARIANT shreds every value into
+/// one bucket, so its statistics mirror the (possibly nested) source as typed statistics.
+pub fn statistics_propagate_to_variant(
+    source_type: &LogicalType,
+    child_stats: &BaseStatistics,
+) -> Option<BaseStatistics> {
+    if source_type.id() == LogicalTypeId::Variant {
+        return None;
+    }
+    let shredding = try_build_shredding_stats(source_type, child_stats)?;
+    let mut result = BaseStatistics::create_shredded_variant(shredding.logical_type().clone());
+    if let Some(variant) = result.variant_mut() {
+        variant.set_shredded_stats(shredding);
+    }
+    // The cast keeps NULLs as they are: the variant's validity is the input's.
+    result.copy_base(child_stats);
+    Some(result)
 }
 
 /// `WrapTypedValue`: a shredded level of `typed` values with `untyped` statistics; a
@@ -393,10 +461,10 @@ fn merge_shredding(stats: &BaseStatistics, other: &BaseStatistics) -> Option<Bas
             let mut new_fields = Vec::new();
             let mut new_stats = Vec::new();
             for ((name, field_type), field) in fields.iter().zip(field_stats) {
-                // The first field of `other` with this name, case-insensitively.
+                // VARIANT field names match byte for byte across row groups.
                 let Some(other_index) = other_fields
                     .iter()
-                    .position(|(other_name, _)| other_name.eq_ignore_ascii_case(name))
+                    .position(|(other_name, _)| other_name == name)
                 else {
                     continue;
                 };
@@ -439,7 +507,8 @@ fn merge_shredding(stats: &BaseStatistics, other: &BaseStatistics) -> Option<Bas
             Some(wrap_typed_value(new_typed, untyped))
         }
         _ => {
-            if typed_type.id() != other_type.id() {
+            // DECIMALs of another width or scale cannot be merged either.
+            if typed_type != other_type {
                 return None;
             }
             let mut merged = typed.clone();
@@ -482,6 +551,25 @@ impl BaseStatistics {
         let mut result = self.clone();
         if let Some(variant) = result.variant_mut() {
             variant.shredded = Some(field.clone());
+        }
+        // The extraction can produce NULL when the field's typed value is NULL, even if the
+        // input variant is not: descend through the shredding STRUCTs to the typed value.
+        let mut effective = field;
+        let mut can_have_null = false;
+        loop {
+            can_have_null |= effective.can_have_null();
+            if effective.logical_type().id() != LogicalTypeId::Struct {
+                break;
+            }
+            let typed = typed_stats(effective);
+            if std::ptr::eq(typed, effective) {
+                // A STRUCT without children (not a shredded level).
+                break;
+            }
+            effective = typed;
+        }
+        if can_have_null {
+            result.set_has_null_fast();
         }
         result
     }

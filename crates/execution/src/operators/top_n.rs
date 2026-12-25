@@ -17,12 +17,14 @@ use roastedduck_row::sort::{
 };
 use roastedduck_storage::table_filter::DynamicFilterData;
 use roastedduck_types::compare::CompareOp;
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{
-    DataChunk, LogicalType, PhysicalType, SelectionVector, StringT, Vector, VectorKind, append_where,
+    DataChunk, LogicalType, PhysicalType, SelectionVector, Vector, VectorKind, append_where,
 };
 
 use crate::operator::{
     ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState, order_names,
+    set_estimated_cardinality,
 };
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
@@ -126,7 +128,10 @@ impl PhysicalTopN {
             types: self.types.clone(),
             modifiers: self.modifiers()?,
             executor: ExpressionExecutor::new(
-                self.orders.iter().map(|order| order.expression.clone()).collect(),
+                self.orders
+                    .iter()
+                    .map(|order| order.expression.clone())
+                    .collect::<Vec<_>>(),
             ),
             heap_size,
             heap: BinaryHeap::new(),
@@ -160,13 +165,14 @@ impl PhysicalOperator for PhysicalTopN {
         OrderPreservationType::FixedOrder
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Top".to_owned(), self.limit.to_string());
         if self.offset > 0 {
             result.insert("Offset".to_owned(), self.offset.to_string());
         }
         result.insert("Order By".to_owned(), order_names(&self.orders));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -236,49 +242,10 @@ impl Payload {
 fn concat_vectors(ty: &LogicalType, parts: &[&Vector], counts: &[usize]) -> Result<Vector> {
     let total: usize = counts.iter().sum();
     let mut result = Vector::flat(ty.clone(), total.max(1));
-    macro_rules! copy_values {
-        ($native:ty) => {{
-            let mut offset = 0;
-            for (part, &count) in parts.iter().zip(counts) {
-                let source = part.flattened(count);
-                result.values_mut::<$native>()[offset..offset + count]
-                    .copy_from_slice(&source.values::<$native>()[..count]);
-                for row in 0..count {
-                    if !source.validity().is_valid(row) {
-                        result.validity_mut().set_invalid(offset + row, total.max(1));
-                    }
-                }
-                if std::any::TypeId::of::<$native>() == std::any::TypeId::of::<StringT>() {
-                    result.add_heap_references(&source);
-                }
-                offset += count;
-            }
-        }};
-    }
-    match ty.physical_type() {
-        PhysicalType::Bool => copy_values!(bool),
-        PhysicalType::Int8 => copy_values!(i8),
-        PhysicalType::Int16 => copy_values!(i16),
-        PhysicalType::Int32 => copy_values!(i32),
-        PhysicalType::Int64 => copy_values!(i64),
-        PhysicalType::Int128 => copy_values!(i128),
-        PhysicalType::UInt8 => copy_values!(u8),
-        PhysicalType::UInt16 => copy_values!(u16),
-        PhysicalType::UInt32 => copy_values!(u32),
-        PhysicalType::UInt64 => copy_values!(u64),
-        PhysicalType::UInt128 => copy_values!(u128),
-        PhysicalType::Float => copy_values!(f32),
-        PhysicalType::Double => copy_values!(f64),
-        PhysicalType::Varchar => copy_values!(StringT),
-        _ => {
-            let mut offset = 0;
-            for (part, &count) in parts.iter().zip(counts) {
-                for row in 0..count {
-                    result.set_value(offset + row, &part.get_value(row))?;
-                }
-                offset += count;
-            }
-        }
+    let mut offset = 0;
+    for (part, &count) in parts.iter().zip(counts) {
+        copy_rows(part, 0, count, &mut result, offset)?;
+        offset += count;
     }
     Ok(result)
 }
@@ -359,9 +326,10 @@ impl TopNHeap {
         // last column; with more columns, the next ones decide.
         let single = self.modifiers.len() == 1;
         let mut rows = Vec::new();
-        if Self::compares_typed(column, &known.first) {
-            // `VectorOperations::DistinctLessThan` and friends: without NULLs, a value
-            // orders before the boundary's when it compares so.
+        let nulls_last = self.modifiers[0].nulls == NullOrder::NullsLast;
+        if Self::compares_typed(column, &known.first, count, nulls_last) {
+            // `VectorOperations::DistinctLessThan` and friends: a value orders before the
+            // boundary's when it compares so. NULLs are left out.
             let op = match (self.modifiers[0].order == SortOrder::Descending, single) {
                 (true, true) => CompareOp::GreaterThan,
                 (true, false) => CompareOp::GreaterThanOrEqual,
@@ -384,9 +352,9 @@ impl TopNHeap {
     }
 
     /// Whether the rows of `column` can be checked against the boundary value `first` by
-    /// comparing values instead of sort keys: neither has NULLs (whose position depends
-    /// on `NULLS FIRST/LAST`) and the type compares like its sort key.
-    fn compares_typed(column: &Vector, first: &Vector) -> bool {
+    /// comparing values instead of sort keys: the type compares like its sort key, and no
+    /// NULL can order before the boundary.
+    fn compares_typed(column: &Vector, first: &Vector, count: usize, nulls_last: bool) -> bool {
         let comparable = matches!(
             column.logical_type().physical_type(),
             PhysicalType::Bool
@@ -406,8 +374,12 @@ impl TopNHeap {
         );
         comparable
             && !first.is_null(0)
-            && column.kind() == VectorKind::Flat
-            && column.validity().is_all_valid()
+            && (nulls_last
+                || if column.kind() == VectorKind::Flat {
+                    column.validity().is_all_valid()
+                } else {
+                    (0..count).all(|row| !column.is_null(row))
+                })
     }
 
     /// DuckDB's `TopNHeap::Sink`; `boundary` is the global boundary key, if any.
@@ -618,6 +590,12 @@ impl Source for PhysicalTopN {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &TopNSourceState) -> Result<()> {
         Ok(())
+    }
+
+    fn progress(&self, global: &TopNSourceState) -> Option<f64> {
+        let result = global.sink.downcast_ref::<TopNGlobalState>()?.result.as_ref()?;
+        let position = *global.position.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(crate::operator::progress_fraction(position, result.order.len()))
     }
 
     fn get_data(

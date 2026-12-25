@@ -63,12 +63,15 @@ fn streaming_results_survive_reuse_statement_and_connection_release() {
         );
         let mut first = query(
             &mut stmt,
-            b"SELECT i::BIGINT AS \"caf\xe9\" FROM range(5000) t(i)",
+            b"SELECT i::BIGINT AS \"caf\xc3\xa9\" FROM range(5000) t(i)",
             &mut error,
         );
         let mut schema = ArrowSchema::empty();
         assert_eq!(first.get_schema.unwrap()(&raw mut first, &raw mut schema), 0);
-        assert_eq!(CStr::from_ptr((**schema.children).name).to_bytes(), b"caf\xe9");
+        assert_eq!(
+            CStr::from_ptr((**schema.children).name).to_bytes(),
+            b"caf\xc3\xa9"
+        );
         schema.release.unwrap()(&raw mut schema);
         // Preparing a new query materializes only the unread portion of the previous stream.
         let mut batch = ArrowArray::empty();
@@ -296,23 +299,30 @@ fn result_schema_without_execution_and_invalid_query_errors() {
             ),
             &mut error,
         );
+        // The query only starts when the stream is read, so the stream reports its error; the
+        // text alone does not make it a cancellation.
         let mut output = ArrowArrayStream::empty();
-        assert_eq!(
+        ok(
             statement::execute(
                 &raw mut stmt,
                 &raw mut output,
                 std::ptr::null_mut(),
-                &raw mut error
+                &raw mut error,
             ),
-            INVALID_ARGUMENT
+            &mut error,
         );
+        let mut batch = ArrowArray::empty();
+        assert_ne!(output.get_next.unwrap()(&raw mut output, &raw mut batch), 0);
+        let mut status = 0;
+        let failure = stream::error_from_stream(&raw mut output, &raw mut status);
+        assert_eq!(status, INTERNAL);
         assert!(
-            opt_bytes(error.message)
+            opt_bytes((*failure).message)
                 .unwrap()
                 .windows(9)
                 .any(|part| part == b"interrupt")
         );
-        release_error(&raw mut error);
+        output.release.unwrap()(&raw mut output);
         ok(statement::release(&raw mut stmt, &raw mut error), &mut error);
         ok(connection_release(&raw mut conn, &raw mut error), &mut error);
         ok(database_release(&raw mut db, &raw mut error), &mut error);
@@ -514,7 +524,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             statement::new(&raw mut conn, &raw mut target, &raw mut error),
             &mut error,
         );
-        let table = to_cstring(b"table-\xe9");
+        let table = to_cstring(b"table-\xc3\xa9");
         ok(
             options::statement_set(
                 &raw mut target,
@@ -527,7 +537,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         let (code, rows) = ingest_batch(
             &mut producer,
             &mut target,
-            b"SELECT 7::BIGINT AS \"caf\xe9\"",
+            b"SELECT 7::BIGINT AS \"caf\xc3\xa9\"",
             &mut error,
         );
         ok(code, &mut error);
@@ -536,7 +546,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 8::BIGINT AS \"caf\xe9\"",
+                b"SELECT 8::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error
             )
             .0,
@@ -557,14 +567,14 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
                 ),
                 &mut error,
             );
-            let name = b"caf\xe9".as_slice();
+            let name = b"caf\xc3\xa9".as_slice();
             let sql = byte_format!("SELECT {value}::BIGINT AS \"{name}\"");
             let (code, rows) = ingest_batch(&mut producer, &mut target, &sql, &mut error);
             ok(code, &mut error);
             assert_eq!(rows, 1);
             let mut result = query(
                 &mut producer,
-                b"SELECT sum(\"caf\xe9\")::BIGINT FROM memory.main.\"table-\xe9\"",
+                b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM memory.main.\"table-\xc3\xa9\"",
                 &mut error,
             );
             assert_eq!(values(&mut result), vec![expected]);
@@ -604,7 +614,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 3::BIGINT AS \"caf\xe9\"",
+                b"SELECT 3::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error,
             )
             .0,
@@ -612,7 +622,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         );
         let mut result = query(
             &mut producer,
-            b"SELECT sum(\"caf\xe9\")::BIGINT FROM temp.main.\"table-\xe9\"",
+            b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM temp.main.\"table-\xc3\xa9\"",
             &mut error,
         );
         assert_eq!(values(&mut result), vec![3]);
@@ -630,7 +640,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
             ingest_batch(
                 &mut producer,
                 &mut target,
-                b"SELECT 5::BIGINT AS \"caf\xe9\"",
+                b"SELECT 5::BIGINT AS \"caf\xc3\xa9\"",
                 &mut error,
             )
             .0,
@@ -638,7 +648,7 @@ fn ingestion_modes_native_names_and_temporary_shadowing() {
         );
         let mut result = query(
             &mut producer,
-            b"SELECT sum(\"caf\xe9\")::BIGINT FROM memory.main.\"table-\xe9\"",
+            b"SELECT sum(\"caf\xc3\xa9\")::BIGINT FROM memory.main.\"table-\xc3\xa9\"",
             &mut error,
         );
         assert_eq!(values(&mut result), vec![29]);
@@ -993,11 +1003,12 @@ fn rich_error_details_and_stream_error_origin() {
         ok(
             statement::set_sql(
                 &raw mut stmt,
-                c"SELECT error('rich failure')".as_ptr(),
+                c"CREATE TABLE failed AS SELECT error('rich failure')".as_ptr(),
                 &raw mut error,
             ),
             &mut error,
         );
+        // A statement without a streamable result runs at once and fails here.
         let mut stream = ArrowArrayStream::empty();
         assert_eq!(
             statement::execute(
@@ -1020,7 +1031,27 @@ fn rich_error_details_and_stream_error_origin() {
         assert!(error.message.is_null() && error.private_data.is_null());
         // An invalid stream must not be cast to this driver's private state.
         assert!(stream::error_from_stream(&raw mut stream, std::ptr::null_mut()).is_null());
-        let mut result=query(&mut stmt,b"SELECT i::BIGINT FROM range(1000000) t(i) WHERE CASE WHEN i<900000 THEN true ELSE error('late failure '||i::VARCHAR) END",&mut error);
+        // 2.0 buffers 10 MiB by default. The error occurs before the queue
+        // can fill, so the first fetch must report it without yielding a batch.
+        let sql = b"SELECT i::BIGINT FROM range(1000000) t(i) WHERE CASE WHEN i<900000 THEN true ELSE error('late failure '||i::VARCHAR) END";
+        let mut setting = query(&mut stmt, b"SET threads=1", &mut error);
+        setting.release.unwrap()(&raw mut setting);
+        let mut full = query(&mut stmt, sql, &mut error);
+        let mut batch = ArrowArray::empty();
+        assert_ne!(full.get_next.unwrap()(&raw mut full, &raw mut batch), 0);
+        assert!(batch.release.is_none());
+        let mut status = 0;
+        let failure = stream::error_from_stream(&raw mut full, &raw mut status);
+        assert!(!failure.is_null());
+        assert_eq!(status, INTERNAL);
+        assert_eq!(errors::count(failure), 1);
+        full.release.unwrap()(&raw mut full);
+
+        // Force more than one refill so we also exercise materialization
+        // into the previous stream when a second statement starts.
+        let mut setting = query(&mut stmt, b"SET max_streaming_buffer_size='128KB'", &mut error);
+        setting.release.unwrap()(&raw mut setting);
+        let mut result = query(&mut stmt, sql, &mut error);
         let mut initial = ArrowArray::empty();
         assert_eq!(result.get_next.unwrap()(&raw mut result, &raw mut initial), 0);
         assert!(initial.length > 0);

@@ -1,5 +1,6 @@
 //! Prepared statement lifecycle. SQL is passed as native C-string bytes.
 use super::*;
+use progress::Execution;
 unsafe fn valid<'a>(value: *mut AdbcStatement, error: *mut AdbcError) -> Result<&'a mut StatementState, u8> {
     // SAFETY: caller follows the ADBC statement/error handle contract.
     unsafe {
@@ -25,11 +26,18 @@ pub(super) unsafe extern "C" fn new(
         if value.is_null() {
             return fail(error, INVALID_ARGUMENT, b"Missing statement object");
         }
-        (*value).private_data = Box::into_raw(Box::new(StatementState {
-            connection: Some(Arc::clone(connection)),
-            prepared: std::ptr::null_mut(),
-            input: ArrowArrayStream::empty(),
-            ingest: options::IngestOptions::default(),
+        (*value).private_data = Box::into_raw(Box::new(StatementHandle {
+            shared: StatementShared {
+                connection: Arc::clone(connection),
+                progress: Arc::default(),
+            },
+            state: StatementState {
+                connection: Arc::clone(connection),
+                prepared: std::ptr::null_mut(),
+                input: ArrowArrayStream::empty(),
+                ingest: options::IngestOptions::default(),
+                eager_result: false,
+            },
         }))
         .cast();
         OK
@@ -39,7 +47,7 @@ pub(super) unsafe extern "C" fn release(value: *mut AdbcStatement, _error: *mut 
     // SAFETY: only an allocated, unreleased state is converted back into its Box.
     unsafe {
         if !value.is_null() && !(*value).private_data.is_null() {
-            drop(Box::from_raw((*value).private_data.cast::<StatementState>()));
+            drop(Box::from_raw((*value).private_data.cast::<StatementHandle>()));
             (*value).private_data = std::ptr::null_mut();
         }
         OK
@@ -52,17 +60,14 @@ pub(super) unsafe extern "C" fn prepare(value: *mut AdbcStatement, error: *mut A
 pub(super) unsafe extern "C" fn cancel(value: *mut AdbcStatement, error: *mut AdbcError) -> u8 {
     // SAFETY: the Arc keeps the connection state live; interrupt does not acquire its query lock.
     unsafe {
-        let state = match valid(value, error) {
-            Ok(state) => state,
-            Err(code) => return code,
-        };
-        let Some(connection) = &state.connection else {
-            return fail(error, INVALID_ARGUMENT, b"Invalid statement object");
-        };
-        if connection.handle().is_null() {
-            return fail(error, INVALID_ARGUMENT, b"Invalid statement object");
+        if value.is_null() {
+            return fail(error, INVALID_ARGUMENT, b"Missing statement object");
         }
-        duckdb_interrupt(connection.handle());
+        // Another thread executes the statement, so only its shared part is used.
+        let Some(shared) = shared(value).filter(|shared| !shared.connection.handle().is_null()) else {
+            return fail(error, INVALID_ARGUMENT, b"Invalid statement object");
+        };
+        shared.connection.cancel();
         OK
     }
 }
@@ -83,9 +88,7 @@ pub(super) unsafe extern "C" fn set_sql(
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return fail(error, INVALID_ARGUMENT, b"No statements found");
         }
-        let Some(connection) = &state.connection else {
-            return fail(error, INVALID_STATE, b"Invalid connection");
-        };
+        let connection = &state.connection;
         connection.materialize();
         if let Some(release) = state.input.release {
             release(&raw mut state.input);
@@ -144,47 +147,45 @@ pub(super) unsafe extern "C" fn execute(
             Ok(state) => state,
             Err(code) => return code,
         };
-        let Some(connection) = &state.connection else {
-            return fail(error, INVALID_STATE, b"Invalid connection");
-        };
+        let connection = &state.connection;
         if connection.handle().is_null() {
             return fail(error, INVALID_STATE, b"Invalid connection");
         }
         connection.materialize();
+        connection.cancel_requested.store(false, Ordering::SeqCst);
+        let execution = Execution::begin(connection, shared(value).map(|shared| &shared.progress));
         if !rows.is_null() {
             *rows = 0;
         }
         if state.input.release.is_some() && state.ingest.table.is_some() {
-            return ingest::execute(
-                connection.handle(),
-                &state.ingest,
-                &raw mut state.input,
-                rows,
-                error,
-            );
+            let code = ingest::execute(connection, &state.ingest, &raw mut state.input, rows, error);
+            execution.end(code == OK);
+            return code;
         }
         if state.prepared.is_null() {
             if !out.is_null() {
                 *out = ArrowArrayStream::empty();
             }
+            execution.end(true);
             return OK;
         }
         let mut result = empty_result();
-        let connection = Arc::clone(connection);
         let code = if state.input.release.is_some() && duckdb_nparams(state.prepared) > 0 {
             execute_bound(state, &raw mut result, error)
         } else {
-            execute_result(state.prepared, &raw mut result, error)
+            execute_result(state, !out.is_null(), &raw mut result, error)
         };
         if code != OK {
             duckdb_destroy_result(&raw mut result);
             return code;
         }
         if !rows.is_null() {
-            let changed = duckdb_rows_changed(&raw mut result);
-            *rows = if changed > 0 { changed as i64 } else { -1 };
+            // -1 stands for an unknown count: the statement returns rows, or none.
+            *rows = crate::result::result_data(&raw const result)
+                .and_then(|data| data.changed_rows())
+                .map_or(-1, |changed| changed as i64);
         }
-        stream::export(&connection, result, out);
+        stream::export(result, execution, out);
         OK
     }
 }
@@ -235,10 +236,21 @@ pub(super) unsafe extern "C" fn execute_schema(
                 b"Must call StatementSetSqlQuery before StatementExecuteSchema",
             );
         }
-        let Some(connection) = &state.connection else {
-            return fail(error, INVALID_STATE, b"Invalid connection");
-        };
+        let connection = &state.connection;
         connection.materialize();
+        if state
+            .prepared
+            .as_ref()
+            .and_then(|prepared| prepared.statement.as_ref().ok())
+            .is_some_and(|statement| !statement.metadata_available())
+        {
+            return fail(
+                error,
+                NOT_IMPLEMENTED,
+                b"The result schema of this statement is known only once it is executed: it expands into \
+several statements, or the types of its parameters are not known yet",
+            );
+        }
         let count = duckdb_prepared_statement_column_count(state.prepared);
         let mut types: Vec<_> = (0..count)
             .map(|i| duckdb_prepared_statement_column_logical_type(state.prepared, i))
@@ -359,10 +371,7 @@ unsafe fn conversion_status(mut conversion: DuckdbErrorData, error: *mut AdbcErr
 unsafe fn execute_bound(state: &mut StatementState, result: *mut DuckdbResult, error: *mut AdbcError) -> u8 {
     // SAFETY: statement owns its input stream; all imported Arrow/chunk/schema handles have RAII guards.
     unsafe {
-        let handle = state
-            .connection
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |connection| connection.handle());
+        let handle = state.connection.handle();
         let Some(get_schema) = state.input.get_schema else {
             return fail(error, INVALID_ARGUMENT, b"Invalid input stream");
         };
@@ -440,32 +449,51 @@ unsafe fn execute_bound(state: &mut StatementState, result: *mut DuckdbResult, e
                 }
             }
             duckdb_destroy_result(result);
-            let code = execute_result(state.prepared, result, error);
+            *result = empty_result();
+            // Which row is the last is not known without consuming the next one, and only the
+            // last row's result is handed out: no run counts on being read to its end.
+            let code = execute_result(state, false, result, error);
             if code != OK {
                 return code;
             }
         }
+        if (*result).internal_data.is_null() {
+            return fail(
+                error,
+                INVALID_ARGUMENT,
+                b"Please provide a non-empty chunk to be bound",
+            );
+        }
         OK
     }
 }
+/// Runs the prepared statement with its bound values; a query streams its rows if it writes
+/// nothing or its result `reads_to_the_end`, as closing a stream undoes what it wrote.
 unsafe fn execute_result(
-    prepared: DuckdbPreparedStatement,
+    state: &StatementState,
+    reads_to_the_end: bool,
     result: *mut DuckdbResult,
     error: *mut AdbcError,
 ) -> u8 {
+    let stream = if state.eager_result {
+        roastedduck::Streaming::Off
+    } else if reads_to_the_end {
+        roastedduck::Streaming::ToTheEnd
+    } else {
+        roastedduck::Streaming::ReadOnly
+    };
     // SAFETY: prepared and output result are owned by the calling statement execution.
     unsafe {
-        if duckdb_execute_prepared_streaming(prepared, result) == DuckdbState::DuckDBSuccess {
+        if crate::prepared::execute_prepared(state.prepared, result, stream) == DuckdbState::DuckDBSuccess {
             return OK;
         }
-        let message = opt_bytes(duckdb_result_error(result)).unwrap_or_default();
-        let code = if message == b"Interrupted!" {
+        let kind = duckdb_result_error_type(result);
+        set_error(error, opt_bytes(duckdb_result_error(result)).unwrap_or_default());
+        errors::append(error, kind);
+        if state.connection.is_cancellation(kind) {
             CANCELLED
         } else {
             INVALID_ARGUMENT
-        };
-        set_error(error, message);
-        errors::append(error, duckdb_result_error_type(result));
-        code
+        }
     }
 }

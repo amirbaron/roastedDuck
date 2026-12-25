@@ -1,0 +1,26 @@
+# name: conformance/regressions/cross/geojson.write.test
+# description: Write a GeoJSON collection and line-delimited Features with renamed columns.
+# group: [regressions]
+
+require json
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE places AS SELECT * FROM (VALUES
+ (1,'north','POINT Z(1 2 3)'::GEOMETRY),
+ (2,'south','LINESTRING(-1 0,3 5)'::GEOMETRY),
+ (3,'empty','POINT EMPTY'::GEOMETRY),
+ (4,NULL,NULL::GEOMETRY)
+) t(seq,label,shape);
+
+statement ok
+COPY (SELECT seq,label,shape,seq+100 AS id FROM places ORDER BY seq)
+TO '${REGRESSION_CROSS_DIR}/places.geojson' (FORMAT GEOJSON, ID_COLUMN seq, BBOX true);
+
+statement ok
+COPY (SELECT seq AS id,label,shape FROM places ORDER BY seq)
+TO '${REGRESSION_CROSS_DIR}/places.geojsonl' (FORMAT GEOJSONL);

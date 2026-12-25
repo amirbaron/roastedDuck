@@ -17,71 +17,86 @@ fn decode(hex: &str) -> Vec<u8> {
         })
         .collect()
 }
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|&byte| {
+            [
+                b"0123456789abcdef"[usize::from(byte >> 4)],
+                b"0123456789abcdef"[usize::from(byte & 15)],
+            ]
+        })
+        .map(char::from)
+        .collect()
+}
+/// What roastedDuck gives for the record of `kind` and `name`: "OK", "OK:<value>" or the error.
+fn outcome(
+    set: &CastFunctionSet,
+    kind: &str,
+    name: ByteString,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if kind == "0" || kind == "1" {
+        let (source, target) = if kind == "0" {
+            (
+                LogicalType::struct_type(vec![(name.clone(), LogicalType::INTEGER)]),
+                LogicalType::struct_type(vec![
+                    (name.clone(), LogicalType::INTEGER),
+                    (name, LogicalType::INTEGER),
+                ]),
+            )
+        } else {
+            let mut other = name.clone();
+            other.push_bytes("_other");
+            (
+                LogicalType::union_type(vec![(name, LogicalType::INTEGER)]),
+                LogicalType::union_type(vec![(other, LogicalType::INTEGER)]),
+            )
+        };
+        return Ok(match set.get_cast_function(&source, &target) {
+            Ok(_) => "OK".to_owned(),
+            Err(error) => hex(&error.to_bytes()),
+        });
+    }
+    let (value, target) = match kind {
+        "2" => (
+            Value::struct_value(vec![(name, Value::integer(42))]),
+            LogicalType::INTEGER,
+        ),
+        "3" => (
+            Value::varchar("not_a_struct"),
+            LogicalType::struct_type(vec![(name, LogicalType::INTEGER)]),
+        ),
+        "4" => (
+            Value::struct_value(vec![("existing".into(), Value::integer(42))])
+                .default_cast_as(&LogicalType::variant())?,
+            LogicalType::struct_type(vec![(name, LogicalType::INTEGER)]),
+        ),
+        _ => return Err("unknown cast case".into()),
+    };
+    Ok(match value.default_cast_as(&target) {
+        Ok(value) => format!("OK:{}", hex(value.to_sql_string().as_bytes())),
+        Err(error) => hex(&error.to_bytes()),
+    })
+}
+
+/// C++ DuckDB 2.0.1's outcomes (records written by `tools/cpp-records`, `cast-names`).
 #[test]
 fn raw_name_cast_outcomes_match_cpp() -> Result<(), Box<dyn std::error::Error>> {
     let set = CastFunctionSet::new();
     let mut count = 0;
-    for line in include_str!("data/raw_cast_names_1.5.6.tsv").lines() {
+    let mut differing = Vec::new();
+    for line in include_str!("data/raw_cast_names_2.0.1.tsv").lines() {
         let fields: Vec<_> = line.split('\t').collect();
-        let name = ByteString::from(decode(fields[1]));
-        let error = if fields[0] == "0" || fields[0] == "1" {
-            let (source, target) = if fields[0] == "0" {
-                (
-                    LogicalType::struct_type(vec![(name.clone(), LogicalType::INTEGER)]),
-                    LogicalType::struct_type(vec![
-                        (name.clone(), LogicalType::INTEGER),
-                        (name, LogicalType::INTEGER),
-                    ]),
-                )
-            } else {
-                let mut other = name.clone();
-                other.push_bytes("_other");
-                (
-                    LogicalType::union_type(vec![(name, LogicalType::INTEGER)]),
-                    LogicalType::union_type(vec![(other, LogicalType::INTEGER)]),
-                )
-            };
-            let Err(error) = set.get_cast_function(&source, &target) else {
-                return Err("C++ rejected a cast accepted by Rust".into());
-            };
-            error
-        } else {
-            let (value, target) = match fields[0] {
-                "2" => (
-                    Value::struct_value(vec![(name, Value::integer(42))]),
-                    LogicalType::INTEGER,
-                ),
-                "3" => (
-                    Value::varchar("not_a_struct"),
-                    LogicalType::struct_type(vec![(name, LogicalType::INTEGER)]),
-                ),
-                "4" => (
-                    Value::struct_value(vec![("existing".into(), Value::integer(42))])
-                        .default_cast_as(&LogicalType::variant())?,
-                    LogicalType::struct_type(vec![(name, LogicalType::INTEGER)]),
-                ),
-                _ => return Err("unknown cast case".into()),
-            };
-            let outcome = value.default_cast_as(&target);
-            if let Some(expected) = fields[2].strip_prefix("OK:") {
-                let actual = outcome?;
-                assert_eq!(
-                    actual.to_sql_string().as_bytes(),
-                    decode(expected),
-                    "cast value case {count}"
-                );
-                count += 1;
-                continue;
-            }
-            let Err(error) = outcome else {
-                return Err("C++ rejected a value cast accepted by Rust".into());
-            };
-            error
-        };
-        assert_ne!(fields[2], "OK");
-        assert_eq!(error.to_bytes(), decode(fields[2]), "cast name case {count}");
+        let actual = outcome(&set, fields[0], ByteString::from(decode(fields[1])))?;
+        if actual != fields[2] {
+            differing.push((fields[0].to_owned(), fields[1].to_owned(), actual));
+        }
         count += 1;
     }
     assert_eq!(count, 30);
+    assert!(
+        differing.is_empty(),
+        "records that differ from C++ 2.0.1: {differing:?}"
+    );
     Ok(())
 }

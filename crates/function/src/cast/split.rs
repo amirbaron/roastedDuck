@@ -263,8 +263,9 @@ impl<'a> Cursor<'a> {
 
 /// Turns the raw text of an element into the text DuckDB stores in the VARCHAR child
 /// (DuckDB's `HandleString`): outside nested brackets, quotes are removed and a backslash
-/// escapes the next character when inside quotes or before a quote. With
-/// `respect_scopes == false` (struct keys) brackets are ordinary characters.
+/// escapes the next character when inside quotes or before a quote. Text inside nested
+/// brackets is kept verbatim, and brackets inside its quotes do not open or close a scope.
+/// With `respect_scopes == false` (struct keys) brackets are ordinary characters.
 fn unescape<'a>(raw: &'a [u8], respect_scopes: bool, scratch: &'a mut Vec<u8>) -> &'a [u8] {
     if !raw.iter().any(|&c| matches!(c, b'\\' | b'\'' | b'"')) {
         return raw;
@@ -279,31 +280,26 @@ fn unescape<'a>(raw: &'a [u8], respect_scopes: bool, scratch: &'a mut Vec<u8>) -
             scratch.push(c);
             continue;
         }
-        if scopes.is_empty() {
-            if c == b'\\' && (quote.is_some() || matches!(raw.get(i + 1), Some(b'\'' | b'"'))) {
+        let top_level = scopes.is_empty();
+        match c {
+            b'\\' if quote.is_some() || (top_level && matches!(raw.get(i + 1), Some(b'\'' | b'"'))) => {
                 escaped = true;
-                continue;
-            }
-            if c == b'\'' || c == b'"' {
-                match quote {
-                    None => {
-                        quote = Some(c);
-                        continue;
-                    }
-                    Some(q) if q == c => {
-                        quote = None;
-                        continue;
-                    }
-                    Some(_) => {}
+                if top_level {
+                    continue;
                 }
             }
-        }
-        if quote.is_none() {
-            if scopes.top() == Some(c) {
-                scopes.pop();
+            b'\'' | b'"' if quote.is_none_or(|open| open == c) => {
+                quote = if quote.is_none() { Some(c) } else { None };
+                if top_level {
+                    continue;
+                }
             }
-            if let (true, Some(close)) = (respect_scopes, closer(c)) {
-                scopes.push(close);
+            _ if quote.is_some() => {}
+            _ if scopes.top() == Some(c) => scopes.pop(),
+            _ => {
+                if let (true, Some(close)) = (respect_scopes, closer(c)) {
+                    scopes.push(close);
+                }
             }
         }
         scratch.push(c);
@@ -470,14 +466,14 @@ impl StructFields<'_> {
 
 /// Splits the text form of a STRUCT, calling `on_field(field_index, value)` with each
 /// field's VARCHAR child value (`None` for NULL). Fields that are not mentioned are not
-/// reported (they stay NULL); a repeated key is reported again (the last one wins).
-/// Returns `false` for malformed input (DuckDB's `VectorStringToStruct::SplitStruct`).
+/// reported (they stay NULL). Returns `false` for malformed input (DuckDB's
+/// `VectorStringToStruct::SplitStruct`).
 ///
 /// Two forms are accepted for any struct type:
-/// - named, `{a: 1, 'b': "x"}`: every key must name a field (case-sensitively); keys may
-///   be quoted and must not be empty or an unquoted `NULL`;
+/// - named, `{a: 1, 'b': "x"}`: every key must name a field (case-sensitively) once; keys
+///   may be quoted and must not be empty or an unquoted `NULL`;
 /// - positional, `(1, 'x')`: values fill the fields in order; fewer values than fields is
-///   fine, more is an error.
+///   fine, more is an error; a trailing comma is allowed (the single-element tuple `(1,)`).
 pub(crate) fn split_struct(
     input: &[u8],
     fields: StructFields<'_>,
@@ -499,6 +495,7 @@ pub(crate) fn split_struct(
         Some(_) => {}
     }
     if close == b'}' {
+        let mut seen = vec![false; fields.len()];
         while cur.peek().is_some() {
             let Some(Some(key_span)) = cur.struct_key() else {
                 return false;
@@ -510,6 +507,10 @@ pub(crate) fn split_struct(
             let Some(field) = fields.index_of(unescape(raw_key, false, scratch)) else {
                 return false;
             };
+            if std::mem::replace(&mut seen[field], true) {
+                // A duplicate key.
+                return false;
+            }
             cur.pos += 1;
             cur.skip_whitespace();
             let Some(value) = cur.value(b",}") else {
@@ -538,6 +539,10 @@ pub(crate) fn split_struct(
             field += 1;
             cur.pos += 1;
             cur.skip_whitespace();
+            if cur.peek() == Some(b')') {
+                // A trailing comma, as in the single-element tuple `(1,)`.
+                break;
+            }
         }
     }
     cur.finish()
@@ -545,7 +550,8 @@ pub(crate) fn split_struct(
 
 #[cfg(test)]
 mod tests {
-    //! Expected outputs were produced by DuckDB 1.5.6 through `TRY_CAST(text AS VARCHAR[])`,
+    //! Expected outputs were produced by DuckDB 1.5.6 (2.0.1 for the trailing comma of the
+    //! positional form and duplicate keys) through `TRY_CAST(text AS VARCHAR[])`,
     //! `STRUCT(...)` and `MAP(VARCHAR, VARCHAR)` casts (a NULL result means the split failed).
 
     use super::*;
@@ -758,7 +764,7 @@ mod tests {
             Some(&[
                 Some("{'a': 1}"),
                 Some("(1,2)"),
-                Some("[1, 'x]y]"),
+                Some("[1, 'x]y']"),
                 Some("[a, \"b\\\"c\"]"),
             ]),
         ),
@@ -791,7 +797,7 @@ mod tests {
         ("['a\\\\'b]", Some(&[Some("a\\b")])),
         ("['a'\\'b']", None),
         ("[\"\\\\\\\"]", None),
-        ("[['a]']]", Some(&[Some("['a]]")])),
+        ("[['a]']]", Some(&[Some("['a]']")])),
         ("[[\\'a]]", Some(&[Some("[\\'a]")])),
         ("[a[b]c]", Some(&[Some("a[b]c")])),
         ("[a(b]", None),
@@ -808,7 +814,7 @@ mod tests {
         ("[\\\\a]", Some(&[Some("\\\\a")])),
         ("['\\a']", Some(&[Some("a")])),
         ("['\\\\a']", Some(&[Some("\\a")])),
-        ("[{a: '}'}]", Some(&[Some("{a: '}}")])),
+        ("[{a: '}'}]", Some(&[Some("{a: '}'}")])),
         ("[[\\]]]", None),
         ("[[a\\']]", Some(&[Some("[a\\']")])),
         ("[NULL]", Some(&[None])),
@@ -846,10 +852,10 @@ mod tests {
         ("(1, 2)", Some(&[(0, "1"), (1, "2")])),
         ("(1)", Some(&[(0, "1")])),
         ("(1, 2, 3)", None),
-        ("(1,)", Some(&[(0, "1"), (1, "")])),
-        ("(,)", Some(&[(0, ""), (1, "")])),
+        ("(1,)", Some(&[(0, "1")])),
+        ("(,)", Some(&[(0, "")])),
         ("{A: 1}", None),
-        ("{a: 1, a: 2}", Some(&[(0, "2")])),
+        ("{a: 1, a: 2}", None),
         ("{c: 1}", None),
         ("{b: 2}", Some(&[(1, "2")])),
         ("{a: NULL, b: 'NULL'}", Some(&[(1, "NULL")])),
@@ -888,7 +894,7 @@ mod tests {
         ("{\"a\\\"\": 1}", None),
         ("{a b: 1}", None),
         ("{\"a b\": 1}", None),
-        ("{a: 1, b: 2, a: 3}", Some(&[(0, "3"), (1, "2")])),
+        ("{a: 1, b: 2, a: 3}", None),
         ("{b: 1, a: 2}", Some(&[(0, "2"), (1, "1")])),
         ("{a: {}, b: ()}", Some(&[(0, "{}"), (1, "()")])),
         ("{a: \\, b: 2}", Some(&[(0, "\\"), (1, "2")])),
@@ -916,10 +922,10 @@ mod tests {
         ("(1, 2)", Some(&[(0, "1"), (1, "2")])),
         ("(1)", Some(&[(0, "1")])),
         ("(1, 2, 3)", Some(&[(0, "1"), (1, "2"), (2, "3")])),
-        ("(1,)", Some(&[(0, "1"), (1, "")])),
-        ("(,)", Some(&[(0, ""), (1, "")])),
+        ("(1,)", Some(&[(0, "1")])),
+        ("(,)", Some(&[(0, "")])),
         ("{A: 1}", None),
-        ("{a: 1, a: 2}", Some(&[(0, "2")])),
+        ("{a: 1, a: 2}", None),
         ("{c: 1}", None),
         ("{b: 2}", Some(&[(1, "2")])),
         ("{a: NULL, b: 'NULL'}", Some(&[(1, "NULL")])),
@@ -958,7 +964,7 @@ mod tests {
         ("{\"a\\\"\": 1}", Some(&[(4, "1")])),
         ("{a b: 1}", Some(&[(2, "1")])),
         ("{\"a b\": 1}", Some(&[(2, "1")])),
-        ("{a: 1, b: 2, a: 3}", Some(&[(0, "3"), (1, "2")])),
+        ("{a: 1, b: 2, a: 3}", None),
         ("{b: 1, a: 2}", Some(&[(0, "2"), (1, "1")])),
         ("{a: {}, b: ()}", Some(&[(0, "{}"), (1, "()")])),
         ("{a: \\, b: 2}", Some(&[(0, "\\"), (1, "2")])),

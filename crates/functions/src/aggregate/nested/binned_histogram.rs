@@ -54,22 +54,23 @@ impl<K: StoredKind, const EXACT: bool> BinnedHistogram<K, EXACT> {
         }
         boundaries.sort_by(|a, b| K::cmp(K::borrow(a), K::borrow(b)));
         boundaries.dedup_by(|a, b| K::cmp(K::borrow(a), K::borrow(b)).is_eq());
-        Ok(BinState {
-            boundaries,
-            counts: vec![0; entry.length as usize + 1],
-        })
+        // DuckDB 2.0.1 sizes the counts by the deduplicated boundaries (`counts->resize(bin_boundaries->size() + 1)`).
+        let counts = vec![0; boundaries.len() + 1];
+        Ok(BinState { boundaries, counts })
     }
 
-    /// The bin of `value` (DuckDB's `HistogramRange`/`HistogramExact::GetBin`).
+    /// The bin of `value` (DuckDB's `HistogramRange`/`HistogramExact::GetBin`):
+    /// `std::lower_bound` and `==` on the raw values, so a float NaN is below no boundary
+    /// (the first bin) and equal to none (`histogram_exact`'s other bucket).
     fn bin(state: &BinState<K::Owned>, value: K::Ref<'_>) -> usize {
         let position = state
             .boundaries
-            .partition_point(|boundary| K::cmp(K::borrow(boundary), value).is_lt());
+            .partition_point(|boundary| K::raw_less(K::borrow(boundary), value));
         if EXACT
             && state
                 .boundaries
                 .get(position)
-                .is_none_or(|boundary| !K::cmp(K::borrow(boundary), value).is_eq())
+                .is_none_or(|boundary| !K::raw_eq(K::borrow(boundary), value))
         {
             return state.boundaries.len();
         }
@@ -168,6 +169,16 @@ impl<K: StoredKind, const EXACT: bool> Aggregate for BinnedHistogram<K, EXACT> {
             }
             if let Some(other_value) = &other_value {
                 let position = offset + state.boundaries.len();
+                for bin in offset..position {
+                    if keys.get_value(bin).compare_not_distinct(other_value)
+                        == Some(std::cmp::Ordering::Equal)
+                    {
+                        return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                            "Histogram bin {} collides with the key of the \"other values\" bucket, which has entries - use a different bin value",
+                            other_value.to_sql_string()
+                        )));
+                    }
+                }
                 keys.set_value(position, other_value)?;
                 values.values_mut::<u64>()[position] = other;
             }
@@ -200,6 +211,7 @@ fn supports_other_bucket(ty: &LogicalType) -> bool {
                 | L::Date
                 | L::Timestamp
                 | L::TimestampTz
+                | L::TimestampTzNs
                 | L::TimestampSec
                 | L::TimestampMs
                 | L::TimestampNs
@@ -217,6 +229,7 @@ fn other_bucket_value(ty: &LogicalType) -> Result<Value> {
         L::Date
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampSec
         | L::TimestampMs
         | L::TimestampNs
@@ -272,7 +285,7 @@ fn bind_binned<const EXACT: bool>(
     {
         return Err(crate::parameter_not_resolved());
     }
-    let mut ty = input.argument_types[0].clone();
+    let mut ty = function.arguments[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
         ty = LogicalType::DOUBLE;
     }
@@ -284,8 +297,9 @@ fn bind_binned<const EXACT: bool>(
 }
 
 fn binned_function<const EXACT: bool>() -> AggregateFunction {
+    let ty = crate::signature::template("T");
     AggregateFunction::unbound(
-        vec![LogicalType::ANY, LogicalType::list(LogicalType::ANY)],
+        vec![ty.clone(), LogicalType::list(ty)],
         LogicalType::simple(LogicalTypeId::Map),
         bind_binned::<EXACT>,
     )

@@ -1,0 +1,59 @@
+# name: conformance/regressions/union_casts.test
+# description: UNION coercions widen shared fields, preserve tags on input NULLs and isolate failures by row.
+# group: [regressions]
+
+query TT
+SELECT typeof([union_value(a:=1),union_value(a:=2.5)]),
+       [union_value(a:=1),union_value(a:=2.5)];
+----
+UNION(a DECIMAL(11,1))[]	[1.0, 2.5]
+
+query T
+SELECT typeof([union_value(x:=1), union_value(z:='ab')]);
+----
+UNION(x INTEGER, z VARCHAR)[]
+
+statement ok
+CREATE TABLE usrc(u UNION(i VARCHAR, s VARCHAR), id INTEGER);
+
+statement ok
+INSERT INTO usrc VALUES (union_value(i:='bad'),1),(union_value(i:=NULL::VARCHAR),2),
+    (union_value(i:='7'),3),(union_value(s:='ok'),4),(NULL,5);
+
+# Reordered target members and a previously absent member.
+query IITTT
+SELECT id,x IS NULL,union_tag(x),x::VARCHAR,union_tag(u)
+FROM (SELECT *,TRY_CAST(u AS UNION(s VARCHAR, i INT, d DOUBLE)) AS x FROM usrc)
+ORDER BY id;
+----
+1	true	NULL	NULL	i
+2	false	i	NULL	i
+3	false	i	7	i
+4	false	s	ok	s
+5	true	NULL	NULL	NULL
+
+statement error
+SELECT CAST(u AS UNION(s VARCHAR,i INT)) FROM usrc;
+----
+Could not convert string 'bad'
+
+statement ok
+CREATE TABLE tagged AS SELECT * FROM (VALUES
+    (1, {'tag':0::UTINYINT,'i':'bad','s':NULL::VARCHAR}),
+    (2, {'tag':0::UTINYINT,'i':'7','s':NULL}),
+    (3, {'tag':9::UTINYINT,'i':'8','s':NULL}),
+    (4, {'tag':0::UTINYINT,'i':'9','s':'ok'}),
+    (5, {'tag':NULL,'i':'10','s':'hi'})) r(id,v);
+
+# A STRUCT member conversion can leave the tag valid with a NULL member.
+# Invalid tags and overlapping members invalidate only the affected rows.
+query IITTTT
+SELECT id,x IS NULL,union_tag(x),x::VARCHAR,v.i,v.s
+FROM (SELECT *,TRY_CAST(v AS UNION(i INT,s VARCHAR)) x FROM tagged)
+ORDER BY id;
+----
+1	false	i	NULL	bad	NULL
+2	false	i	7	7	NULL
+3	true	NULL	NULL	8	NULL
+4	true	NULL	NULL	9	ok
+5	true	NULL	NULL	10	hi

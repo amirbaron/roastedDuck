@@ -1,0 +1,39 @@
+# name: conformance/regressions/parquet_cte_batches.test
+# description: An ordered COPY drains nested CTE batches, even with skipped input ranges and partial batches.
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE batches AS SELECT i FROM range(300001) t(i);
+
+query II
+EXPLAIN ANALYZE COPY (
+    WITH parts AS MATERIALIZED (
+        SELECT i FROM batches WHERE i < 77801
+        UNION ALL SELECT i FROM batches WHERE i > 100000 AND i < 100001
+        UNION ALL SELECT i FROM batches WHERE i >= 77801
+    ), picked AS MATERIALIZED (
+        SELECT i FROM parts WHERE i%5 <> 2
+    )
+    SELECT i FROM picked
+) TO '{TEST_DIR}/nested.parquet' (FORMAT parquet,ROW_GROUP_SIZE 32768);
+----
+analyzed_plan	<REGEX>:(?s).*Fanout Mode: BUFFERED.*Fanout Mode: DIRECT.*Preferred Batch Size: 32768.*
+
+query III
+SELECT count(*), count(distinct i), countif(i<>n+n//4+if(n%4>=2,1,0))
+FROM (SELECT i,row_number() over () - 1 AS n FROM read_parquet('{TEST_DIR}/nested.parquet'));
+----
+240001	240001	0
+
+# The target is a preferred size. DuckDB retains short input batches
+# and can exceed the target by part of a vector when combining them.
+query I
+SELECT list(row_group_num_rows ORDER BY row_group_id)
+FROM parquet_metadata('{TEST_DIR}/nested.parquet');
+----
+[32768, 29473, 32768, 34015, 32768, 32768, 32768, 12673]

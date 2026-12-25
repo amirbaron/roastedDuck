@@ -1,0 +1,71 @@
+# name: conformance/regressions/compressed_join_inputs.test
+# description: Joins keep their output columns when statistics push filters into their inputs, and predicates read uncompressed columns.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t1 AS FROM (VALUES (1, 10), (1, 10), (2, 20), (3, NULL), (NULL, 30), (4, 40), (NULL, NULL), (2, 25), (1, 15), (NULL, 10)) t(a, b);
+
+statement ok
+CREATE TABLE t2 AS FROM (VALUES (1, 5), (1, 15), (2, 20), (2, 20), (NULL, 7), (5, NULL), (3, 30), (NULL, NULL), (1, 10), (NULL, 10), (4, 40)) t(a, b);
+
+statement ok
+CREATE TABLE t3 AS FROM (VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20), (NULL, NULL), (2, 20)) t(x, y);
+
+# The filter b <= 20, from the statistics of the join with t3, goes into an inner join with a
+# residual predicate below a join that selects columns by position.
+query II
+SELECT o.a, (SELECT max(i.a) FROM t2 i WHERE i.a = coalesce(o.b, o.a) AND (o.b IS NULL OR i.b >= o.b)
+    AND i.a = o.a AND i.b IN (SELECT y FROM t3)) FROM t1 o ORDER BY ALL;
+----
+1	NULL
+1	NULL
+1	NULL
+2	NULL
+2	NULL
+3	NULL
+4	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+
+query II
+SELECT o.a, (SELECT max(i.b) FROM t2 i WHERE i.a = coalesce(o.a, o.b) AND (o.b IS NULL OR i.b >= o.b)
+    AND i.a = o.a AND i.b IN (SELECT y FROM t3)) FROM t1 o ORDER BY ALL;
+----
+1	NULL
+1	NULL
+1	NULL
+2	20
+2	NULL
+3	NULL
+4	NULL
+NULL	NULL
+NULL	NULL
+NULL	NULL
+
+# Large enough for the build side of the joins to be compressed.
+statement ok
+CREATE TABLE probe AS SELECT i + 5000000 AS k, i % 50 AS v FROM range(1200000) t(i);
+
+statement ok
+CREATE TABLE build AS SELECT i + 5000000 AS k, (i % 40 + 1000000)::INTEGER AS v, 'v' || i % 10 AS s FROM range(1100000) t(i);
+
+query IIII
+SELECT count(*), count(b.k), sum(b.v), count(b.s) FROM probe a LEFT JOIN build b ON a.k = b.k AND a.v + b.v > 1000030;
+----
+1200000	814000	814018590000	814000
+
+query IIII
+SELECT count(*), count(b.k), sum(b.v), min(b.s) FROM probe a LEFT JOIN build b ON a.k = b.k AND a.v + b.v > 1000030 AND b.s <> 'v' || a.v;
+----
+1200000	742500	742516252500	v0
+
+query III
+SELECT count(*), sum(b.v), min(b.s) FROM probe a LEFT JOIN build b ON a.k = b.k;
+----
+1200000	1100021450000	v0
+
+query I
+SELECT count(*) FROM probe a WHERE NOT EXISTS (FROM build b WHERE a.k = b.k AND b.s <> 'v' || a.v);
+----
+320000

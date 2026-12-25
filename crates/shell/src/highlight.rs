@@ -30,6 +30,8 @@ impl PrintColor {
     pub const GREEN: Self = Self(2);
     pub const YELLOW: Self = Self(3);
     pub const BLUE: Self = Self(4);
+    pub const MAGENTA: Self = Self(5);
+    pub const CYAN: Self = Self(6);
     pub const GRAY: Self = Self(8);
     pub const DEEPSKYBLUE6: Self = Self(25);
     pub const DODGERBLUE2: Self = Self(27);
@@ -93,17 +95,32 @@ pub enum HighlightElementType {
     ViewLayout,
     PrimaryKeyColumn,
     Prompt,
+    PromptConnect,
     ErrorEmphasis,
     ErrorSuggestion,
     LogTrace,
     LogDebug,
     LogInfo,
     LogWarning,
+    ExplainLayout,
+    ExplainOperator,
+    ExplainOperatorScan,
+    ExplainOperatorJoin,
+    ExplainOperatorAggregate,
+    ExplainOperatorOrder,
+    ExplainRows,
+    ExplainDetailKey,
+    ExplainDetailValue,
+    ExplainHeader,
+    ExplainTimingCritical,
+    ExplainTimingHigh,
+    ExplainTimingModerate,
+    ExplainTimingLow,
     None,
 }
 
 /// The elements in the order of their configuration.
-const ELEMENT_TYPES: [HighlightElementType; 41] = {
+const ELEMENT_TYPES: [HighlightElementType; 56] = {
     use HighlightElementType as H;
     [
         H::ErrorToken,
@@ -140,12 +157,27 @@ const ELEMENT_TYPES: [HighlightElementType; 41] = {
         H::ViewLayout,
         H::PrimaryKeyColumn,
         H::Prompt,
+        H::PromptConnect,
         H::ErrorEmphasis,
         H::ErrorSuggestion,
         H::LogTrace,
         H::LogDebug,
         H::LogInfo,
         H::LogWarning,
+        H::ExplainLayout,
+        H::ExplainOperator,
+        H::ExplainOperatorScan,
+        H::ExplainOperatorJoin,
+        H::ExplainOperatorAggregate,
+        H::ExplainOperatorOrder,
+        H::ExplainRows,
+        H::ExplainDetailKey,
+        H::ExplainDetailValue,
+        H::ExplainHeader,
+        H::ExplainTimingCritical,
+        H::ExplainTimingHigh,
+        H::ExplainTimingModerate,
+        H::ExplainTimingLow,
         H::None,
     ]
 };
@@ -167,7 +199,7 @@ const fn element(name: &'static str, color: PrintColor, intensity: PrintIntensit
 }
 
 /// The default highlighting of every element (`highlight_elements`).
-const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
+const DEFAULT_ELEMENTS: [HighlightElement; 56] = {
     use PrintColor as C;
     use PrintIntensity::{Bold, Standard, Underline};
     [
@@ -205,12 +237,27 @@ const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
         element("view_layout", C::STANDARD, Standard),
         element("primary_key_column", C::STANDARD, Underline),
         element("prompt", C::DARKORANGE, Bold),
+        element("prompt_connect", C::DARKORANGE, Standard),
         element("error_emphasis", C::RED, Bold),
         element("error_suggestion", C::RED, Bold),
         element("log_trace", C::BLUE, Bold),
         element("log_debug", C::YELLOW, Bold),
         element("log_info", C::GREEN, Bold),
         element("log_warning", C::GRAY, Standard),
+        element("explain_layout", C::GRAY, Standard),
+        element("explain_operator", C::STANDARD, Bold),
+        element("explain_operator_scan", C::GREEN, Bold),
+        element("explain_operator_join", C::CYAN, Bold),
+        element("explain_operator_aggregate", C::MAGENTA, Bold),
+        element("explain_operator_order", C::YELLOW, Bold),
+        element("explain_rows", C::STANDARD, Standard),
+        element("explain_detail_key", C::GRAY, Standard),
+        element("explain_detail_value", C::STANDARD, Standard),
+        element("explain_header", C::STANDARD, Bold),
+        element("explain_timing_critical", C::RED, Bold),
+        element("explain_timing_high", C::YELLOW, Standard),
+        element("explain_timing_moderate", C::STANDARD, Standard),
+        element("explain_timing_low", C::GRAY, Standard),
         element("none", C::STANDARD, Standard),
     ]
 };
@@ -219,7 +266,7 @@ const DEFAULT_ELEMENTS: [HighlightElement; 41] = {
 /// and which elements the user configured (`ShellState::user_configured_elements`).
 #[derive(Debug)]
 struct HighlightConfig {
-    elements: [HighlightElement; 41],
+    elements: [HighlightElement; 56],
     user_configured: Vec<HighlightElementType>,
 }
 
@@ -598,6 +645,18 @@ pub fn terminal_code(color: PrintColor, intensity: PrintIntensity) -> String {
 /// `ShellHighlight::ResetTerminalCode`.
 pub const RESET_TERMINAL_CODE: &str = "\x1b[00m";
 
+/// `text` with the terminal codes of `element`, or as it is if it has no color of its own.
+pub fn highlighted(text: &[u8], element: HighlightElementType) -> std::borrow::Cow<'_, [u8]> {
+    let element = highlight_element(element);
+    let code = terminal_code(element.color, element.intensity);
+    if code.is_empty() || !is_enabled() {
+        return text.into();
+    }
+    [code.as_bytes(), text, RESET_TERMINAL_CODE.as_bytes()]
+        .concat()
+        .into()
+}
+
 /// Sets the highlighting of `element` (`ShellHighlight::SetColor`); a color scheme
 /// (`user_configured` false) leaves the elements the user configured alone.
 pub fn set_element_color(
@@ -631,6 +690,7 @@ pub fn toggle_mode(mode: HighlightMode) {
             (H::NumericConstant, C::YELLOW, Standard),
             (H::ContinuationSelected, C::GREEN, Standard),
             (H::Prompt, C::DARKORANGE, Bold),
+            (H::PromptConnect, C::DARKORANGE, Standard),
             (H::DatabaseName, C::ORANGE3, Standard),
             (H::SchemaName, C::DEEPSKYBLUE1, Standard),
         ],
@@ -649,6 +709,7 @@ pub fn toggle_mode(mode: HighlightMode) {
             (H::NumericConstant, C::DARKMAGENTA, Standard),
             (H::ContinuationSelected, C::DODGERBLUE2, Standard),
             (H::Prompt, C::DARKORANGE4, Bold),
+            (H::PromptConnect, C::DARKORANGE4, Standard),
             (H::ErrorToken, C::RED3, Standard),
             (H::ErrorEmphasis, C::RED3, Bold),
             (H::ErrorSuggestion, C::RED3, Bold),

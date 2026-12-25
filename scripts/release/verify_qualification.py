@@ -6,22 +6,20 @@ import json
 from pathlib import Path
 
 from pip_report import archive_sha256
-
-PLATFORMS = {"macos-arm64": "macosx_11_0_arm64", "linux-arm64": "manylinux_2_28_aarch64", "linux-amd64": "manylinux_2_28_x86_64"}
-ABIS = {"cp310", "cp311", "cp312", "cp313", "cp314"}
+from wheel_matrix import CELL_COUNT, CELLS, PLATFORMS, WHEEL_BY_CELL, WHEEL_COUNT, WHEELS
 
 def read(path):
     return json.loads(path.read_text())
 
 def verify(inputs, manifest, commit):
     wheels = [item for item in manifest["distributions"] if "abi" in item]
-    assert len(wheels) == 15 and {(item["platform"], item["abi"]) for item in wheels} == {(platform, abi) for platform in PLATFORMS.values() for abi in ABIS}
+    assert len(wheels) == WHEEL_COUNT and {(item["platform"], item["abi"]) for item in wheels} == {(platform, abi) for platform in PLATFORMS.values() for abi in WHEELS}
     expected_native = {}
     for platform, wheel_platform in PLATFORMS.items():
         producer_file = inputs / ("candidate-native-manifest-" + platform) / "build-provenance.json"
         producer = read(producer_file)
         assert producer["source_commit"] == commit and producer["platform"] == platform
-        assert producer["export_count"] == 547 and producer["adbc_test_api"] is False
+        assert producer["export_count"] == 549 and producer["adbc_test_api"] is False
         library_name = "libduckdb.dylib" if platform == "macos-arm64" else "libduckdb.so"
         native_hash = producer["files_sha256"]["sdk/lib/" + library_name]
         bridge_hash = producer["files_sha256"]["harnesses/adbc/" + library_name]
@@ -38,15 +36,18 @@ def verify(inputs, manifest, commit):
             assert item["exit_code"] == item["failed"] == item["ignored"] == 0 and item["passed"] > 0
             assert item["binary_sha256"] == producer["files_sha256"]["harnesses/" + item["name"]]
         cells = read(qualification / "qualification/summary.json")["cells"]
-        assert len(cells) == 5 and {cell["abi"] for cell in cells} == ABIS
-        for wheel in [item for item in wheels if item["platform"] == wheel_platform]:
-            cell = qualification / "qualification" / wheel["abi"]
+        assert len(cells) == len(CELLS) and {cell["abi"] for cell in cells} == CELLS
+        platform_wheels = {item["abi"]: item for item in wheels if item["platform"] == wheel_platform}
+        for name, abi in WHEEL_BY_CELL.items():
+            wheel = platform_wheels[abi]
+            cell = qualification / "qualification" / name
             comparison = read(cell / "comparison.json")
-            assert comparison["passed"] is True and comparison["differences"] == {} and comparison["explicit_outcome_difference"] is False
+            assert comparison["passed"] is True and comparison["undeclared"] == []
+            assert all(difference["declared"] is True for difference in comparison["differences"].values())
             assert comparison["wheel"] == wheel["filename"]
             for engine in ["rust", "cpp"]:
-                assert comparison["engines"][engine]["exit_code"] == 0
-                assert comparison["engines"][engine]["counts"]["pass"] > 3000
+                assert comparison["engines"][engine]["exit_code"] in {0, 1}
+                assert comparison["engines"][engine]["counts"]["passed"] > 17000
             for file, key in [("identity.json", "sha256"), ("pytest-identity.json", "native_sha256")]:
                 assert read(cell / "rust" / file)[key] == wheel["native_sha256"]
             installed = read(cell / "rust/install.json")["install"]
@@ -55,7 +56,7 @@ def verify(inputs, manifest, commit):
             assert encryption["passed"] is True and encryption["parquet_key_bits"] == [128, 192, 256]
             assert {(item["cipher"], item["version"]) for item in encryption["database_profiles"]} == {(c, v) for c in ["GCM", "CTR"] for v in ["v0", "v1"]}
             assert all(item["checkpoint_reopen"] and item["wrong_key_rejected"] for item in encryption["database_profiles"])
-        for client, cases in [("capi", 155), ("go", 652), ("swift", 133)]:
+        for client, cases in [("capi", 199), ("go", 1007), ("swift", 133)]:
             receipt = read(native / client / "verification.json")
             assert receipt["passed"] is True and receipt["cases"] == cases and receipt["native_sha256"] == native_hash
         if platform.startswith("linux-"):
@@ -64,7 +65,7 @@ def verify(inputs, manifest, commit):
             assert swift_distribution["source_commit"] == commit and swift_distribution["native_sha256"] == native_hash
             assert swift_distribution["passed"] is True and swift_distribution["extracted_consumer_verified"] is True and swift_distribution["standalone_consumer_verified"] is True
         adbc = read(native / "adbc/verification.json")
-        assert adbc["passed"] is True and adbc["test_only_bridge"] is True and adbc["cases"] == 64 and adbc["assertions"] == 3040
+        assert adbc["passed"] is True and adbc["test_only_bridge"] is True and adbc["cases"] == 105 and adbc["assertions"] > 8000
         assert adbc["test_bridge_sha256"] == bridge_hash
         public_adbc = read(native / "public-adbc/verification.json")
         assert public_adbc["passed"] is True and public_adbc["test_only_bridge"] is False
@@ -89,7 +90,7 @@ def verify(inputs, manifest, commit):
                 assert receipt["libraries"]["rust"]["sha256"] == native_hash
     return {"passed": True, "source_commit": commit, "native_images": expected_native,
             "python_images": {item["filename"]: item["native_sha256"] for item in wheels},
-            "python_cells": 15, "native_platforms": sorted(PLATFORMS)}
+            "python_cells": CELL_COUNT, "native_platforms": sorted(PLATFORMS)}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -100,4 +101,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = verify(args.inputs, read(args.manifest), args.commit)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
-    print("Verified all 15 Python cells and three native client/crypto platforms")
+    print(f"Verified all {CELL_COUNT} Python cells and three native client/crypto platforms")

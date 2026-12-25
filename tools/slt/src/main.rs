@@ -60,6 +60,12 @@ struct RatchetArgs {
     /// C++ reference results (skips only count as passing when C++ skips for the same reason).
     #[arg(long, default_value = "conformance/reference-cpp.jsonl")]
     cpp: PathBuf,
+    /// Require exactly the C++ reference file set, including previously failing files.
+    #[arg(long, conflicts_with = "partial")]
+    full: bool,
+    /// Check only the selected reference files. Keep all other listed files on update.
+    #[arg(long)]
+    partial: bool,
     /// The ratchet list.
     #[arg(long, default_value = "conformance/passing.txt")]
     list: PathBuf,
@@ -77,7 +83,7 @@ enum EngineKind {
 
 #[derive(Debug, clap::Args)]
 struct EngineArgs {
-    /// DuckDB 1.5.6 source root; tests run with it as the working directory [default: `$DUCKDB_REF`].
+    /// DuckDB 2.0.1 source root; tests run with it as the working directory [default: `$DUCKDB_REF`].
     #[arg(long, env = "DUCKDB_REF")]
     root: PathBuf,
     /// Oracle shim library [default: `target/oracle-shim/libslt_oracle.{dylib,so}`].
@@ -126,6 +132,10 @@ struct ExecArgs {
     engine: EngineKind,
     #[command(flatten)]
     engine_args: EngineArgs,
+    /// The invocation's `RUN_ID` (its temporary directories are `duckdb_unittest_tempdir/<RUN_ID>`
+    /// and `<RUN_ID>-home`) [default: a new UUID].
+    #[arg(long)]
+    run_id: Option<String>,
     /// Test file, relative to the root (e.g. `test/sql/select/test_select.test`).
     file: String,
 }
@@ -152,13 +162,16 @@ fn main() -> ExitCode {
     })
 }
 
+/// Where `tools/oracle-shim/build.sh` puts the shim: `$CARGO_TARGET_DIR/oracle-shim`, else
+/// `target/oracle-shim`.
 fn default_shim() -> PathBuf {
     let name = if cfg!(target_os = "macos") {
         "libslt_oracle.dylib"
     } else {
         "libslt_oracle.so"
     };
-    Path::new("target/oracle-shim").join(name)
+    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| PathBuf::from("target"), PathBuf::from);
+    target.join("oracle-shim").join(name)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf, String> {
@@ -189,6 +202,10 @@ fn run(args: &RunArgs) -> Result<ExitCode, String> {
             ];
             if args.engine == EngineKind::Cpp {
                 let shim = absolute(&args.engine_args.shim.clone().unwrap_or_else(default_shim))?;
+                // A stale shim is a setup error. Fail once before spawning workers
+                // instead of recording a crash for every file in the reference run.
+                CppEngine::load(&shim)
+                    .map_err(|error| format!("{error} (rebuild with tools/oracle-shim/build.sh)"))?;
                 worker_args.extend(["--shim".to_owned(), shim.to_string_lossy().into_owned()]);
             }
             if let Some(build_dir) = &args.engine_args.build_dir {
@@ -267,18 +284,30 @@ fn exec(args: &ExecArgs) -> Result<ExitCode, String> {
         |relative| relative.to_string_lossy().into_owned(),
     );
     std::env::set_current_dir(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    let run_id = args
+        .run_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // unittest.cpp: HOME points at the invocation's sandbox, so ~/.duckdb (extensions, secrets)
+    // is isolated. Set before any engine code runs.
+    let home = root.join(slt::config::run_home(&run_id));
+    std::fs::create_dir_all(&home).map_err(|error| format!("{}: {error}", home.display()))?;
+    // SAFETY: the worker is still single-threaded here; no other thread reads the environment.
+    unsafe { std::env::set_var("HOME", &home) };
+    let requires = &engine_args.requires;
     let result = match (args.engine, shim) {
         (EngineKind::Cpp, Some(shim)) => {
             let engine = CppEngine::load(&shim)?;
             let build_dir = slt::backend::Engine::build_directory(&engine).to_owned();
-            run_in_test_directory(&engine, &build_dir, &engine_args.requires, &file)?
+            run_in_test_directory(&engine, &build_dir, &run_id, requires, &file)?
         }
         (EngineKind::Rust, _) => {
             let build_dir = build_dir.to_string_lossy().into_owned();
             run_in_test_directory(
                 &RustEngine::new(build_dir.clone()),
                 &build_dir,
-                &engine_args.requires,
+                &run_id,
+                requires,
                 &file,
             )?
         }
@@ -294,22 +323,19 @@ fn exec(args: &ExecArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Runs `file` with a fresh per-process test directory, like `unittest` does around each run.
+/// Runs `file` as one `unittest` invocation: `PrepareTempDir`, the test, then `DestroyTempDir`.
 fn run_in_test_directory<E: slt::backend::Engine>(
     engine: &E,
     build_dir: &str,
+    run_id: &str,
     requires: &[String],
     file: &str,
 ) -> Result<FileResult, String> {
-    let environment =
-        TestEnvironment::new(build_dir, requires.iter().cloned()).map_err(|error| error.to_string())?;
-    environment
-        .reset_test_directory()
+    let environment = TestEnvironment::new(build_dir, run_id, file, requires.iter().cloned())
         .map_err(|error| error.to_string())?;
+    environment.prepare().map_err(|error| error.to_string())?;
     let result = runner::run_file(engine, &environment, file);
-    environment
-        .remove_test_directory()
-        .map_err(|error| error.to_string())?;
+    environment.cleanup().map_err(|error| error.to_string())?;
     Ok(result)
 }
 
@@ -362,21 +388,25 @@ fn load_ratchet_inputs(args: &RatchetArgs) -> Result<(Vec<FileResult>, Vec<FileR
         );
         Vec::new()
     };
+    if args.full || args.partial {
+        ratchet::validate_corpus(&rust, &cpp, args.partial)?;
+    }
     Ok((rust, cpp))
 }
 
 fn ratchet_check(args: &RatchetArgs) -> Result<ExitCode, String> {
     let (rust, cpp) = load_ratchet_inputs(args)?;
     let listed = ratchet::read_list(&args.list).map_err(|error| error.to_string())?;
-    let report = ratchet::check(&listed, &rust, &cpp);
+    let report = ratchet::check_run(&listed, &rust, &cpp, args.partial);
     for (file, verdict) in &report.regressions {
         println!("REGRESSION {file}: {verdict}");
     }
     eprintln!(
-        "{} listed, {} regressions, {} newly passing (run `slt ratchet update` to record them)",
+        "{} listed, {} regressions, {} newly passing across {} results",
         listed.len(),
         report.regressions.len(),
-        report.newly_passing.len()
+        report.newly_passing.len(),
+        rust.len()
     );
     Ok(if report.regressions.is_empty() {
         ExitCode::SUCCESS
@@ -388,18 +418,19 @@ fn ratchet_check(args: &RatchetArgs) -> Result<ExitCode, String> {
 fn ratchet_update(args: &RatchetArgs) -> Result<ExitCode, String> {
     let (rust, cpp) = load_ratchet_inputs(args)?;
     let listed = ratchet::read_list(&args.list).map_err(|error| error.to_string())?;
-    let report = ratchet::check(&listed, &rust, &cpp);
+    let report = ratchet::check_run(&listed, &rust, &cpp, args.partial);
     if !report.regressions.is_empty() {
         for (file, verdict) in &report.regressions {
             println!("REGRESSION {file}: {verdict}");
         }
         return Err(format!(
-            "refusing to update {}: {} listed files no longer pass",
+            "refusing to update {}: {} regressions or engine failures",
             args.list.display(),
             report.regressions.len()
         ));
     }
-    let passing = ratchet::passing_files(&rust, &cpp);
+    let mut passing = listed;
+    passing.extend(report.newly_passing.iter().cloned());
     ratchet::write_list(&args.list, &passing).map_err(|error| error.to_string())?;
     eprintln!(
         "{}: {} files ({} new)",

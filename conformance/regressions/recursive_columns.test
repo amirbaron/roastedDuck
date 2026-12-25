@@ -1,0 +1,32 @@
+# name: conformance/regressions/recursive_columns.test
+# description: Preserve transitive recursive dependencies and volatile computations.
+# group: [regressions]
+
+query II
+WITH RECURSIVE t(a, discarded, b, c, depth) AS (
+ VALUES(1, 'x', 2, 3, 0)
+ UNION ALL SELECT c, discarded || 'x', a, b, depth+1 FROM t WHERE depth<3
+) SELECT a,depth FROM t ORDER BY depth;
+----
+1	0
+3	1
+2	2
+1	3
+
+statement ok
+CREATE SEQUENCE calls;
+
+query II
+WITH RECURSIVE t(i, effect) AS (
+ SELECT 1,nextval('calls')
+ UNION ALL SELECT i+1,nextval('calls') FROM t WHERE i<3
+) SELECT max(i),currval('calls') FROM t;
+----
+3	3
+
+query I
+WITH RECURSIVE t(k,v) AS (
+ VALUES(1,0) UNION SELECT k,v+1 FROM t WHERE v<3
+) SELECT count(k) FROM t;
+----
+4

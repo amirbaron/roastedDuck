@@ -287,6 +287,17 @@ pub fn write_val_pretty(out: &mut Vec<u8>, doc: &Doc<'_>, v: ValId) {
 
 /// Appends a mutable value as minified JSON (`yyjson_mut_val_write_opts`).
 pub(crate) fn write_mut(out: &mut Vec<u8>, val: &MutVal) {
+    write_mut_at(out, val, 0);
+}
+
+/// [`write_mut`] of the value `depth` levels below the one written. Its levels recurse on a
+/// stack that grows where it runs low, checked every few levels
+/// ([`roastedduck_common::stack::grow_every`]).
+fn write_mut_at(out: &mut Vec<u8>, val: &MutVal, depth: usize) {
+    roastedduck_common::stack::grow_every(depth, || write_mut_level(out, val, depth));
+}
+
+fn write_mut_level(out: &mut Vec<u8>, val: &MutVal, depth: usize) {
     match val {
         MutVal::Null => out.extend_from_slice(b"null"),
         MutVal::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -301,7 +312,7 @@ pub(crate) fn write_mut(out: &mut Vec<u8>, val: &MutVal) {
                 if i > 0 {
                     out.push(b',');
                 }
-                write_mut(out, item);
+                write_mut_at(out, item, depth + 1);
             }
             out.push(b']');
         }
@@ -313,7 +324,7 @@ pub(crate) fn write_mut(out: &mut Vec<u8>, val: &MutVal) {
                 }
                 write_string(out, key);
                 out.push(b':');
-                write_mut(out, value);
+                write_mut_at(out, value, depth + 1);
             }
             out.push(b'}');
         }
@@ -326,6 +337,10 @@ pub fn write_mut_pretty(out: &mut Vec<u8>, val: &MutVal) {
 }
 
 fn write_mut_pretty_at(out: &mut Vec<u8>, val: &MutVal, level: usize, no_indent: bool) {
+    roastedduck_common::stack::grow_every(level, || write_mut_pretty_level(out, val, level, no_indent));
+}
+
+fn write_mut_pretty_level(out: &mut Vec<u8>, val: &MutVal, level: usize, no_indent: bool) {
     let indent = |out: &mut Vec<u8>| {
         if !no_indent {
             write_indent(out, level);
@@ -363,8 +378,9 @@ fn write_mut_pretty_at(out: &mut Vec<u8>, val: &MutVal, level: usize, no_indent:
         }
         MutVal::Raw(raw) => write_raw(out, raw),
         _ => {
+            // A scalar or an empty container: nothing below it to recurse into.
             indent(out);
-            write_mut(out, val);
+            write_mut_level(out, val, level);
         }
     }
 }

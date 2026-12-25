@@ -1,30 +1,46 @@
-//! `COPY ... TO` (DuckDB's `PhysicalCopyToFile`): writes its input through a copy
-//! function into one file, a file per partition (`PARTITION_BY`), per size
-//! (`FILE_SIZE_BYTES`) or per thread, and returns the number of rows (and files).
+//! `COPY ... TO` (DuckDB 2.0.1's `PhysicalCopyToFile` and `PhysicalBatchCopyToFile`): the
+//! operator cuts its input into batches (row groups) of `ROW_GROUP_SIZE` rows and
+//! `ROW_GROUP_SIZE_BYTES` bytes, has the format prepare and write each, and writes one file, a
+//! file per size or batch count (`FILE_SIZE_BYTES`, `ROW_GROUPS_PER_FILE`), per thread, or per
+//! partition and sorted run (`PARTITION_BY`, `ORDER_BY`; `copy_partitioned.rs`). It returns the
+//! number of rows, the files, or their statistics, and with `RETURN_COLUMN_TYPES` the columns.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fmt::Write as _;
+mod lifecycle;
+
+use lifecycle::{Finishing, Lifecycle, Pending};
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::batch_memory_manager::BatchMemoryManager;
+use super::copy_batch::{BatchAnalyzer, CopyBatchSlicer};
+use super::copy_partitioned::{PartitionedCopy, PartitionedLocal};
 use roastedduck_buffer::{BufferManager, MemoryTag};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_function::copy::{CopyFunctionFileStatistics, CopyGlobalState};
+use roastedduck_function::copy::{CopyBatch, CopyFunctionFileStatistics, CopyGlobalState, PreparedBatch};
 use roastedduck_function::file_system::native_path;
 use roastedduck_function::{CopyFunction, FunctionData};
 use roastedduck_planner::operator::{CopyFunctionReturnType, CopyOverwriteMode, FilenamePattern};
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection};
-use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
+use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
 use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
-fn io_error(message: impl Into<ByteString>) -> Error {
+pub(super) fn io_error(message: impl Into<ByteString>) -> Error {
     Error::new_bytes(ErrorKind::Io, message.into())
+}
+
+/// A term of `ORDER_BY`: an expression over the query's columns and its direction.
+#[derive(Clone, Debug)]
+pub struct CopyOrderColumn {
+    pub expression: roastedduck_planner::Expression,
+    pub descending: bool,
+    pub nulls_first: bool,
 }
 
 /// The settings of a `COPY ... TO` (the fields of DuckDB's `PhysicalCopyToFile`).
@@ -38,15 +54,37 @@ pub struct CopyToFileOptions {
     pub file_extension: String,
     pub per_thread_output: bool,
     pub file_size_bytes: Option<u64>,
+    /// The rows of a batch (`ROW_GROUP_SIZE`, else the format's `desired_batch_size`).
+    pub batch_size: Option<u64>,
+    /// `ROW_GROUP_SIZE_BYTES`.
+    pub batch_size_bytes: Option<u64>,
+    /// `ROW_GROUPS_PER_FILE`.
+    pub batches_per_file: Option<u64>,
     pub rotate: bool,
     pub partition_output: bool,
     pub partition_columns: Vec<usize>,
+    pub order_columns: Vec<CopyOrderColumn>,
+    /// `PARTITION_PATH`, over the partition columns in `PARTITION_BY` order.
+    pub partition_path: Option<roastedduck_planner::Expression>,
     pub write_partition_columns: bool,
     pub write_empty_file: bool,
     pub hive_file_pattern: bool,
     pub return_type: CopyFunctionReturnType,
+    pub query_names: Vec<ByteString>,
+    pub query_types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
     pub expected_types: Vec<LogicalType>,
+    /// `partitioned_write_flush_threshold`.
+    pub partitioned_write_flush_threshold: u64,
+    /// `partitioned_write_max_open_files`.
+    pub partitioned_write_max_open_files: u64,
+}
+
+impl CopyToFileOptions {
+    /// `PhysicalCopyToFile::Rotate`.
+    pub(super) fn rotates(&self) -> bool {
+        self.file_size_bytes.is_some() || self.batches_per_file.is_some()
+    }
 }
 
 /// Writes its input to files (DuckDB's `PhysicalCopyToFile`).
@@ -54,14 +92,13 @@ pub struct CopyToFileOptions {
 pub struct PhysicalCopyToFile {
     types: Vec<LogicalType>,
     children: [PhysicalRef; 1],
-    function: CopyFunction,
-    bind_data: Arc<dyn FunctionData>,
-    options: CopyToFileOptions,
+    pub(super) function: CopyFunction,
+    pub(super) bind_data: Arc<dyn FunctionData>,
+    pub(super) options: CopyToFileOptions,
     /// Whether threads prepare batches written in batch order (DuckDB's
     /// `PhysicalBatchCopyToFile`).
     batch: bool,
-    /// Whether threads write row groups of their own rows, in any order
-    /// (`PARALLEL_COPY_TO_FILE`).
+    /// Whether several threads sink, order not kept (`PARALLEL_COPY_TO_FILE`).
     parallel: bool,
 }
 
@@ -83,7 +120,7 @@ impl PhysicalCopyToFile {
         }
     }
 
-    /// Each thread writes row groups of its own rows (`PARALLEL_COPY_TO_FILE`).
+    /// Several threads sink, each into batches of its own (`PARALLEL_COPY_TO_FILE`).
     #[must_use]
     pub fn with_parallel_writes(mut self) -> Self {
         self.parallel = true;
@@ -98,48 +135,22 @@ impl PhysicalCopyToFile {
         self
     }
 
-    /// Opens a file; `logger` (the operator's, if the query logs it) goes to the format's
-    /// `initialize_operator`.
-    fn initialize_global(
-        &self,
-        path: &[u8],
-        logger: Option<&roastedduck_function::logging::OperatorLogger>,
-    ) -> Result<CopyGlobalState> {
-        let initialize = self
-            .function
-            .copy_to_initialize_global
-            .as_ref()
-            .ok_or_else(|| Error::internal("copy function without a writer"))?;
-        let state = initialize(self.bind_data.as_ref(), path)?;
-        if let (Some(initialize_operator), Some(logger)) =
-            (&self.function.copy_to_initialize_operator, logger)
-        {
-            initialize_operator(&state, logger);
-        }
-        Ok(state)
-    }
-
-    fn sink_into(&self, state: &CopyGlobalState, chunk: &DataChunk) -> Result<()> {
-        let sink = self
-            .function
-            .copy_to_sink
-            .as_ref()
-            .ok_or_else(|| Error::internal("copy function without a sink"))?;
-        sink(self.bind_data.as_ref(), state, chunk)
-    }
-
-    fn finalize_file(&self, state: &CopyGlobalState) -> Result<()> {
-        match &self.function.copy_to_finalize {
-            Some(finalize) => finalize(self.bind_data.as_ref(), state),
-            None => Ok(()),
-        }
+    /// An ordered batch writer can consume a direct CTE stream using the
+    /// row count negotiated by COPY and its format at bind time.
+    pub(crate) fn preferred_batch_size(&self) -> Option<u64> {
+        self.options.batch_size.filter(|&size| self.batch && size > 0)
     }
 
     /// `GetTrimmedPath`.
-    fn trimmed_path(&self) -> ByteString {
+    pub(super) fn trimmed_path(&self) -> ByteString {
         let bytes = self.options.file_path.as_bytes();
         let end = bytes.iter().rposition(|byte| *byte != b'/').map_or(0, |i| i + 1);
         bytes[..end].into()
+    }
+
+    /// Whether the copy returns its files (`RETURN_FILES`, `RETURN_STATS`).
+    fn returns_files(&self) -> bool {
+        self.options.return_type.base() != CopyFunctionReturnType::ChangedRows
     }
 
     /// `CreateFileState`: a new numbered file in the output directory.
@@ -150,13 +161,46 @@ impl PhysicalCopyToFile {
             &self.options.file_path,
             &self.options.file_extension,
             offset,
-        );
-        inner.created_files.push(output_path.clone());
-        let file = (self.options.return_type != CopyFunctionReturnType::ChangedRows)
-            .then(|| inner.add_file(output_path.clone(), Value::default()));
+        )?;
+        self.open_file(inner, output_path, Value::default())
+    }
+
+    /// Opens the file `path` and records it (`PrepareFileStateLocked`, `AddFile`).
+    pub(super) fn open_file(
+        &self,
+        inner: &mut CopyInner,
+        path: ByteString,
+        partition_keys: Value,
+    ) -> Result<OpenFile> {
+        inner.register_output(&path)?;
+        let file = self
+            .returns_files()
+            .then(|| inner.add_file(path.clone(), partition_keys));
+        let initialize = self
+            .function
+            .copy_to_initialize_global
+            .clone()
+            .ok_or_else(|| Error::internal("copy function without a writer"))?;
+        let initialize_operator = self.function.copy_to_initialize_operator.clone();
+        let bind = Arc::clone(&self.bind_data);
+        let output_path = path.clone();
+        let logger = inner.logger.clone();
+        let state = Arc::new(inner.submit(move || {
+            let writer = initialize(bind.as_ref(), &output_path)?;
+            if let (Some(initialize_operator), Some(logger)) = (initialize_operator, logger) {
+                initialize_operator(&writer, &logger);
+            }
+            Ok(Arc::new(writer))
+        })?);
+        if inner.prepare_state.is_none() {
+            inner.prepare_state = Some(Arc::clone(&state));
+        }
         Ok(OpenFile {
-            state: Arc::new(self.initialize_global(&output_path, inner.logger.as_ref())?),
+            state,
             file,
+            path,
+            num_batches: 0,
+            write_lock: Arc::default(),
         })
     }
 
@@ -165,152 +209,36 @@ impl PhysicalCopyToFile {
         if inner.initialized {
             return Ok(());
         }
-        inner.created_files.push(self.options.file_path.clone());
-        let state = Arc::new(self.initialize_global(&self.options.file_path, inner.logger.as_ref())?);
-        let file = inner.add_file(self.options.file_path.clone(), Value::default());
-        inner.global_state = Some(OpenFile {
-            state,
-            file: Some(file),
-        });
+        let file = self.open_file(inner, self.options.file_path.clone(), Value::default())?;
+        inner.global_state = Some(file);
         inner.initialized = true;
         Ok(())
     }
 
     /// Finalizes a file and collects its statistics for `RETURN_STATS`
     /// (`copy_to_get_written_statistics`).
-    fn finish_file(&self, inner: &mut CopyInner, file: &OpenFile) -> Result<()> {
-        self.finalize_file(&file.state)?;
-        if self.options.return_type == CopyFunctionReturnType::WrittenFileStatistics
-            && let (Some(index), Some(statistics)) =
-                (file.file, &self.function.copy_to_get_written_statistics)
-        {
-            let stats = statistics(self.bind_data.as_ref(), &file.state)?;
-            if let Some(entry) = inner.written_files.get_mut(index) {
-                entry.stats = Some(stats);
+    pub(super) fn finish_file(&self, inner: &mut CopyInner, file: &OpenFile) -> Result<()> {
+        let state = Arc::clone(file.state.get()?);
+        let finalize = self.function.copy_to_finalize.clone();
+        let statistics = if self.options.return_type.base() == CopyFunctionReturnType::WrittenFileStatistics {
+            self.function.copy_to_get_written_statistics.clone()
+        } else {
+            None
+        };
+        let bind = Arc::clone(&self.bind_data);
+        let job = inner.submit(move || {
+            if let Some(finalize) = finalize {
+                finalize(bind.as_ref(), &state)?;
             }
-        }
-        Ok(())
+            statistics
+                .map(|statistics| statistics(bind.as_ref(), &state))
+                .transpose()
+        })?;
+        inner.queue_finalizer(file.file, job)
     }
 
-    /// The writer of a partition (`GetPartitionWriteInfo`), creating its directories.
-    fn partition_state<'a>(
-        &self,
-        inner: &'a mut CopyInner,
-        key: &PartitionKey,
-    ) -> Result<&'a CopyGlobalState> {
-        if !inner.partitions.contains_key(key) {
-            let mut path = self.trimmed_path();
-            create_dir(&mut inner.created_directories, &path)?;
-            if self.options.hive_file_pattern {
-                for (column, value) in self.options.partition_columns.iter().zip(&key.values) {
-                    let name = &self.options.names[*column];
-                    let value = if value.is_null() {
-                        "__HIVE_DEFAULT_PARTITION__".to_owned()
-                    } else {
-                        url_encode(value.to_varchar_bytes()?)
-                    };
-                    path = roastedduck_common::byte_format!("{path}/{}={value}", url_encode(name));
-                    create_dir(&mut inner.created_directories, &path)?;
-                }
-            }
-            let offset = if self.options.hive_file_pattern {
-                0
-            } else {
-                let offset = inner.global_offset;
-                inner.global_offset += 1;
-                offset
-            };
-            let mut full_path =
-                self.options
-                    .filename_pattern
-                    .create_filename(&path, &self.options.file_extension, offset);
-            if self.options.overwrite_mode == CopyOverwriteMode::Append {
-                while native_path(&full_path)?.exists() {
-                    if !self.options.filename_pattern.has_uuid() {
-                        return Err(Error::internal(
-                            "CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists",
-                        ));
-                    }
-                    full_path = self.options.filename_pattern.create_filename(
-                        &path,
-                        &self.options.file_extension,
-                        offset,
-                    );
-                }
-            }
-            inner.created_files.push(full_path.clone());
-            let file = if self.options.return_type == CopyFunctionReturnType::ChangedRows {
-                None
-            } else {
-                // The partition's values as text (`partition_keys`).
-                let mut entries = Vec::with_capacity(key.values.len());
-                for (column, value) in self.options.partition_columns.iter().zip(&key.values) {
-                    let text = if value.is_null() {
-                        Value::null(LogicalType::VARCHAR)
-                    } else {
-                        Value::varchar(value.to_varchar()?)
-                    };
-                    entries.push((Value::try_varchar(&self.options.names[*column])?, text));
-                }
-                let keys = Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries);
-                Some(inner.add_file(full_path.clone(), keys))
-            };
-            let state = self.initialize_global(&full_path, inner.logger.as_ref())?;
-            inner.partition_order.push(key.clone());
-            inner.partitions.insert(
-                key.clone(),
-                OpenFile {
-                    state: Arc::new(state),
-                    file,
-                },
-            );
-        }
-        inner
-            .partitions
-            .get(key)
-            .map(|file| &*file.state)
-            .ok_or_else(|| Error::internal("partition writer disappeared"))
-    }
-
-    /// Writes a chunk split by its partition values.
-    fn sink_partitioned(&self, inner: &mut CopyInner, chunk: &DataChunk) -> Result<()> {
-        let mut rows_per_key: Vec<(PartitionKey, Vec<u32>)> = Vec::new();
-        let mut key_index: HashMap<PartitionKey, usize> = HashMap::new();
-        for row in 0..chunk.len() {
-            let values: Vec<Value> = self
-                .options
-                .partition_columns
-                .iter()
-                .map(|column| chunk.column(*column).get_value(row))
-                .collect();
-            let key = PartitionKey::new(values)?;
-            let index = *key_index.entry(key.clone()).or_insert_with(|| {
-                rows_per_key.push((key, Vec::new()));
-                rows_per_key.len() - 1
-            });
-            rows_per_key[index].1.push(row as u32);
-        }
-        for (key, rows) in rows_per_key {
-            let count = rows.len();
-            let sel = SelectionVector::new(rows);
-            let columns: Vec<Vector> = chunk
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    self.options.write_partition_columns || !self.options.partition_columns.contains(i)
-                })
-                .map(|(_, column)| column.slice(&sel))
-                .collect();
-            let part = DataChunk::new(columns, count);
-            let state = self.partition_state(inner, &key)?;
-            self.sink_into(state, &part)?;
-        }
-        Ok(())
-    }
-
-    /// Prepares the output directory (`GetGlobalSinkState` for directory outputs).
-    fn prepare_directory(&self) -> Result<()> {
+    /// Prepares the output directory (`PrepareOutputDirectory` for directory outputs).
+    fn prepare_directory(&self, inner: &mut CopyInner) -> Result<()> {
         if let Some(fs) = roastedduck_function::registered_files::lookup(&self.options.file_path) {
             if !fs.is_remote() && fs.is_file(&self.options.file_path)? {
                 if self.options.overwrite_mode == CopyOverwriteMode::Overwrite {
@@ -345,12 +273,22 @@ impl PhysicalCopyToFile {
         if path.is_dir() {
             check_directory(&self.options.file_path, self.options.overwrite_mode)
         } else {
-            std::fs::create_dir_all(&path).map_err(|error| {
-                io_error(roastedduck_common::byte_format!(
-                    "Failed to create directory \"{}\": {error}",
-                    self.options.file_path
-                ))
-            })
+            // `CreateDirectoryExtended(directory, SINGLE)`: one `mkdir`, so a missing parent
+            // is an error, with `strerror`'s text.
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    inner.owned_directories.push(path);
+                    Ok(())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+                    check_directory(&self.options.file_path, self.options.overwrite_mode)
+                }
+                Err(error) => Err(io_error(roastedduck_common::byte_format!(
+                    "Failed to create directory \"{}\": {}",
+                    self.options.file_path,
+                    roastedduck_common::os_error_text(&error)
+                ))),
+            }
         }
     }
 
@@ -363,78 +301,6 @@ impl PhysicalCopyToFile {
         }
     }
 
-    /// `GetData` with `RETURN_STATS` (`ReturnStatistics`): a row per written file, from
-    /// file `offset` on.
-    fn return_statistics(
-        &self,
-        inner: &CopyInner,
-        chunk: &mut DataChunk,
-        offset: &AtomicUsize,
-    ) -> Result<SourceResult> {
-        let start = offset.load(std::sync::atomic::Ordering::Relaxed);
-        let end = (start + roastedduck_common::STANDARD_VECTOR_SIZE).min(inner.written_files.len());
-        let stats_map_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
-        let mut columns: Vec<Vector> = self
-            .types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
-            .collect();
-        for (row, file) in inner.written_files[start..end].iter().enumerate() {
-            let default = CopyFunctionFileStatistics::default();
-            let stats = file.stats.as_ref().unwrap_or(&default);
-            // `CreateColumnStatistics`: columns and statistics in name order.
-            let mut column_stats: Vec<&(roastedduck_common::ByteString, Vec<(String, Value)>)> =
-                stats.column_statistics.iter().collect();
-            column_stats.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut entries = Vec::with_capacity(column_stats.len());
-            for (column, values) in column_stats {
-                let mut values: Vec<&(String, Value)> = values.iter().collect();
-                values.sort_by(|a, b| a.0.cmp(&b.0));
-                let mut inner_entries = Vec::with_capacity(values.len());
-                for (name, value) in values {
-                    let text = if value.is_null() {
-                        Value::null(LogicalType::VARCHAR)
-                    } else {
-                        Value::varchar(value.to_varchar()?)
-                    };
-                    inner_entries.push((Value::varchar(name), text));
-                }
-                entries.push((
-                    Value::try_varchar(column)?,
-                    Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, inner_entries),
-                ));
-            }
-            let footer = if stats.footer_size_bytes.is_null() {
-                Value::null(LogicalType::UBIGINT)
-            } else {
-                stats.footer_size_bytes.clone()
-            };
-            let partition_keys = if file.partition_keys.is_null() {
-                Value::null(LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR))
-            } else {
-                file.partition_keys.clone()
-            };
-            let values = [
-                Value::try_varchar(&self.returned_path(&file.path))?,
-                Value::ubigint(stats.row_count),
-                Value::ubigint(stats.file_size_bytes),
-                footer,
-                Value::map(LogicalType::VARCHAR, stats_map_type.clone(), entries),
-                partition_keys,
-            ];
-            for (column, value) in columns.iter_mut().zip(&values) {
-                column.set_value(row, value)?;
-            }
-        }
-        chunk.set_columns(columns, end - start);
-        offset.store(end, std::sync::atomic::Ordering::Relaxed);
-        Ok(if end < inner.written_files.len() {
-            SourceResult::HaveMoreOutput
-        } else {
-            SourceResult::Finished
-        })
-    }
-
     /// `GetNonTmpFile`: the final name of a file written as `tmp_<name>`.
     fn non_tmp_file(path: &[u8]) -> ByteString {
         let (directory, base) = match path.iter().rposition(|byte| *byte == b'/') {
@@ -444,80 +310,324 @@ impl PhysicalCopyToFile {
         let base = base.strip_prefix(b"tmp_").unwrap_or(base);
         roastedduck_common::byte_format!("{directory}{base}")
     }
-}
 
-/// A partition's values, compared by their text (NULLs equal).
-#[derive(Clone, Debug)]
-struct PartitionKey {
-    text: Vec<Option<ByteString>>,
-    values: Vec<Value>,
-}
+    /// `PhysicalCopyRotateNow`: whether the file holds data and reached a rotation limit.
+    pub(super) fn rotate_now(&self, file: &OpenFile) -> Result<bool> {
+        if file.num_batches == 0 {
+            // A header alone can exceed the size limit: never rotate a file without data.
+            return Ok(false);
+        }
+        if let (Some(limit), Some(file_size)) =
+            (self.options.file_size_bytes, &self.function.copy_to_file_size)
+            && file_size(file.state.get()?) >= limit
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .options
+            .batches_per_file
+            .is_some_and(|limit| file.num_batches >= limit))
+    }
 
-impl PartitionKey {
-    fn new(values: Vec<Value>) -> Result<Self> {
-        let text = values
-            .iter()
-            .map(|value| {
-                if value.is_null() {
-                    Ok(None)
-                } else {
-                    value.to_varchar_bytes().map(Some)
+    /// Whether the format writes through `copy_to_sink` (`UsesLegacyCopyBatchAPI`).
+    fn uses_legacy_batch_api(&self) -> Result<bool> {
+        match (&self.function.prepare_batch, &self.function.flush_batch) {
+            (None, None) => Ok(true),
+            (Some(_), Some(_)) => Ok(false),
+            _ => Err(Error::internal(
+                "Copy function must implement both prepare_batch and flush_batch",
+            )),
+        }
+    }
+
+    /// Whether batches can be prepared: the format does not prepare any, or a file is open.
+    pub(super) fn can_prepare(&self, global: &CopyGlobal) -> bool {
+        self.function.prepare_batch.is_none()
+            || global.prepare_state.get().is_some()
+            || global
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prepare_state
+                .is_some()
+    }
+
+    /// `PrepareBatch`: encodes a batch of `bytes` bytes against the first file's state (any
+    /// thread).
+    pub(super) fn prepare_batch(
+        &self,
+        global: &CopyGlobal,
+        batch: impl CopyBatch + 'static,
+        bytes: u64,
+        target: FileTarget<'_>,
+    ) -> Result<(BatchAnalyzer, Prepared)> {
+        let analyzer = BatchAnalyzer::new(
+            batch.count() as u64,
+            bytes,
+            self.options.batch_size,
+            self.options.batch_size_bytes,
+        );
+        if self.uses_legacy_batch_api()? {
+            return Ok((analyzer, Prepared::Legacy(Box::new(batch))));
+        }
+        let prepare_state = self.prepare_state(global, target)?;
+        let prepare = self
+            .function
+            .prepare_batch
+            .as_ref()
+            .ok_or_else(|| Error::internal("copy function without prepare_batch"))?;
+        Ok((
+            analyzer,
+            Prepared::Batch(prepare(self.bind_data.as_ref(), prepare_state, &batch)?),
+        ))
+    }
+
+    /// The state every batch is prepared against (`prepare_global_state`): read without the
+    /// global lock once set, which opening the first file does (`EnsureFileStateReady`).
+    fn prepare_state<'g>(
+        &self,
+        global: &'g CopyGlobal,
+        target: FileTarget<'_>,
+    ) -> Result<&'g CopyGlobalState> {
+        if let Some(state) = global.prepare_state.get() {
+            return Ok(state);
+        }
+        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.prepare_state.is_none() {
+            self.ensure_file(&mut inner, target)?;
+        }
+        let state = inner
+            .prepare_state
+            .as_ref()
+            .ok_or_else(|| Error::internal("COPY prepares a batch without a file"))?;
+        let writer = state.get()?;
+        Ok(global.prepare_state.get_or_init(|| Arc::clone(writer)))
+    }
+
+    /// Opens the file a batch goes to, if it is not open (`EnsureFileStateReady`).
+    fn ensure_file(&self, inner: &mut CopyInner, target: FileTarget<'_>) -> Result<()> {
+        match target {
+            FileTarget::Global => {
+                if inner.global_state.is_none() {
+                    if self.options.rotates() || self.options.per_thread_output {
+                        let file = self.create_file_state(inner)?;
+                        inner.global_state = Some(file);
+                    } else {
+                        self.initialize(inner)?;
+                    }
                 }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self { text, values })
-    }
-}
-
-impl PartialEq for PartitionKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
-    }
-}
-
-impl Eq for PartitionKey {}
-
-impl std::hash::Hash for PartitionKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.text.hash(state);
-    }
-}
-
-/// `StringUtil::URLEncode` as `HivePartitioning::Escape` uses it.
-fn url_encode(input: impl AsRef<[u8]>) -> String {
-    let mut result = String::new();
-    for &byte in input.as_ref() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            result.push(char::from(byte));
-        } else {
-            let _ = write!(result, "%{byte:02X}");
-        }
-    }
-    result
-}
-
-fn create_dir(created: &mut Vec<ByteString>, path: &[u8]) -> Result<()> {
-    if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
-        if !created.iter().any(|p| p.as_bytes() == path) {
-            if !fs.is_dir(path)? {
-                fs.mkdir(path)?;
             }
-            created.push(path.into());
+            FileTarget::Local(local) => {
+                if local.is_none() {
+                    *local = Some(self.create_file_state(inner)?);
+                }
+            }
+            FileTarget::Partition => {}
         }
-        return Ok(());
+        Ok(())
     }
-    if created.iter().any(|existing| existing.as_bytes() == path) {
-        return Ok(());
+
+    /// `FlushBatch`: writes a prepared batch to its file, starting the next file first when
+    /// the current one reached a rotation limit. As in C++, the global lock only picks the
+    /// file: the file's own lock (`GlobalFileState::lock`), taken under it, serializes the
+    /// rotation check and the write into that file, and the write runs after the global lock
+    /// is released, so other threads keep preparing batches and opening files meanwhile.
+    pub(super) fn flush_batch(
+        &self,
+        global: &CopyGlobal,
+        mut target: FileTarget<'_>,
+        analyzer: BatchAnalyzer,
+        prepared: Prepared,
+        class: &str,
+    ) -> Result<()> {
+        loop {
+            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ensure_file(&mut inner, target.reborrow())?;
+            let write_lock = Arc::clone(&target.file(&mut inner)?.write_lock);
+            let write_guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.rotate_now(target.file(&mut inner)?)? {
+                let file = target
+                    .take(&mut inner)
+                    .ok_or_else(|| Error::internal("COPY rotation without a file"))?;
+                self.finish_file(&mut inner, &file)?;
+                drop(write_guard);
+                continue;
+            }
+            let logging = inner.logger.is_some();
+            let file = target.file(&mut inner)?;
+            file.num_batches += 1;
+            let state = Arc::clone(file.state.get()?);
+            let path = logging.then(|| file.path.clone());
+            if let Some(path) = path {
+                inner.log_flush(class, path, analyzer)?;
+            }
+            drop(inner);
+            let result = self.write_prepared(&state, prepared);
+            drop(write_guard);
+            return result;
+        }
     }
-    if !native_path(path)?.is_dir() {
-        std::fs::create_dir_all(native_path(path)?).map_err(|error| {
-            io_error(roastedduck_common::byte_format!(
-                "Failed to create directory \"{path}\": {error}"
-            ))
-        })?;
+
+    /// Writes a prepared batch to a partition's file, which the caller has to itself.
+    pub(super) fn write_to_file(
+        &self,
+        global: &CopyGlobal,
+        file: &mut OpenFile,
+        analyzer: BatchAnalyzer,
+        prepared: Prepared,
+    ) -> Result<()> {
+        // The file may still be opening, which does not concern the other partitions.
+        let state = file.state.get()?;
+        global
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .log_flush("PhysicalCopyToFile", file.path.clone(), analyzer)?;
+        file.num_batches += 1;
+        self.write_prepared(state, prepared)
     }
-    created.push(path.into());
-    Ok(())
+
+    /// `flush_batch`, or `FlushLegacyCopyBatch`'s sink of every chunk.
+    fn write_prepared(&self, state: &CopyGlobalState, prepared: Prepared) -> Result<()> {
+        match prepared {
+            Prepared::Batch(batch) => {
+                let flush = self
+                    .function
+                    .flush_batch
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("copy function without flush_batch"))?;
+                flush(self.bind_data.as_ref(), state, batch)
+            }
+            Prepared::Legacy(batch) => {
+                let sink = self.function.copy_to_sink.as_ref().ok_or_else(|| {
+                    Error::internal("Legacy copy function is missing required sink/combine callbacks")
+                })?;
+                batch.scan(None, &mut |chunk| sink(self.bind_data.as_ref(), state, chunk))
+            }
+        }
+    }
+
+    /// `PrepareAndFlushBatch`.
+    pub(super) fn prepare_and_flush(
+        &self,
+        global: &CopyGlobal,
+        mut target: FileTarget<'_>,
+        mut batch: RawBatch,
+        class: &str,
+    ) -> Result<()> {
+        batch.finish_append();
+        let bytes = batch.collection.size_in_bytes() as u64;
+        let (analyzer, prepared) = self.prepare_batch(global, batch, bytes, target.reborrow())?;
+        self.flush_batch(global, target, analyzer, prepared, class)
+    }
+
+    /// Appends `chunk` to the thread's batch, writing the batch whenever it is complete
+    /// (`Sink`'s batching loop).
+    fn sink_batches(
+        &self,
+        ctx: &ExecutionContext,
+        global: &CopyGlobal,
+        local: &mut CopyLocal,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            if local.batch.is_none() {
+                local.batch = Some(RawBatch::new(
+                    ctx.env.buffer_manager.clone(),
+                    self.children[0].types().to_vec(),
+                )?);
+            }
+            let slicer = match &mut local.slicer {
+                Some(slicer) => slicer,
+                None => local.slicer.insert(CopyBatchSlicer::new(
+                    self.children[0].types(),
+                    self.options.batch_size_bytes,
+                )?),
+            };
+            let batch = local
+                .batch
+                .as_mut()
+                .ok_or_else(|| Error::internal("COPY without a local batch"))?;
+            let slice = slicer.slice(
+                chunk,
+                &mut offset,
+                batch.count(),
+                batch.collection.size_in_bytes() as u64,
+            )?;
+            batch.append(slice.as_ref().unwrap_or(chunk))?;
+            let analyzer = BatchAnalyzer::new(
+                batch.count() as u64,
+                batch.collection.size_in_bytes() as u64,
+                self.options.batch_size,
+                self.options.batch_size_bytes,
+            );
+            if analyzer.meets_flush_criteria()
+                && let Some(full) = local.batch.take()
+            {
+                let target = if self.options.per_thread_output {
+                    FileTarget::Local(&mut local.file)
+                } else {
+                    FileTarget::Global
+                };
+                self.prepare_and_flush(global, target, full, "PhysicalCopyToFile")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The file a batch is written to.
+pub(super) enum FileTarget<'a> {
+    /// The copy's file (or current rotated file).
+    Global,
+    /// The thread's file (`PER_THREAD_OUTPUT`).
+    Local(&'a mut Option<OpenFile>),
+    /// A partition's file, which the partitioned copy opens and writes itself.
+    Partition,
+}
+
+impl FileTarget<'_> {
+    fn reborrow(&mut self) -> FileTarget<'_> {
+        match self {
+            Self::Global => FileTarget::Global,
+            Self::Local(file) => FileTarget::Local(file),
+            Self::Partition => FileTarget::Partition,
+        }
+    }
+
+    fn file<'b>(&'b mut self, inner: &'b mut CopyInner) -> Result<&'b mut OpenFile> {
+        match self {
+            Self::Global => inner.global_state.as_mut(),
+            Self::Local(file) => file.as_mut(),
+            Self::Partition => None,
+        }
+        .ok_or_else(|| Error::internal("copy without an open file"))
+    }
+
+    fn take(&mut self, inner: &mut CopyInner) -> Option<OpenFile> {
+        match self {
+            Self::Global => inner.global_state.take(),
+            Self::Local(file) => file.take(),
+            Self::Partition => None,
+        }
+    }
+}
+
+/// A batch handed to the format: prepared (`PreparedBatchData`), or the rows themselves for a
+/// format without `prepare_batch` (`LegacyCopyPreparedBatch`).
+pub(super) enum Prepared {
+    Batch(PreparedBatch),
+    Legacy(Box<dyn CopyBatch>),
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Batch(_) => "Batch",
+            Self::Legacy(_) => "Legacy",
+        })
+    }
 }
 
 /// `CheckDirectory`: an existing output directory must be empty unless overwriting.
@@ -575,49 +685,117 @@ fn check_directory(path: &[u8], overwrite_mode: CopyOverwriteMode) -> Result<()>
     )))
 }
 
-/// An open output file: the function's state and the file's index in
-/// `written_files`, if its name is returned.
+/// An open output file (DuckDB's `GlobalFileState`): the function's state, the file's index in
+/// `written_files` if its name is returned, and the batches written to it.
 pub struct OpenFile {
-    state: Arc<CopyGlobalState>,
-    file: Option<usize>,
+    state: Arc<Pending<Arc<CopyGlobalState>>>,
+    pub(super) file: Option<usize>,
+    pub(super) path: ByteString,
+    pub(super) num_batches: u64,
+    /// Held while a batch is written into the file (`GlobalFileState::lock`).
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for OpenFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OpenFile")
-            .field("file", &self.file)
+            .field("path", &self.path)
+            .field("num_batches", &self.num_batches)
             .finish_non_exhaustive()
     }
 }
 
 /// A file a copy wrote (DuckDB's `CopyToFileInfo`).
 #[derive(Debug)]
-struct WrittenFile {
+pub(super) struct WrittenFile {
     path: ByteString,
     /// The partition's values, a MAP(VARCHAR, VARCHAR) (NULL without partitions).
     partition_keys: Value,
     stats: Option<CopyFunctionFileStatistics>,
 }
 
-/// The mutable state of a copy (DuckDB's `CopyToFunctionGlobalState`).
+/// Record the backend at open time. The query's file opener can be gone
+/// by the time its sink is dropped.
+#[derive(Debug)]
+enum CreatedFile {
+    Local(std::path::PathBuf),
+    Registered(
+        Arc<dyn roastedduck_function::registered_files::FileSystem>,
+        ByteString,
+    ),
+}
+
+/// The mutable state of a copy (DuckDB's `CopyToFileGlobalState`).
 #[derive(Default)]
-struct CopyInner {
+pub(super) struct CopyInner {
     initialized: bool,
     finalized: bool,
-    rows_copied: u64,
+    pub(super) rows_copied: u64,
     last_file_offset: u64,
-    global_offset: u64,
     global_state: Option<OpenFile>,
-    created_files: Vec<ByteString>,
+    /// The state every batch is prepared against: the first file's (`prepare_global_state`).
+    prepare_state: Option<Arc<Pending<Arc<CopyGlobalState>>>>,
+    io: Option<Lifecycle>,
+    finishing: Finishing,
+    created_files: Vec<CreatedFile>,
+    pub(super) owned_directories: Vec<std::path::PathBuf>,
     written_files: Vec<WrittenFile>,
-    created_directories: Vec<ByteString>,
-    partitions: HashMap<PartitionKey, OpenFile>,
-    partition_order: Vec<PartitionKey>,
+    pub(super) seen_directories: HashSet<ByteString>,
     /// The operator's logger, if the query logs it; the files' writers log with it.
-    logger: Option<roastedduck_function::logging::OperatorLogger>,
+    pub(super) logger: Option<roastedduck_function::logging::OperatorLogger>,
 }
 
 impl CopyInner {
+    /// Logs a written batch, if the query logs the operator.
+    fn log_flush(&self, class: &str, file: ByteString, analyzer: BatchAnalyzer) -> Result<()> {
+        let Some(logger) = &self.logger else {
+            return Ok(());
+        };
+        logger.log_bytes(
+            class,
+            "FlushBatch",
+            &[
+                ("file", file),
+                ("rows", analyzer.current_batch_size.to_string().into()),
+                ("size", analyzer.current_batch_size_bytes.to_string().into()),
+                ("reason", analyzer.reason().name().into()),
+            ],
+        )
+    }
+
+    /// Only new output files belong to this statement. A failed direct
+    /// write may have truncated an existing file, but must never unlink it.
+    fn register_output(&mut self, path: &ByteString) -> Result<()> {
+        if roastedduck_function::file_system::is_remote_file(path) {
+            return Ok(());
+        }
+        if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
+            if !fs.is_remote() && !fs.is_file(path)? && !fs.is_dir(path)? {
+                self.created_files.push(CreatedFile::Registered(fs, path.clone()));
+            }
+        } else {
+            let native = native_path(path)?;
+            // Preserve symlinks (including dangling ones), pipes and paths
+            // whose ownership cannot be determined.
+            if native
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                self.created_files.push(CreatedFile::Local(native));
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the files the copy returns in the order of `order`, their present indexes.
+    pub(super) fn reorder_files(&mut self, order: &[usize]) {
+        let mut files: Vec<Option<WrittenFile>> = std::mem::take(&mut self.written_files)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.written_files = order.iter().filter_map(|&index| files[index].take()).collect();
+    }
+
     /// `AddFile`: records a file whose name (and statistics) the copy returns.
     fn add_file(&mut self, path: ByteString, partition_keys: Value) -> usize {
         self.written_files.push(WrittenFile {
@@ -641,33 +819,72 @@ impl std::fmt::Debug for CopyInner {
 /// The global state of a copy; files created by a failed copy are removed.
 #[derive(Debug, Default)]
 pub struct CopyGlobal {
-    inner: Mutex<CopyInner>,
+    pub(super) inner: Mutex<CopyInner>,
+    /// `CopyInner::prepare_state` once set, read without the lock (the atomic
+    /// `prepare_global_state` / `prepare_state` of C++).
+    prepare_state: std::sync::OnceLock<Arc<CopyGlobalState>>,
+    /// The batch threads left behind (`last_batch`).
+    last_batch: Mutex<Option<RawBatch>>,
     /// The batches of a batched copy.
     batch: BatchCopy,
+    /// The partitions and sorted runs of a partitioned or ordered copy.
+    pub(super) partitioned: Option<PartitionedCopy>,
 }
 
 /// Buffer-managed rows and their original allocation charge (`FixedRawBatchData`).
 #[derive(Debug)]
-struct RawBatch {
-    collection: ColumnDataCollection,
+pub(super) struct RawBatch {
+    pub(super) collection: ColumnDataCollection,
+    append_state: ColumnDataAppendState,
     memory_usage: u64,
 }
 
 impl RawBatch {
-    fn new(buffer_manager: BufferManager, types: Vec<LogicalType>) -> Result<Self> {
+    pub(super) fn new(buffer_manager: BufferManager, types: Vec<LogicalType>) -> Result<Self> {
         let mut collection = ColumnDataCollection::new(buffer_manager, types, MemoryTag::ColumnData)?;
         collection.set_partition_index(0)?;
         Ok(Self {
             collection,
+            append_state: ColumnDataAppendState::default(),
             memory_usage: 0,
         })
     }
-    fn count(&self) -> usize {
+
+    /// An empty batch that allocates from the blocks of this one, which takes no more rows.
+    pub(super) fn share(&mut self) -> Self {
+        Self {
+            collection: self.collection.share_allocator(),
+            append_state: ColumnDataAppendState::default(),
+            memory_usage: 0,
+        }
+    }
+
+    pub(super) fn count(&self) -> usize {
         self.collection.count()
+    }
+
+    pub(super) fn append(&mut self, chunk: &DataChunk) -> Result<()> {
+        self.collection.append(&mut self.append_state, chunk)
+    }
+
+    pub(super) fn finish_append(&mut self) {
+        self.collection.finalize_append(&mut self.append_state);
+    }
+
+    /// Appends the rows of `other` (`ColumnDataCollection::Combine`).
+    fn combine(&mut self, mut other: Self) -> Result<()> {
+        self.finish_append();
+        other.finish_append();
+        let mut scan = other.collection.initialize_scan();
+        while let Some(chunk) = other.collection.scan(&mut scan)? {
+            self.append(&chunk)?;
+        }
+        self.finish_append();
+        Ok(())
     }
 }
 
-impl roastedduck_function::copy::CopyBatch for RawBatch {
+impl CopyBatch for RawBatch {
     fn count(&self) -> usize {
         self.count()
     }
@@ -696,13 +913,11 @@ enum BatchTask {
 /// The batch state of a batched copy (`FixedBatchCopyGlobalState`).
 #[derive(Default)]
 struct BatchState {
-    /// The rows per prepared batch (`desired_batch_size`; 0: any).
-    batch_size: usize,
     /// Batches not yet repartitioned, by batch index.
     raw_batches: BTreeMap<u64, RawBatch>,
     tasks: VecDeque<BatchTask>,
     /// Prepared batches ready to be written, by their index in the output.
-    prepared: BTreeMap<u64, (u64, roastedduck_function::copy::PreparedBatch)>,
+    prepared: BTreeMap<u64, (u64, PreparedBatch, BatchAnalyzer)>,
     scheduled_batch_index: u64,
     flushed_batch_index: u64,
     /// Whether a thread has finished sinking (`any_finished`).
@@ -730,49 +945,65 @@ struct BatchCopy {
     flushing: AtomicBool,
 }
 
-/// One thread's state of a copy: its own file with `PER_THREAD_OUTPUT`, or the rows of
-/// its current batch (`FixedBatchCopyLocalState`).
+/// One thread's state of a copy: its own file with `PER_THREAD_OUTPUT`, the rows of its
+/// current batch (`CopyToFileLocalState`, `FixedBatchCopyLocalState`).
 #[derive(Debug, Default)]
 pub struct CopyLocal {
     file: Option<OpenFile>,
-    /// The function's state of this thread (parallel writes).
-    function_local: Option<roastedduck_function::copy::CopyLocalState>,
     batch_index: u64,
     min_batch_index: u64,
     batch: Option<RawBatch>,
-    append_state: ColumnDataAppendState,
+    slicer: Option<CopyBatchSlicer>,
     /// Retained across a blocked sink (`PROCESSING_TASKS`).
     processing_tasks: bool,
     rows_copied: u64,
+    /// The thread's part of a partitioned copy.
+    partitioned: PartitionedLocal,
 }
 
-/// `CorrectSizeForBatch`: within a vector of the desired size.
-fn correct_size_for_batch(count: usize, desired: usize) -> bool {
-    desired == 0 || count.abs_diff(desired) < roastedduck_common::STANDARD_VECTOR_SIZE
+/// `CorrectSizeForBatch` (2.0.1): within a vector of the desired rows, with bytes at most
+/// two vectors over, or the other way around.
+fn correct_size_for_batch(batch: &RawBatch, batch_size: Option<u64>, batch_size_bytes: Option<u64>) -> bool {
+    let Some(batch_size) = batch_size.filter(|&size| size != 0) else {
+        return true;
+    };
+    let size_vector_diff =
+        batch.count() as i64 - batch_size as i64 / roastedduck_common::STANDARD_VECTOR_SIZE as i64;
+    let mut size_bytes_vector_diff = 0;
+    if let Some(batch_size_bytes) = batch_size_bytes {
+        let bytes = batch.collection.size_in_bytes() as i64;
+        let overshoot = bytes - batch_size_bytes as i64;
+        let bytes_per_tuple = bytes / (batch.count() as i64).max(1) + 1;
+        size_bytes_vector_diff =
+            overshoot / bytes_per_tuple / roastedduck_common::STANDARD_VECTOR_SIZE as i64;
+    }
+    if size_vector_diff == 0 {
+        return size_bytes_vector_diff <= 2;
+    }
+    if size_bytes_vector_diff == 0 {
+        return size_vector_diff <= 0;
+    }
+    false
 }
 
 impl PhysicalCopyToFile {
-    /// The function state of the single output file, opening it on first use
-    /// (`FixedBatchCopyGlobalState::Initialize`).
-    fn batch_file_state(&self, global: &CopyGlobal) -> Result<Arc<CopyGlobalState>> {
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        self.initialize(&mut inner)?;
-        inner
-            .global_state
-            .as_ref()
-            .map(|file| Arc::clone(&file.state))
-            .ok_or_else(|| Error::internal("batched copy without an open file"))
+    /// The function state batches are prepared against, opening the first file on first use
+    /// (`FixedBatchCopyGlobalState::Initialize`); after that it is read without a lock.
+    fn batch_prepare_state<'g>(&self, global: &'g CopyGlobal) -> Result<&'g CopyGlobalState> {
+        self.prepare_state(global, FileTarget::Global)
     }
 
     /// `RepartitionBatches`: merges and splits the complete raw batches (those below
     /// `min_index`) into batches of the desired size, as tasks.
     fn repartition_batches(
+        &self,
         state: &mut BatchState,
         min_index: u64,
         final_batch: bool,
         buffer_manager: &BufferManager,
-        types: &[LogicalType],
     ) -> Result<()> {
+        let types = self.children[0].types();
+        let (batch_size, batch_size_bytes) = (self.options.batch_size, self.options.batch_size_bytes);
         if state.raw_batches.is_empty() {
             return Ok(());
         }
@@ -780,12 +1011,19 @@ impl PhysicalCopyToFile {
             if state.any_finished {
                 return Ok(());
             }
-            let candidate_rows: usize = state
-                .raw_batches
-                .range(..min_index)
-                .map(|(_, batch)| batch.count())
-                .sum();
-            if candidate_rows < state.batch_size {
+            let (candidate_rows, candidate_bytes) =
+                state
+                    .raw_batches
+                    .range(..min_index)
+                    .fold((0u64, 0u64), |(rows, bytes), (_, batch)| {
+                        (
+                            rows + batch.count() as u64,
+                            bytes + batch.collection.size_in_bytes() as u64,
+                        )
+                    });
+            if !BatchAnalyzer::new(candidate_rows, candidate_bytes, batch_size, batch_size_bytes)
+                .meets_flush_criteria()
+            {
                 return Ok(());
             }
         }
@@ -797,15 +1035,20 @@ impl PhysicalCopyToFile {
         let Some(&max_batch_index) = indexes.last() else {
             return Ok(());
         };
-        let batch_size = state.batch_size;
+        let mut slicer = CopyBatchSlicer::new(types, batch_size_bytes)?;
         let mut append: Option<RawBatch> = None;
-        let mut append_state = ColumnDataAppendState::default();
         for index in indexes {
             let Some(current) = state.raw_batches.remove(&index) else {
                 continue;
             };
             if append.is_none() {
-                if correct_size_for_batch(current.count(), batch_size) {
+                let analyzer = BatchAnalyzer::new(
+                    current.count() as u64,
+                    current.collection.size_in_bytes() as u64,
+                    batch_size,
+                    batch_size_bytes,
+                );
+                if analyzer.is_acceptable() {
                     let batch_index = state.scheduled_batch_index;
                     state.scheduled_batch_index += 1;
                     state.tasks.push_back(BatchTask::Prepare {
@@ -814,7 +1057,7 @@ impl PhysicalCopyToFile {
                     });
                     continue;
                 }
-                if current.count() < batch_size {
+                if !analyzer.meets_flush_criteria() {
                     append = Some(current);
                     continue;
                 }
@@ -827,15 +1070,31 @@ impl PhysicalCopyToFile {
             }
             let mut scan = current.collection.initialize_scan();
             while let Some(chunk) = current.collection.scan(&mut scan)? {
-                let target = append
-                    .as_mut()
-                    .ok_or_else(|| Error::internal("COPY repartition without target"))?;
-                target.collection.append(&mut append_state, &chunk)?;
-                if target.count() >= batch_size {
-                    target.collection.finalize_append(&mut append_state);
-                    let full = append
+                let mut offset = 0;
+                while offset < chunk.len() {
+                    let target = append
+                        .as_mut()
+                        .ok_or_else(|| Error::internal("COPY repartition without target"))?;
+                    let slice = slicer.slice(
+                        &chunk,
+                        &mut offset,
+                        target.count(),
+                        target.collection.size_in_bytes() as u64,
+                    )?;
+                    target.append(slice.as_ref().unwrap_or(&chunk))?;
+                    let analyzer = BatchAnalyzer::new(
+                        target.count() as u64,
+                        target.collection.size_in_bytes() as u64,
+                        batch_size,
+                        batch_size_bytes,
+                    );
+                    if !analyzer.meets_flush_criteria() {
+                        continue;
+                    }
+                    let mut full = append
                         .replace(RawBatch::new(buffer_manager.clone(), types.to_vec())?)
                         .ok_or_else(|| Error::internal("COPY repartition lost target"))?;
+                    full.finish_append();
                     let batch_index = state.scheduled_batch_index;
                     state.scheduled_batch_index += 1;
                     state.tasks.push_back(BatchTask::Prepare {
@@ -845,10 +1104,10 @@ impl PhysicalCopyToFile {
                 }
             }
         }
-        if let Some(rest) = append {
-            rest.collection.finalize_append(&mut append_state);
+        if let Some(mut rest) = append {
+            rest.finish_append();
             if rest.count() > 0 {
-                if final_batch || correct_size_for_batch(rest.count(), batch_size) {
+                if final_batch || correct_size_for_batch(&rest, batch_size, batch_size_bytes) {
                     let batch_index = state.scheduled_batch_index;
                     state.scheduled_batch_index += 1;
                     state.tasks.push_back(BatchTask::Prepare {
@@ -879,14 +1138,20 @@ impl PhysicalCopyToFile {
                     .prepare_batch
                     .as_ref()
                     .ok_or_else(|| Error::internal("batched copy without prepare_batch"))?;
-                let file_state = self.batch_file_state(global)?;
+                let prepare_state = self.batch_prepare_state(global)?;
                 let memory_usage = batch.memory_usage;
-                let prepared = prepare(self.bind_data.as_ref(), &file_state, &batch)?;
+                let analyzer = BatchAnalyzer::new(
+                    batch.count() as u64,
+                    batch.collection.size_in_bytes() as u64,
+                    self.options.batch_size,
+                    self.options.batch_size_bytes,
+                );
+                let prepared = prepare(self.bind_data.as_ref(), prepare_state, &batch)?;
                 drop(batch);
                 let mut state = global.batch.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state
                     .prepared
-                    .insert(batch_index, (memory_usage, prepared))
+                    .insert(batch_index, (memory_usage, prepared, analyzer))
                     .is_some()
                 {
                     return Err(Error::internal(roastedduck_common::byte_format!(
@@ -909,11 +1174,6 @@ impl PhysicalCopyToFile {
             return Ok(());
         }
         let result = (|| -> Result<()> {
-            let flush = self
-                .function
-                .flush_batch
-                .as_ref()
-                .ok_or_else(|| Error::internal("batched copy without flush_batch"))?;
             loop {
                 let batch = {
                     let mut state = global.batch.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -923,11 +1183,16 @@ impl PhysicalCopyToFile {
                         _ => None,
                     }
                 };
-                let Some((memory_usage, batch)) = batch else {
+                let Some((memory_usage, batch, analyzer)) = batch else {
                     return Ok(());
                 };
-                let file_state = self.batch_file_state(global)?;
-                flush(self.bind_data.as_ref(), &file_state, batch)?;
+                self.flush_batch(
+                    global,
+                    FileTarget::Global,
+                    analyzer,
+                    Prepared::Batch(batch),
+                    "PhysicalBatchCopyToFile",
+                )?;
                 if let Some(manager) = &global.batch.memory_manager {
                     manager.reduce_unflushed_memory(memory_usage)?;
                     manager.unblock_tasks();
@@ -943,10 +1208,10 @@ impl PhysicalCopyToFile {
     /// `AddLocalBatch`: hands the thread's finished batch to the global state, then
     /// helps preparing and writing batches.
     fn add_local_batch(&self, global: &CopyGlobal, local: &mut CopyLocal) -> Result<()> {
-        let Some(batch) = local.batch.take() else {
+        let Some(mut batch) = local.batch.take() else {
             return Ok(());
         };
-        batch.collection.finalize_append(&mut local.append_state);
+        batch.finish_append();
         if batch.count() == 0 {
             return Ok(());
         }
@@ -958,16 +1223,30 @@ impl PhysicalCopyToFile {
                     local.batch_index
                 )));
             }
-            Self::repartition_batches(
+            // A short, later batch can arrive before the oldest worker hands
+            // off its collection. Once that worker has submitted the minimum,
+            // the prefix through it is complete. Give the prefix the same
+            // repartition opportunity as when the two arrived in order.
+            // Never pull the later collection across a gap in active indices.
+            let prefix_end = if local.batch_index == local.min_batch_index
+                && state
+                    .raw_batches
+                    .last_key_value()
+                    .is_some_and(|(&last, _)| last > local.batch_index)
+            {
+                local.batch_index.saturating_add(1)
+            } else {
+                local.min_batch_index
+            };
+            self.repartition_batches(
                 &mut state,
-                local.min_batch_index,
+                prefix_end,
                 false,
                 global
                     .batch
                     .buffer_manager
                     .as_ref()
                     .ok_or_else(|| Error::internal("COPY without buffer manager"))?,
-                self.children[0].types(),
             )?;
         }
         let any_unblocked = global
@@ -1009,13 +1288,14 @@ impl PhysicalCopyToFile {
         Ok(())
     }
 
-    /// Completes the single output file, renaming it from its temporary name.
+    /// Completes the current output file, renaming it from its temporary name.
     fn finish_single_file(&self, inner: &mut CopyInner) -> Result<()> {
         let options = &self.options;
         if let Some(file) = inner.global_state.take() {
             self.finish_file(inner, &file)?;
             drop(file);
             if options.use_tmp_file {
+                inner.drain_files()?;
                 let target = Self::non_tmp_file(&options.file_path);
                 if let Some(fs) = roastedduck_function::registered_files::lookup(&options.file_path) {
                     fs.rename(&options.file_path, &target)?;
@@ -1031,23 +1311,162 @@ impl PhysicalCopyToFile {
                 }
             }
         }
-        Ok(())
+        inner.drain_files()
     }
+
+    /// `ReturnStatistics` (and `ReturnNoFileStatistics`, `ReturnColumnTypes`): a row per
+    /// written file, from file `offset` on.
+    fn return_statistics(
+        &self,
+        inner: &CopyInner,
+        chunk: &mut DataChunk,
+        offset: &AtomicUsize,
+    ) -> Result<SourceResult> {
+        let start = offset.load(Ordering::Relaxed);
+        let end = (start + roastedduck_common::STANDARD_VECTOR_SIZE).min(inner.written_files.len());
+        let no_file_row = self.options.return_type.returns_column_types() && inner.written_files.is_empty();
+        let rows = if no_file_row { 1 } else { end - start };
+        let stats_map_type = LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR);
+        let mut columns: Vec<Vector> = self
+            .types
+            .iter()
+            .map(|ty| Vector::flat(ty.clone(), rows.max(1)))
+            .collect();
+        if no_file_row {
+            // WRITE_EMPTY_FILE false, or PARTITION_BY without rows, writes no file.
+            columns[0].set_value(0, &Value::null(LogicalType::VARCHAR))?;
+            columns[1].set_value(0, &Value::ubigint(0))?;
+            for (column, ty) in columns.iter_mut().zip(&self.types).skip(2).take(5) {
+                column.set_value(0, &Value::null(ty.clone()))?;
+            }
+        }
+        for (row, file) in inner.written_files[start..end].iter().enumerate() {
+            let default = CopyFunctionFileStatistics::default();
+            let stats = file.stats.as_ref().unwrap_or(&default);
+            // `CreateColumnStatistics`: columns and statistics in name order.
+            let mut column_stats: Vec<&(roastedduck_common::ByteString, Vec<(String, Value)>)> =
+                stats.column_statistics.iter().collect();
+            column_stats.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut entries = Vec::with_capacity(column_stats.len());
+            for (column, values) in column_stats {
+                let mut values: Vec<&(String, Value)> = values.iter().collect();
+                values.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut inner_entries = Vec::with_capacity(values.len());
+                for (name, value) in values {
+                    let text = if value.is_null() {
+                        Value::null(LogicalType::VARCHAR)
+                    } else {
+                        Value::varchar(value.to_varchar()?)
+                    };
+                    inner_entries.push((Value::varchar(name), text));
+                }
+                entries.push((
+                    Value::try_varchar(column)?,
+                    Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, inner_entries),
+                ));
+            }
+            let footer = if stats.footer_size_bytes.is_null() {
+                Value::null(LogicalType::UBIGINT)
+            } else {
+                stats.footer_size_bytes.clone()
+            };
+            let partition_keys = if file.partition_keys.is_null() {
+                Value::null(LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR))
+            } else {
+                file.partition_keys.clone()
+            };
+            // `extra_info`: format-specific statistics as VARIANTs.
+            let mut extra = Vec::with_capacity(stats.extra_info.len());
+            for (key, value) in &stats.extra_info {
+                extra.push((Value::varchar(key), value_to_variant(value)?));
+            }
+            let values = [
+                Value::try_varchar(&self.returned_path(&file.path))?,
+                Value::ubigint(stats.row_count),
+                Value::ubigint(stats.file_size_bytes),
+                footer,
+                Value::map(LogicalType::VARCHAR, stats_map_type.clone(), entries),
+                partition_keys,
+                Value::map(LogicalType::VARCHAR, LogicalType::variant(), extra),
+            ];
+            for (column, value) in columns.iter_mut().zip(&values) {
+                column.set_value(row, value)?;
+            }
+        }
+        if self.options.return_type.returns_column_types() {
+            let column_types = self.column_types_value()?;
+            if let Some(column) = columns.last_mut() {
+                for row in 0..rows {
+                    column.set_value(row, &column_types)?;
+                }
+            }
+        }
+        chunk.set_columns(columns, rows);
+        offset.store(end, Ordering::Relaxed);
+        Ok(if end < inner.written_files.len() {
+            SourceResult::HaveMoreOutput
+        } else {
+            SourceResult::Finished
+        })
+    }
+
+    /// `ReturnColumnTypes`: the name and type of every copied column.
+    fn column_types_value(&self) -> Result<Value> {
+        let element = match CopyFunctionReturnType::column_types_type().child_type() {
+            Some(element) => element.clone(),
+            None => return Err(Error::internal("RETURN_COLUMN_TYPES without a list type")),
+        };
+        let mut columns = Vec::with_capacity(self.options.query_types.len());
+        for (name, ty) in self.options.query_names.iter().zip(&self.options.query_types) {
+            columns.push(Value::struct_value(vec![
+                ("name".into(), Value::try_varchar(name)?),
+                ("type".into(), Value::type_value(ty.clone())),
+            ]));
+        }
+        Ok(Value::list(element, columns))
+    }
+}
+
+/// `Value::DefaultCastAs(VARIANT)` of an `extra_info` value.
+fn value_to_variant(value: &Value) -> Result<Value> {
+    Ok(roastedduck_types::variant::encode_value(value)?
+        .unwrap_or_else(|| Value::null(LogicalType::variant())))
 }
 
 impl Drop for CopyGlobal {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if !inner.initialized && inner.created_files.is_empty() || inner.finalized {
+        if inner.finalized {
             return;
         }
-        // Release the writers before removing their files.
+        // Finish the queued I/O, so a failed copy has always opened (and
+        // truncated) its output, however early the query failed. Release the
+        // writers before removing files: no callback can recreate a file
+        // after cleanup or write through a closed handle.
+        if let Some(io) = inner.io.take() {
+            io.drain();
+        }
+        inner.finishing.clear();
         inner.global_state = None;
-        inner.partitions.clear();
+        inner.prepare_state = None;
+        self.prepare_state.take();
+        if let Some(partitioned) = &mut self.partitioned {
+            partitioned.release_files();
+        }
         for file in &inner.created_files {
-            if let Ok(path) = native_path(file) {
-                let _ = std::fs::remove_file(path);
+            match file {
+                CreatedFile::Local(path) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                CreatedFile::Registered(fs, path) => {
+                    let _ = fs.remove(path);
+                }
             }
+        }
+        // Parents are created before their children. Never recursively
+        // delete a directory: another writer may have added a file there.
+        for path in inner.owned_directories.iter().rev() {
+            let _ = std::fs::remove_dir(path);
         }
     }
 }
@@ -1066,65 +1485,31 @@ impl PhysicalOperator for PhysicalCopyToFile {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    /// `ParamsToString`: the format.
+    fn params_to_string(&self, _: u64) -> roastedduck_common::tree_renderer::RenderParams {
+        let mut result = roastedduck_common::tree_renderer::RenderParams::new();
+        result.insert("FORMAT".to_owned(), self.function.name.to_ascii_uppercase());
+        result
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
-    /// `ParallelSink`: each thread writes its own files with `PER_THREAD_OUTPUT`, or
-    /// prepares its own batches.
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
+    /// `ParallelSink`: each thread writes its own files with `PER_THREAD_OUTPUT`, prepares its
+    /// own batches, or partitions its own rows.
     fn parallel_sink(&self) -> bool {
-        self.options.per_thread_output || self.batch || self.parallel
+        self.options.per_thread_output || self.batch || self.parallel || self.options.partition_output
     }
     fn required_partition_info(&self) -> OperatorPartitionInfo {
         OperatorPartitionInfo {
             batch_index: self.batch,
             partition_columns: Vec::new(),
         }
-    }
-}
-
-impl PhysicalCopyToFile {
-    /// `Sink` with `PER_THREAD_OUTPUT`: the thread's own file (rotated by size if asked),
-    /// written without holding the copy's lock.
-    fn sink_per_thread(
-        &self,
-        chunk: &DataChunk,
-        global: &CopyGlobal,
-        local: &mut Option<OpenFile>,
-    ) -> Result<()> {
-        {
-            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            inner.rows_copied += chunk.len() as u64;
-            let rotate_now = match local.as_ref() {
-                Some(file) if self.options.rotate => {
-                    match (&self.function.rotate_next_file, &self.function.copy_to_file_size) {
-                        (Some(rotate_next_file), _) => rotate_next_file(
-                            &file.state,
-                            self.bind_data.as_ref(),
-                            self.options.file_size_bytes,
-                        ),
-                        (None, Some(file_size)) => self
-                            .options
-                            .file_size_bytes
-                            .is_some_and(|limit| file_size(&file.state) > limit),
-                        (None, None) => false,
-                    }
-                }
-                _ => false,
-            };
-            if rotate_now && let Some(file) = local.take() {
-                self.finish_file(&mut inner, &file)?;
-            }
-            if local.is_none() {
-                *local = Some(self.create_file_state(&mut inner)?);
-            }
-        }
-        let file = local
-            .as_ref()
-            .ok_or_else(|| Error::internal("copy without an open file"))?;
-        self.sink_into(&file.state, chunk)
     }
 }
 
@@ -1147,9 +1532,14 @@ impl Sink for PhysicalCopyToFile {
         {
             let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.logger = ctx.operator_logger(self);
-            if self.options.partition_output || self.options.per_thread_output || self.options.rotate {
-                self.prepare_directory()?;
-                if !self.options.per_thread_output && self.options.rotate && self.options.write_empty_file {
+            inner.io = Lifecycle::new();
+            if self.options.partition_output || self.options.per_thread_output || self.options.rotates() {
+                self.prepare_directory(&mut inner)?;
+                if !self.options.partition_output
+                    && !self.options.per_thread_output
+                    && self.options.rotates()
+                    && self.options.write_empty_file
+                {
                     let state = self.create_file_state(&mut inner)?;
                     inner.global_state = Some(state);
                 }
@@ -1158,18 +1548,8 @@ impl Sink for PhysicalCopyToFile {
                 self.initialize(&mut inner)?;
             }
         }
-        if self.batch || self.parallel {
-            let batch_size = self
-                .function
-                .desired_batch_size
-                .as_ref()
-                .map_or(0, |size| size(self.bind_data.as_ref()) as usize);
-            global
-                .batch
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .batch_size = batch_size;
+        if self.options.partition_output {
+            global.partitioned = Some(PartitionedCopy::new(self, ctx)?);
         }
         Ok(global)
     }
@@ -1194,27 +1574,6 @@ impl Sink for PhysicalCopyToFile {
         global: &CopyGlobal,
         local: &mut CopyLocal,
     ) -> Result<SinkResult> {
-        if self.parallel {
-            let file_state = self.batch_file_state(global)?;
-            local.rows_copied += chunk.len() as u64;
-            if local.function_local.is_none() {
-                let initialize = self
-                    .function
-                    .copy_to_initialize_local
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("parallel copy without copy_to_initialize_local"))?;
-                local.function_local = Some(initialize(self.bind_data.as_ref())?);
-            }
-            let sink = self
-                .function
-                .copy_to_sink_local
-                .as_ref()
-                .ok_or_else(|| Error::internal("parallel copy without a local sink"))?;
-            if let Some(function_local) = local.function_local.as_mut() {
-                sink(self.bind_data.as_ref(), &file_state, function_local, chunk)?;
-            }
-            return Ok(SinkResult::NeedMoreInput);
-        }
         if self.batch {
             let manager = global
                 .batch
@@ -1244,7 +1603,7 @@ impl Sink for PhysicalCopyToFile {
                 break;
             }
             if !self.options.write_empty_file && local.rows_copied == 0 {
-                self.batch_file_state(global)?;
+                self.batch_prepare_state(global)?;
             }
             local.rows_copied += chunk.len() as u64;
             if local.batch.is_none() {
@@ -1257,7 +1616,7 @@ impl Sink for PhysicalCopyToFile {
                 .batch
                 .as_mut()
                 .ok_or_else(|| Error::internal("COPY missing local batch"))?;
-            batch.collection.append(&mut local.append_state, chunk)?;
+            batch.append(chunk)?;
             let new_memory = batch.collection.allocation_size() as u64;
             let increase = new_memory
                 .checked_sub(batch.memory_usage)
@@ -1266,48 +1625,24 @@ impl Sink for PhysicalCopyToFile {
             batch.memory_usage = new_memory;
             return Ok(SinkResult::NeedMoreInput);
         }
-        if self.options.per_thread_output && !self.options.partition_output {
-            self.sink_per_thread(chunk, global, &mut local.file)?;
-            return Ok(SinkResult::NeedMoreInput);
-        }
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let options = &self.options;
-        if !options.write_empty_file && !options.rotate {
+        if !self.options.write_empty_file && !self.options.rotates() {
+            // Only a COPY with rows writes the file: open it with the first rows.
+            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
             self.initialize(&mut inner)?;
         }
-        inner.rows_copied += chunk.len() as u64;
-        if options.partition_output {
-            self.sink_partitioned(&mut inner, chunk)?;
+        if self.options.partition_output {
+            let partitioned = global
+                .partitioned
+                .as_ref()
+                .ok_or_else(|| Error::internal("partitioned COPY without its state"))?;
+            if !partitioned.sink(self, ctx, global, &mut local.partitioned, chunk)? {
+                return Ok(SinkResult::Blocked);
+            }
+            local.rows_copied += chunk.len() as u64;
             return Ok(SinkResult::NeedMoreInput);
         }
-        if options.per_thread_output || options.rotate {
-            let rotate_now = match &inner.global_state {
-                Some(file) if options.rotate => {
-                    match (&self.function.rotate_next_file, &self.function.copy_to_file_size) {
-                        (Some(rotate_next_file), _) => {
-                            rotate_next_file(&file.state, self.bind_data.as_ref(), options.file_size_bytes)
-                        }
-                        (None, Some(file_size)) => options
-                            .file_size_bytes
-                            .is_some_and(|limit| file_size(&file.state) > limit),
-                        (None, None) => false,
-                    }
-                }
-                _ => false,
-            };
-            if rotate_now && let Some(file) = inner.global_state.take() {
-                self.finish_file(&mut inner, &file)?;
-            }
-            if inner.global_state.is_none() {
-                let state = self.create_file_state(&mut inner)?;
-                inner.global_state = Some(state);
-            }
-        }
-        let file = inner
-            .global_state
-            .as_ref()
-            .ok_or_else(|| Error::internal("copy without an open file"))?;
-        self.sink_into(&file.state, chunk)?;
+        local.rows_copied += chunk.len() as u64;
+        self.sink_batches(ctx, global, local, chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -1328,23 +1663,6 @@ impl Sink for PhysicalCopyToFile {
     }
 
     fn combine(&self, ctx: &ExecutionContext, global: &CopyGlobal, mut local: CopyLocal) -> Result<()> {
-        if self.parallel {
-            global
-                .inner
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .rows_copied += local.rows_copied;
-            if let Some(function_local) = local.function_local.take() {
-                let combine = self
-                    .function
-                    .copy_to_combine
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("parallel copy without copy_to_combine"))?;
-                let file_state = self.batch_file_state(global)?;
-                combine(self.bind_data.as_ref(), &file_state, function_local)?;
-            }
-            return Ok(());
-        }
         if self.batch {
             global
                 .inner
@@ -1368,9 +1686,78 @@ impl Sink for PhysicalCopyToFile {
             }
             return Ok(());
         }
-        if let Some(file) = local.file {
-            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            self.finish_file(&mut inner, &file)?;
+        if self.options.partition_output {
+            global
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rows_copied += local.rows_copied;
+            let partitioned = global
+                .partitioned
+                .as_ref()
+                .ok_or_else(|| Error::internal("partitioned COPY without its state"))?;
+            return partitioned.combine(self, ctx, global, &mut local.partitioned);
+        }
+        if local.rows_copied == 0 {
+            return Ok(());
+        }
+        global
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows_copied += local.rows_copied;
+        if self.options.per_thread_output {
+            if let Some(batch) = local.batch.take() {
+                self.prepare_and_flush(
+                    global,
+                    FileTarget::Local(&mut local.file),
+                    batch,
+                    "PhysicalCopyToFile",
+                )?;
+            }
+            if let Some(file) = local.file.take() {
+                let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                self.finish_file(&mut inner, &file)?;
+            }
+            return Ok(());
+        }
+        let Some(mut batch) = local.batch.take() else {
+            return Ok(());
+        };
+        batch.finish_append();
+        let to_flush = {
+            let mut last_batch = global.last_batch.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut last) = last_batch.take() {
+                let count = (last.count() + batch.count()) as u64;
+                let bytes = (last.collection.size_in_bytes() + batch.collection.size_in_bytes()) as u64;
+                if BatchAnalyzer::new(
+                    count,
+                    bytes,
+                    self.options.batch_size,
+                    self.options.batch_size_bytes,
+                )
+                .meets_flush_criteria()
+                {
+                    // Combining overshoots: the larger is written now, the smaller kept.
+                    let (small, large) = if batch.count() < last.count() {
+                        (batch, last)
+                    } else {
+                        (last, batch)
+                    };
+                    *last_batch = Some(small);
+                    Some(large)
+                } else {
+                    last.combine(batch)?;
+                    *last_batch = Some(last);
+                    None
+                }
+            } else {
+                *last_batch = Some(batch);
+                None
+            }
+        };
+        if let Some(batch) = to_flush {
+            self.prepare_and_flush(global, FileTarget::Global, batch, "PhysicalCopyToFile")?;
         }
         Ok(())
     }
@@ -1383,14 +1770,15 @@ impl Sink for PhysicalCopyToFile {
                     .state
                     .get_mut()
                     .unwrap_or_else(PoisonError::into_inner);
-                Self::repartition_batches(
-                    state,
-                    u64::MAX,
-                    true,
-                    &ctx.env.buffer_manager,
-                    self.children[0].types(),
-                )?;
-                state.tasks.len()
+                let mut state = std::mem::take(state);
+                self.repartition_batches(&mut state, u64::MAX, true, &ctx.env.buffer_manager)?;
+                let pending = state.tasks.len();
+                *global
+                    .batch
+                    .state
+                    .get_mut()
+                    .unwrap_or_else(PoisonError::into_inner) = state;
+                pending
             };
             if pending <= 1 {
                 while self.execute_batch_task(global)? {}
@@ -1407,25 +1795,45 @@ impl Sink for PhysicalCopyToFile {
             }
             return Ok(SinkFinalize::Ready);
         }
+        if self.options.partition_output {
+            let partitioned = global
+                .partitioned
+                .as_ref()
+                .ok_or_else(|| Error::internal("partitioned COPY without its state"))?;
+            partitioned.finalize();
+            return Ok(SinkFinalize::Ready);
+        }
+        let last_batch = global
+            .last_batch
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(batch) = last_batch {
+            self.prepare_and_flush(global, FileTarget::Global, batch, "PhysicalCopyToFile")?;
+        }
         let inner = global.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let options = &self.options;
-        if options.partition_output {
-            for key in std::mem::take(&mut inner.partition_order) {
-                if let Some(file) = inner.partitions.remove(&key) {
-                    self.finish_file(inner, &file)?;
-                }
-            }
-        } else if options.per_thread_output && inner.rows_copied == 0 {
+        if self.options.per_thread_output && inner.rows_copied == 0 {
+            // No rows from the source: the schema goes to a file.
             let file = self.create_file_state(inner)?;
             self.finish_file(inner, &file)?;
-        } else {
-            self.finish_single_file(inner)?;
         }
+        self.finish_single_file(inner)?;
         inner.finalized = true;
         Ok(SinkFinalize::Ready)
     }
 
     fn finalize_tasks(&self, ctx: &ExecutionContext, global: &CopyGlobal) -> Result<usize> {
+        if let Some(partitioned) = &global.partitioned {
+            let tasks = partitioned.finalize_tasks(self, ctx, global)?;
+            if tasks == 0 {
+                let returned = partitioned.returned_files()?;
+                let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.drain_files()?;
+                inner.reorder_files(&returned);
+                inner.finalized = true;
+            }
+            return Ok(tasks);
+        }
         if !self.batch {
             return Ok(0);
         }
@@ -1448,11 +1856,13 @@ impl Sink for PhysicalCopyToFile {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .final_flush_pending = true;
-        let _ = ctx;
         Ok(tasks.clamp(1, 64))
     }
 
-    fn execute_finalize_task(&self, _: &ExecutionContext, global: &CopyGlobal, _: usize) -> Result<()> {
+    fn execute_finalize_task(&self, ctx: &ExecutionContext, global: &CopyGlobal, _: usize) -> Result<()> {
+        if let Some(partitioned) = &global.partitioned {
+            return partitioned.execute_finalize_task(self, ctx, global);
+        }
         while self.execute_batch_task(global)? {
             self.flush_batch_data(global)?;
         }
@@ -1483,24 +1893,35 @@ impl Source for PhysicalCopyToFile {
         let global = sink
             .downcast_ref::<CopyGlobal>()
             .ok_or_else(|| Error::internal("copy sink state has the wrong type"))?;
-        if self.options.return_type == CopyFunctionReturnType::WrittenFileStatistics {
+        if self.options.return_type.base() == CopyFunctionReturnType::WrittenFileStatistics {
             let inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            return self.return_statistics(&inner, chunk, done);
+            if done.load(Ordering::Relaxed) == usize::MAX {
+                chunk.set_columns(Vec::new(), 0);
+                return Ok(SourceResult::Finished);
+            }
+            let result = self.return_statistics(&inner, chunk, done)?;
+            if result == SourceResult::Finished {
+                done.store(usize::MAX, Ordering::Relaxed);
+            }
+            return Ok(result);
         }
-        if done.swap(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+        if done.swap(1, Ordering::Relaxed) == 1 {
             chunk.set_columns(Vec::new(), 0);
             return Ok(SourceResult::Finished);
         }
         let inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let count = Value::bigint(i64::try_from(inner.rows_copied).unwrap_or(i64::MAX));
         let mut columns = vec![Vector::constant(&count)?];
-        if self.options.return_type == CopyFunctionReturnType::ChangedRowsAndFileList {
+        if self.options.return_type.base() == CopyFunctionReturnType::ChangedRowsAndFileList {
             let files = inner
                 .written_files
                 .iter()
                 .map(|file| Value::try_varchar(&self.returned_path(&file.path)))
                 .collect::<Result<_>>()?;
             columns.push(Vector::constant(&Value::list(LogicalType::VARCHAR, files))?);
+        }
+        if self.options.return_type.returns_column_types() {
+            columns.push(Vector::constant(&self.column_types_value()?)?);
         }
         let mut flat = Vec::with_capacity(columns.len());
         for column in columns {

@@ -1,0 +1,50 @@
+# name: conformance/regressions/index_build_memory_limit.test
+# description: Indexes larger than their share of the memory limit are built from several sorted runs.
+# group: [regressions]
+
+statement ok
+SET threads = 2;
+
+statement ok
+SET memory_limit = '300MB';
+
+statement ok
+CREATE TABLE t AS SELECT i * 7919 % 1500007 k, i % 1000 g, 'key ' || (i * 104729 % 1500007) || ' of the index' s FROM range(1500000) r(i);
+
+statement ok
+CREATE UNIQUE INDEX k_idx ON t (k);
+
+statement ok
+CREATE INDEX g_idx ON t (g);
+
+statement ok
+DROP INDEX g_idx;
+
+statement ok
+CREATE UNIQUE INDEX s_idx ON t (s);
+
+query II
+SELECT count(*), sum(g) FROM t WHERE k = 1234567;
+----
+1	192
+
+query II
+SELECT k, g FROM t WHERE s = 'key 777777 of the index';
+----
+694698	157
+
+statement error
+INSERT INTO t VALUES (1234567, 0, 'x');
+----
+<REGEX>:Constraint Error:.*Duplicate key.*
+
+statement ok
+DELETE FROM t WHERE k = 1234567;
+
+statement ok
+INSERT INTO t VALUES (1234567, 5, 'x');
+
+query II
+SELECT g, s FROM t WHERE k = 1234567;
+----
+5	x

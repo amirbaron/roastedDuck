@@ -33,8 +33,19 @@ pub trait BlockManager: Send + Sync + std::fmt::Debug {
     /// Whether this manager keeps everything in memory (no file).
     fn in_memory(&self) -> bool;
 
+    /// Whether blocks come from a remote file, where reading one again is a request.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Fills `buffer` (header included) with the contents of block `block_id`.
     fn read(&self, block_id: BlockId, buffer: &mut FileBuffer) -> Result<()>;
+
+    /// Read and verify consecutive whole blocks into a staging buffer.
+    /// Managers without a positional batch reader leave them to ordinary pins.
+    fn read_contiguous(&self, _first: BlockId, _bytes: &mut [u8]) -> Result<bool> {
+        Ok(false)
+    }
 
     /// [`BlockManager::read`] of a block whose checksum was verified by an earlier read
     /// of the same (immutable) block: managers may skip verifying it again.

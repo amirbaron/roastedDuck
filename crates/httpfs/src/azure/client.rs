@@ -1,14 +1,21 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use ring::hmac;
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_function::logging::{LogLevel, LogScope};
 use roastedduck_types::blob::{parse_base64, write_base64};
 
+use super::identity::Identity;
 use super::url::{AzureUrl, decode, encode};
-use super::{SECRET_RESOLVER_KEY, SecretResolver, check_interrupt, io_error, setting};
-use crate::{HttpFile, Parameters, body};
+use super::{
+    AzureSecret, SECRET_RESOLVER_KEY, SecretResolver, check_interrupt, io_error, sdk_error, setting,
+};
+use crate::body;
+use crate::parameters::{Parameters, Proxy, Route};
+use crate::request::{Request, Session, Statistics};
 
 #[derive(Clone, Debug)]
 pub(super) struct Client {
@@ -24,10 +31,11 @@ pub(super) struct Client {
 #[derive(Clone)]
 enum Auth {
     Anonymous,
-    SharedKey(Vec<u8>),
+    /// The key in base64, which only a request decodes.
+    SharedKey(String),
     Sas(String),
     Bearer(String),
-    Identity(std::sync::Arc<super::identity::Identity>),
+    Identity(Arc<Identity>),
 }
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -35,20 +43,89 @@ impl std::fmt::Debug for Auth {
     }
 }
 
+/// The credentials of the running statement by account and secret
+/// (`azure_context_caching`), so that its files share one token.
+#[derive(Debug, Default)]
+struct Identities(Mutex<HashMap<String, Arc<Identity>>>);
+
+/// The bytes of an account key, or what the SDK says about text that is not base64.
+fn decode_key(key: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    parse_base64(key.as_bytes(), &mut bytes).map_err(|_| {
+        sdk_error(if key.len().is_multiple_of(4) {
+            "Unexpected character in Base64 encoded string"
+        } else {
+            "Unexpected end of Base64 encoded string."
+        })
+    })?;
+    Ok(bytes)
+}
+
+/// The error of a credential, which upstream does not catch.
+fn raised_by_sdk(error: Error) -> Error {
+    if error.kind() == ErrorKind::Io {
+        sdk_error(error.raw_message().into_owned())
+    } else {
+        error
+    }
+}
+
 impl Client {
     pub fn new(path: &str) -> Result<Self> {
+        Self::with_secret_of(path, path)
+    }
+
+    /// A client for an operation on the directory itself.
+    pub fn for_directory(directory: &str) -> Result<Self> {
+        Self::with_secret_of(directory, &super::as_directory(directory))
+    }
+
+    /// The credentials for `secret`, which this statement may have used already.
+    fn identity(account: &str, endpoint: &str, secret: &AzureSecret) -> Result<Auth> {
+        let client = roastedduck_function::file_system::opener()
+            .filter(|_| setting("azure_context_caching", "true") == "true");
+        let Some(client) = client else {
+            return Ok(Auth::Identity(Arc::new(Identity::new(secret)?)));
+        };
+        let identities = client
+            .query_cache()
+            .get_or_insert_with("azure.identities", Identities::default);
+        let mut identities = identities.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = format!(
+            "{account}.{endpoint}#{}.{}/{}",
+            secret.storage, secret.name, secret.provider
+        );
+        if let Some(identity) = identities.get(&key) {
+            return Ok(Auth::Identity(Arc::clone(identity)));
+        }
+        let identity = Arc::new(Identity::new(secret)?);
+        identities.insert(key.clone(), Arc::clone(&identity));
+        if let Some(logger) = client.logger()
+            && logger.should_log(LogScope::Connection, "", LogLevel::Debug)
+        {
+            let message = format!(
+                "azure context cache: {} entries after adding {key}",
+                identities.len()
+            );
+            logger.write_log(LogScope::Connection, "", LogLevel::Debug, &message)?;
+        }
+        Ok(Auth::Identity(identity))
+    }
+
+    /// A client for `path` with the secret that covers `secret_path`.
+    fn with_secret_of(path: &str, secret_path: &str) -> Result<Self> {
         let parsed = AzureUrl::parse(path)?;
         let resolver = roastedduck_function::file_system::opener()
             .and_then(|c| c.object_cache())
             .and_then(|cache| cache.get::<SecretResolver>(SECRET_RESOLVER_KEY));
         let user_agent = resolver.as_ref().map_or_else(String::new, |r| r.0.user_agent());
         let secret = resolver
-            .map(|resolver| resolver.0.resolve(path))
+            .map(|resolver| resolver.0.resolve(secret_path))
             .transpose()?
             .flatten();
         if parsed.dfs() && !parsed.qualified() && secret.is_none() {
             return Err(Error::invalid_input(format!(
-                "Cannot identify the storage account from path '{path}'. To connect anonymously to a storage account easier a fully qualified path has to be provided or secret must be created."
+                "Cannot identify the storage account from path '{secret_path}'. To connect anonymously to a storage account easier a fully qualified path has to be provided or secret must be created."
             )));
         }
         let text = |key: &str| -> Result<Option<String>> {
@@ -73,25 +150,26 @@ impl Client {
                 "transport_option_type cannot take value '{transport}'"
             )));
         }
-        let mut parameters = Parameters::current_with_http_secret(path, false, false)?;
-        parameters.httplib = false;
-        parameters.verify = true;
-        parameters.redirects = 0;
-        parameters.ca = std::env::var("CURL_CA_INFO").unwrap_or_default();
-        parameters.proxy = if secret.is_some() {
-            text("http_proxy")?.unwrap_or_else(|| std::env::var("HTTP_PROXY").unwrap_or_default())
-        } else {
-            setting("azure_http_proxy", "")
+        let mut parameters = Parameters::without_secret(path)?;
+        parameters.follows_redirects = false;
+        // The options of a secret, or the settings if there is none.
+        let proxy = |key: &str, option: &str| match &secret {
+            Some(_) => Ok(text(key)?.unwrap_or_default()),
+            None => Ok::<_, Error>(setting(option, "")),
         };
-        parameters.proxy_user = if secret.is_some() {
-            text("proxy_user_name")?.unwrap_or_default()
-        } else {
-            setting("azure_proxy_user_name", "")
-        };
-        parameters.proxy_password = if secret.is_some() {
-            text("proxy_password")?.unwrap_or_default()
-        } else {
-            setting("azure_proxy_password", "")
+        let mut url = proxy("http_proxy", "azure_http_proxy")?;
+        if secret.is_some() && text("http_proxy")?.is_none() {
+            url = std::env::var("HTTP_PROXY").unwrap_or_default();
+        }
+        parameters.route = Route {
+            verify: true,
+            httplib: false,
+            ca: std::env::var("CURL_CA_INFO").unwrap_or_default(),
+            opens_certificates: true,
+            keep: parameters.route.keep,
+            proxy: Proxy::of_url(&url)?,
+            proxy_user: proxy("proxy_user_name", "azure_proxy_user_name")?,
+            proxy_password: proxy("proxy_password", "azure_proxy_password")?,
         };
         let provider = secret.as_ref().map_or("config", |s| s.provider.as_str());
         let mut connection = if secret.is_some() {
@@ -142,9 +220,7 @@ impl Client {
             );
             let base = fields.get(endpoint_key).map_or(default_endpoint, |s| (*s).into());
             let auth = if let Some(key) = fields.get("AccountKey") {
-                let mut bytes = Vec::new();
-                parse_base64(key.as_bytes(), &mut bytes).map_err(io_error)?;
-                Auth::SharedKey(bytes)
+                Auth::SharedKey((*key).into())
             } else if let Some(sas) = fields.get("SharedAccessSignature") {
                 Auth::Sas(sas.trim_start_matches('?').into())
             } else {
@@ -177,7 +253,8 @@ impl Client {
             };
             let auth = match provider {
                 "config" if secret.is_none() && !setting("azure_credential_chain", "").is_empty() => {
-                    let secret = super::AzureSecret {
+                    let secret = AzureSecret {
+                        storage: String::new(),
                         name: "azure_credential_chain".into(),
                         provider: "credential_chain".into(),
                         values: BTreeMap::from([(
@@ -185,15 +262,16 @@ impl Client {
                             roastedduck_types::Value::varchar(setting("azure_credential_chain", "")),
                         )]),
                     };
-                    Auth::Identity(std::sync::Arc::new(super::identity::Identity::new(&secret)?))
+                    Self::identity(&account, &endpoint, &secret)?
                 }
                 "config" => Auth::Anonymous,
                 "access_token" => Auth::Bearer(required("access_token")?),
-                _ => Auth::Identity(std::sync::Arc::new(super::identity::Identity::new(
-                    secret
+                _ => {
+                    let secret = secret
                         .as_ref()
-                        .ok_or_else(|| Error::internal("Missing Azure identity secret"))?,
-                )?)),
+                        .ok_or_else(|| Error::internal("Missing Azure identity secret"))?;
+                    Self::identity(&account, &endpoint, secret)?
+                }
             };
             (format!("https://{account}.{endpoint}"), auth)
         };
@@ -256,6 +334,7 @@ impl Client {
         }
         match &self.auth {
             Auth::SharedKey(key) => {
+                let key = decode_key(key)?;
                 let uri: ureq::http::Uri = url.parse().map_err(io_error)?;
                 let signed: BTreeMap<_, _> = headers
                     .iter()
@@ -299,7 +378,7 @@ impl Client {
                     values.sort();
                     let _ = write!(canonical, "\n{key}:{}", values.join(","));
                 }
-                let signature = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), canonical.as_bytes());
+                let signature = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key), canonical.as_bytes());
                 let mut encoded = Vec::new();
                 write_base64(signature.as_ref(), &mut encoded);
                 headers.push((
@@ -313,14 +392,14 @@ impl Client {
             Auth::Identity(identity) => {
                 headers.push((
                     "Authorization".into(),
-                    format!("Bearer {}", identity.token(&self.parameters)?),
+                    format!(
+                        "Bearer {}",
+                        identity.token(&self.parameters).map_err(raised_by_sdk)?
+                    ),
                 ));
             }
             Auth::Anonymous | Auth::Sas(_) => {}
         }
-        let mut parameters = self.parameters.clone();
-        parameters.headers = headers;
-        let mut request = HttpFile::new_request(url, parameters, None);
         let split = |value: String| {
             value
                 .split(';')
@@ -329,7 +408,9 @@ impl Client {
                 .map(str::to_owned)
                 .collect()
         };
-        request.logger = if setting("azure_http_logging", "true") == "true" {
+        let mut session = Session::current();
+        session.statistics = Statistics::Azure(setting("azure_http_stats", "false") == "true");
+        session.logger = if setting("azure_http_logging", "true") == "true" {
             crate::logging::HttpLogger::azure(
                 split(setting("azure_http_logging_redact_query_params", "sig")),
                 split(setting("azure_http_logging_redact_headers", "Authorization").to_ascii_lowercase()),
@@ -337,8 +418,31 @@ impl Client {
         } else {
             None
         };
-        request.azure_stats = Some(setting("azure_http_stats", "false") == "true");
-        request.request_payload(method, None, payload, true)
+        let request = Request {
+            method: method.parse().map_err(io_error)?,
+            url: &url,
+            access: None,
+            headers,
+            body: payload,
+        };
+        session
+            .call(&self.parameters, &request)?
+            .map_err(|error| super::transport_error(&error, &url))
+    }
+
+    /// The properties of `object`, as opening a file asks for them (`LoadFileInfo`).
+    pub fn properties(&self, object: &str) -> Result<ureq::http::Response<body::Body>> {
+        self.request("HEAD", Some(object), "", Vec::new(), &[])
+            .map_err(|error| {
+                if error.kind() != ErrorKind::Invalid {
+                    return error;
+                }
+                io_error(format!(
+                    "AzureStorageFileSystem could not open file: '{}', unknown error occurred, this could mean the credentials used were wrong. Original error message: '{}' ",
+                    self.original,
+                    error.raw_message()
+                ))
+            })
     }
 
     pub fn check(&self, response: &ureq::http::Response<body::Body>, action: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 //! PostgreSQL config-secret binding and ordered connection string construction.
 use super::{
-    BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, LogicalType, Result, Value, ValueCast,
+    BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, Result, Value, ValueCast,
     provider_not_found,
 };
 
@@ -70,13 +70,18 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             input.provider.is_empty(),
         ));
     }
+    let parameters = super::Parameters::new("postgres", provider);
     let mut map = BTreeMap::new();
-    // CREATE statement copying and value binding rebuild the parameter map
-    // before provider binding. Preserve the pinned platform's resulting order.
-    let bound = roastedduck_function::named_parameters_in_map_order(&input.options)
-        .cloned()
-        .collect::<Vec<_>>();
-    for (name, value) in roastedduck_function::named_parameters_in_map_order(&bound) {
+    // Of an option and its alias, the last one in the order of DuckDB's hash map counts. After
+    // the one that the parser fills there are three more, each filled from the one before: two
+    // copies of the statement, and the values. The four plain copies of that keep the order.
+    let mut options = input.options.clone();
+    for _ in 0..3 {
+        options = roastedduck_function::named_parameters_in_map_order(&options)
+            .cloned()
+            .collect();
+    }
+    for (name, value) in &options {
         let lower = String::from_utf8_lossy(name.to_ascii_lowercase().as_bytes()).into_owned();
         let key = match lower.as_str() {
             "database" => "dbname",
@@ -84,15 +89,17 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             "username" => "user",
             other => other,
         };
-        if !CONNECTION_OPTIONS.contains(&key) && !["uri", "aws_rds_secret"].contains(&key) {
-            let default = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Unknown parameter '{name}' for secret type 'postgres' with {default}provider '{provider}'"
-            )));
-        }
-        let value = value.default_cast_as(&LogicalType::VARCHAR).map_err(|error| {
+        let Some(ty) = parameters.get(&lower) else {
+            return Err(super::unknown_parameter(
+                name,
+                "postgres",
+                provider,
+                input.provider.is_empty(),
+            ));
+        };
+        let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(
-                "Failed to cast option '{lower}' to type 'VARCHAR': '{}'",
+                "Failed to cast option \"{lower}\" to type '{ty}': '{}'",
                 error.raw_message()
             ))
         })?;
@@ -113,37 +120,6 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
     })
 }
 
-pub(crate) fn connection_string(secret: Option<&KeyValueSecret>, attach_path: &str) -> Result<String> {
-    let Some(secret) = secret else {
-        return Ok(attach_path.to_owned());
-    };
-    if let Some(uri) = secret.map.get("uri").filter(|v| !v.is_null()) {
-        for name in CONNECTION_OPTIONS {
-            if secret.map.get(*name).is_some_and(|v| !v.is_null()) {
-                return Err(Error::binder(format!(
-                    "Options with name \"{name}\" cannot be specified when 'URI' option is specified"
-                )));
-            }
-        }
-        if !attach_path.is_empty() {
-            return Err(Error::binder(format!(
-                "ATTACH path must be empty when 'URI' option is specified, was: \"{attach_path}\""
-            )));
-        }
-        return uri.to_varchar();
-    }
-    let mut result = String::new();
-    for key in CONNECTION_OPTIONS {
-        if let Some(value) = secret.map.get(*key).filter(|v| !v.is_null()) {
-            result.push_str(key);
-            result.push('=');
-            result.push_str(&escape(&value.to_varchar()?));
-            result.push(' ');
-        }
-    }
-    result.push_str(attach_path);
-    Ok(result)
-}
 pub(crate) fn escape(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }

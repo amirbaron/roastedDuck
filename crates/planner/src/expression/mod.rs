@@ -5,9 +5,13 @@
 //! [`ExpressionKind`]. The `expression_type` refines the class: a
 //! [`ExpressionKind::Comparison`] is `COMPARE_EQUAL`, `COMPARE_LESSTHAN`, ...
 
+mod barrier;
+mod can_throw;
 mod display;
 mod equality;
 mod serialize;
+pub(crate) mod window_range;
+pub use window_range::WindowRangeInfo;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,19 +27,44 @@ use roastedduck_types::{LogicalType, Value};
 use crate::ColumnBinding;
 use crate::binder::{Binder, BoundStatement};
 
+pub use barrier::BARRIER_FUNCTION_NAME;
+pub use can_throw::{bound_cast_can_throw, can_throw, cast_can_throw, cast_is_invertible};
 pub use display::expression_list_to_string;
 
 /// A bound, typed expression (DuckDB's `Expression`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Expression {
     pub expression_type: ExpressionType,
     /// The name given with `AS`, or the name the binder derived.
     pub alias: roastedduck_common::ByteString,
     /// Byte offset in the query text, for error messages.
     pub query_location: Option<u64>,
+    /// Length of the SQL source range in bytes, as on the parsed expression.
+    pub query_location_length: u32,
     /// The type the expression evaluates to.
     pub return_type: LogicalType,
     pub kind: ExpressionKind,
+    /// Under `debug_verify_stats`, the statistics the optimizer derived for this
+    /// expression, which every result must satisfy (DuckDB's `verification_stats`).
+    pub verification_stats: Option<Arc<roastedduck_storage::statistics::BaseStatistics>>,
+}
+
+/// A bound expression nests as deep as the defaults, CHECKs, generated columns and index
+/// keys a table stores, which the binder copies wherever a statement or a checkpoint uses
+/// them, before any plan is measured: each level is copied where the stack holds it
+/// ([`roastedduck_common::stack::grow`]), as the parse tree's are.
+impl Clone for Expression {
+    fn clone(&self) -> Self {
+        roastedduck_common::stack::grow(|| Self {
+            expression_type: self.expression_type,
+            alias: self.alias.clone(),
+            query_location: self.query_location,
+            query_location_length: self.query_location_length,
+            return_type: self.return_type.clone(),
+            kind: self.kind.clone(),
+            verification_stats: self.verification_stats.clone(),
+        })
+    }
 }
 
 /// The class-specific part of an [`Expression`].
@@ -86,6 +115,9 @@ pub struct BoundAggregateExpression {
     pub filter: Option<Expression>,
     /// `ORDER BY` inside the call.
     pub order_bys: Option<BoundOrderModifier>,
+    /// The arguments the bind consumed into its bind data, at their positions in the
+    /// call as written (what DuckDB 2.0.1's unbind callbacks give back to SQL export).
+    pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
 impl BoundAggregateExpression {
@@ -139,6 +171,10 @@ pub struct BoundCaseExpression {
 /// A cast to the expression's return type (DuckDB's `BoundCastExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundCastExpression {
+    /// A value-preserving change of physical width inserted by compressed
+    /// materialization. SQL export must preserve user casts on either side.
+    pub materialization: bool,
+    pub default_cast: bool,
     pub child: Expression,
     pub try_cast: bool,
     pub bound_cast: BoundCastInfo,
@@ -175,6 +211,8 @@ pub struct BoundConstantExpression {
 /// A scalar function call (DuckDB's `BoundFunctionExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundFunctionExpression {
+    /// Names of the trailing keyword arguments, independent of column aliases.
+    pub named_arguments: Vec<roastedduck_common::ByteString>,
     pub function: ScalarFunction,
     pub children: Vec<Expression>,
     pub bind_info: Option<Arc<dyn FunctionData>>,
@@ -183,6 +221,9 @@ pub struct BoundFunctionExpression {
     /// The bound lambda body of a lambda function call (DuckDB keeps it in the
     /// `ListLambdaBindData`); its inputs are references into the lambda's input chunk.
     pub lambda: Option<Box<Expression>>,
+    /// The arguments the bind consumed into its bind data, at their positions in the
+    /// call as written (what DuckDB 2.0.1's unbind callbacks give back to SQL export).
+    pub dropped_arguments: Vec<(usize, Expression)>,
 }
 
 /// A lambda passed to a list function (DuckDB's `BoundLambdaExpression`).
@@ -192,6 +233,7 @@ pub struct BoundLambdaExpression {
     /// Columns of the enclosing query the lambda body uses.
     pub captures: Vec<Expression>,
     pub parameter_count: u64,
+    pub parameter_names: Vec<roastedduck_common::ByteString>,
 }
 
 /// A lambda parameter inside a lambda body (DuckDB's `BoundLambdaRefExpression`).
@@ -291,10 +333,15 @@ pub struct BoundUnnestExpression {
 /// A window function call (DuckDB's `BoundWindowExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundWindowExpression {
+    /// Binder provenance for exporting RANGE frame offsets after optimization.
+    pub sql_range: Option<Box<WindowRangeInfo>>,
     /// The aggregate, for aggregates used as window functions.
     pub aggregate: Option<AggregateFunction>,
     pub bind_info: Option<Arc<dyn FunctionData>>,
     pub children: Vec<Expression>,
+    /// Statistics at the window input. Ancestors may narrow the same
+    /// bindings before `TopNWindowElimination` builds its grouped aggregate.
+    pub partition_stats: Vec<Option<roastedduck_storage::statistics::BaseStatistics>>,
     pub partitions: Vec<Expression>,
     pub orders: Vec<BoundOrderByNode>,
     pub filter_expr: Option<Expression>,
@@ -309,6 +356,20 @@ pub struct BoundWindowExpression {
     pub default_expr: Option<Expression>,
     /// `ORDER BY` inside the call (`first_value(x ORDER BY y)`).
     pub arg_orders: Vec<BoundOrderByNode>,
+    /// The aggregate's arguments its bind consumed into its bind data, at their positions
+    /// in the call as written (see [`BoundAggregateExpression::dropped_arguments`]).
+    pub dropped_arguments: Vec<(usize, Expression)>,
+}
+
+impl BoundWindowExpression {
+    /// Partition keys form a set. Duplicate keys do not affect partitioning,
+    /// and repeated occurrences cannot stand in for a missing key.
+    pub fn partitions_are_equivalent(&self, other: &Self) -> bool {
+        let subset = |keys: &[Expression], candidates: &[Expression]| {
+            keys.iter().all(|key| candidates.iter().any(|other| key.equals(other)))
+        };
+        subset(&self.partitions, &other.partitions) && subset(&other.partitions, &self.partitions)
+    }
 }
 
 /// The expressions a single select-list entry expands into (DuckDB's
@@ -343,14 +404,29 @@ pub struct BoundOrderModifier {
 }
 
 impl Expression {
+    /// Where the expression is in the query text (`GetQueryLocation`).
+    pub const fn location(&self) -> roastedduck_common::QueryLocation {
+        roastedduck_common::QueryLocation {
+            offset: self.query_location,
+            length: self.query_location_length,
+        }
+    }
+
+    pub const fn set_location(&mut self, location: roastedduck_common::QueryLocation) {
+        self.query_location = location.offset;
+        self.query_location_length = location.length;
+    }
+
     /// An expression with the given type and kind, without alias or location.
     pub fn new(expression_type: ExpressionType, return_type: LogicalType, kind: ExpressionKind) -> Self {
         Self {
             expression_type,
             alias: roastedduck_common::ByteString::new(),
             query_location: None,
+            query_location_length: 0,
             return_type,
             kind,
+            verification_stats: None,
         }
     }
 
@@ -362,6 +438,17 @@ impl Expression {
             return_type,
             ExpressionKind::Constant(BoundConstantExpression { value }),
         )
+    }
+
+    /// Change type metadata without changing the physical value. A
+    /// constant serializes its value alone, so it must carry the same
+    /// collation as the expression (`BoundConstantExpression::SetReturnType`).
+    pub fn set_return_type(&mut self, ty: LogicalType) {
+        if let ExpressionKind::Constant(constant) = &mut self.kind {
+            debug_assert_eq!(constant.value.logical_type().physical_type(), ty.physical_type());
+            constant.value = constant.value.clone().reinterpret(ty.clone());
+        }
+        self.return_type = ty;
     }
 
     /// A reference to `binding` (`BOUND_COLUMN_REF`).
@@ -434,11 +521,13 @@ impl Expression {
             ExpressionType::BoundFunction,
             return_type,
             ExpressionKind::Function(Box::new(BoundFunctionExpression {
+                named_arguments: Vec::new(),
                 function,
                 children,
                 bind_info,
                 is_operator,
                 lambda: None,
+                dropped_arguments: Vec::new(),
             })),
         )
     }
@@ -730,15 +819,38 @@ impl Expression {
                         .as_ref()
                         .is_some_and(|lambda| lambda.is_volatile())
             }
+            // 2.0.1's `BoundSubqueryExpression::IsVolatile`: so is a subquery whose plan is.
+            ExpressionKind::Subquery(subquery) => subquery.subquery.plan.has_volatile_expressions(),
             _ => false,
         })
     }
 
-    /// Whether the expression produces the same result within and across queries
+    /// Whether the expression produces the same result for the same input within a query
     /// (DuckDB's `IsConsistent`).
     pub fn is_consistent(&self) -> bool {
         !self.any(&|expression| match &expression.kind {
-            ExpressionKind::Function(function) => function.function.stability != Stability::Consistent,
+            ExpressionKind::Function(function) => {
+                function.function.stability == Stability::Volatile
+                    || function
+                        .lambda
+                        .as_ref()
+                        .is_some_and(|lambda| !lambda.is_consistent())
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the result can differ between queries, for instance because it depends on
+    /// the `TimeZone` setting (DuckDB's `RequiresRebind`).
+    pub fn requires_rebind(&self) -> bool {
+        self.any(&|expression| match &expression.kind {
+            ExpressionKind::Function(function) => {
+                function.function.stability == Stability::ConsistentWithinQuery
+                    || function
+                        .lambda
+                        .as_ref()
+                        .is_some_and(|lambda| lambda.requires_rebind())
+            }
             _ => false,
         })
     }

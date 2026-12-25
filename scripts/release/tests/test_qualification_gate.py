@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from verify_qualification import ABIS, PLATFORMS, verify
+from verify_qualification import verify
+from wheel_matrix import CELLS, PLATFORMS, WHEEL_BY_CELL, WHEELS
 
 
 class QualificationGateTests(unittest.TestCase):
@@ -26,7 +27,7 @@ class QualificationGateTests(unittest.TestCase):
             hashes["sdk/include/adbc.h"] = "c" * 64
             hashes.update({"harnesses/" + name: hashlib.sha256(name.encode()).hexdigest() for name in groups})
             producer = self.root / ("candidate-native-manifest-" + platform) / "build-provenance.json"
-            self.write(producer, {"source_commit": self.commit, "platform": platform, "export_count": 547,
+            self.write(producer, {"source_commit": self.commit, "platform": platform, "export_count": 549,
                                   "adbc_test_api": False, "files_sha256": hashes})
             q = self.root / ("qualification-" + platform)
             self.write(q / "native-input-verification.json", {"passed": True, "source_commit": self.commit,
@@ -35,31 +36,36 @@ class QualificationGateTests(unittest.TestCase):
             n = q / "native-qualification"
             self.write(n / "summary.json", [{"name": name, "exit_code": 0, "failed": 0, "ignored": 0,
                        "passed": 2, "binary_sha256": hashes["harnesses/" + name]} for name in groups])
-            self.write(q / "qualification/summary.json", {"cells": [{"abi": abi} for abi in ABIS]})
-            for abi in ABIS:
+            self.write(q / "qualification/summary.json", {"cells": [{"abi": cell} for cell in CELLS]})
+            for abi in WHEELS:
                 name = abi + "-" + wheel_platform + ".whl"
                 image = hashlib.sha256((name + "native").encode()).hexdigest()
                 wheel = hashlib.sha256(name.encode()).hexdigest()
                 self.manifest["distributions"].append({"abi": abi, "platform": wheel_platform,
                      "filename": name, "sha256": wheel, "native_sha256": image})
-                cell = q / "qualification" / abi
-                self.write(cell / "comparison.json", {"passed": True, "differences": {}, "explicit_outcome_difference": False,
-                           "wheel": name, "engines": {engine: {"exit_code": 0, "counts": {"pass": 3455}} for engine in ["rust", "cpp"]}})
+            for cell_name, abi in WHEEL_BY_CELL.items():
+                name = abi + "-" + wheel_platform + ".whl"
+                image = hashlib.sha256((name + "native").encode()).hexdigest()
+                wheel = hashlib.sha256(name.encode()).hexdigest()
+                cell = q / "qualification" / cell_name
+                self.write(cell / "comparison.json", {"passed": True, "undeclared": [],
+                           "differences": {"tests.fast.a::b": {"official": "skipped", "ours": "passed", "message": "", "declared": True}},
+                           "wheel": name, "engines": {engine: {"exit_code": 1, "counts": {"passed": 18030}} for engine in ["rust", "cpp"]}})
                 self.write(cell / "rust/identity.json", {"sha256": image})
                 self.write(cell / "rust/pytest-identity.json", {"native_sha256": image})
                 self.write(cell / "rust/install.json", {"install": [{"download_info": {"archive_info": {"hashes": {"sha256": wheel}}}}]})
                 self.write(cell / "rust/encryption.json", {"passed": True, "parquet_key_bits": [128, 192, 256],
                            "database_profiles": [{"cipher": c, "version": v, "checkpoint_reopen": True, "wrong_key_rejected": True}
                                                  for c in ["GCM", "CTR"] for v in ["v0", "v1"]]})
-            for client, cases in [("capi", 155), ("go", 652), ("swift", 133)]:
+            for client, cases in [("capi", 199), ("go", 1007), ("swift", 133)]:
                 self.write(n / client / "verification.json", {"passed": True, "cases": cases, "native_sha256": native})
             if platform.startswith("linux-"):
                 swift = {"source_commit": self.commit, "native_sha256": native, "passed": True,
                          "extracted_consumer_verified": True, "standalone_consumer_verified": True}
                 self.write(self.root / ("candidate-swift-manifest-" + platform) / "swift-distribution.json", swift)
                 self.write(n / "swift-package/verification.json", swift)
-            self.write(n / "adbc/verification.json", {"passed": True, "test_only_bridge": True, "cases": 64,
-                       "assertions": 3040, "test_bridge_sha256": bridge})
+            self.write(n / "adbc/verification.json", {"passed": True, "test_only_bridge": True, "cases": 105,
+                       "assertions": 8251, "test_bridge_sha256": bridge})
             self.write(n / "public-adbc/verification.json", {"passed": True, "test_only_bridge": False, "adbc_versions": ["1.0", "1.1"],
                 "native_sha256": native, "public_header_sha256": "c" * 64,
                 "checks": ["initialize", "connect", "query", "arrow-schema", "arrow-batch", "stream-end", "independent-arrow-ownership", "release"]})
@@ -91,7 +97,7 @@ class QualificationGateTests(unittest.TestCase):
 
     def test_legacy_pip_reports_preserve_full_matrix_checks(self):
         for platform in PLATFORMS:
-            path = self.root / ("qualification-" + platform) / "qualification/cp310/rust/install.json"
+            path = self.root / ("qualification-" + platform) / "qualification/cp311/rust/install.json"
             report = json.loads(path.read_text())
             archive = report["install"][0]["download_info"]["archive_info"]
             digest = archive.pop("hashes")["sha256"]
@@ -134,7 +140,11 @@ class QualificationGateTests(unittest.TestCase):
                            lambda v: v["physical_encrypted_headers"][0].update(cipher_byte=2))
 
     def test_python_regression(self):
-        self.reject_change("qualification-macos-arm64/qualification/cp310/comparison.json", lambda v: v.update(explicit_outcome_difference=True))
+        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json", lambda v: v.update(undeclared=["tests.fast.a::c"]))
+
+    def test_python_difference_that_is_not_declared(self):
+        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json",
+                           lambda v: v["differences"]["tests.fast.a::b"].update(declared=False))
 
 
 if __name__ == "__main__":

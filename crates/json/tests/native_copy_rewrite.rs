@@ -20,19 +20,19 @@ fn copy_projection_retains_raw_alias_and_date_format() -> Result<()> {
     let ParsedExpressionKind::Function(json) = &rewrite.select_list[0].kind else {
         panic!("not to_json");
     };
-    assert_eq!(json.function_name, "to_json");
-    let ParsedExpressionKind::Function(pack) = &json.children[0].kind else {
+    assert_eq!(json.function_name().clone(), "to_json");
+    let ParsedExpressionKind::Function(pack) = &json.arguments[0].expression.kind else {
         panic!("not struct_pack");
     };
-    assert_eq!(pack.children[0].alias, names[0]);
-    assert_eq!(pack.children[1].alias, names[1]);
-    let ParsedExpressionKind::Function(date) = &pack.children[1].kind else {
+    assert_eq!(pack.arguments[0].expression.alias, names[0]);
+    assert_eq!(pack.arguments[1].expression.alias, names[1]);
+    let ParsedExpressionKind::Function(date) = &pack.arguments[1].expression.kind else {
         panic!("not strftime");
     };
-    assert_eq!(date.function_name, "strftime");
-    let ParsedExpressionKind::Constant(format) = &date.children[1].kind else {
+    assert_eq!(date.function_name().clone(), "strftime");
+    let ParsedExpressionKind::Constant(format) = &date.arguments[1].expression.kind else {
         panic!("not format constant");
     };
-    assert_eq!(format.value.as_str(), Some("%Y'%m"));
+    assert_eq!(format.value()?.as_str(), Some("%Y'%m"));
     Ok(())
 }

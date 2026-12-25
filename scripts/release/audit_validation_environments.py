@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Audit the actual thirty installed environments, without inferred resolution."""
+"""Audit the environments that the tests installed, without inferred resolution."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
+
+from wheel_matrix import CELL_COUNT, CELLS
 
 
 def canonical(name):
@@ -19,8 +21,8 @@ def collect(inputs):
     inventories = {}
     for root in roots:
         summary = json.loads((root / "qualification/summary.json").read_text())
-        assert len(summary["cells"]) == 5 and all(c["passed"] for c in summary["cells"])
-        assert {c["abi"] for c in summary["cells"]} == {"cp310", "cp311", "cp312", "cp313", "cp314"}
+        assert len(summary["cells"]) == len(CELLS) and all(c["passed"] for c in summary["cells"])
+        assert {c["abi"] for c in summary["cells"]} == CELLS
         for cell in summary["cells"]:
             environments = {}
             for engine in ["cpp", "rust"]:
@@ -38,7 +40,7 @@ def collect(inputs):
                 environments[engine] = {k: v for k, v in packages.items() if k != selected}
                 inventories[path] = packages
             assert environments["cpp"] == environments["rust"], "Paired dependency environments differ"
-    assert len(inventories) == 30
+    assert len(inventories) == 2 * CELL_COUNT
     return inventories
 
 
@@ -66,12 +68,12 @@ def main():
     for path, expected in inventories.items():
         actual = {canonical(p["package"]["name"]): p["package"]["version"] for p in sources[path]["packages"]}
         assert actual == expected, "Scanner omitted installed packages: " + str(path)
-    proof = {"passed": True, "resolved_environment_count": 30, "source_count": len(sources),
+    proof = {"passed": True, "resolved_environment_count": len(inventories), "source_count": len(sources),
              "cargo_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
              "inventory_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inventories},
              "package_records": sum(len(source["packages"]) for source in sources.values())}
     a.out.with_suffix(".inputs.json").write_text(json.dumps(proof, indent=2) + "\n")
-    print("Audited all thirty complete installed environments and the specified Rust lockfile")
+    print(f"Audited {len(inventories)} complete installed environments and the specified Rust lockfile")
 
 
 if __name__ == "__main__":

@@ -98,3 +98,42 @@ pub fn constant_order_normalization(
     debug_assert_eq!(root.return_type, return_type);
     Ok(RuleOutcome::Replaced(root))
 }
+
+/// DuckDB's `StructExtractStructPackFoldingRule`. A bracket subscript uses
+/// `array_extract`. Read the bound index so foldable keys work like literal keys.
+pub fn struct_extract_struct_pack(
+    context: &RuleContext<'_>,
+    expression: &mut Expression,
+    _: bool,
+) -> Result<RuleOutcome> {
+    let ExpressionKind::Function(extract) = &mut expression.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if !matches!(&*extract.function.name, b"struct_extract" | b"array_extract") {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let Some(index) = extract.bind_info.as_ref().and_then(|data| {
+        data.as_any()
+            .downcast_ref::<roastedduck_function::StructExtractBindData>()
+    }) else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let [input, _] = extract.children.as_mut_slice() else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    let ExpressionKind::Function(pack) = &mut input.kind else {
+        return Ok(RuleOutcome::Unchanged);
+    };
+    if &*pack.function.name != b"struct_pack" || index.0 >= pack.children.len() {
+        return Ok(RuleOutcome::Unchanged);
+    }
+    let mut result = roastedduck_planner::function_binder::add_cast_to_type(
+        context.client,
+        pack.children.swap_remove(index.0),
+        &expression.return_type,
+        false,
+    )?;
+    // A collation-only difference does not require a physical cast.
+    result.return_type = expression.return_type.clone();
+    Ok(RuleOutcome::Replaced(result))
+}

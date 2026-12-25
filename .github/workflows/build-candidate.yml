@@ -85,6 +85,7 @@ jobs:
           before-script-linux: yum install -y perl-IPC-Cmd perl-Time-Piece
       - name: Install the independently rebuilt wheel
         run: |
+          python scripts/python-package/lift_module.py sdist-rebuilt-wheels/*.whl
           python -m venv source-test
           source-test/bin/python -m pip install sdist-rebuilt-wheels/*.whl
           source-test/bin/python scripts/release/smoke_python.py
@@ -125,16 +126,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: |
-            3.10
             3.11
             3.12
             3.13
             3.14
+            3.15
       - name: Record exact build inputs
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
           python scripts/release/record_build_inputs.py --out receipts/build-inputs.json
-      - name: Build five normal Python ABI wheels
+      - name: Build the wheels for CPython 3.11 and for 3.12 and later
         uses: PyO3/maturin-action@86b9d133d34bc1b40018696f782949dac11bd380 # v1.49.4
         with:
           maturin-version: v1.16.0
@@ -142,7 +143,7 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           working-directory: .
-          args: --release --locked -j 1 --compatibility pypi --out raw-wheels --interpreter python3.10 python3.11 python3.12 python3.13 python3.14
+          args: --release --locked -j 1 --compatibility pypi --out raw-wheels --interpreter python3.11 python3.12
           before-script-linux: |
             yum install -y perl-IPC-Cmd perl-Time-Piece
             (
@@ -190,7 +191,8 @@ jobs:
           path: |
             receipts/
           retention-days: 14
-  mac-native:
+  # One job for all of the Mac's native binaries comes close to the limit of six hours.
+  mac-libraries:
     runs-on: macos-26-intel
     timeout-minutes: 360
     steps:
@@ -210,8 +212,72 @@ jobs:
           rustup show
           rustup target add aarch64-apple-darwin
           cargo build --locked --release -j 1 --target aarch64-apple-darwin -p roastedduck-cli -p roastedduck-capi -p slt
-          python scripts/release/compile_harnesses.py --target aarch64-apple-darwin --out compiled-harnesses
           python scripts/release/compile_adbc_bridge.py --target aarch64-apple-darwin --out compiled-harnesses/adbc
+          release=target/aarch64-apple-darwin/release
+          tar -czf mac-libraries.tar.gz compiled-harnesses/adbc "$release"/{roastedDuck,slt,libduckdb.dylib,libduckdb.a}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-libraries
+          path: |
+            mac-libraries.tar.gz
+            receipts/build-inputs.json
+          if-no-files-found: error
+          retention-days: 14
+  mac-harnesses:
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Record exact native build inputs
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          python scripts/release/record_build_inputs.py --out receipts/build-inputs.json
+      - name: Cross-build the security and persistence harnesses
+        run: |
+          rustup show
+          rustup target add aarch64-apple-darwin
+          python scripts/release/compile_harnesses.py --target aarch64-apple-darwin --out compiled-harnesses
+          tar -czf mac-harnesses.tar.gz compiled-harnesses
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-harnesses
+          path: |
+            mac-harnesses.tar.gz
+            receipts/build-inputs.json
+          if-no-files-found: error
+          retention-days: 14
+  mac-native:
+    needs: [mac-libraries, mac-harnesses]
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Record exact native build inputs
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          python scripts/release/record_build_inputs.py --out receipts/build-inputs.json
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mac-*
+          path: components
+      - name: Join the binaries of the same source
+        run: |
+          for part in mac-libraries mac-harnesses; do
+            cmp "components/$part/receipts/build-inputs.json" receipts/build-inputs.json
+            tar -xzf "components/$part/$part.tar.gz"
+          done
       - name: Package native SDK and compiled harnesses
         run: |
           python scripts/release/collect_notices.py --out notices
@@ -280,7 +346,7 @@ jobs:
           - os: macos-26
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -289,15 +355,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: |
-            3.10
             3.11
             3.12
             3.13
             3.14
+            3.15
       - uses: actions/download-artifact@v4
         with:
           name: candidate-${{ matrix.platform }}
           path: candidate
+      # Each suite runs whatever the others did, so that one run shows every failure.
       - name: Run the compiled security and persistence tests natively
         run: |
           tar -xzf candidate/native-${{ matrix.platform }}.tar.gz
@@ -308,44 +375,52 @@ jobs:
           cc scripts/release/smoke_c.c -I"$PWD/native/sdk/include" -L"$PWD/native/sdk/lib" -Wl,-rpath,"$PWD/native/sdk/lib" -lduckdb -o smoke-c
           ./smoke-c
       - name: Verify bundled FTS and VSS developer journeys
+        if: ${{ !cancelled() }}
         run: python3.12 scripts/extension-smoke.py --cli native/sdk/bin/roastedDuck --out native-qualification/search-extensions
       - name: Fetch immutable upstream test inputs
+        if: ${{ !cancelled() }}
         run: python scripts/release/fetch_validation_source.py --out upstream
       - name: Exercise public ADBC on the feature-free SDK
+        if: ${{ !cancelled() }}
         run: |
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
           python scripts/release/qualify_public_adbc.py --library "$library" --expected-sha256 "$digest" --headers native/sdk/include --out native-qualification/public-adbc
-      - name: Qualify all five Python ABI cells
-        run: python scripts/release/validate_python_matrix.py --wheels candidate/wheelhouse --source upstream/duckdb-python-802a345bb627435d2a05d63cb74454fa98b60b5e --out qualification
+      - name: Qualify every supported Python
+        if: ${{ !cancelled() }}
+        run: python scripts/release/validate_python_matrix.py --wheels candidate/wheelhouse --source upstream/duckdb-python-de8eed775826e6c515af3656a6a88e00559a903b --out qualification
       - name: Fetch the pinned native-client fixtures
+        if: ${{ !cancelled() }}
         run: python scripts/release/fetch_native_source.py --out upstream-native
       - name: Qualify all public C API cases
+        if: ${{ !cancelled() }}
         run: |
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
-          python scripts/release/qualify_capi.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/capi-qualification"
+          python scripts/release/qualify_capi.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/capi-qualification"
       - name: Qualify the complete ADBC suite with the isolated test bridge
+        if: ${{ !cancelled() }}
         run: |
           library="$PWD/native/harnesses/adbc/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/harnesses/adbc/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["harnesses/adbc/"+p.name])' "$library")
-          python scripts/release/qualify_adbc.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/adbc-qualification"
+          python scripts/release/qualify_adbc.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/adbc-qualification"
       - name: Qualify the complete Swift client suite
+        if: ${{ !cancelled() }}
         run: |
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
           if [ "$RUNNER_OS" = macOS ]; then
-            python scripts/release/qualify_swift.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
+            python scripts/release/qualify_swift.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
           else
             docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$PWD" \
               -e RUNNER_TEMP -e PLATFORM="${{ matrix.platform }}" -e NATIVE_SHA="$digest" \
               swift:6.2.1-noble@sha256:0e4716bd34384d22963a63afbdbc93be3129dfd0753185aa1ded27755abdcae8 \
-              bash -c 'apt-get update -qq && apt-get install -y -qq python3 binutils && python3 scripts/release/qualify_swift.py "$@" && python3 scripts/release/qualify_swift_package.py --source "$PWD/upstream-native/duckdb-1.5.6" --sdk "$PWD/native/sdk" --expected-sha256 "$NATIVE_SHA" --platform "$PLATFORM" --out "$RUNNER_TEMP/swift-package-qualification"' bash \
-              --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
+              bash -c 'apt-get update -qq && apt-get install -y -qq python3 binutils && python3 scripts/release/qualify_swift.py "$@" && python3 scripts/release/qualify_swift_package.py --source "$PWD/upstream-native/duckdb" --sdk "$PWD/native/sdk" --expected-sha256 "$NATIVE_SHA" --platform "$PLATFORM" --out "$RUNNER_TEMP/swift-package-qualification"' bash \
+              --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
           fi
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
@@ -378,10 +453,12 @@ jobs:
                       shutil.copy2(file, target)
           PY
       - uses: actions/setup-go@v5
+        if: ${{ !cancelled() }}
         with:
           go-version: '1.25.3'
           cache: false
       - name: Qualify the complete pinned Go client suite
+        if: ${{ !cancelled() }}
         run: |
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
@@ -393,6 +470,7 @@ jobs:
           mkdir -p native-qualification/go
           python -c 'import os,pathlib,shutil; p=pathlib.Path(os.environ["RUNNER_TEMP"])/"go-qualification"; [shutil.copy2(f,"native-qualification/go/"+f.name) for f in p.glob("*") if f.is_file() and f.suffix in {".json",".log",".txt"}]'
       - name: Qualify encrypted checkpoint and WAL interoperability
+        if: ${{ !cancelled() }}
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
@@ -430,7 +508,6 @@ jobs:
             qualification/validation-provenance.json
             qualification/release.json
             qualification/*/*/*.json
-            qualification/*/*/*.jsonl
             qualification/*/*/*.xml
             qualification/*/*/*.log
             qualification/*/*/requirements.txt

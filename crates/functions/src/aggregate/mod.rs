@@ -19,8 +19,22 @@ use distributive::{
     approx_count, arg_min_max, bitagg, bitstring_agg, bool, count, first_last_any, minmax, moments, product,
     string_agg, sum,
 };
-use holistic::{approx_quantile, approx_top_k, mode, quantile, reservoir_quantile};
+use holistic::{approx_quantile, approx_top_k, lttb, mode, quantile, reservoir_quantile};
 use nested::{binned_histogram, list};
+
+/// `BindDecimalArgument`. A named call can select a DECIMAL overload with
+/// an integral input. Give it the full decimal width of the input type.
+fn decimal_argument(
+    name: &str,
+    ty: &roastedduck_types::LogicalType,
+) -> Result<roastedduck_types::LogicalType> {
+    let (width, scale) = ty.numeric_decimal_properties().ok_or_else(|| {
+        roastedduck_common::Error::binder(format!(
+            "{name}: cannot compute the DECIMAL aggregate of type {ty}"
+        ))
+    })?;
+    Ok(roastedduck_types::LogicalType::decimal(width, scale))
+}
 
 /// Every builtin aggregate function set, aliases included.
 pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
@@ -75,6 +89,7 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
     let arg_max = arg_min_max::arg_max_functions();
     let string_agg = string_agg::string_agg_functions();
     let list = list::list_functions();
+    sets.push(nested::variant_group_object::variant_group_object_functions());
     let quantile_disc = quantile::quantile_disc_functions();
     sets.extend([
         arg_min.clone().renamed("argmin"),
@@ -104,7 +119,10 @@ pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
         quantile::quantile_cont_functions(),
         quantile::median_functions(),
         quantile::mad_functions()?,
+        lttb::lttb_functions(),
+        crate::aggregate::distributive::decimal_avg::decimal_average_functions(),
     ]);
     sets.extend(regression::regression_functions());
+    sets.push(crate::scalar::aggregate_export::combine_aggr_functions());
     Ok(sets)
 }

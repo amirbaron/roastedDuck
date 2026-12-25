@@ -157,9 +157,11 @@ pub unsafe extern "C" fn duckdb_catalog_get_entry(
     let (Some(ty), Some(binder)) = (catalog_type_from_c(entry_type), transaction_context(client)) else {
         return std::ptr::null_mut();
     };
+    // The schema is one name (`Identifier`), dots included.
+    let schema = roastedduck_ast::SchemaKey::new(schema);
     catalog
         .catalog
-        .get_entry(&binder.transaction, ty, schema, name)
+        .get_entry(&binder.transaction, ty, &schema, name)
         .map_or(std::ptr::null_mut(), |entry| {
             let name = to_cstring(entry.name());
             Box::into_raw(Box::new(CCatalogEntryWrapper { entry, name }))

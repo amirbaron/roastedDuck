@@ -7,12 +7,35 @@
 )]
 use roastedduck::{Database, Result};
 
+/// The remaining DISTINCT branches use different generated CTE indexes.
+const KNOWN_PLAN_DIFFERENCES: &[&str] = &["distinct_alias", "distinct_diff"];
+
+/// roastedDuck's own plans of the queries in [`KNOWN_PLAN_DIFFERENCES`], pinned until its
+/// plans are 2.0.1's (M6): with every plan known to differ from C++'s, a change in which
+/// aggregates roastedDuck shares would otherwise go unnoticed. A plan that changes on purpose
+/// is pinned again with `AGGREGATE_IDENTITY_PIN=1`, which rewrites this file.
+const PINNED_PLANS: &str = include_str!("data/aggregate_identity_roastedduck_plans.tsv");
+const PINNED_PLANS_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/aggregate_identity_roastedduck_plans.tsv"
+);
+
 #[test]
 fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
+    let pin = std::env::var_os("AGGREGATE_IDENTITY_PIN").is_some();
+    let pinned: std::collections::BTreeMap<&str, &str> = PINNED_PLANS
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    let mut plans = Vec::new();
     let mut connection = Database::open_in_memory()?.connect()?;
+    // C++ DuckDB 2.0.1's values, column names and plans with the `legacy_parser` extension
+    // (records written by `tools/cpp-records`, `aggregate-identity`).
+    connection.query("LOAD legacy_parser")?;
+    connection.query("SET enable_legacy_parser = true")?;
     connection.query("CREATE TABLE src AS SELECT i%3 AS g,i AS v FROM range(20)r(i)")?;
-    let mut plan_differences = Vec::new();
-    for line in include_str!("data/aggregate_identity_1.5.6.tsv").lines() {
+    let mut differences = Vec::new();
+    for line in include_str!("data/aggregate_identity_2.0.1.tsv").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let [name, sql, expected_plan, expected_rows, expected_names] = fields.as_slice() else {
             panic!("invalid aggregate oracle fixture")
@@ -36,36 +59,64 @@ fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
             .split('\x1e')
             .map(|row| row.split('\x1f').collect())
             .collect();
-        assert_eq!(rows, expected, "{name} values");
+        if rows != expected {
+            eprintln!("{name} values\nACTUAL {rows:?}\nEXPECTED {expected:?}");
+            differences.push(format!("{name} values"));
+        }
         let names: Vec<&[u8]> = result
             .names()
             .iter()
             .map(roastedduck_common::ByteString::as_bytes)
             .collect();
-        assert_eq!(
-            names,
-            expected_names
+        if names
+            != expected_names
                 .split('\x1f')
                 .map(str::as_bytes)
-                .collect::<Vec<_>>(),
-            "{name} column names"
-        );
+                .collect::<Vec<_>>()
+        {
+            differences.push(format!("{name} column names"));
+        }
         let plan = connection
             .query(format!("EXPLAIN(FORMAT JSON){sql}"))?
             .value(1, 0);
         let text = plan.as_str().unwrap().replace('\'', "''");
         let canonical = connection.query(format!("SELECT json('{text}')"))?.value(0, 0);
-        if canonical.as_str() != Some(*expected_plan) {
-            eprintln!(
-                "{name} plan\nACTUAL {}\nEXPECTED {expected_plan}",
-                canonical.as_str().unwrap()
-            );
-            plan_differences.push(name.to_string());
+        let canonical = canonical.as_str().unwrap();
+        if canonical != *expected_plan {
+            eprintln!("{name} plan\nACTUAL {canonical}\nEXPECTED {expected_plan}");
+            differences.push(format!("{name} plan"));
+        }
+        if KNOWN_PLAN_DIFFERENCES.contains(name) {
+            plans.push(format!("{name}\t{canonical}\n"));
+            if !pin && pinned.get(name) != Some(&canonical) {
+                eprintln!(
+                    "{name} pinned plan\nACTUAL {canonical}\nPINNED {}",
+                    pinned.get(name).copied().unwrap_or("(none)")
+                );
+                differences.push(format!("{name} pinned plan"));
+            }
         }
     }
-    assert!(
-        plan_differences.is_empty(),
-        "different complete plans: {plan_differences:?}"
+    if pin {
+        std::fs::write(PINNED_PLANS_PATH, plans.concat()).unwrap();
+    } else {
+        assert_eq!(
+            pinned.len(),
+            KNOWN_PLAN_DIFFERENCES.len(),
+            "stale aggregate plan pins"
+        );
+    }
+    let known: Vec<String> = KNOWN_PLAN_DIFFERENCES
+        .iter()
+        .map(|name| format!("{name} plan"))
+        .collect();
+    let mut sorted = differences.clone();
+    sorted.sort();
+    let mut known_sorted = known;
+    known_sorted.sort();
+    assert_eq!(
+        sorted, known_sorted,
+        "the records that differ from C++ 2.0.1 changed"
     );
     Ok(())
 }

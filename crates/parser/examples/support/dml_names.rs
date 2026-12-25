@@ -1,4 +1,5 @@
-//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs.
+//! Frozen C++ INSERT rendering, JOIN USING and COPY-name codecs (DuckDB 2.0.1, written by
+//! `tools/cpp-records`).
 use roastedduck_ast::{ParseInfo, SelectStatement, SqlStatementKind};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -28,12 +29,17 @@ fn check<T: Deserialize + Serialize>(
     reader.begin()?;
     let value: T = (&mut reader as &mut dyn Deserializer).read_property(100, "payload")?;
     reader.end()?;
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(SerializationOptions {
+        // the records are written at v1.5.0
+        compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
+        ..SerializationOptions::default()
+    });
     writer.begin();
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", &value)?;
     writer.end();
     assert_eq!(writer.bytes(), wire, "native statement-name wire");
-    assert_eq!(render(&value)?.as_bytes(), expected, "native statement names/SQL");
+    let rendered = render(&value)?;
+    assert_eq!(rendered.as_bytes(), expected, "native statement names/SQL");
     Ok(())
 }
 pub fn compare(line: &str) -> Result<()> {
@@ -43,7 +49,7 @@ pub fn compare(line: &str) -> Result<()> {
     match fields[0] {
         "insert" => {
             let mut statements =
-                roastedduck_parser::parse("INSERT INTO t (x) VALUES (1) ON CONFLICT(x) DO UPDATE SET x = 2")?;
+                roastedduck_parser::legacy::parse("INSERT INTO t (x) VALUES (1) ON CONFLICT(x) DO UPDATE SET x = 2")?;
             let Some(statement) = statements.pop() else {
                 return Err(Error::internal("missing INSERT"));
             };
@@ -51,7 +57,7 @@ pub fn compare(line: &str) -> Result<()> {
                 return Err(Error::internal("not an INSERT"));
             };
             insert.catalog = name.clone();
-            insert.schema = name.clone();
+            insert.schema = roastedduck_ast::SchemaKey::new(&name);
             insert.table = name.clone();
             insert.columns = vec![name.clone()];
             if let Some(reference) = &mut insert.table_ref {
@@ -66,7 +72,24 @@ pub fn compare(line: &str) -> Result<()> {
                 .as_mut()
                 .ok_or_else(|| Error::internal("missing UPDATE SET"))?
                 .columns = vec![name];
-            assert_eq!(insert.to_sql_bytes().as_bytes(), expected, "native INSERT SQL");
+            let sql = insert.to_sql_bytes();
+            if sql.as_bytes() != expected {
+                let hex: String = sql
+                    .as_bytes()
+                    .iter()
+                    .flat_map(|&byte| {
+                        [
+                            b"0123456789abcdef"[usize::from(byte >> 4)],
+                            b"0123456789abcdef"[usize::from(byte & 15)],
+                        ]
+                    })
+                    .map(char::from)
+                    .collect();
+                return Err(Error::internal(format!(
+                    "native INSERT SQL differs: SQL of {}: {hex}",
+                    fields[1]
+                )));
+            }
             Ok(())
         }
         "join" => check::<SelectStatement>(&decode(fields[2])?, &expected, |value| Ok(value.to_sql_bytes())),
@@ -74,11 +97,11 @@ pub fn compare(line: &str) -> Result<()> {
             let ParseInfo::Copy(info) = value else {
                 return Err(Error::internal("not COPY info"));
             };
-            assert_eq!(info.catalog, name);
-            assert_eq!(info.schema, name);
-            assert_eq!(info.table, name);
+            assert_eq!(info.catalog().clone(), name);
+            assert_eq!(info.schema(), roastedduck_ast::SchemaKey::new(&name));
+            assert_eq!(info.table().clone(), name);
             assert_eq!(info.select_list, vec![name.clone()]);
-            Ok(info.table.clone())
+            Ok(info.table().clone().clone())
         }),
         _ => Err(Error::invalid_input("unknown statement-name oracle kind")),
     }

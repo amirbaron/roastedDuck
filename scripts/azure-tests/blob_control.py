@@ -67,7 +67,7 @@ def main():
             elif name == 'bad-key':
                 passed = passed and all('AuthorizationFailure' in row['stderr'] for row in [cpp, rust])
             else:
-                passed = passed and all("Unknown parameter 'unknown'" in row['stderr'] for row in [cpp, rust])
+                passed = passed and all('Unknown parameter "unknown"' in row['stderr'] for row in [cpp, rust])
             checks.append(dict(case=name, passed=passed))
     report = dict(checks=checks, rows=rows, sha256={name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
                                                   for name in ['cli', 'oracle', 'extension']})

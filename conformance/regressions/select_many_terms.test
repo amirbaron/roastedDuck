@@ -1,0 +1,30 @@
+# name: conformance/regressions/select_many_terms.test
+# description: Rows that the terms of long conjunctions select or reject stay in order.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT i, i % 97 a, CASE WHEN i % 7 > 0 THEN i % 89 END b FROM range(10000) r(i);
+
+statement ok
+CREATE MACRO in_order(l) AS l = list_sort(l);
+
+# rows pass at different terms
+query III
+SELECT count(*), sum(i), in_order(list(i)) FROM t
+WHERE a = 90 OR a + b = 100 OR a = 3 OR b = 88 OR a = 4 OR b = 5 OR (a > 50 AND a < 53) OR b = 0 OR i % 2048 IN (0, 2047);
+----
+879	4391623	true
+
+# rows fail at different terms, and the failing ones are wanted
+query III
+SELECT count(*), sum(i), in_order(list(i)) FROM t
+WHERE NOT (a <> 90 AND a <> 3 AND b <> 88 AND a <> 4 AND b <> 5 AND (a < 50 OR a > 53) AND b <> 0);
+----
+993	4970705	true
+
+query II
+SELECT list(i) FILTER (r = 'x')[:6], in_order(list(i) FILTER (r = 'y')) FROM (
+	SELECT i, CASE WHEN a = 50 OR b = 3 OR a = 20 OR (b > 80 AND a < 5) OR a = 1 THEN 'x' ELSE 'y' END r FROM t
+);
+----
+[1, 3, 20, 50, 92, 98]	true

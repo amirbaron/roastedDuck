@@ -51,24 +51,21 @@ impl FunctionData for TestVectorData {
     }
 }
 
-/// The minimum and maximum of each `test_all_types` type id, the first column of an id
-/// winning (DuckDB's `test_type_map`).
-struct TypeMap(Vec<(LogicalTypeId, Value, Value)>);
+/// The type, minimum and maximum of each `test_all_types` type id, the first column of an
+/// id winning (DuckDB's `test_type_map`).
+struct TypeMap(Vec<(LogicalType, Value, Value)>);
 
 impl TypeMap {
-    /// The minimum, maximum and NULL of `ty`, cast to it.
+    /// The minimum, maximum and NULL of `ty`, which must be the exact type tested.
     fn extremes(&self, ty: &LogicalType) -> Result<[Value; 3]> {
-        let (_, min, max) = self.0.iter().find(|(id, _, _)| *id == ty.id()).ok_or_else(|| {
-            Error::not_implemented(format!("Unimplemented type for test_vector_types {ty}"))
-        })?;
-        let cast = |value: &Value| {
-            if value.logical_type() == ty {
-                Ok(value.clone())
-            } else {
-                value.default_cast_as(ty)
+        match self.0.iter().find(|(tested, _, _)| tested.id() == ty.id()) {
+            Some((tested, min, max)) if tested == ty => {
+                Ok([min.clone(), max.clone(), Value::null(ty.clone())])
             }
-        };
-        Ok([cast(min)?, cast(max)?, Value::null(ty.clone())])
+            _ => Err(Error::not_implemented(format!(
+                "Unimplemented type for test_vector_types {ty}"
+            ))),
+        }
     }
 }
 
@@ -212,6 +209,11 @@ fn generate(types: &[LogicalType]) -> Result<Vec<Chunk>> {
     Ok(chunks)
 }
 
+/// Whether `ty` is or nests a VARIANT, whose layout the generated vectors do not cover.
+fn contains_variant(ty: &LogicalType) -> bool {
+    ty.contains_type(|ty| ty.id() == LogicalTypeId::Variant)
+}
+
 /// `TestVectorTypesBind`.
 fn bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
     let types: Vec<LogicalType> = input
@@ -219,6 +221,9 @@ fn bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
         .iter()
         .map(|value| value.logical_type().clone())
         .collect();
+    if types.iter().any(contains_variant) {
+        return Err(Error::not_implemented("Unimplemented type for test_vector_types"));
+    }
     let names = (0..types.len())
         .map(|index| {
             if index == 0 {
@@ -306,6 +311,7 @@ fn scan(
     };
     chunk.set_columns(columns, rows);
     state.position += 1;
+    state.progress = Some((state.position, data.chunks.len() as u64));
     Ok(state.position < data.chunks.len() as u64)
 }
 

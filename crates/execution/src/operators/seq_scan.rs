@@ -1,13 +1,18 @@
+mod prefetch;
+
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::ScanMetrics;
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::random::RandomEngine;
-use roastedduck_storage::table::{RowGroupOrderOptions, ScanCasts, ScanRandom, ScanSampling};
-use roastedduck_storage::table_filter::DynamicTableFilterSet;
+use roastedduck_storage::table::{
+    RowGroupOrderOptions, ScanCasts, ScanRandom, ScanSampling, SystemRowSample,
+};
+use roastedduck_storage::table_filter::{DynamicTableFilterSet, TableFilter};
 use roastedduck_storage::{
     DataTable, ParallelTableScanState, StorageIndex, TableFilterSet, TableScanState, Transaction,
 };
@@ -16,7 +21,7 @@ use roastedduck_types::{DataChunk, LogicalType};
 use crate::operator::{
     ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
-use crate::{ExecutionContext, ScanMetrics, Source, SourceResult};
+use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans a table's storage in parallel, one row group per morsel (DuckDB's
 /// `PhysicalTableScan` running the `seq_scan` table function, `TableScanFunction`).
@@ -44,19 +49,38 @@ pub struct PhysicalSeqScan {
     projection: Vec<usize>,
     /// `index_scan_max_count` and `index_scan_percentage`; `None` disables index scans.
     index_scan: Option<(u64, f64)>,
-    /// Set once a run of the scan used the index (DuckDB's `TableScanBindData::is_index_scan`),
-    /// so `EXPLAIN ANALYZE` shows the scan type.
-    is_index_scan: AtomicBool,
     /// What `EXPLAIN` shows about the scan.
     explain: ScanExplainInfo,
-    /// SYSTEM sampling pushed into the scan: the fraction of vectors to keep and the
-    /// `REPEATABLE` seed (DuckDB's `extra_info.sample_options`).
-    sampling: Option<(f64, Option<u64>)>,
+    /// SYSTEM sampling pushed into the scan (DuckDB's `extra_info.sample_options`).
+    sampling: Option<SystemSampling>,
     /// The order to read the row groups in (DuckDB's `TableScanBindData::order_options`).
     row_group_order: Option<RowGroupOrderOptions>,
     /// The client's casts, for the casts of extracts pushed into the scan (the client
     /// context of DuckDB's scan states).
     casts: Option<Arc<CastFunctionSet>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SystemSampling {
+    Percentage { rate: f64, seed: Option<u64> },
+    Rows(SystemRowSample),
+}
+
+impl SystemSampling {
+    fn initialize(self, committed: bool) -> ScanSampling {
+        match self {
+            Self::Rows(sample) => ScanSampling::Rows(sample),
+            Self::Percentage { rate, seed } => {
+                // DuckDB seeds only the committed data's engine.
+                let seed = seed.filter(|_| committed);
+                let random = seed.map_or_else(RandomEngine::default, RandomEngine::new);
+                ScanSampling::Percentage {
+                    rate,
+                    random: Box::new(SamplingRandom(random)),
+                }
+            }
+        }
+    }
 }
 
 /// [`RandomEngine`] as the storage's sampling random source.
@@ -99,8 +123,53 @@ impl ScanExplainInfo {
             .map(roastedduck_common::ByteString::as_bytes)
     }
 
+    pub(super) fn filter_info(&self, filters: &TableFilterSet) -> roastedduck_common::ByteString {
+        roastedduck_common::ByteString::join(
+            &filters
+                .filters
+                .iter()
+                .filter_map(|(&column, filter)| {
+                    self.column_names
+                        .get(column)
+                        .map(|name| filter.to_explain_string(name))
+                })
+                .collect::<Vec<_>>(),
+            b"\n",
+        )
+    }
+
+    /// Take the publication snapshot once. A sibling may publish more
+    /// filters after this point. They were never used by this scan and
+    /// must not appear in its runtime profile.
+    pub(super) fn applied_filters(
+        &self,
+        ctx: &ExecutionContext,
+        scan: &dyn PhysicalOperator,
+        is_supported: impl Fn(usize, &TableFilter) -> bool,
+    ) -> Option<TableFilterSet> {
+        let mut dynamic = scan.dynamic_filters()?.final_table_filters(None)?;
+        dynamic
+            .filters
+            .retain(|position, filter| is_supported(*position, filter));
+        if let Some(profiler) = &ctx.profiler {
+            profiler.record_extra_info(
+                crate::profiler::operator_key(scan),
+                vec![("Dynamic Filters".into(), self.filter_info(&dynamic))],
+            );
+        }
+        let Some(existing) = scan.table_filters() else {
+            return Some(dynamic);
+        };
+        let mut filters = existing.clone();
+        for (column, filter) in dynamic.filters {
+            filters.push_filter(column, filter);
+        }
+        Some(filters)
+    }
+
     /// DuckDB's `PhysicalTableScan::ParamsToString` for a scan with projection and filter
-    /// pushdown.
+    /// pushdown: `projection` is empty if the output of the scan is not narrowed, or nothing
+    /// is read from it; neither lists any columns.
     pub fn params(
         &self,
         projection: &[usize],
@@ -118,36 +187,19 @@ impl ScanExplainInfo {
                 .then(|| self.projection_name(index))
                 .flatten()
         };
-        let projected: Vec<&[u8]> = if projection.is_empty() {
-            (0..self.column_names.len()).filter_map(projected_name).collect()
-        } else {
-            projection
-                .iter()
-                .filter_map(|&index| projected_name(index))
-                .collect()
-        };
+        let projected: Vec<&[u8]> = projection
+            .iter()
+            .filter_map(|&index| projected_name(index))
+            .collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projected, b"\n"),
         );
-        // DuckDB's `GetFilterInfo`.
-        let filter_info = |filters: &TableFilterSet| {
-            roastedduck_common::ByteString::join(
-                &filters
-                    .filters
-                    .iter()
-                    .filter_map(|(&column, filter)| {
-                        self.column_names.get(column).map(|name| filter.to_sql(name))
-                    })
-                    .collect::<Vec<_>>(),
-                b"\n",
-            )
-        };
         if let Some(filters) = filters {
-            result.insert("Filters".to_owned(), filter_info(filters));
+            result.insert("Filters".to_owned(), self.filter_info(filters));
         }
         if let Some(dynamic_filters) = dynamic_filters {
-            result.insert("Dynamic Filters".to_owned(), filter_info(dynamic_filters));
+            result.insert("Dynamic Filters".to_owned(), self.filter_info(dynamic_filters));
         }
         if let Some(sample) = &self.sample_method {
             result.insert("Sample Method".to_owned(), sample.clone());
@@ -185,7 +237,6 @@ impl PhysicalSeqScan {
             filters,
             projection,
             index_scan: Some((DEFAULT_INDEX_SCAN_MAX_COUNT, DEFAULT_INDEX_SCAN_PERCENTAGE)),
-            is_index_scan: AtomicBool::new(false),
             explain: ScanExplainInfo::default(),
             sampling: None,
             row_group_order: None,
@@ -216,15 +267,6 @@ impl PhysicalSeqScan {
         self
     }
 
-    /// The filters a scan starting now applies: `filters` with the run-time filters set
-    /// so far (`TableScanGlobalSourceState`'s `GetFinalTableFilters`).
-    fn scan_filters(&self) -> Option<TableFilterSet> {
-        match &self.dynamic_filters {
-            Some(dynamic) if dynamic.has_filters() => dynamic.final_table_filters(self.filters.as_ref()),
-            _ => self.filters.clone(),
-        }
-    }
-
     /// Sets what `EXPLAIN` shows about the scan.
     #[must_use]
     pub fn with_explain_info(mut self, explain: ScanExplainInfo) -> Self {
@@ -236,7 +278,19 @@ impl PhysicalSeqScan {
     /// `sample_rate`, drawn from an engine seeded with `seed` if given.
     #[must_use]
     pub fn with_sampling(mut self, sample_rate: f64, seed: Option<u64>) -> Self {
-        self.sampling = Some((sample_rate, seed));
+        self.sampling = Some(SystemSampling::Percentage {
+            rate: sample_rate,
+            seed,
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn with_row_sampling(mut self, rate: f64, seed: Option<u64>) -> Self {
+        let phase = seed
+            .map_or_else(RandomEngine::default, RandomEngine::new)
+            .next_random();
+        self.sampling = Some(SystemSampling::Rows(SystemRowSample::new(rate, phase)));
         self
     }
 
@@ -280,6 +334,9 @@ impl PhysicalSeqScan {
 }
 
 impl PhysicalOperator for PhysicalSeqScan {
+    fn dynamic_filters(&self) -> Option<&DynamicTableFilterSet> {
+        self.dynamic_filters.as_deref()
+    }
     fn name(&self) -> &'static str {
         "TABLE_SCAN"
     }
@@ -313,23 +370,12 @@ impl PhysicalOperator for PhysicalSeqScan {
         "TABLE_SCAN".to_owned()
     }
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        let dynamic = self
-            .dynamic_filters
-            .as_ref()
-            .filter(|dynamic| dynamic.has_filters())
-            .and_then(|dynamic| dynamic.final_table_filters(None));
-        let mut result = self.explain.params(
+        self.explain.params(
             &self.projection,
             self.filters.as_ref(),
-            dynamic.as_ref(),
+            None,
             estimated_cardinality,
-        );
-        if self.is_index_scan.load(Ordering::Relaxed)
-            && let Some(scan_type) = result.get_mut("Type")
-        {
-            *scan_type = "Index Scan".into();
-        }
-        result
+        )
     }
 }
 
@@ -337,6 +383,10 @@ impl PhysicalOperator for PhysicalSeqScan {
 /// ids still to fetch.
 #[derive(Debug)]
 pub struct SeqScanGlobal {
+    prefetch: Option<prefetch::Prefetch>,
+    /// Actual work inside assigned row groups, including filtered rows.
+    scanned: AtomicU64,
+    active: AtomicUsize,
     parallel: ParallelTableScanState,
     index_rows: Option<Vec<i64>>,
     next_index_row: AtomicUsize,
@@ -347,6 +397,8 @@ pub struct SeqScanGlobal {
     total_row_groups: u64,
     /// The rows of the table when the scan started (`DuckTableScanState::total_rows`).
     total_rows: u64,
+    /// `verify_parallelism`: one vector per morsel.
+    verify_parallelism: bool,
     /// An index scan holds the database's vacuum lock shared while it fetches the row
     /// ids it found: with `vacuum_rebuild_indexes`, a vacuum moves row ids and rebuilds
     /// the indexes (`IndexScanGlobalState::vacuum_lock`).
@@ -367,62 +419,117 @@ pub struct SeqScanLocal {
     index_rows_scanned: u64,
 }
 
+impl PhysicalSeqScan {
+    fn new_scan_state(&self, ctx: &ExecutionContext, global: &SeqScanGlobal) -> TableScanState {
+        let mut state = TableScanState::default();
+        state.initialize(self.column_ids.clone(), global.filters.as_ref());
+        // `TableScanInitLocal`: `debug_force_fetch_row`.
+        state.set_force_fetch_row(ctx.force_fetch_row());
+        state.set_projection(&self.projection);
+        if let Some(casts) = &self.casts {
+            state.set_casts(ScanCasts(Arc::clone(casts)));
+        }
+        if let Some(sampling) = self.sampling {
+            state.table_state.sampling = Some(sampling.initialize(true));
+            state.local_state.sampling = Some(sampling.initialize(false));
+        }
+        state
+    }
+
+    fn next_assignment(
+        &self,
+        ctx: &ExecutionContext,
+        global: &SeqScanGlobal,
+        local: &mut SeqScanLocal,
+    ) -> Result<bool> {
+        if let Some(prefetch) = &global.prefetch
+            && prefetch.ahead()
+        {
+            while let Some(mut next) = prefetch.acquire(ctx, || {
+                let mut state = self.new_scan_state(ctx, global);
+                Ok(self
+                    .table
+                    .next_parallel_scan(&self.transaction, &global.parallel, &mut state)?
+                    .then_some(state))
+            })? {
+                if next.recheck_prepared_row_group() {
+                    local.state = next;
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let assigned =
+            self.table
+                .next_parallel_scan(&self.transaction, &global.parallel, &mut local.state)?;
+        if assigned && let Some(prefetch) = &global.prefetch {
+            prefetch.current(&local.state)?;
+        }
+        Ok(assigned)
+    }
+}
+
 impl Source for PhysicalSeqScan {
     type Global = SeqScanGlobal;
     type Local = SeqScanLocal;
 
-    fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
-        let filters = self.scan_filters();
+    fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
+        let verify_parallelism = ctx.verify_parallelism();
+        let filters = self
+            .explain
+            .applied_filters(ctx, self, |_, _| true)
+            .or_else(|| self.filters.clone());
         let total_row_groups = self.table.row_group_count_with_local_storage(&self.transaction) as u64;
         let total_rows = self.table.total_rows();
         // Taken before the index is read, so the row ids match the row groups they are
         // fetched from.
         let vacuum_lock = self.table.io().index_scan_vacuum_guard();
         if let Some(row_ids) = self.index_scan_row_ids(filters.as_ref())? {
-            self.is_index_scan.store(true, Ordering::Relaxed);
+            if let Some(profiler) = &ctx.profiler {
+                profiler.record_extra_info(
+                    crate::profiler::operator_key(self),
+                    vec![("Type".into(), "Index Scan".into())],
+                );
+            }
             // Fetch the indexed rows, then scan only the transaction-local rows.
+            let parallel = self.table.initialize_local_parallel_scan(&self.transaction)?;
+            parallel.set_verify_parallelism(verify_parallelism);
             return Ok(SeqScanGlobal {
-                parallel: self.table.initialize_local_parallel_scan(&self.transaction),
+                prefetch: None,
+                parallel,
                 index_rows: Some(row_ids),
+                scanned: AtomicU64::default(),
+                active: AtomicUsize::default(),
                 next_index_row: AtomicUsize::new(0),
                 filters,
                 total_row_groups,
                 total_rows,
+                verify_parallelism,
                 _vacuum_lock: vacuum_lock,
             });
         }
+        let parallel = self
+            .table
+            .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref())?;
+        parallel.set_verify_parallelism(verify_parallelism);
         Ok(SeqScanGlobal {
-            parallel: self
-                .table
-                .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref()),
+            prefetch: prefetch::Prefetch::new(self, ctx),
+            parallel,
             index_rows: None,
+            scanned: AtomicU64::default(),
+            active: AtomicUsize::default(),
             next_index_row: AtomicUsize::new(0),
             filters,
             total_row_groups,
             total_rows,
+            verify_parallelism,
             _vacuum_lock: None,
         })
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
-        let mut state = TableScanState::default();
-        state.initialize(self.column_ids.clone(), global.filters.as_ref());
-        state.set_projection(&self.projection);
-        if let Some(casts) = &self.casts {
-            state.set_casts(ScanCasts(Arc::clone(casts)));
-        }
-        if let Some((sample_rate, seed)) = self.sampling {
-            // DuckDB seeds the committed data's engine only.
-            let table_random = seed.map_or_else(RandomEngine::default, RandomEngine::new);
-            state.table_state.sampling = Some(ScanSampling {
-                sample_rate,
-                random: Box::new(SamplingRandom(table_random)),
-            });
-            state.local_state.sampling = Some(ScanSampling {
-                sample_rate,
-                random: Box::new(SamplingRandom(RandomEngine::default())),
-            });
-        }
+    fn local_source_state(&self, ctx: &ExecutionContext, global: &Self::Global) -> Result<Self::Local> {
+        let state = self.new_scan_state(ctx, global);
+        global.active.fetch_add(1, Ordering::Relaxed);
         Ok(SeqScanLocal {
             state,
             has_morsel: false,
@@ -435,7 +542,7 @@ impl Source for PhysicalSeqScan {
 
     fn get_data(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &mut DataChunk,
         global: &Self::Global,
         local: &mut Self::Local,
@@ -480,10 +587,16 @@ impl Source for PhysicalSeqScan {
                 } else {
                     &mut local.scan_chunk
                 };
-                if self
+                let rows =
+                    |state: &TableScanState| state.table_state.rows_scanned + state.local_state.rows_scanned;
+                let before = rows(&local.state);
+                let found = self
                     .table
-                    .scan_morsel(&self.transaction, target, &mut local.state)?
-                {
+                    .scan_morsel(&self.transaction, target, &mut local.state)?;
+                global
+                    .scanned
+                    .fetch_add(rows(&local.state).saturating_sub(before), Ordering::Relaxed);
+                if found {
                     if !self.projection.is_empty() {
                         let columns = self
                             .projection
@@ -495,10 +608,12 @@ impl Source for PhysicalSeqScan {
                     return Ok(SourceResult::HaveMoreOutput);
                 }
             }
-            local.has_morsel =
-                self.table
-                    .next_parallel_scan(&self.transaction, &global.parallel, &mut local.state)?;
+            local.has_morsel = self.next_assignment(ctx, global, local)?;
             if !local.has_morsel {
+                if global.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    // All remaining groups were skipped or exhausted.
+                    global.scanned.fetch_max(global.total_rows, Ordering::Relaxed);
+                }
                 chunk.set_len(0);
                 return Ok(SourceResult::Finished);
             }
@@ -506,22 +621,20 @@ impl Source for PhysicalSeqScan {
         }
     }
 
-    fn max_threads(&self, _: &Self::Global) -> usize {
-        self.table.max_threads()
+    fn max_threads(&self, global: &Self::Global) -> usize {
+        self.table
+            .max_scan_threads(&self.transaction, global.verify_parallelism)
     }
 
-    /// `TableScanProgress`: the indexed rows fetched (`DuckIndexScanState`), or the rows of
-    /// the row groups handed out (`DuckTableScanState`), of all rows.
+    /// `TableScanProgress`: the indexed rows fetched, or rows scanned so
+    /// far. Claiming a row group does not mean it has already been read.
     fn progress(&self, global: &Self::Global) -> Option<f64> {
         let (scanned, total) = match &global.index_rows {
             Some(row_ids) => (
                 global.next_index_row.load(Ordering::Relaxed) as u64,
                 row_ids.len() as u64,
             ),
-            None => (
-                global.parallel.scan_state.processed_rows() + global.parallel.local_state.processed_rows(),
-                global.total_rows,
-            ),
+            None => (global.scanned.load(Ordering::Relaxed), global.total_rows),
         };
         if total == 0 {
             return Some(1.0);
@@ -531,14 +644,16 @@ impl Source for PhysicalSeqScan {
 
     /// `TableScanGetMetrics`: the rows and row groups the thread scanned and the row
     /// groups the table had.
-    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local, _: bool) -> Option<ScanMetrics> {
+    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local) -> Option<ScanMetrics> {
         let state = &local.state;
         Some(ScanMetrics {
-            rows_scanned: Some(
-                state.table_state.rows_scanned + state.local_state.rows_scanned + local.index_rows_scanned,
-            ),
-            row_groups_scanned: Some(local.row_groups_scanned),
-            total_row_groups: Some(global.total_row_groups),
+            rows_scanned: state.table_state.rows_scanned
+                + state.local_state.rows_scanned
+                + local.index_rows_scanned,
+            row_groups_scanned: local.row_groups_scanned,
+            total_row_groups_to_scan: global.total_row_groups,
+            // Tables do not count the bytes of the columns they read.
+            bytes_scanned: None,
         })
     }
 

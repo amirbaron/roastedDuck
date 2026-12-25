@@ -7,12 +7,11 @@ use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
 
 use super::executor::{RowError, RowResult, addressable, cast_rows, try_map_strings};
-use super::numeric::out_of_range_message;
-use super::string::could_not_convert;
+use super::string::could_not_convert_to;
 use super::{BoundCastInfo, CastFunctionSet};
 
 /// The unsigned integer types ENUM values are stored as.
-trait EnumIndex: NativeType + Copy + super::numeric::CastNumber {
+trait EnumIndex: NativeType + Copy {
     fn index(self) -> usize;
     fn from_index(index: usize) -> Self;
 }
@@ -69,12 +68,13 @@ fn positions(ty: &LogicalType) -> Arc<HashMap<Vec<u8>, usize>> {
 /// VARCHAR -> ENUM: the dictionary position of the string.
 pub(super) fn string_to_enum(target: &LogicalType) -> Option<BoundCastInfo> {
     let positions = positions(target);
+    let name = target.to_bytes();
     with_index!(target, Index => BoundCastInfo::new(move |source, result, count, params| {
         try_map_strings::<Index>(source, result, count, params, |text| {
             positions
                 .get(text)
                 .map(|&index| Index::from_index(index))
-                .ok_or_else(|| could_not_convert(text, Index::PHYSICAL))
+                .ok_or_else(|| could_not_convert_to(text, &name))
         })
     }))
 }
@@ -106,6 +106,8 @@ fn enum_to_enum(source_type: &LogicalType, target: &LogicalType) -> Option<Bound
     let positions = positions(target);
     with_index!(source_type, Source => {
         with_index!(target, Target => {
+            let source_type = source_type.clone();
+            let target = target.clone();
             let values = Arc::clone(&values);
             let positions = Arc::clone(&positions);
             BoundCastInfo::new(move |source, result, count, params| {
@@ -123,7 +125,9 @@ fn enum_to_enum(source_type: &LogicalType, target: &LogicalType) -> Option<Bound
                             if try_cast {
                                 RowError::Null
                             } else {
-                                RowError::Invalid(out_of_range_message::<Source, Target>(index))
+                                RowError::InvalidBytes(roastedduck_common::byte_format!(
+                                    "Type {source_type} with value {text} can't be cast to the destination type {target}"
+                                ).into_bytes())
                             }
                         })
                 })

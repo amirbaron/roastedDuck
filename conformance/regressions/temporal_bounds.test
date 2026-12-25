@@ -1,0 +1,77 @@
+# name: conformance/regressions/temporal_bounds.test
+# description: Timestamp sentinels, NULL comparisons and window argument ordering survive optimization.
+# group: [regressions]
+
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE moments(t TIMESTAMP_NS);
+
+statement ok
+INSERT INTO moments VALUES (make_timestamp_ns(-9223372036854775807 - 1)),
+    ('-infinity'), ('1970-01-01'), ('infinity'), (NULL);
+
+statement ok
+CREATE TABLE ranks AS SELECT * FROM (VALUES (3,1,0),(6,2,0),(9,3,0)) t(id, pos, g);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+# The minimum finite nanosecond sorts before negative infinity. In
+# the date representation it sorts after negative infinity.
+query I
+SELECT count(*) FROM moments WHERE t::DATE = DATE '-infinity';
+----
+1
+
+query I
+SELECT count(*) FROM moments WHERE t::TIMESTAMP_MS < TIMESTAMP_MS '1970-01-01';
+----
+2
+
+query IIII
+SELECT date_trunc('month',d) = DATE '2025-01-19',
+       date_trunc('month',d) <> DATE '2025-01-19',
+       date_trunc('month',d) IS DISTINCT FROM DATE '2025-01-19',
+       date_trunc('day',d) = TIMESTAMP 'infinity'
+FROM (VALUES (TIMESTAMP 'infinity'), (NULL)) t(d) ORDER BY d NULLS LAST;
+----
+false	true	true	true
+NULL	NULL	true	NULL
+
+# The descending order inside row_number ranks either the entire
+# partition or the growing prefix specified by the window.
+query I
+SELECT id FROM ranks QUALIFY row_number(ORDER BY id DESC)
+OVER (PARTITION BY g ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) = 1;
+----
+9
+
+query I
+SELECT id FROM ranks QUALIFY row_number(ORDER BY id DESC)
+OVER (PARTITION BY g ORDER BY pos) = 1 ORDER BY id;
+----
+3
+6
+9
+
+endloop
+
+# The smallest finite date cannot be shifted past the infinity sentinel.
+statement error
+SELECT make_date(-2147483647 - 1) + 2;
+----
+<REGEX>:.*(Date out of range|date field value out of range).*
+
+# Week numbers decrease within a negative ISO year.
+statement ok
+CREATE TABLE ancient AS SELECT DATE '-0043-01-01' + i::INT AS d FROM range(120) t(i);
+
+query II
+SELECT count(*) FILTER (WHERE yearweek(d) < -4310), count(*) FILTER (WHERE yearweek(d) >= -4310)
+FROM ancient;
+----
+51	69

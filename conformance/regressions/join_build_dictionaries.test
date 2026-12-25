@@ -1,0 +1,65 @@
+# name: conformance/regressions/join_build_dictionaries.test
+# description: Columns of a build side that arrive as one dictionary keep their values, whatever happens to the hash table.
+# group: [regressions]
+
+statement ok
+CREATE TABLE c AS SELECT i k, CASE WHEN i % 13 > 0 THEN 'customer number ' || i || repeat('-', i % 40) END name, i / 4 acct, [i, i + 1] l FROM range(3000) t(i);
+
+statement ok
+CREATE TABLE o AS SELECT i k, i * 7919 % 3300 ck, 'order ' || i note FROM range(60000) t(i);
+
+statement ok
+CREATE TABLE li AS SELECT i, i * 104729 % 61000 ok FROM range(200000) t(i);
+
+statement ok
+SET disabled_optimizers = 'join_order,build_side_probe_side';
+
+foreach threads 1 4
+
+statement ok
+SET threads = ${threads};
+
+query IIIII
+SELECT count(*), count(name), sum(hash(name)::HUGEINT % 1000003), sum(acct), sum(l[2]) FROM li JOIN (SELECT o.k, name, acct, l FROM o JOIN c ON o.ck = c.k) b ON li.ok = b.k;
+----
+178821	165048	85959167912	67041985.5	268346763
+
+query IIII
+SELECT count(*), count(name), sum(hash(name)::HUGEINT % 1000003), sum(acct) FROM li LEFT JOIN (SELECT o.k, name, acct FROM o LEFT JOIN c ON o.ck = c.k) b ON li.ok = b.k;
+----
+200000	165048	91354031045	67041985.5
+
+query IIII
+SELECT count(*), count(name), sum(hash(name)::HUGEINT % 1000003), count(i) FROM (FROM li WHERE i % 5 = 0) li RIGHT JOIN (SELECT o.k, name FROM o JOIN c ON o.ck = c.k) b ON li.ok = b.k;
+----
+79286	73140	38356312540	35606
+
+query IIII
+SELECT count(*), count(name), sum(hash(name)::HUGEINT % 1000003), count(i) FROM (FROM li WHERE i % 5 = 0) li FULL JOIN (SELECT o.k, name FROM o JOIN c ON o.ck = c.k) b ON li.ok = b.k;
+----
+83680	73140	39475582978	40000
+
+query II
+SELECT count(*), sum(hash(name)::HUGEINT % 1000003) FROM (SELECT o.k, name FROM o JOIN c ON o.ck = c.k) b WHERE EXISTS (FROM li WHERE ok = b.k AND i::VARCHAR <> name);
+----
+50339	25149420906
+
+query II
+SELECT count(*), sum(hash(name)::HUGEINT % 1000003) FROM li JOIN (SELECT o.k, name FROM o JOIN c ON o.ck = c.k UNION ALL SELECT o.k, upper(name) FROM o JOIN c ON o.ck = c.k + 1) b ON li.ok = b.k;
+----
+357641	172068447240
+
+query III
+WITH b AS MATERIALIZED (SELECT o.k, name FROM o JOIN c ON o.ck = c.k) SELECT count(*), sum(hash(b.name)::HUGEINT % 1000003), sum(hash(b2.name)::HUGEINT % 1000003) FROM li JOIN b ON li.ok = b.k JOIN b b2 ON li.i = b2.k;
+----
+48765	23430838786	23471579883
+
+endloop
+
+statement ok
+SET memory_limit = '60MB';
+
+query IIII
+SELECT count(*), count(name), sum(hash(name)::HUGEINT % 1000003), sum(acct) FROM li JOIN (SELECT o.k, name, acct, repeat(note, 30) pad FROM o JOIN c ON o.ck = c.k) b ON li.ok = b.k WHERE length(pad) > 0;
+----
+178821	165048	85959167912	67041985.5

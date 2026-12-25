@@ -18,6 +18,49 @@ use crate::operator::{
     COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, LogicalCreateIndex, LogicalKind, LogicalOperator,
 };
 
+/// Check the bound expression on creation and when loading an index.
+/// Binding can add a lambda for a collated list or fold a dependency
+/// on the current session into a constant.
+fn bind_key(
+    binder: &mut IndexBinder<'_>,
+    parsed: &mut roastedduck_ast::ParsedExpression,
+    stored: Option<&[u8]>,
+) -> Result<Expression> {
+    fn lambda_name(expr: &Expression) -> Option<&[u8]> {
+        if let ExpressionKind::Function(call) = &expr.kind
+            && (call.function.bind_lambda.is_some() || call.lambda.is_some())
+        {
+            return Some(&call.function.name);
+        }
+        expr.children().into_iter().find_map(lambda_name)
+    }
+
+    let (expression, session_dependent) =
+        crate::function_binder::bind_index_key(|| binder.bind(parsed, true))?;
+    let reason = if session_dependent {
+        "Index keys cannot contain expressions with side effects. They also cannot depend on settings such as TimeZone.".into()
+    } else if let Some(name) = lambda_name(&expression) {
+        roastedduck_common::byte_format!(
+            "Index keys cannot contain lambda functions such as {}.",
+            roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+        )
+    } else if !expression.is_consistent() {
+        "Index keys cannot contain expressions with side effects.".into()
+    } else {
+        return Ok(expression);
+    };
+    Err(match stored {
+        Some(name) => Error::new_bytes(
+            roastedduck_common::ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!(
+                "Invalid index {}: {reason}",
+                roastedduck_types::identifier::write_quoted_bytes(name, b'"')
+            ),
+        ),
+        None => Error::binder(reason),
+    })
+}
+
 /// Binds `CREATE INDEX`: the indexed table is bound as a base table scan, the key
 /// expressions against it, and their column references become references to the
 /// table's physical columns.
@@ -30,13 +73,12 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
         alias: roastedduck_common::ByteString::new(),
         sample: None,
         query_location: None,
-        kind: TableRefKind::BaseTable(Box::new(BaseTableRef {
-            schema_name: info.schema.clone(),
-            table_name: index.table.clone(),
-            column_name_alias: Vec::new(),
-            catalog_name: info.catalog.clone(),
-            at_clause: None,
-        })),
+        kind: TableRefKind::BaseTable(Box::new(BaseTableRef::new(
+            info.catalog.clone(),
+            &info.schema,
+            index.table.clone(),
+        ))),
+        query_location_length: 0,
     };
     let mut parsed_expressions = index.parsed_expressions.clone();
     let mut plan = bind_table_ref(scope, &mut table_ref)?.plan;
@@ -50,12 +92,23 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     if entry.temporary {
         info.temporary = true;
     }
+    // `IndexBinder::BindCreateIndex` records what binding the key expressions looks up.
+    let previous = scope.context.start_recording_dependencies();
     let mut expressions = Vec::with_capacity(parsed_expressions.len());
+    let mut bound = Ok(());
     for expression in &mut parsed_expressions {
         let (inner, outer) = scope.split();
         let mut binder = IndexBinder::new(inner, outer);
-        expressions.push(binder.bind(expression, true)?);
+        match bind_key(&mut binder, expression, None) {
+            Ok(expression) => expressions.push(expression),
+            Err(error) => {
+                bound = Err(error);
+                break;
+            }
+        }
     }
+    let recorded = scope.context.stop_recording_dependencies(previous);
+    bound?;
     // `InitCreateIndexInfo`: the scanned columns are the indexed ones.
     let column_ids: Vec<ColumnIndex> = match &get.shared_column_ids {
         Some(shared) => shared
@@ -96,20 +149,22 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     for expression in &mut expressions {
         to_physical_references(expression, get.table_index, &column_ids, table)?;
     }
-    let schema = table.storage.as_ref().map_or_else(
-        || roastedduck_common::ByteString::from(roastedduck_catalog::DEFAULT_SCHEMA),
-        |storage| storage.info().schema_name(),
-    );
+    let schema = table
+        .storage
+        .as_ref()
+        .map_or_else(roastedduck_ast::SchemaKey::main, |storage| {
+            storage.info().schema_name()
+        });
     let names = table.columns.iter().map(|column| column.name.clone()).collect();
     // The index lives in the catalog of its table (`old.items` may name a catalog).
     let table_catalog = match &table_ref.kind {
         TableRefKind::BaseTable(base) => scope
             .context
             .get_entry(
-                &base.catalog_name,
-                &base.schema_name,
+                base.catalog_name().clone(),
+                &base.schema_name(),
                 roastedduck_catalog::CatalogType::Table,
-                &base.table_name,
+                base.table_name().clone(),
                 true,
             )?
             .map(|lookup| (lookup.catalog, lookup.schema)),
@@ -125,6 +180,7 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     } else if info.catalog.is_empty() {
         scope.context.default_catalog().clone_into(&mut info.catalog);
     }
+    add_index_dependencies(&mut info.dependencies, recorded, &info.catalog, &entry);
     if let CreateInfoKind::Index(index) = &mut info.kind {
         if table.backend.is_some() {
             entry.name().clone_into(&mut index.table);
@@ -147,6 +203,33 @@ pub fn bind_create_index(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
             scan: Box::new(plan),
         },
     ))))
+}
+
+/// Adds the dependencies of an index on table `table` of `catalog` that the lookups in
+/// `recorded` give (`IndexBinder::BindCreateIndex`'s lookup callback): the table blocks
+/// nothing, as an index is dropped along with it; other entries the key expressions use
+/// (macros, types) can be neither dropped nor altered while the index exists.
+fn add_index_dependencies(
+    dependencies: &mut roastedduck_ast::LogicalDependencyList,
+    recorded: Vec<crate::context::EntryLookup>,
+    catalog: &[u8],
+    table: &Arc<CatalogEntry>,
+) {
+    let mut set = roastedduck_ast::DependencySet::from_list(dependencies);
+    for lookup in recorded {
+        if !lookup.catalog.eq_ignore_ascii_case(catalog)
+            || (lookup.entry.internal && matches!(lookup.entry.kind, roastedduck_catalog::EntryKind::Type(_)))
+        {
+            continue;
+        }
+        let flags = if Arc::ptr_eq(&lookup.entry, table) {
+            roastedduck_ast::LogicalDependency::NO_FLAGS
+        } else {
+            roastedduck_ast::LogicalDependency::BLOCKING | roastedduck_ast::LogicalDependency::ALTER_BLOCKING
+        };
+        set.add(super::create::lookup_dependency(lookup, flags));
+    }
+    *dependencies = set.to_list();
 }
 
 /// Replaces references to the scan's columns by references to the table's physical
@@ -220,7 +303,7 @@ pub fn bind_index_expressions(
         let mut parsed = parsed.clone();
         let (inner, outer) = scope.split();
         let mut binder = IndexBinder::new(inner, outer);
-        expressions.push(binder.bind(&mut parsed, true)?);
+        expressions.push(bind_key(&mut binder, &mut parsed, Some(&index.name))?);
     }
     let column_ids = shared_column_ids
         .lock()

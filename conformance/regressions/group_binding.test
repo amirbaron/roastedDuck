@@ -1,0 +1,56 @@
+# name: conformance/regressions/group_binding.test
+# description: Bind positional arguments by position and resolve compound groups at their owning query level.
+# group: [regressions]
+
+statement ok
+CREATE MACRO delta(x,y) AS x-y;
+
+query IIII
+SELECT delta(#1,#2),#1-#2,delta(x:=#1,y:=#2),delta(y:=#1,x:=#2)
+FROM (VALUES (10,3)) t(y,x);
+----
+7	7	7	-7
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1),(1),(-2),(NULL::INT)) t(x);
+
+query III
+SELECT x+1,(SELECT (SELECT x+1)),count(*) FROM t GROUP BY 1 ORDER BY 1 NULLS LAST;
+----
+-1	-1	1
+2	2	2
+NULL	NULL	1
+
+# The same spelling in the inner scope belongs to its own column.
+query III
+SELECT x+1,(SELECT x+1 FROM (VALUES (30)) u(x)),(SELECT list_transform([8],lambda x: x+1)[1])
+FROM t GROUP BY 1 ORDER BY 1 NULLS LAST;
+----
+-1	31	9
+2	31	9
+NULL	31	9
+
+query III
+SELECT x+1,(SELECT x+1),count(*) FROM t GROUP BY ROLLUP(1) ORDER BY 1 NULLS LAST,3;
+----
+-1	-1	1
+2	2	2
+NULL	NULL	1
+NULL	NULL	4
+
+query II
+SELECT (SELECT sum(t.x)),(SELECT sum(i+t.x) FROM (VALUES (1),(2)) s(i)) FROM t GROUP BY t.x ORDER BY t.x NULLS LAST;
+----
+-2	-1
+2	5
+NULL	NULL
+
+statement error
+SELECT x+1,(SELECT x+2) FROM t GROUP BY 1;
+----
+must appear in the GROUP BY clause
+
+statement error
+SELECT (WITH s AS (SELECT 1 WHERE count(*)) SELECT 0 FROM s);
+----
+WHERE clause cannot contain aggregates

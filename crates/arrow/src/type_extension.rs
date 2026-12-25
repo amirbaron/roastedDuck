@@ -15,6 +15,7 @@ use roastedduck_types::{LogicalType, StringT, TypeInfo, Vector};
 use crate::client_properties::{ArrowFormatVersion, ArrowOffsetSize, ClientProperties};
 use crate::converter::{SchemaField, binary_format};
 use crate::duck_schema::{ArrowType, ArrowTypeInfo, ArrowVariableSizeType};
+use crate::ffi::ArrowSchema;
 use crate::schema_metadata::ArrowSchemaMetadata;
 
 /// What identifies an extension type in Arrow metadata (DuckDB's
@@ -103,7 +104,7 @@ impl ArrowTypeExtensionData {
     }
 
     /// An extension stored as `internal_type`, converted with the given functions.
-    fn with_conversions(
+    pub(crate) fn with_conversions(
         duckdb_type: LogicalType,
         internal_type: LogicalType,
         arrow_to_duckdb: ArrowExtensionCast,
@@ -127,9 +128,10 @@ impl ArrowTypeExtensionData {
 type PopulateArrowSchema =
     fn(&mut SchemaField, &LogicalType, &ClientProperties, &ArrowTypeExtension) -> Result<()>;
 
-/// The type of an imported field of an extension type, from its format and metadata
-/// (`get_type_t`).
-type GetArrowType = fn(format: &str, metadata: &ArrowSchemaMetadata) -> Result<ArrowType>;
+/// The type of an imported field of an extension type, from its schema, format and metadata
+/// (`get_type_t`). The schema must follow the C data interface.
+type GetArrowType =
+    unsafe fn(schema: &ArrowSchema, format: &str, metadata: &ArrowSchemaMetadata) -> Result<ArrowType>;
 
 /// A registered extension type (DuckDB's `ArrowTypeExtension`).
 #[derive(Debug)]
@@ -169,7 +171,7 @@ impl ArrowTypeExtension {
     }
 
     /// An extension whose format depends on the settings, written and read by callbacks.
-    fn with_callbacks(
+    pub(crate) fn with_callbacks(
         extension_metadata: ArrowExtensionMetadata,
         populate_arrow_schema: PopulateArrowSchema,
         get_type: GetArrowType,
@@ -194,9 +196,18 @@ impl ArrowTypeExtension {
     }
 
     /// The type of an imported field (`GetType`).
-    pub fn get_type(&self, format: &str, metadata: &ArrowSchemaMetadata) -> Result<ArrowType> {
+    ///
+    /// # Safety
+    /// `schema` must follow the C data interface.
+    pub unsafe fn get_type(
+        &self,
+        schema: &ArrowSchema,
+        format: &str,
+        metadata: &ArrowSchemaMetadata,
+    ) -> Result<ArrowType> {
         match self.get_type {
-            Some(get_type) => get_type(format, metadata),
+            // SAFETY: guaranteed by the caller.
+            Some(get_type) => unsafe { get_type(schema, format, metadata) },
             None => Ok(ArrowType::new(self.type_extension.duckdb_type.clone(), None)),
         }
     }
@@ -337,6 +348,7 @@ pub fn arrow_type_extensions() -> &'static ArrowTypeExtensionSet {
                     bignum_get_type,
                     ArrowTypeExtensionData::new(LogicalType::BIGNUM),
                 ),
+                crate::variant_extension::extension(),
             ],
         }
     })
@@ -362,7 +374,7 @@ fn string_info(format: &str, binary: bool) -> Option<ArrowTypeInfo> {
 }
 
 /// `ArrowJson::GetType`
-fn json_get_type(format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
+fn json_get_type(_: &ArrowSchema, format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
     let info = string_info(format, false).ok_or_else(|| {
         Error::invalid_input(format!(
             "Arrow extension type \"{format}\" not supported for arrow.json"
@@ -410,7 +422,7 @@ fn binary_populate_schema(
 }
 
 /// `ArrowBit::GetType`
-fn bit_get_type(format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
+fn bit_get_type(_: &ArrowSchema, format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
     let info = string_info(format, true).ok_or_else(|| {
         Error::invalid_input(format!(
             "Arrow extension type \"{format}\" not supported for BIT type"
@@ -420,7 +432,7 @@ fn bit_get_type(format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
 }
 
 /// `ArrowBignum::GetType`
-fn bignum_get_type(format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
+fn bignum_get_type(_: &ArrowSchema, format: &str, _: &ArrowSchemaMetadata) -> Result<ArrowType> {
     let info = string_info(format, true).ok_or_else(|| {
         Error::invalid_input(format!(
             "Arrow extension type \"{format}\" not supported for Bignum"
@@ -457,7 +469,7 @@ fn bool8_duck_to_arrow(source: &Vector, result: &mut Vector, count: usize) -> Re
 
 /// `ArrowGeometry::GetType`: WKB, with the CRS of the `GeoArrow` metadata if DuckDB knows
 /// it; only planar edges are supported.
-fn geometry_get_type(format: &str, metadata: &ArrowSchemaMetadata) -> Result<ArrowType> {
+fn geometry_get_type(_: &ArrowSchema, format: &str, metadata: &ArrowSchemaMetadata) -> Result<ArrowType> {
     let extension_metadata = metadata.option(ArrowSchemaMetadata::ARROW_METADATA_KEY);
     let mut crs = None;
     if !extension_metadata.is_empty() {

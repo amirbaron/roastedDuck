@@ -6,6 +6,7 @@
 //! waits for the query to finish, so a query always makes progress even when every
 //! worker is busy (e.g. with the outer query of a nested execution).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -52,31 +53,100 @@ pub(crate) trait Task: Send {
 /// A queued task and the producer it belongs to.
 struct QueuedTask {
     producer: u64,
+    /// The stack the producer's query needs ([`ProducerToken::stack`]).
+    stack: usize,
     task: Box<dyn Task>,
+}
+
+thread_local! {
+    /// The stack the task this thread runs needs: an executor that the task starts (a
+    /// recursive CTE's) queues its tasks with at least that much.
+    static TASK_STACK: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Restores the thread's [`TASK_STACK`] when a task ends, panicking or not.
+struct TaskStackGuard(usize);
+
+impl Drop for TaskStackGuard {
+    fn drop(&mut self) {
+        TASK_STACK.with(|stack| stack.set(self.0));
+    }
+}
+
+/// Runs `work` for a task of a query that needs `stack` bytes of stack: where the thread's
+/// stack continues if that much is left, else on a new segment of it
+/// ([`roastedduck_common::stack::grow_to`]). The plan's measure sizes `stack`: operators
+/// and expressions recurse as deep on any thread that runs the query's tasks as on the one
+/// that started it.
+pub(crate) fn on_task_stack<R>(stack: usize, work: impl FnOnce() -> R) -> R {
+    let _restore = TaskStackGuard(TASK_STACK.with(|current| current.replace(stack)));
+    roastedduck_common::stack::grow_to(stack, work)
+}
+
+/// Runs a queued task.
+fn run_queued(queued: &mut QueuedTask, mode: TaskExecutionMode) -> TaskExecutionResult {
+    let task = &mut queued.task;
+    on_task_stack(queued.stack, || task.execute(mode))
+}
+
+/// Drops a finished task, whose last reference to its query may drop the query's plan,
+/// on the stack the query needs.
+fn drop_queued(queued: QueuedTask) {
+    let stack = queued.stack;
+    on_task_stack(stack, move || drop(queued));
 }
 
 #[derive(Default)]
 struct Queue {
     tasks: VecDeque<QueuedTask>,
     next_producer: u64,
+    /// Workers waiting for a task, including those woken but not running yet.
+    idle: usize,
+    /// Workers woken for a task that are not running yet.
+    waking: usize,
+}
+
+impl Queue {
+    /// How many workers to wake so that one comes for every queued task. A worker on its way
+    /// takes any task, so it counts for one queued since: waking takes a system call, and the
+    /// thread running a small query is done with several tasks before a worker runs. `takers`
+    /// threads that are awake take a task next.
+    fn workers_to_wake(&mut self, takers: usize) -> usize {
+        let missing = self.tasks.len().saturating_sub(self.waking + takers);
+        let count = missing.min(self.idle - self.waking);
+        self.waking += count;
+        count
+    }
 }
 
 /// The state shared by the scheduler, its workers and the producer tokens.
 #[derive(Default)]
 struct Shared {
     queue: Mutex<Queue>,
-    /// Wakes background workers: once per queued task (DuckDB's semaphore `signal(n)`),
-    /// and all of them when workers must stop.
+    /// Wakes background workers: one per queued task ([`Queue::workers_to_wake`]), and all
+    /// of them when workers must stop.
     work: Condvar,
-    /// Wakes the query threads waiting in [`ProducerToken::wait`]: when tasks are queued
-    /// and when a query may be complete.
-    done: Condvar,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The most background workers a scheduler starts, whatever `threads` asks for.
+///
+/// DuckDB starts `threads - 1` workers and stops at the first thread the system refuses
+/// (`TaskSchedulerPool::RelaunchThreads`). roastedDuck's workers reserve a deep stack
+/// ([`roastedduck_common::stack::WORKER_STACK`]), and starting about ten thousand of them
+/// made the macOS kernel panic (a pthread spinlock timeout after `SET threads = 100000`,
+/// 2026-12-15). More workers than this cannot run at once anyway; `threads` still reports
+/// the requested value, so the difference is not visible to SQL. The workers of all the
+/// process's schedulers also come from one budget
+/// ([`roastedduck_common::threads::SCHEDULER_WORKERS`]), so a process that opens many
+/// databases does not multiply them.
+fn max_workers() -> usize {
+    roastedduck_common::threads::max_threads()
 }
 
 /// A background worker and the flag that keeps it running.
@@ -119,16 +189,29 @@ impl TaskScheduler {
         self.requested_threads.load(Ordering::Relaxed)
     }
 
+    /// The background workers running.
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// How many threads can work on one query at once: the `threads` setting, at most the
+    /// workers the scheduler starts ([`max_workers`]) and the thread running the query.
+    pub fn parallelism(&self) -> usize {
+        self.number_of_threads().min(max_workers() + 1)
+    }
+
     /// `SET threads`: changes the number of threads; workers are relaunched by the next
     /// query (`TaskScheduler::SetThreads` with one external thread).
     pub fn set_threads(&self, threads: usize) {
         self.requested_threads.store(threads.max(1), Ordering::Relaxed);
     }
 
-    /// Starts or stops background workers so that `threads - 1` are running
-    /// (`RelaunchThreads`). Stopped workers finish the task they are running first.
+    /// Starts or stops background workers so that `threads - 1` are running, at most
+    /// [`max_workers`] (`RelaunchThreads`). Stopped workers finish the task they are
+    /// running first.
     fn relaunch_threads(&self) {
-        let wanted = self.number_of_threads() - 1;
+        let wanted = (self.number_of_threads() - 1).min(max_workers());
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.len() == wanted {
             return;
@@ -144,12 +227,24 @@ impl TaskScheduler {
             }
         }
         while workers.len() < wanted {
+            // Without a thread of the process-wide budget the query threads run the tasks.
+            let Some(permit) = roastedduck_common::threads::SCHEDULER_WORKERS.try_acquire() else {
+                break;
+            };
             let marker = Arc::new(AtomicBool::new(true));
             let shared = Arc::clone(&self.shared);
             let thread_marker = Arc::clone(&marker);
+            // Workers run the tasks of any query, so their stacks are what the plan measure
+            // gives the thread that starts a query, reserved and committed as used. A
+            // query deeper than that still grows a task's stack (`on_task_stack`).
             let spawned = std::thread::Builder::new()
                 .name("roastedduck-worker".to_owned())
-                .spawn(move || execute_forever(&shared, &thread_marker));
+                .stack_size(roastedduck_common::stack::WORKER_STACK)
+                .spawn(move || {
+                    // Given back when the worker ends.
+                    let _permit = permit;
+                    execute_forever(&shared, &thread_marker);
+                });
             match spawned {
                 Ok(handle) => workers.push(WorkerThread { marker, handle }),
                 // Without more threads the query threads still run every task.
@@ -169,10 +264,10 @@ impl TaskScheduler {
             let Some(mut queued) = self.shared.lock().tasks.pop_front() else {
                 break;
             };
-            match queued.task.execute(TaskExecutionMode::ProcessAll) {
+            match run_queued(&mut queued, TaskExecutionMode::ProcessAll) {
                 TaskExecutionResult::NotFinished => self.shared.lock().tasks.push_back(queued),
                 TaskExecutionResult::Blocked => queued.task.deschedule(),
-                TaskExecutionResult::Finished | TaskExecutionResult::Error => {}
+                TaskExecutionResult::Finished | TaskExecutionResult::Error => drop_queued(queued),
             }
             completed += 1;
         }
@@ -193,9 +288,11 @@ impl TaskScheduler {
         self.shared.work.notify_all();
     }
 
-    /// A token under which an executor queues its tasks (`CreateProducer`). Makes sure
-    /// the background workers for the current `threads` setting are running.
-    pub(crate) fn create_producer(&self) -> ProducerToken {
+    /// A token under which an executor queues the tasks of a query that needs `stack`
+    /// bytes of stack (`CreateProducer`); started by a task, at least as much as that
+    /// task's. Makes sure the background workers for the current `threads` setting are
+    /// running.
+    pub(crate) fn create_producer(&self, stack: usize) -> ProducerToken {
         self.relaunch_threads();
         let id = {
             let mut queue = self.shared.lock();
@@ -204,7 +301,9 @@ impl TaskScheduler {
         };
         ProducerToken {
             id,
+            stack: stack.max(TASK_STACK.with(Cell::get)),
             shared: Arc::clone(&self.shared),
+            done: Arc::default(),
         }
     }
 }
@@ -239,11 +338,14 @@ fn execute_forever(shared: &Shared, marker: &AtomicBool) {
             return;
         }
         let Some(mut queued) = queue.tasks.pop_front() else {
+            queue.idle += 1;
             queue = shared.work.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            queue.idle -= 1;
+            queue.waking = queue.waking.saturating_sub(1);
             continue;
         };
         drop(queue);
-        let result = queued.task.execute(TaskExecutionMode::ProcessAll);
+        let result = run_queued(&mut queued, TaskExecutionMode::ProcessAll);
         match result {
             TaskExecutionResult::NotFinished => {
                 queue = shared.lock();
@@ -256,7 +358,7 @@ fn execute_forever(shared: &Shared, marker: &AtomicBool) {
             }
             TaskExecutionResult::Finished | TaskExecutionResult::Error => {
                 // Tasks are dropped outside the lock: their destructors may notify the queue.
-                drop(queued);
+                drop_queued(queued);
                 queue = shared.lock();
             }
         }
@@ -267,7 +369,13 @@ fn execute_forever(shared: &Shared, marker: &AtomicBool) {
 /// discards the producer's tasks that are still queued.
 pub(crate) struct ProducerToken {
     id: u64,
+    /// The stack the producer's query needs, which its tasks run with.
+    stack: usize,
     shared: Arc<Shared>,
+    /// Wakes the query threads waiting in [`ProducerToken::wait`]: when tasks of this producer
+    /// are queued and when its query may be complete. One per producer, so that the steps of a
+    /// query inside a query (a recursive CTE's) do not wake the thread waiting for the outer.
+    done: Arc<Condvar>,
 }
 
 impl fmt::Debug for ProducerToken {
@@ -281,21 +389,36 @@ impl fmt::Debug for ProducerToken {
 impl ProducerToken {
     /// Queues `tasks` (`ScheduleTasks`).
     pub fn schedule_tasks(&self, tasks: Vec<Box<dyn Task>>) {
+        self.schedule(tasks, 0);
+    }
+
+    /// Queues `tasks` for a thread that looks for a task as soon as it is done with what it
+    /// is doing: no worker is woken for one of them.
+    pub fn schedule_own_tasks(&self, tasks: Vec<Box<dyn Task>>) {
+        self.schedule(tasks, 1);
+    }
+
+    fn schedule(&self, tasks: Vec<Box<dyn Task>>, takers: usize) {
         if tasks.is_empty() {
             return;
         }
-        let count = tasks.len();
         let mut queue = self.shared.lock();
         queue.tasks.extend(tasks.into_iter().map(|task| QueuedTask {
             producer: self.id,
+            stack: self.stack,
             task,
         }));
+        let wake = queue.workers_to_wake(takers);
         drop(queue);
-        // One worker per task rather than all of them (`semaphore.signal(n)`).
-        for _ in 0..count {
+        for _ in 0..wake {
             self.shared.work.notify_one();
         }
-        self.shared.done.notify_all();
+        self.done.notify_all();
+    }
+
+    /// The stack the producer's query needs.
+    pub fn stack(&self) -> usize {
+        self.stack
     }
 
     /// Takes the oldest queued task of this producer (`GetTaskFromProducer`).
@@ -315,7 +438,6 @@ impl ProducerToken {
                 return;
             }
             queue = self
-                .shared
                 .done
                 .wait_timeout(queue, deadline - now)
                 .unwrap_or_else(PoisonError::into_inner)
@@ -329,18 +451,36 @@ impl ProducerToken {
     pub fn wait(&self, done: impl Fn() -> bool) {
         let mut queue = self.shared.lock();
         while !done() && !queue.tasks.iter().any(|queued| queued.producer == self.id) {
-            queue = self
-                .shared
-                .done
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
+            queue = self.done.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     /// Wakes the threads waiting in [`ProducerToken::wait`] to re-check their condition.
     pub fn notify(&self) {
         drop(self.shared.lock());
-        self.shared.done.notify_all();
+        self.done.notify_all();
+    }
+
+    /// A handle that does what [`ProducerToken::notify`] does, for the producer's tasks.
+    pub fn notifier(&self) -> ProducerNotifier {
+        ProducerNotifier(Arc::clone(&self.shared), Arc::clone(&self.done))
+    }
+}
+
+/// Wakes the threads waiting in [`ProducerToken::wait`] (see [`ProducerToken::notifier`]).
+#[derive(Clone)]
+pub(crate) struct ProducerNotifier(Arc<Shared>, Arc<Condvar>);
+
+impl fmt::Debug for ProducerNotifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProducerNotifier")
+    }
+}
+
+impl ProducerNotifier {
+    pub fn notify(&self) {
+        drop(self.0.lock());
+        self.1.notify_all();
     }
 }
 
@@ -376,15 +516,23 @@ mod tests {
         }
     }
 
+    struct Meeting(Arc<std::sync::Barrier>);
+
+    impl Task for Meeting {
+        fn execute(&mut self, _: TaskExecutionMode) -> TaskExecutionResult {
+            self.0.wait();
+            TaskExecutionResult::Finished
+        }
+    }
+
     /// A task that counts its runs and wakes the query thread, as an executor's tasks
     /// do when they finish (`ProducerToken::notify`).
-    struct NotifyingCounter(Arc<AtomicUsize>, Arc<Shared>);
+    struct NotifyingCounter(Arc<AtomicUsize>, ProducerNotifier);
 
     impl Task for NotifyingCounter {
         fn execute(&mut self, _: TaskExecutionMode) -> TaskExecutionResult {
             self.0.fetch_add(1, Ordering::SeqCst);
-            drop(self.1.lock());
-            self.1.done.notify_all();
+            self.1.notify();
             TaskExecutionResult::Finished
         }
     }
@@ -392,17 +540,12 @@ mod tests {
     #[test]
     fn workers_and_the_producer_run_every_task() {
         let scheduler = TaskScheduler::new(4);
-        let producer = scheduler.create_producer();
+        let producer = scheduler.create_producer(0);
         let count = Arc::new(AtomicUsize::new(0));
         // The workers' last tasks may finish after the producer started waiting: they
         // must wake it.
         let tasks: Vec<Box<dyn Task>> = (0..100)
-            .map(|_| {
-                Box::new(NotifyingCounter(
-                    Arc::clone(&count),
-                    Arc::clone(&scheduler.shared),
-                )) as Box<dyn Task>
-            })
+            .map(|_| Box::new(NotifyingCounter(Arc::clone(&count), producer.notifier())) as Box<dyn Task>)
             .collect();
         producer.schedule_tasks(tasks);
         while let Some(mut task) = producer.take_task() {
@@ -413,20 +556,71 @@ mod tests {
     }
 
     #[test]
+    fn one_worker_is_woken_per_queued_task() {
+        let task = || QueuedTask {
+            producer: 1,
+            stack: 0,
+            task: Box::new(Counter(Arc::default(), 0)),
+        };
+        let mut queue = Queue {
+            idle: 3,
+            ..Queue::default()
+        };
+        assert_eq!(queue.workers_to_wake(0), 0);
+        queue.tasks.extend([task(), task()]);
+        assert_eq!(queue.workers_to_wake(0), 2);
+        // The query's thread took both tasks and queued another one: two workers are coming.
+        queue.tasks.clear();
+        queue.tasks.push_back(task());
+        assert_eq!(queue.workers_to_wake(0), 0);
+        // Only one more worker is idle.
+        queue.tasks.extend([task(), task(), task()]);
+        assert_eq!(queue.workers_to_wake(0), 1);
+        assert_eq!(queue.workers_to_wake(0), 0);
+    }
+
+    /// Tasks that can only finish while all of them run: a wake-up lost for one hangs them.
+    #[test]
+    fn every_queued_task_gets_an_idle_worker() {
+        let scheduler = TaskScheduler::new(5);
+        let producer = scheduler.create_producer(0);
+        for round in 0..2000 {
+            let tasks = 1 + round % 4;
+            let barrier = Arc::new(std::sync::Barrier::new(tasks + 1));
+            for _ in 0..tasks {
+                producer.schedule_tasks(vec![Box::new(Meeting(Arc::clone(&barrier)))]);
+            }
+            barrier.wait();
+        }
+    }
+
+    #[test]
     fn set_threads_relaunches_workers() {
         let scheduler = TaskScheduler::new(3);
-        drop(scheduler.create_producer());
+        drop(scheduler.create_producer(0));
         assert_eq!(scheduler.workers.lock().unwrap().len(), 2);
         scheduler.set_threads(1);
-        drop(scheduler.create_producer());
+        drop(scheduler.create_producer(0));
         assert_eq!(scheduler.workers.lock().unwrap().len(), 0);
         assert_eq!(scheduler.number_of_threads(), 1);
     }
 
     #[test]
+    fn huge_thread_counts_start_at_most_max_workers() {
+        let scheduler = TaskScheduler::new(1);
+        scheduler.set_threads(100_000);
+        drop(scheduler.create_producer(0));
+        assert_eq!(scheduler.workers.lock().unwrap().len(), max_workers());
+        assert_eq!(scheduler.number_of_threads(), 100_000);
+        scheduler.set_threads(2);
+        drop(scheduler.create_producer(0));
+        assert_eq!(scheduler.workers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn dropping_a_producer_discards_its_tasks() {
         let scheduler = TaskScheduler::new(1);
-        let producer = scheduler.create_producer();
+        let producer = scheduler.create_producer(0);
         let count = Arc::new(AtomicUsize::new(0));
         producer.schedule_tasks(vec![Box::new(Counter(Arc::clone(&count), 0))]);
         drop(producer);

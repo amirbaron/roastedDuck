@@ -8,9 +8,16 @@
 //!   positions, and evaluates later conjuncts of an AND only on rows that still pass.
 //! - `CASE` and `COALESCE` evaluate each branch only on the rows routed to it.
 
-use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_function::FunctionState;
-use roastedduck_function::cast::CastParameters;
+mod dictionary;
+
+use std::sync::Arc;
+
+use roastedduck_common::{Error, Result};
+use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
+use roastedduck_function::{FunctionState, NullHandling};
+
+use crate::operators::DebugVectorVerification;
+use dictionary::DictionaryResults;
 use roastedduck_planner::expression::{
     BoundBetweenExpression, BoundCaseExpression, BoundCastExpression, BoundFunctionExpression,
 };
@@ -31,6 +38,8 @@ struct ExpressionState {
     arguments: DataChunk,
     /// The vector of a constant, built on first use and shared by every result.
     constant: Option<Vector>,
+    /// The results for a dictionary's entries.
+    dictionary: DictionaryResults,
 }
 
 impl ExpressionState {
@@ -53,6 +62,7 @@ impl ExpressionState {
                 .collect(),
             arguments: DataChunk::default(),
             constant: None,
+            dictionary: DictionaryResults::default(),
         }
     }
 }
@@ -86,17 +96,30 @@ impl roastedduck_function::LambdaExecutor for LambdaRunner {
     }
 }
 
-/// Evaluates bound expressions over data chunks.
+/// Evaluates bound expressions over data chunks. An operator shares its expressions with the
+/// executors of its threads.
 #[derive(Debug)]
 pub struct ExpressionExecutor {
-    expressions: Vec<Expression>,
+    expressions: Arc<[Expression]>,
     states: Vec<ExpressionState>,
 }
 
 impl ExpressionExecutor {
-    pub fn new(expressions: Vec<Expression>) -> Self {
+    pub fn new(expressions: impl Into<Arc<[Expression]>>) -> Self {
+        let expressions = expressions.into();
         let states = expressions.iter().map(ExpressionState::for_expression).collect();
         Self { expressions, states }
+    }
+
+    /// An executor for `expressions`, or the error of preparing one of their function calls
+    /// ([`roastedduck_function::FunctionData::init_error`]): DuckDB raises it when the
+    /// executor is made, also if there are no rows. [`Self::new`] leaves it to the evaluation.
+    pub fn try_new(expressions: impl Into<Arc<[Expression]>>) -> Result<Self> {
+        let expressions = expressions.into();
+        match expressions.iter().find_map(initialization_error) {
+            Some(error) => Err(error.clone()),
+            None => Ok(Self::new(expressions)),
+        }
     }
 
     /// Evaluates every expression into the corresponding column of `output`.
@@ -133,6 +156,20 @@ impl ExpressionExecutor {
     }
 }
 
+/// The first error of preparing a function call in `expression`. Inside TRY it only counts
+/// when the call is evaluated.
+fn initialization_error(expression: &Expression) -> Option<&Error> {
+    if expression.expression_type == ExpressionType::OperatorTry {
+        return None;
+    }
+    if let ExpressionKind::Function(bound) = &expression.kind
+        && let Some(error) = bound.bind_info.as_ref().and_then(|data| data.init_error())
+    {
+        return Some(error);
+    }
+    expression.children().into_iter().find_map(initialization_error)
+}
+
 /// The planner's constant folding hook, evaluating with [`ExpressionExecutor`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScalarEvaluator;
@@ -166,7 +203,89 @@ fn position_capacity(sel: Option<&[u32]>, count: usize) -> usize {
     (0..count).map(|i| row(sel, i) as usize + 1).max().unwrap_or(0)
 }
 
+thread_local! {
+    static VERIFICATION: std::cell::Cell<DebugVectorVerification> =
+        const { std::cell::Cell::new(DebugVectorVerification::None) };
+    static VERIFY_CASTS: std::cell::RefCell<Option<std::sync::Arc<CastFunctionSet>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A worker may enter another query while evaluating an expression. Scope
+/// both the mode and its connection-specific casts to the active task.
+pub(crate) struct VectorVerificationGuard(DebugVectorVerification, Option<std::sync::Arc<CastFunctionSet>>);
+
+impl Drop for VectorVerificationGuard {
+    fn drop(&mut self) {
+        VERIFICATION.set(self.0);
+        VERIFY_CASTS.replace(self.1.take());
+    }
+}
+
+pub(crate) fn activate_vector_verification(client: &crate::context::QueryClient) -> VectorVerificationGuard {
+    VectorVerificationGuard(
+        VERIFICATION.replace(client.debug_verify_vector),
+        VERIFY_CASTS.replace(client.verification_casts.clone()),
+    )
+}
+
+/// `ExpressionExecutor::Verify` preserves constants and excludes types with
+/// no reversible conversion to VARIANT, including nested occurrences.
+fn verify_variant_roundtrip(vector: &mut Vector, count: usize) -> Result<()> {
+    use LogicalTypeId as L;
+    if count == 0
+        || vector.logical_type().contains_type(|ty| {
+            ty.is_json_type()
+                || matches!(
+                    ty.id(),
+                    L::Variant | L::Union | L::Enum | L::Type | L::Tuple | L::Lambda
+                )
+        })
+    {
+        return Ok(());
+    }
+    let constant = vector.is_constant();
+    let rows = if constant { 1 } else { count };
+    let casts = VERIFY_CASTS.with_borrow(Clone::clone).unwrap_or_default();
+    let mut params = CastParameters::new();
+    params.strict = true;
+    let encoded = cast_vector(&casts, vector, &LogicalType::variant(), rows, &mut params)?;
+    let mut verified = cast_vector(&casts, &encoded, vector.logical_type(), rows, &mut params)?;
+    if constant {
+        verified.make_constant();
+    }
+    *vector = verified;
+    Ok(())
+}
+
+/// Evaluate an expression and verify its result before it reaches its consumers.
 fn execute(
+    expression: &Expression,
+    state: &mut ExpressionState,
+    input: &DataChunk,
+    sel: Option<&[u32]>,
+    count: usize,
+) -> Result<Vector> {
+    // For no rows, not even a constant is computed: its cast could fail.
+    if count == 0 {
+        return Ok(Vector::flat(expression.return_type.clone(), 0));
+    }
+    let mut result = execute_expression(expression, state, input, sel, count)?;
+    // `debug_verify_stats`: the result lies within the statistics the optimizer derived.
+    if let Some(stats) = &expression.verification_stats {
+        stats.verify(&result, count)?;
+    }
+    match VERIFICATION.get() {
+        DebugVectorVerification::DictionaryExpression => result.debug_transform_to_dictionary(count),
+        DebugVectorVerification::VariantVector => verify_variant_roundtrip(&mut result, count)?,
+        DebugVectorVerification::ShreddedVector if result.logical_type().id() == LogicalTypeId::Variant => {
+            roastedduck_storage::table::variant_column_data::debug_shred(&mut result, count)?;
+        }
+        _ => {}
+    }
+    Ok(result)
+}
+
+fn execute_expression(
     expression: &Expression,
     state: &mut ExpressionState,
     input: &DataChunk,
@@ -194,14 +313,30 @@ fn execute(
             }
             Ok(compact(input.column(index).clone(), sel))
         }
-        ExpressionKind::Function(function) => execute_function(function, state, input, sel, count),
+        ExpressionKind::Function(function) => {
+            execute_function(expression, function, state, input, sel, count).map_err(|error| {
+                // `ThrowDivisionByZero` names the expression that divided by zero.
+                if error.raw_message_bytes() == roastedduck_function::DIVISION_BY_ZERO_MARKER.as_bytes() {
+                    Error::invalid_input(roastedduck_function::division_by_zero_message(
+                        &expression.to_string(),
+                    ))
+                } else {
+                    error
+                }
+            })
+        }
         ExpressionKind::Comparison(comparison) => {
             let [left_state, right_state] = &mut state.children[..] else {
                 return Err(Error::internal("comparison state must have two children"));
             };
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
-            compare_vectors(expression.expression_type, &left, &right, count)
+            let arguments = [left, right];
+            if let Some(result) = compare_dictionary(expression, state, &arguments, count)? {
+                return Ok(result);
+            }
+            let [left, right] = &arguments;
+            compare_vectors(expression.expression_type, left, right, count)
         }
         ExpressionKind::Conjunction(conjunction) => {
             let mut result: Option<Vector> = None;
@@ -245,6 +380,7 @@ fn execute(
 }
 
 fn execute_function(
+    expression: &Expression,
     function: &BoundFunctionExpression,
     state: &mut ExpressionState,
     input: &DataChunk,
@@ -254,13 +390,43 @@ fn execute_function(
     // The previous call's arguments are released first, so their buffers can be reused.
     let mut arguments = state.arguments.take_columns();
     arguments.clear();
+    let null_for_null = function.function.null_handling == NullHandling::Default;
     for (child, child_state) in function.children.iter().zip(&mut state.children) {
-        arguments.push(execute(child, child_state, input, sel, count)?);
+        let argument = execute(child, child_state, input, sel, count)?;
+        if null_for_null && argument.is_constant() && argument.is_null(0) {
+            return Ok(Vector::constant_null(function.function.return_type.clone()));
+        }
+        arguments.push(argument);
+    }
+    state.function.bind_data.clone_from(&function.bind_info);
+    let kernel_state = &mut state.function;
+    let result = (state.dictionary).evaluate(expression, &arguments, count, |arguments, count| {
+        call_kernel(function, &DataChunk::new(arguments.to_vec(), count), kernel_state)
+    })?;
+    if let Some(result) = result {
+        return Ok(result);
     }
     state.arguments.set_columns(arguments, count);
-    state.function.bind_data.clone_from(&function.bind_info);
+    call_kernel(function, &state.arguments, &mut state.function)
+}
+
+/// Runs a function's kernel on evaluated arguments.
+fn call_kernel(
+    function: &BoundFunctionExpression,
+    arguments: &DataChunk,
+    state: &mut FunctionState,
+) -> Result<Vector> {
     let mut result = Vector::flat(function.function.return_type.clone(), 0);
-    (function.function.kernel)(&state.arguments, &mut state.function, &mut result)?;
+    (function.function.kernel)(arguments, state, &mut result)?;
+    if roastedduck_function::verification::verify_functions() {
+        roastedduck_function::verification::verify_scalar_nulls(
+            function.function.name.as_bytes(),
+            function.function.null_handling,
+            arguments.columns(),
+            &result,
+            arguments.len(),
+        )?;
+    }
     Ok(result)
 }
 
@@ -288,9 +454,38 @@ fn execute_cast(
         parameters.source_column = Some(cast.child.alias.clone());
     }
     parameters.query_location = expression.query_location;
+    // A constant is cast once. For a UNION, a NULL is a value with a tag.
+    let constant = child.is_constant();
+    if constant && child.is_null(0) && expression.return_type.id() != LogicalTypeId::Union {
+        return Ok(Vector::constant_null(expression.return_type.clone()));
+    }
+    let arguments = std::slice::from_ref(&child);
+    let result = (state.dictionary).evaluate(expression, arguments, count, |arguments, count| {
+        let mut result = Vector::flat(expression.return_type.clone(), count);
+        cast.bound_cast
+            .execute(&arguments[0], &mut result, count, &mut parameters)?;
+        Ok(result)
+    })?;
+    if let Some(result) = result {
+        return Ok(result);
+    }
+    let count = if constant { 1 } else { count };
     let mut result = Vector::flat(expression.return_type.clone(), count);
     cast.bound_cast
-        .execute(&child, &mut result, count, &mut parameters)?;
+        .execute(&child, &mut result, count, &mut parameters)
+        .map_err(|error| {
+            // Only errors reported through the cast parameters carry the cast's
+            // location. Direct exceptions (e.g. parsing BIT) have no query context.
+            if error.position().is_some() {
+                error.with_source_range(expression.query_location, expression.query_location_length)
+            } else {
+                error
+            }
+        })?;
+    if constant {
+        result.flatten(count);
+        result.make_constant();
+    }
     Ok(result)
 }
 
@@ -513,7 +708,7 @@ fn execute_try(
     };
     match execute(child, child_state, input, sel, count) {
         Ok(result) => return Ok(result),
-        Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
+        Err(error) if !error.kind().is_execution_error() => return Err(error),
         Err(_) => {}
     }
     let mut result = Vector::flat(child.return_type.clone(), position_capacity(sel, count));
@@ -521,7 +716,7 @@ fn execute_try(
         let position = [row(sel, i)];
         match execute(child, child_state, input, Some(&position), 1) {
             Ok(value) => scatter(&value, &mut result, &position)?,
-            Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
+            Err(error) if !error.kind().is_execution_error() => return Err(error),
             Err(_) => result.set_null(position[0] as usize),
         }
     }
@@ -568,8 +763,19 @@ fn select(
             };
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
+            let arguments = [left, right];
+            if let Some(result) = compare_dictionary(expression, state, &arguments, count)? {
+                return Ok(partition(
+                    &result.unified::<bool>(),
+                    sel,
+                    count,
+                    true_sel,
+                    false_sel,
+                ));
+            }
+            let [left, right] = &arguments;
             if left.logical_type().id() == LogicalTypeId::Variant {
-                let result = compare_vectors(expression_type, &left, &right, count)?;
+                let result = compare_vectors(expression_type, left, right, count)?;
                 return Ok(partition(
                     &result.unified::<bool>(),
                     sel,
@@ -580,7 +786,7 @@ fn select(
             }
             let op = simple_compare_op(expression_type)
                 .ok_or_else(|| Error::internal("comparison without an operator"))?;
-            roastedduck_types::compare::select(op, &left, &right, count, sel, true_sel, false_sel)
+            roastedduck_types::compare::select(op, left, right, count, sel, true_sel, false_sel)
         }
         _ => {
             let result = execute(expression, state, input, sel, count)?;
@@ -609,6 +815,20 @@ fn simple_compare_op(expression_type: ExpressionType) -> Option<CompareOp> {
     })
 }
 
+/// The comparison evaluated once per entry of the dictionary one side comes from, if it can
+/// be.
+fn compare_dictionary(
+    expression: &Expression,
+    state: &mut ExpressionState,
+    arguments: &[Vector; 2],
+    count: usize,
+) -> Result<Option<Vector>> {
+    (state.dictionary).evaluate(expression, arguments, count, |arguments, count| match arguments {
+        [left, right] => compare_vectors(expression.expression_type, left, right, count),
+        _ => Err(Error::internal("comparison must have two arguments")),
+    })
+}
+
 /// Splits rows by a BOOLEAN vector: TRUE rows to `true_sel`, FALSE and NULL rows to
 /// `false_sel`.
 fn partition(
@@ -628,33 +848,32 @@ fn select_and(
     sel: Option<&[u32]>,
     count: usize,
     true_sel: Option<&mut Vec<u32>>,
-    mut false_sel: Option<&mut Vec<u32>>,
+    false_sel: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
-    let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
+    let mut passing: Option<Vec<u32>> = None;
     let mut current_count = count;
     for (child, child_state) in children.iter().zip(&mut state.children) {
-        let mut passing = Vec::with_capacity(current_count);
-        let mut failing = Vec::new();
-        let passed = select(
+        let mut child_passing = Vec::with_capacity(current_count);
+        current_count = select(
             child,
             child_state,
             input,
-            current.as_deref(),
+            passing.as_deref().or(sel),
             current_count,
-            Some(&mut passing),
-            Some(&mut failing),
+            Some(&mut child_passing),
+            None,
         )?;
-        if let Some(false_sel) = false_sel.as_deref_mut() {
-            false_sel.extend_from_slice(&failing);
-        }
-        current_count = passed;
-        current = Some(passing);
+        passing = Some(child_passing);
         if current_count == 0 {
             break;
         }
     }
+    let passing = passing.unwrap_or_default();
+    if let Some(false_sel) = false_sel {
+        add_other_rows(sel, count, &passing, false_sel);
+    }
     if let Some(true_sel) = true_sel {
-        true_sel.extend_from_slice(current.as_deref().unwrap_or_default());
+        true_sel.extend_from_slice(&passing);
     }
     Ok(current_count)
 }
@@ -668,40 +887,67 @@ fn select_or(
     true_sel: Option<&mut Vec<u32>>,
     false_sel: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
-    let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
+    // The rows that failed every child so far, once a row passed one.
+    let mut failing: Option<Vec<u32>> = None;
     let mut current_count = count;
-    let mut passed_rows = Vec::new();
-    for (child, child_state) in children.iter().zip(&mut state.children) {
-        let mut passing = Vec::new();
-        let mut failing = Vec::with_capacity(current_count);
+    for (index, (child, child_state)) in children.iter().zip(&mut state.children).enumerate() {
+        // No one reads the rows that fail the last child, unless the caller wants rows.
+        let needs_failing = true_sel.is_some() || false_sel.is_some() || index + 1 < children.len();
+        let mut child_failing = Vec::with_capacity(if needs_failing { current_count } else { 0 });
         let passed = select(
             child,
             child_state,
             input,
-            current.as_deref(),
+            failing.as_deref().or(sel),
             current_count,
-            Some(&mut passing),
-            Some(&mut failing),
+            None,
+            needs_failing.then_some(&mut child_failing),
         )?;
         if passed > 0 {
-            passed_rows.extend_from_slice(&passing);
             current_count -= passed;
-            current = Some(failing);
+            failing = Some(child_failing);
         }
         if current_count == 0 {
             break;
         }
     }
-    let result_count = passed_rows.len();
-    if let Some(true_sel) = true_sel {
-        passed_rows.sort_unstable();
-        true_sel.extend_from_slice(&passed_rows);
+    match failing {
+        Some(failing) => {
+            if let Some(true_sel) = true_sel {
+                add_other_rows(sel, count, &failing, true_sel);
+            }
+            if let Some(false_sel) = false_sel {
+                false_sel.extend_from_slice(&failing);
+            }
+        }
+        None => {
+            if let Some(false_sel) = false_sel {
+                add_other_rows(sel, count, &[], false_sel);
+            }
+        }
     }
-    if let Some(false_sel) = false_sel {
-        let remaining = current.unwrap_or_else(|| (0..count).map(|i| row(None, i)).collect());
-        false_sel.extend_from_slice(&remaining[..current_count]);
+    Ok(count - current_count)
+}
+
+/// Adds the first `count` rows of `sel` to `others` except for `rows`, which are some of them in
+/// the same order. DuckDB collects the rows of every term instead, and merges those that passed a
+/// term of an OR into the ones before (`MergeSortedSelection`).
+fn add_other_rows(sel: Option<&[u32]>, count: usize, rows: &[u32], others: &mut Vec<u32>) {
+    others.reserve(count - rows.len());
+    let mut next = 0;
+    match sel {
+        None => {
+            for &row in rows {
+                others.extend(next..row);
+                next = row + 1;
+            }
+            others.extend(next..count as u32);
+        }
+        Some(sel) => {
+            let mut rows = rows.iter().peekable();
+            others.extend((sel[..count].iter()).filter(|row| rows.next_if_eq(row).is_none()));
+        }
     }
-    Ok(result_count)
 }
 
 /// Compares two vectors row by row (DuckDB's `VectorOperations::Equals` and friends,
@@ -746,6 +992,11 @@ pub(crate) fn compare_vectors(
     for (i, value) in values.iter_mut().enumerate().take(count) {
         let not_distinct = match (left.is_null(i), right.is_null(i)) {
             (true, true) => true,
+            (false, false) if equal.is_null(i) => {
+                // UNION equality is unknown for a NULL active member.
+                // IS NOT DISTINCT FROM still compares the tags and members.
+                left.get_value(i).compare_not_distinct(&right.get_value(i)) == Some(std::cmp::Ordering::Equal)
+            }
             (false, false) => equal.get_value(i).as_bool() == Some(true),
             _ => false,
         };
@@ -807,7 +1058,12 @@ fn compare_variants(
 }
 
 /// Three-valued AND/OR (DuckDB's `VectorOperations::And` / `Or`).
-fn conjoin(expression_type: ExpressionType, left: &Vector, right: &Vector, count: usize) -> Result<Vector> {
+pub(crate) fn conjoin(
+    expression_type: ExpressionType,
+    left: &Vector,
+    right: &Vector,
+    count: usize,
+) -> Result<Vector> {
     let is_and = match expression_type {
         ExpressionType::ConjunctionAnd => true,
         ExpressionType::ConjunctionOr => false,

@@ -8,7 +8,8 @@ import sys
 import duckdb
 import _duckdb
 
-assert duckdb.__version__ == "1.5.6" and not getattr(_duckdb, "__rust_engine__", False)
+VERSION = json.loads((Path(__file__).resolve().parent / "reference-pins.json").read_text())["version"]
+assert duckdb.__version__ == VERSION and not getattr(_duckdb, "__rust_engine__", False)
 directory, platform, expected_hash, report = sys.argv[1:]
 directory = Path(directory).resolve()
 directory.mkdir(parents=True, exist_ok=True)

@@ -106,11 +106,7 @@ fn ints(values: &[Option<i32>]) -> LogicalOperator {
             .unwrap();
     }
     let chunk = DataChunk::new(vec![vector], values.len());
-    LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: 0,
-        chunk_types: vec![LogicalType::INTEGER],
-        collection: Arc::from(vec![chunk]),
-    })
+    LogicalOperator::chunk_get(0, vec![LogicalType::INTEGER], Arc::from(vec![chunk]))
 }
 
 fn column() -> Expression {
@@ -231,6 +227,7 @@ fn sum(filter: Option<Expression>) -> Expression {
             aggr_type: AggregateType::NonDistinct,
             filter,
             order_bys: None,
+            dropped_arguments: Vec::new(),
         })),
     )
 }
@@ -270,6 +267,7 @@ fn limit_and_offset() {
     let limit = LogicalOperator::new(LogicalKind::Limit {
         limit: BoundLimitNode::ConstantValue(2),
         offset: BoundLimitNode::ConstantValue(1),
+        unpruned_offset: None,
     })
     .with_children(vec![ints(&[Some(1), Some(2), Some(3), Some(4)])]);
     assert_eq!(
@@ -294,11 +292,11 @@ fn pairs(rows: &[(Option<i32>, Option<i32>)]) -> LogicalOperator {
             DataChunk::new(vec![g, x], batch.len())
         })
         .collect();
-    LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: 0,
-        chunk_types: vec![LogicalType::INTEGER, LogicalType::INTEGER],
-        collection: Arc::from(chunks),
-    })
+    LogicalOperator::chunk_get(
+        0,
+        vec![LogicalType::INTEGER, LogicalType::INTEGER],
+        Arc::from(chunks),
+    )
 }
 
 fn sum_of_x(filter: Option<Expression>) -> Expression {

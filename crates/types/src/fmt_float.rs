@@ -727,7 +727,7 @@ fn fallback_format(d: f64, buf: &mut impl DigitBuffer, exp10: &mut i32) {
             upper = Some(upper_value);
         }
         denominator = BigInt::pow10(*exp10);
-        denominator.shl(1);
+        denominator.shl(shift);
     } else if *exp10 < 0 {
         numerator = BigInt::pow10(-*exp10);
         lower = numerator.clone();
@@ -890,6 +890,15 @@ mod tests {
         );
         assert_eq!(shortest(f64::from(0.1f32), true), ("1".to_owned(), -1));
         assert_eq!(shortest(5e-324, false), ("5".to_owned(), -324));
+        // Powers of two, whose lower boundary is closer, take the fallback with a positive exponent.
+        assert_eq!(
+            shortest(2f64.powi(81), false),
+            ("24178516392292583".to_owned(), 8)
+        );
+        assert_eq!(
+            shortest(2f64.powi(807), false),
+            ("8535058474086213".to_owned(), 227)
+        );
     }
 
     #[test]

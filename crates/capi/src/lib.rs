@@ -25,7 +25,6 @@ mod datetime;
 mod error_data;
 mod expression;
 mod extension_api;
-mod extension_keys;
 mod extension_loader;
 mod file_system;
 mod function;

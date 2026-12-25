@@ -72,6 +72,14 @@ fn from_base64_size(input: &[u8]) -> Result<usize> {
 
 /// Decodes the four characters at `base` (DuckDB's `DecodeBase64Bytes`).
 fn decode_quad(input: &[u8], base: usize, allow_padding: bool) -> Result<u32> {
+    if allow_padding && input[base + 2] == BASE64_PADDING && input[base + 3] != BASE64_PADDING {
+        // DuckDB 2.0.1: padding must be at the end, data cannot follow it.
+        return Err(Error::conversion(format!(
+            "Could not decode string \"{}\" as base64: data after the padding at position {}",
+            String::from_utf8_lossy(input),
+            base + 3
+        )));
+    }
     let mut combined = 0u32;
     for (index, &c) in input[base..base + 4].iter().enumerate() {
         let value = if allow_padding && index >= 2 && c == BASE64_PADDING {
@@ -144,7 +152,7 @@ pub fn from_base64_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

@@ -127,6 +127,7 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
         (LogicalType::TIMESTAMP_NS, "timestamp_ns"),
         (LogicalType::TIME_TZ, "time_tz"),
         (LogicalType::TIMESTAMP_TZ, "timestamp_tz"),
+        (LogicalType::TIMESTAMP_TZ_NS, "timestamp_tz_ns"),
     ] {
         result.push(TestType::limits(ty, name)?);
     }
@@ -320,6 +321,14 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
         "struct",
         min_struct.clone(),
         max_struct.clone(),
+    ));
+    // 2.0.1: the empty STRUCT.
+    let empty_struct = Value::struct_value(Vec::new());
+    result.push(TestType::new(
+        LogicalType::struct_type(Vec::new()),
+        "empty_struct",
+        empty_struct.clone(),
+        empty_struct,
     ));
     result.push(TestType::new(
         LogicalType::struct_type(vec![
@@ -522,15 +531,25 @@ fn test_types(use_large_enum: bool, use_large_bignum: bool) -> Result<Vec<TestTy
             &roastedduck_types::geometry::from_text(MAX_GEOMETRY_WKT.as_bytes())?,
         ),
     ));
+    // The unnamed tuple: added last so the earlier column positions are unchanged.
+    result.push(TestType::new(
+        LogicalType::tuple(vec![LogicalType::INTEGER, LogicalType::VARCHAR]),
+        "tuple",
+        Value::tuple(vec![
+            Value::null(LogicalType::INTEGER),
+            Value::null(LogicalType::VARCHAR),
+        ]),
+        Value::tuple(vec![Value::integer(42), Value::varchar(DUCKS)]),
+    ));
     Ok(result)
 }
 
-/// The type id, minimum and maximum of every `test_all_types` column, in column order
+/// The type, minimum and maximum of every `test_all_types` column, in column order
 /// (`TestAllTypesFun::GetTestTypes`, used by `test_vector_types`).
-pub(crate) fn test_type_limits() -> Result<Vec<(roastedduck_types::LogicalTypeId, Value, Value)>> {
+pub(crate) fn test_type_limits() -> Result<Vec<(LogicalType, Value, Value)>> {
     Ok(test_types(false, false)?
         .into_iter()
-        .map(|test| (test.ty.id(), test.min, test.max))
+        .map(|test| (test.ty, test.min, test.max))
         .collect())
 }
 

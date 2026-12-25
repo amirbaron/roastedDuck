@@ -1,9 +1,9 @@
 [package]
 name = "roastedduck-hnsw"
-description = "Internal pure Rust hierarchical navigable small world index for roastedDuck."
+description = "Internal pure Rust port of the HNSW graph of USearch for roastedDuck."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "Apache-2.0"
 rust-version.workspace = true
 
 [dependencies]

@@ -48,7 +48,7 @@ pub fn simplify_orders(
 
 /// The `create_sort_key` modifier text of an ORDER BY term (DuckDB's
 /// `BoundOrderByNode::GetOrderModifier`).
-fn order_modifier(order: &BoundOrderByNode) -> String {
+pub(crate) fn order_modifier(order: &BoundOrderByNode) -> String {
     let direction = if order.order_type == OrderType::Descending {
         "DESC"
     } else {
@@ -91,6 +91,11 @@ pub fn apply_ordered_aggregate(
     let Some(order_bys) = &mut aggregate.order_bys else {
         return Ok(RuleOutcome::Unchanged);
     };
+    // 2.0.1: state-export aggregates keep their ORDER BY (the exported buffer and its keys
+    // are part of the state type).
+    if expression.return_type.is_aggregate_state() {
+        return Ok(RuleOutcome::Unchanged);
+    }
     if aggregate.function.order_dependence == OrderDependence::NotOrderDependent {
         aggregate.order_bys = None;
         return Ok(RuleOutcome::Changed);
@@ -116,7 +121,13 @@ pub fn apply_ordered_aggregate(
     let mut children = std::mem::take(&mut aggregate.children);
     children.push(sort_key);
     let entry = client
-        .get_entry("system", "main", CatalogType::AggregateFunction, arg_name, false)?
+        .get_entry(
+            "system",
+            &roastedduck_ast::SchemaKey::main(),
+            CatalogType::AggregateFunction,
+            arg_name,
+            false,
+        )?
         .ok_or_else(|| Error::internal(format!("aggregate function {arg_name} not found")))?;
     let EntryKind::AggregateFunction(functions) = &entry.entry.kind else {
         return Err(Error::internal(format!(

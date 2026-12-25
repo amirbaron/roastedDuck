@@ -1,0 +1,25 @@
+# name: conformance/regressions/copy_json_plan_restore.test
+# description: Restoring a COPY plan retains nested time formats and nanoseconds.
+# group: [regressions]
+
+require json
+
+statement ok
+SET debug_verify_serializer=true;
+
+statement ok
+COPY (SELECT {'events':[TIMESTAMP_NS '2026-01-02 03:04:05.123456789'],'day':DATE '2026-01-02'} AS entry)
+TO '{TEST_DIR}/restored.ndjson' (FORMAT JSON, DATEFORMAT '%d/%m/%Y', TIMESTAMPFORMAT '%H:%M:%S.%n');
+
+statement ok
+SET debug_verify_serializer=false;
+
+query I
+SELECT trim(content,chr(10)) FROM read_text('{TEST_DIR}/restored.ndjson');
+----
+{"entry":{"events":["03:04:05.123456789"],"day":"02/01/2026"}}
+
+statement error
+SELECT __internal_json_copy_to_json({'day':DATE '2026-01-02'},'%d/%m/%Y',NULL);
+----
+internal use only

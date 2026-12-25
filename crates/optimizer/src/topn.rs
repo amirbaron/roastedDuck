@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use roastedduck_ast::OrderByNullType;
+use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_planner::{
     BoundLimitNode, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
@@ -18,7 +19,7 @@ use crate::join_filter_pushdown::{
 /// possibly through projections, that is cheaper as a Top-N (DuckDB's
 /// `TopN::CanOptimize`; the child's cardinality is used when already estimated).
 pub fn can_optimize(op: &LogicalOperator) -> bool {
-    let LogicalKind::Limit { limit, offset } = &op.kind else {
+    let LogicalKind::Limit { limit, offset, .. } = &op.kind else {
         return false;
     };
     let BoundLimitNode::ConstantValue(limit) = limit else {
@@ -53,10 +54,11 @@ pub fn can_optimize(op: &LogicalOperator) -> bool {
 
 /// Turns every LIMIT over an ORDER BY into a Top-N, keeping the projections between
 /// them above it (DuckDB's `TopN::Optimize`).
-pub fn optimize(mut op: LogicalOperator) -> LogicalOperator {
+pub fn optimize(mut op: LogicalOperator, casts: &CastFunctionSet) -> LogicalOperator {
     if let LogicalKind::Limit {
         limit: BoundLimitNode::ConstantValue(_),
         offset,
+        ..
     } = &op.kind
         && !matches!(offset, BoundLimitNode::ExpressionValue(_))
         && let Some(child) = op.children.first_mut()
@@ -66,13 +68,18 @@ pub fn optimize(mut op: LogicalOperator) -> LogicalOperator {
         child.estimate_cardinality();
     }
     if can_optimize(&op)
-        && let LogicalKind::Limit { limit, offset } = &op.kind
+        && let LogicalKind::Limit {
+            limit,
+            offset,
+            unpruned_offset,
+        } = &op.kind
         && let BoundLimitNode::ConstantValue(limit) = *limit
     {
         let offset = match offset {
             BoundLimitNode::ConstantValue(offset) => *offset,
             _ => 0,
         };
+        let unpruned_offset = *unpruned_offset;
         let mut projections = Vec::new();
         let mut child = op.children.pop();
         while let Some(mut node) =
@@ -93,6 +100,7 @@ pub fn optimize(mut op: LogicalOperator) -> LogicalOperator {
                 orders,
                 limit,
                 offset,
+                unpruned_offset,
                 dynamic_filter: None,
             })
             .with_children(input.into_iter().collect());
@@ -105,19 +113,20 @@ pub fn optimize(mut op: LogicalOperator) -> LogicalOperator {
         }
     }
     if op.operator_type() == LogicalOperatorType::LogicalTopN {
-        pushdown_dynamic_filters(&mut op);
+        pushdown_dynamic_filters(&mut op, casts);
     }
     op.children = std::mem::take(&mut op.children)
         .into_iter()
-        .map(optimize)
+        .map(|child| optimize(child, casts))
         .collect();
     op
 }
 
 /// Pushes a run-time filter on the first ORDER BY column into the scans below a Top-N:
 /// once the heap is full, rows beyond its boundary cannot be in the result (DuckDB's
-/// `TopN::PushdownDynamicFilters`). Integral and VARCHAR column references only.
-fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
+/// `TopN::PushdownDynamicFilters`). Numeric and VARCHAR column references only, also ones
+/// that widen an integer column of the scan: the boundary is compared before the cast.
+fn pushdown_dynamic_filters(op: &mut LogicalOperator, casts: &CastFunctionSet) {
     let LogicalKind::TopN {
         orders,
         dynamic_filter,
@@ -130,7 +139,7 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
         return;
     };
     let ty = &first.expression.return_type;
-    let integral = matches!(
+    let numeric = matches!(
         ty.physical_type(),
         PhysicalType::Int8
             | PhysicalType::Int16
@@ -142,8 +151,10 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
             | PhysicalType::UInt32
             | PhysicalType::UInt64
             | PhysicalType::UInt128
+            | PhysicalType::Float
+            | PhysicalType::Double
     );
-    if !integral && ty.id() != LogicalTypeId::Varchar {
+    if !numeric && ty.id() != LogicalTypeId::Varchar {
         return;
     }
     let ExpressionKind::ColumnRef(column) = &first.expression.kind else {
@@ -156,17 +167,22 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
     let mut targets = Vec::new();
     let mut path = vec![0];
     if let Some(child) = op.children.first() {
-        let columns = vec![PushdownColumn {
-            binding: column.binding,
-            storage_type: None,
-        }];
+        let columns = vec![PushdownColumn::new(column.binding)];
         let options = PushdownOptions {
-            allow_casts: false,
-            through_limits: true,
+            allow_casts: true,
+            through_limits: false,
+            cross_secure_views: false,
         };
         get_pushdown_filter_targets(child, columns, options, &mut path, &mut targets);
     }
-    if targets.is_empty() {
+    if targets.is_empty()
+        || !targets.iter().all(|target| {
+            target
+                .columns
+                .first()
+                .is_some_and(|column| column.keeps_order(casts))
+        })
+    {
         return;
     }
     let data = Arc::new(DynamicFilterData::default());
@@ -178,19 +194,21 @@ fn pushdown_dynamic_filters(op: &mut LogicalOperator) {
         else {
             continue;
         };
-        let Some(column) = target
-            .columns
-            .first()
-            .and_then(|column| get.column_ids.get(column.binding.column_index as usize))
-        else {
+        let Some(pushed_column) = target.columns.into_iter().next() else {
             continue;
         };
-        let column = usize::try_from(column.index).unwrap_or(usize::MAX);
-        let mut pushed = TableFilter::Dynamic(Arc::clone(&data));
+        let position = pushed_column.binding.column_index as usize;
+        let filter_data = match pushed_column.storage_type {
+            Some(ty) if pushed_column.is_cast() => {
+                Arc::new(DynamicFilterData::before_cast(Arc::clone(&data), ty))
+            }
+            _ => Arc::clone(&data),
+        };
+        let mut pushed = TableFilter::Dynamic(filter_data);
         if nulls_first {
             pushed = TableFilter::Or(vec![TableFilter::IsNull, pushed]);
         }
         get.table_filters
-            .push_filter(column, TableFilter::Optional(Some(Box::new(pushed))));
+            .push_filter(position, TableFilter::Optional(Some(Box::new(pushed))));
     }
 }

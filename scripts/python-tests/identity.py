@@ -1,8 +1,8 @@
 """Verify an installed package is the native Rust engine before running acceptance tests."""
 import ctypes,hashlib,json,platform,sys
 from pathlib import Path
+import _duckdb as native
 import duckdb
-from duckdb import _duckdb as native
 assert native.__rust_engine__ is True
 path=Path(native.__file__).resolve();assert path.suffix in ['.so','.pyd'],path
 images=[]

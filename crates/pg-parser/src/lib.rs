@@ -50,7 +50,7 @@ use roastedduck_common::Result;
 pub use keywords::{Keyword, KeywordCategory};
 pub use nodes::{Node, RawStmt};
 pub use tokenize::{SimplifiedToken, SimplifiedTokenType, tokenize, tokenize_bytes};
-pub use unicode_space::{strip_unicode_spaces, strip_unicode_spaces_bytes};
+pub use unicode_space::{replace_unicode_spaces_keep_offsets, strip_unicode_spaces, strip_unicode_spaces_bytes};
 
 use crate::scanner::{ScanOptions, Scanner};
 

@@ -38,6 +38,27 @@ impl ColumnBindingResolver {
         self.types.clone_from(&op.types);
     }
 
+    fn resolve_join_predicate(
+        &mut self,
+        join: &mut crate::operator::LogicalComparisonJoin,
+        left: &LogicalOperator,
+        right: &LogicalOperator,
+    ) -> Result<()> {
+        if let Some(predicate) = &mut join.predicate {
+            // A SEMI/ANTI join only emits one input. Its remaining
+            // ON expression still sees the projected candidate pair.
+            use crate::operator::map_list;
+            self.bindings = map_list(left.column_bindings(), &join.left_projection_map);
+            self.bindings
+                .extend(map_list(right.column_bindings(), &join.right_projection_map));
+            self.types = map_list(left.types.clone(), &join.left_projection_map);
+            self.types
+                .extend(map_list(right.types.clone(), &join.right_projection_map));
+            self.visit_expression(predicate)?;
+        }
+        Ok(())
+    }
+
     fn visit_operator(&mut self, op: &mut LogicalOperator) -> Result<()> {
         match op.operator_type() {
             LogicalOperatorType::LogicalComparisonJoin | LogicalOperatorType::LogicalAsofJoin => {
@@ -58,20 +79,8 @@ impl ColumnBindingResolver {
                 for condition in &mut join.conditions {
                     self.visit_expression(&mut condition.right)?;
                 }
-                let semi = matches!(join.join_type, JoinType::Semi | JoinType::Anti);
-                let has_predicate = join.predicate.is_some();
+                self.resolve_join_predicate(join, left, right)?;
                 self.set_bindings(op);
-                if has_predicate {
-                    if semi {
-                        self.bindings.extend(op.children[1].column_bindings());
-                        self.types.extend(op.children[1].types.iter().cloned());
-                    }
-                    if let LogicalKind::ComparisonJoin(join) = &mut op.kind
-                        && let Some(predicate) = &mut join.predicate
-                    {
-                        self.visit_expression(predicate)?;
-                    }
-                }
                 Ok(())
             }
             LogicalOperatorType::LogicalDelimJoin => {
@@ -99,6 +108,7 @@ impl ColumnBindingResolver {
                         &mut condition.right
                     })?;
                 }
+                self.resolve_join_predicate(join, &op.children[0], &op.children[1])?;
                 self.set_bindings(op);
                 Ok(())
             }
@@ -120,7 +130,12 @@ impl ColumnBindingResolver {
             LogicalOperatorType::LogicalRecursiveCte => {
                 self.visit_children(op)?;
                 self.set_bindings(op);
-                op.try_for_each_expression_mut(|expr| self.visit_expression(expr))
+                // Payload arguments read input rows, even when the result
+                // at that position has a different aggregate return type.
+                self.types.clone_from(&op.children[0].types);
+                op.try_for_each_expression_mut(|expr| self.visit_expression(expr))?;
+                self.set_bindings(op);
+                Ok(())
             }
             _ => {
                 self.visit_children(op)?;

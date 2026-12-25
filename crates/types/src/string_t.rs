@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt;
 
 /// DuckDB's 16-byte `string_t`.
@@ -20,10 +21,22 @@ impl StringT {
     pub const PREFIX_LENGTH: usize = 4;
 
     /// An inline string; `bytes.len()` must be at most [`Self::INLINE_LENGTH`].
+    #[inline]
     pub fn inline(bytes: &[u8]) -> Self {
         debug_assert!(bytes.len() <= Self::INLINE_LENGTH);
         let mut data = [0; 12];
-        data[..bytes.len()].copy_from_slice(bytes);
+        // Copies of a fixed size, which may overlap, instead of a call for one of any size.
+        if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<4>()) {
+            data[..8].copy_from_slice(first);
+            data[bytes.len() - 4..bytes.len()].copy_from_slice(last);
+        } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            data[..4].copy_from_slice(first);
+            data[bytes.len() - 4..bytes.len()].copy_from_slice(last);
+        } else {
+            for (slot, byte) in data.iter_mut().zip(bytes) {
+                *slot = *byte;
+            }
+        }
         Self {
             len: bytes.len() as u32,
             data,
@@ -51,6 +64,7 @@ impl StringT {
     /// # Safety
     /// The memory behind `bytes` must outlive every read of the returned value; callers keep
     /// the owning heap alive (see `Vector::add_heap`).
+    #[inline]
     pub unsafe fn from_raw(bytes: &[u8]) -> Self {
         if bytes.len() <= Self::INLINE_LENGTH {
             return Self::inline(bytes);
@@ -64,6 +78,7 @@ impl StringT {
         }
     }
 
+    #[inline]
     pub const fn len(&self) -> usize {
         self.len as usize
     }
@@ -72,6 +87,7 @@ impl StringT {
         self.len == 0
     }
 
+    #[inline]
     pub const fn is_inlined(&self) -> bool {
         self.len as usize <= Self::INLINE_LENGTH
     }
@@ -114,6 +130,27 @@ impl StringT {
         Some(low & low_mask == 0 && high & high_mask == 0)
     }
 
+    /// The order decided from the 16 bytes of the two values alone: by the first four bytes,
+    /// or by all bytes if both are inlined. `None` when the heap bytes must be compared.
+    #[inline]
+    pub fn quick_cmp(&self, other: &Self) -> Option<Ordering> {
+        // The first bytes as a big-endian number, zero after the end of a short string: such
+        // numbers only differ if the strings do, and then compare like them.
+        let prefix = |s: &Self| {
+            let mask = u32::MAX.checked_shl(32 - 8 * s.len.min(4)).unwrap_or(0);
+            u32::from_be_bytes(s.prefix()) & mask
+        };
+        let (left, right) = (prefix(self), prefix(other));
+        if left != right {
+            return Some(left.cmp(&right));
+        }
+        if !self.is_inlined() || !other.is_inlined() {
+            return None;
+        }
+        let bytes = |s: &Self| s.inlined_bits().swap_bytes();
+        Some(bytes(self).cmp(&bytes(other)).then(self.len.cmp(&other.len)))
+    }
+
     /// The bytes of an inlined string as a little-endian number: byte `i` of the string
     /// in bits `8i..8i + 8`, zero above the string's length. Only meaningful for inlined
     /// strings ([`StringT::is_inlined`]).
@@ -127,6 +164,7 @@ impl StringT {
     }
 
     /// The first (up to) four bytes; equal prefixes are needed for equal strings.
+    #[inline]
     pub fn prefix(&self) -> [u8; 4] {
         [self.data[0], self.data[1], self.data[2], self.data[3]]
     }
@@ -137,6 +175,7 @@ impl StringT {
     /// # Safety
     /// `this` must point to a valid `StringT`; the result is only valid as long as that
     /// value (inlined) or its heap (not inlined) is.
+    #[inline]
     pub unsafe fn data_ptr(this: *const Self) -> *const u8 {
         // SAFETY: guaranteed by the caller.
         let value = unsafe { &*this };
@@ -152,6 +191,7 @@ impl StringT {
     ///
     /// # Safety
     /// For non-inlined strings the heap the value points into must still be alive.
+    #[inline]
     pub unsafe fn as_bytes(&self) -> &[u8] {
         if self.is_inlined() {
             &self.data[..self.len as usize]
@@ -176,6 +216,50 @@ impl fmt::Debug for StringT {
 #[cfg(test)]
 mod tests {
     use super::StringT;
+
+    #[test]
+    fn quick_cmp_orders_like_the_bytes() {
+        let words: [&[u8]; 12] = [
+            b"",
+            b"\0",
+            b"a",
+            b"a\0",
+            b"a\0\0\0",
+            b"ab",
+            b"abcd",
+            b"abcd\0",
+            b"abcdefghijkl",
+            b"abcdefghijkm",
+            b"abcdefghijklm",
+            b"b\xff and more bytes than fit",
+        ];
+        for a in words {
+            for b in words {
+                // SAFETY: the words live as long as the program.
+                let (mut x, mut y) = unsafe { (StringT::from_raw(a), StringT::from_raw(b)) };
+                // What follows an inlined string does not count.
+                for (string, word) in [(&mut x, a), (&mut y, b)] {
+                    if word.len() <= StringT::INLINE_LENGTH {
+                        string.data[word.len()..].fill(0x55);
+                    }
+                }
+                let decided = x.quick_cmp(&y);
+                assert!(decided.is_none_or(|order| order == a.cmp(b)), "{a:?} {b:?}");
+                assert!(decided.is_some() || a.len() > 12 || b.len() > 12, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_strings_keep_their_bytes_and_zero_the_rest() {
+        let bytes: Vec<u8> = (1..=12).collect();
+        for len in 0..=12 {
+            let string = StringT::inline(&bytes[..len]);
+            let mut data = [0; 12];
+            data[..len].copy_from_slice(&bytes[..len]);
+            assert_eq!((string.len(), string.data), (len, data));
+        }
+    }
 
     #[test]
     fn quick_eq_ignores_padding_and_defers_long_strings() {

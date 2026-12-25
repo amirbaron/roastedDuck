@@ -1,32 +1,39 @@
 //! `min` and `max`, including the top-N forms `min(x, n)`/`max(x, n)` (DuckDB's
 //! `minmax.cpp`).
 
+use std::hint::{cold_path, select_unpredictable};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateOps, States, Typed, Unary, UnaryAggregate,
+    Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
+    Typed, Unary, UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, Vector};
 
 use crate::aggregate::heap::{MIN_MAX_N_MAX_VALUE, TopN, comparator};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
 use crate::dispatch::with_numeric_type;
 
-/// `min`/`max` over a fixed-width numeric type: keeps the best value seen.
+/// `min`/`max` over a fixed-width numeric type (`NumericMinMaxBase<Min/Max>`).
 struct NumericMinMax<T, const MAX: bool>(PhantomData<fn() -> T>);
 
 impl<T: FixedOrd, const MAX: bool> NumericMinMax<T, MAX> {
+    /// Whether the state keeps `current` against `new`: `Min::Operation(state, input)` is
+    /// `LessThan(state, input) ? state : input`, so a tie goes to the new value (a `-0.0`
+    /// after a `0.0`), and `Max` likewise with `GreaterThan`.
     #[inline]
-    fn better(new: T, current: T) -> bool {
+    fn keeps(current: T, new: T) -> bool {
         if MAX {
-            current.sql_less(new)
-        } else {
             new.sql_less(current)
+        } else {
+            current.sql_less(new)
         }
     }
+
+    const FLOAT: bool = matches!(T::PHYSICAL, PhysicalType::Float | PhysicalType::Double);
 }
 
 impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
@@ -37,9 +44,50 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
     #[inline]
     fn update(state: &mut Option<T>, value: T) -> Result<()> {
         match state {
-            Some(current) if !Self::better(value, *current) => {}
+            Some(current) if Self::keeps(*current, value) => {}
             _ => *state = Some(value),
         }
+        Ok(())
+    }
+
+    fn update_values(state: &mut Option<T>, values: &[T]) -> Result<()> {
+        Self::update_iter(state, values.iter().copied())
+    }
+
+    #[inline]
+    fn update_iter(state: &mut Option<T>, mut values: impl Iterator<Item = T>) -> Result<()> {
+        // Without a branch per value, so that a loop over a slice vectorises.
+        let extreme = |current: Option<T>, value: T| {
+            let current = current.unwrap_or(value);
+            Some(select_unpredictable(Self::keeps(current, value), current, value))
+        };
+        if !Self::FLOAT {
+            *state = values.fold(*state, extreme);
+            return Ok(());
+        }
+        // Floats do not vectorise because of their order. After the first values of a run they are
+        // faster with a branch: it is hardly ever taken, because a new extreme gets rarer with every
+        // value, and as long as it is predicted, no row waits for the one before.
+        const FIRST: usize = 16;
+        *state = values.by_ref().take(FIRST).fold(*state, extreme);
+        let Some(mut current) = *state else {
+            return Ok(());
+        };
+        for value in values {
+            // `keeps` in one instruction, except for NaN and for `-0.0`, which ties with `0.0`.
+            let behind = if MAX {
+                value.raw_less(current)
+            } else {
+                current.raw_less(value)
+            };
+            if !behind & !value.identical(current) {
+                cold_path();
+                if !Self::keeps(current, value) {
+                    current = value;
+                }
+            }
+        }
+        *state = Some(current);
         Ok(())
     }
 
@@ -54,16 +102,44 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
         Ok(())
     }
 
+    // `NumericMinMaxBase::RepeatedCombine`: combining a state again changes nothing.
+    fn combine_repeated(source: &Option<T>, target: &mut Option<T>, count: u64) -> Option<Result<()>> {
+        Some(if count == 0 {
+            Ok(())
+        } else {
+            Self::combine(source, target)
+        })
+    }
+
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
         Ok(*state)
+    }
+
+    // 2.0.1 `MinMaxState::STATE_TYPE = OptionalStateType<StateTypedValue<T, StateReturnType>>`:
+    // the value with the aggregate's return type, NULL before the first value.
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        Some(input.return_type.clone())
+    }
+
+    fn export_states(states: &StateExport<'_, Option<T>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| *state);
+        Ok(())
+    }
+
+    fn import_states(states: &mut StateImport<'_, Option<T>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| *state = Some(value));
+        Ok(())
     }
 }
 
 /// `min`/`max` over values stored by a [`StoredKind`] (strings, intervals and sort keys).
-/// `GREATER` picks the greatest stored value (`max` over non-key types).
-struct StoredMinMax<K, const GREATER: bool>(PhantomData<fn() -> K>);
+/// `GREATER` picks the greatest stored value (`max` over non-key types). With `TIES_TO_NEW`
+/// a value equal to the state's replaces it, as `NumericMinMaxBase` does for INTERVAL (where
+/// `'1 day'` equals `'24 hours'`); strings and sort keys keep the first
+/// (`StringMinMaxOperation` and `VectorMinMaxBase` compare strictly).
+struct StoredMinMax<K, const GREATER: bool, const TIES_TO_NEW: bool = false>(PhantomData<fn() -> K>);
 
-impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
+impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> StoredMinMax<K, GREATER, TIES_TO_NEW> {
     fn offer(state: &mut Option<K::Owned>, value: K::Ref<'_>) {
         match state {
             None => *state = Some(K::to_owned(value)),
@@ -73,7 +149,7 @@ impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
                     ordering.is_gt()
                 } else {
                     ordering.is_lt()
-                };
+                } || (TIES_TO_NEW && ordering.is_eq());
                 if better {
                     K::assign(current, value);
                 }
@@ -82,7 +158,9 @@ impl<K: StoredKind, const GREATER: bool> StoredMinMax<K, GREATER> {
     }
 }
 
-impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> {
+impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> Aggregate
+    for StoredMinMax<K, GREATER, TIES_TO_NEW>
+{
     type State = Option<K::Owned>;
 
     fn initialize(&self) -> Self::State {
@@ -112,6 +190,22 @@ impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> 
         Ok(())
     }
 
+    // `StringMinMaxBase::RepeatedCombine` / `VectorMinMaxBase::RepeatedCombine`: combining
+    // a state again changes nothing.
+    fn combine_repeated(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        Some(if count == 0 {
+            Ok(())
+        } else {
+            self.combine(source, target, input)
+        })
+    }
+
     fn finalize(
         &self,
         state: &mut Self::State,
@@ -125,6 +219,30 @@ impl<K: StoredKind, const GREATER: bool> Aggregate for StoredMinMax<K, GREATER> 
             result.set_null(row);
             Ok(())
         }
+    }
+
+    // 2.0.1 `MinMaxStringState` / `MinMaxSortKeyState`: the value with the aggregate's
+    // return type, NULL before the first value.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(input.return_type.clone()))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        K::export(states, result, std::option::Option::as_ref)
+    }
+
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        K::import(states, values, |state, value| *state = value)
     }
 }
 
@@ -140,7 +258,7 @@ pub fn min_max_function<const MAX: bool>(ty: &LogicalType) -> AggregateFunction 
             name,
             args,
             ret,
-            Typed(StoredMinMax::<Fixed<roastedduck_types::Interval>, MAX>(
+            Typed(StoredMinMax::<Fixed<roastedduck_types::Interval>, MAX, true>(
                 PhantomData,
             )),
         ),
@@ -375,11 +493,13 @@ fn min_max_set<const MAX: bool>(name: &str) -> AggregateFunctionSet {
         AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_min_max::<MAX>);
     function.collation = roastedduck_function::AggregateCollation::MinMax;
     set.add(function);
-    set.add(AggregateFunction::unbound(
+    let mut top_n = AggregateFunction::unbound(
         vec![LogicalType::ANY, LogicalType::BIGINT],
         LogicalType::list(LogicalType::ANY),
         bind_min_max_n::<MAX>,
-    ));
+    );
+    top_n.collation = roastedduck_function::AggregateCollation::MinMax;
+    set.add(top_n);
     set.renamed(name)
 }
 

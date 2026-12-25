@@ -1,20 +1,23 @@
-# httpfs: DuckDB 1.5.6 contract
+# httpfs: DuckDB 2.0.1 contract
 
 Implementation: roastedDuck's compatible implementation.
 
-Upstream: https://github.com/duckdb/duckdb-httpfs/tree/4bc690dba4496c765777a0269d48fdbaff7cdc11
+Upstream: https://github.com/duckdb/duckdb-httpfs/tree/f71cfdb4bff85b9e15b1f3b842d9aa395aff0167
 
-Pin is taken from DuckDB v1.5.6 `.github/config/extensions/httpfs.cmake`.
-The adjacent `upstream.json` inventories 132 original SQL files and all
-source hashes. Sources/archives are retained under `.context/artifacts/popular-extensions/`.
+Pin is taken from DuckDB v2.0.1 `.github/config/extensions/httpfs.cmake`.
+The adjacent `upstream.json` inventories 148 original SQL files and all
+source hashes; `scripts/update-extension-pin.py` writes it. What changed since the pin of
+DuckDB 1.5.6, and how it was checked, is in `docs/v2.0-extensions.md`. The checkpoints
+below are from November and describe DuckDB 1.5.6.
 
 ## Surface
 
-HTTP(S) positional reads, S3-compatible read/write/list/glob/delete and multipart commit, Hugging Face access; all options, secrets and table functions registered by the pinned source. Preserve existing Rust transports. Ordinary INSTALL/LOAD becomes bundled and offline; explicit legacy artifact loading retains metadata/signature validation and never executes C++.
+HTTP(S) positional reads, S3-compatible read/write/list/glob/delete and multipart commit, Hugging Face access; all options, secrets and table functions registered by the pinned source. Ordinary INSTALL/LOAD is bundled and offline; explicit legacy artifact loading retains metadata/signature validation and never executes C++.
 
 ## Acceptance
 
-Run unchanged upstream SQL against C++ DuckDB 1.5.6 and Rust. Keep missing-service
+Run unchanged upstream SQL against C++ DuckDB 2.0.1 and Rust, and the upstream C++ unit tests
+that drive the file systems against Rust. Keep missing-service
 prerequisites explicit; skips do not qualify a feature. Add differential controls
 for auth, scope, cancellation, transactions and errors where applicable. Use local emulator/disposable-service
 integration in addition to protocol fixtures, as authorized by the owner on
@@ -24,7 +27,8 @@ No new C/C++ dependencies, binary adapters, default-off gates or public plugin A
 
 ## Status
 
-Contract recorded; not a claim that new functionality passes acceptance.
+Of the 148 SQL files, 137 pass on both engines, and the same nine fail and two are skipped on
+both. Live AWS, GCS and R2 accounts were not used and remain unverified.
 
 ## Bundled-loading source milestone
 

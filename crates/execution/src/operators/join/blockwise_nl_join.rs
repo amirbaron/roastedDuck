@@ -76,6 +76,9 @@ impl PhysicalOperator for PhysicalBlockwiseNLJoin {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }
@@ -95,10 +98,11 @@ impl PhysicalOperator for PhysicalBlockwiseNLJoin {
         true
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("Join Type".to_owned(), self.join_type.name().to_owned());
         result.insert("Condition".to_owned(), self.condition.name());
+        crate::operator::set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -269,6 +273,10 @@ pub struct BlockwiseNLJoinState {
 impl Operator for PhysicalBlockwiseNLJoin {
     type Global = SinkState;
     type Local = BlockwiseNLJoinState;
+
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
 
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal(

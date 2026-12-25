@@ -1,0 +1,138 @@
+# name: conformance/regressions/parquet_null_runs.test
+# description: NULL rows of Parquet columns are read as such wherever a run starts and ends.
+# group: [regressions]
+
+require parquet
+
+statement ok
+CREATE TABLE t AS SELECT i, CASE WHEN i % 200 >= 63 THEN i END a, CASE WHEN i % 131 < 65 THEN 's' || (i % 50) END s,
+	CASE WHEN i % 64 = 63 THEN i % 2 = 0 END b, NULL::VARCHAR e, CASE WHEN i // 700 % 2 = 0 THEN i / 4 END d,
+	CASE WHEN i % 3 > 0 THEN [i, NULL] END l
+FROM range(20000) r(i);
+
+statement ok
+COPY t TO '{TEST_DIR}/null_runs.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 3000);
+
+query I
+SELECT count(*) FROM (FROM t EXCEPT ALL FROM '{TEST_DIR}/null_runs.parquet');
+----
+0
+
+query IIIII
+SELECT count(a), count(s), count(b), count(e), count(d) FROM '{TEST_DIR}/null_runs.parquet';
+----
+13700	9945	312	0	10200
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM t WHERE i % 777 > 700 EXCEPT ALL SELECT * FROM '{TEST_DIR}/null_runs.parquet' WHERE i % 777 > 700
+);
+----
+0
+
+statement ok
+COPY t TO '{TEST_DIR}/null_runs.parquet' (FORMAT PARQUET, PARQUET_VERSION v2);
+
+query I
+SELECT count(*) FROM (FROM t EXCEPT ALL FROM '{TEST_DIR}/null_runs.parquet');
+----
+0
+
+query IIIII
+SELECT count(a), count(s), count(b), count(e), count(d) FROM '{TEST_DIR}/null_runs.parquet';
+----
+13700	9945	312	0	10200
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM t WHERE i % 777 > 700 EXCEPT ALL SELECT * FROM '{TEST_DIR}/null_runs.parquet' WHERE i % 777 > 700
+);
+----
+0
+
+statement ok
+COPY t TO '{TEST_DIR}/null_runs.parquet' (FORMAT PARQUET, DICTIONARY_SIZE_LIMIT 1);
+
+query I
+SELECT count(*) FROM (FROM t EXCEPT ALL FROM '{TEST_DIR}/null_runs.parquet');
+----
+0
+
+query IIIII
+SELECT count(a), count(s), count(b), count(e), count(d) FROM '{TEST_DIR}/null_runs.parquet';
+----
+13700	9945	312	0	10200
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM t WHERE i % 777 > 700 EXCEPT ALL SELECT * FROM '{TEST_DIR}/null_runs.parquet' WHERE i % 777 > 700
+);
+----
+0
+
+statement ok
+COPY t TO '{TEST_DIR}/null_runs.parquet' (FORMAT PARQUET, PARQUET_VERSION v2, DICTIONARY_SIZE_LIMIT 1, ROW_GROUP_SIZE 5000);
+
+query I
+SELECT count(*) FROM (FROM t EXCEPT ALL FROM '{TEST_DIR}/null_runs.parquet');
+----
+0
+
+query IIIII
+SELECT count(a), count(s), count(b), count(e), count(d) FROM '{TEST_DIR}/null_runs.parquet';
+----
+13700	9945	312	0	10200
+
+query I
+SELECT count(*) FROM (
+	SELECT * FROM t WHERE i % 777 > 700 EXCEPT ALL SELECT * FROM '{TEST_DIR}/null_runs.parquet' WHERE i % 777 > 700
+);
+----
+0
+
+# a NULL of one vector says nothing about the same row of the next
+statement ok
+CREATE TABLE g AS SELECT i, CASE WHEN i >= 2048 OR i % 5 > 0 THEN ('POINT(' || i || ' 1)')::GEOMETRY END g,
+	{'a': CASE WHEN i >= 2048 OR i % 7 > 0 THEN ('POINT(' || i || ' 1)')::GEOMETRY END} s
+FROM range(10000) r(i);
+
+foreach size 1 1000000
+
+statement ok
+COPY g TO '{TEST_DIR}/null_runs_geometry.parquet' (FORMAT PARQUET, DICTIONARY_SIZE_LIMIT ${size});
+
+query III
+SELECT count(g), count(s.a), count(*) FROM '{TEST_DIR}/null_runs_geometry.parquet';
+----
+9590	9707	10000
+
+query I
+SELECT count(*) FROM (FROM g EXCEPT ALL FROM '{TEST_DIR}/null_runs_geometry.parquet');
+----
+0
+
+endloop
+
+# columns that are NULL in all or some row groups, on their own and in a struct
+statement ok
+CREATE TABLE n AS SELECT i, NULL::INTEGER a, CASE WHEN i >= 4096 THEN i END b, {'x': NULL::VARCHAR, 'y': i} s,
+	CASE WHEN i % 2 = 0 THEN {'x': NULL::DOUBLE} END t, NULL::GEOMETRY g, NULL::INTEGER[] l
+FROM range(9000) r(i);
+
+statement ok
+COPY n TO '{TEST_DIR}/null_groups.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048);
+
+query IIIIIII
+SELECT count(a), count(b), count(s.x), count(s.y), count(t), count(g), count(l) FROM '{TEST_DIR}/null_groups.parquet';
+----
+0	4904	0	9000	4500	0	0
+
+query I
+SELECT count(*) FROM (FROM n EXCEPT ALL FROM '{TEST_DIR}/null_groups.parquet');
+----
+0
+
+query III
+SELECT count(*), min(i), max(b) FROM '{TEST_DIR}/null_groups.parquet' WHERE a IS NULL AND (b IS NULL OR b % 1000 = 1) AND s.x IS NULL;
+----
+4100	0	8001

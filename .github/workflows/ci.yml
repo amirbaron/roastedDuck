@@ -1,9 +1,14 @@
 name: Source checks
 on:
   push:
-    branches: [main, v1.5-variegata, amirbaron/rust-duckdb-port]
+    branches: [main, v1.5-variegata, v2.0-cyanoptera, amirbaron/rust-duckdb-port]
   pull_request:
   workflow_dispatch:
+    inputs:
+      corpus:
+        description: Run DuckDB's whole SQL corpus, too
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -22,9 +27,105 @@ jobs:
       - name: Install pinned Rust
         run: rustup show
       - name: Core regression tests
-        run: cargo test --locked -p roastedduck-common -p roastedduck-types -j 1
+        run: cargo test --locked --no-fail-fast -p roastedduck-common -p roastedduck-types -j 1
+      - name: Generated code is up to date
+        run: cargo run --locked -p codegen -j 1 -- --check
       - name: Shell source check
         run: cargo check --locked -p roastedduck-cli -j 1
+  crates:
+    # The parse tree, the parser, the catalog and storage: what the 2.0 port's fixes touch most
+    # and what their own tests (records frozen from C++ 2.0.1, WAL and checkpoint round trips)
+    # cover without a C++ build.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: rustup show
+      - name: Parser, parse tree, catalog and storage tests
+        run: >-
+          cargo test --locked --no-fail-fast -p roastedduck-parser -p roastedduck-ast -p roastedduck-catalog
+          -p roastedduck-storage -j 1 -- --test-threads=2
+  engine:
+    # The engine's own integration tests (the roastedduck crate): persistence, WAL and
+    # checkpoint round trips, deep statements on small stacks and worker threads, DDL/DML,
+    # aggregate identities and row-id gaps; then the sqllogictest regressions of
+    # conformance/regressions on roastedDuck alone. Release builds without LTO, as the stack
+    # budgets of the deep-statement tests are measured on release builds.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: rustup show
+      - name: Engine integration tests
+        run: >-
+          cargo test --locked --release --no-fail-fast -p roastedduck -j 2 --test persistence
+          --test deep_statements --test ddl_dml --test aggregate_identity --test rowid_gaps
+          -- --test-threads=2
+      - name: sqllogictest regressions (roastedDuck)
+        run: |
+          cargo build --locked --release -p slt -j 2
+          SLT=target/release/slt ENGINES=rust scripts/regressions.sh
+  corpus:
+    # DuckDB's sqllogictest corpus on roastedDuck alone: every file that conformance/passing.txt
+    # lists has to pass. Then the answers that depend on the platform, next to those of DuckDB's
+    # own release for it.
+    if: inputs.corpus
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      # Two files need more than 4 GB, in DuckDB as well.
+      SLT_MEMORY_LIMIT: 6GB
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: duckdb/duckdb
+          ref: 8d78114e90a53823803660bf821f6073ac87da8c # v2.0.1
+          path: duckdb
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup show
+      - name: Build the runner and the shell
+        id: build
+        run: cargo build --locked --release -p slt -p roastedduck-cli -j 2
+      - name: Answers that depend on the platform
+        run: python3 -I scripts/platform-answers.py --binary target/release/roastedDuck --out platform-answers
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-answers-${{ matrix.os }}
+          path: platform-answers/*.txt
+          retention-days: 14
+      - name: SQL corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          target/release/slt run --engine rust --root "$PWD/duckdb" --jobs 3 --timeout-secs 600 --out corpus.jsonl test > corpus.log 2>&1 || true
+          sed -n '/^group/,$p' corpus.log
+          # DuckDB's own Linux build fails these, too.
+          grep -vxFf conformance/failing-on-linux.txt conformance/passing.txt > linux.txt
+          target/release/slt ratchet check --full corpus.jsonl --list linux.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-${{ matrix.os }}
+          path: |
+            corpus.jsonl
+            corpus.log
+          retention-days: 14
   packaging:
     runs-on: ubuntu-24.04
     steps:

@@ -158,7 +158,7 @@ pub fn map_functions() -> ScalarFunctionSet {
     );
     function.null_handling = NullHandling::Special;
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// `cardinality(map)`: the number of entries.
@@ -178,10 +178,17 @@ pub fn cardinality_functions() -> ScalarFunctionSet {
         if input.argument_types.len() != 1 {
             return Err(Error::binder("Cardinality must have exactly one arguments"));
         }
-        if input.argument_types[0].id() != LogicalTypeId::Map {
-            return Err(Error::binder("Cardinality can only operate on MAPs"));
-        }
-        function.arguments[0] = input.argument_types[0].clone();
+        // 2.0.1's `CardinalityBind`: MAPs and LISTs, an ARRAY is read as a LIST.
+        let ty = &input.argument_types[0];
+        function.arguments[0] = match ty.id() {
+            LogicalTypeId::Map | LogicalTypeId::List => ty.clone(),
+            LogicalTypeId::Array => LogicalType::list(list_child_type(ty)?),
+            _ => {
+                return Err(Error::binder(
+                    "Cardinality can only operate on MAPs, LISTs and ARRAYs",
+                ));
+            }
+        };
         function.varargs = None;
         function.return_type = LogicalType::UBIGINT;
         Ok(None)
@@ -279,6 +286,10 @@ pub fn map_unpack_functions() -> Vec<ScalarFunctionSet> {
             },
         );
         function.null_handling = NullHandling::Special;
+        if field.is_some() {
+            // `map_keys` and `map_values` can throw (`SetFallible`); `map_entries` cannot.
+            function.set_fallible();
+        }
         let mut set = ScalarFunctionSet::new(name);
         set.add(function);
         sets.push(set);
@@ -293,18 +304,7 @@ fn key_positions(maps: &Vector, target: &Vector, count: usize) -> Result<Vector>
         .map(|(child, size)| (child.clone(), size))
         .ok_or_else(|| Error::internal("map function on a non-map vector"))?;
     let keys = struct_field(&child, 0, child_size)?;
-    let mut positions = Vector::flat(LogicalType::INTEGER, count.max(1));
-    list_search(
-        maps,
-        &keys,
-        child_size,
-        target,
-        count,
-        true,
-        false,
-        &mut positions,
-    )?;
-    Ok(positions)
+    list_search(maps, (&keys, child_size), target, count, true, false)
 }
 
 /// `map_extract(map, key)`: a list with the value of the key, or an empty list.
@@ -405,19 +405,46 @@ pub fn map_extract_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
 fn verify_map(map: &Vector, count: usize) -> Result<()> {
     let input = ListInput::new(map)?;
     let keys = struct_field(input.child, 0, input.child_size)?;
-    let key_keys = equality_keys(&keys, input.child_size)?;
+    // VARCHAR equality is bytewise. A sorted histogram can have millions
+    // of entries, so avoid a second encoded copy and an equally large hash
+    // set when the keys are already strictly increasing.
+    if keys.logical_type().id() == LogicalTypeId::Varchar {
+        return verify_keys(&input, count, &keys, |i| keys.string_bytes(i));
+    }
+    let encoded = equality_keys(&keys, input.child_size)?;
+    verify_keys(&input, count, &keys, |i| encoded.key(i))
+}
+
+fn verify_keys<'a>(
+    input: &ListInput<'_>,
+    count: usize,
+    keys: &Vector,
+    key: impl Fn(usize) -> &'a [u8],
+) -> Result<()> {
     for row in 0..count {
         let Some(entry) = input.get(row) else {
             continue;
         };
-        let mut unique: HashSet<&[u8]> = HashSet::new();
-        for key in entry.offset as usize..(entry.offset + entry.length) as usize {
-            if keys.is_null(key) {
+        let start = entry.offset as usize;
+        let end = start + entry.length as usize;
+        let mut previous = None;
+        let mut unique: Option<HashSet<&[u8]>> = None;
+        for i in start..end {
+            if keys.is_null(i) {
                 return Err(null_key());
             }
-            if !unique.insert(key_keys.key(key)) {
+            let current = key(i);
+            if unique.is_none() && previous.is_some_and(|last| last >= current) {
+                // At the first inversion, include every earlier key so a
+                // duplicate need not be adjacent to its first occurrence.
+                unique = Some((start..i).map(&key).collect());
+            }
+            if let Some(set) = &mut unique
+                && !set.insert(current)
+            {
                 return Err(duplicate_key());
             }
+            previous = Some(current);
         }
     }
     Ok(())
@@ -447,7 +474,7 @@ pub fn map_from_entries_functions() -> ScalarFunctionSet {
     );
     let mut set = ScalarFunctionSet::new("map_from_entries");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// DuckDB's `MapConcatBind`.

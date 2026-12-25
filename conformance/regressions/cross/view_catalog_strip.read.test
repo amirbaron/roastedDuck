@@ -1,0 +1,56 @@
+# name: conformance/regressions/cross/view_catalog_strip.read.test
+# description: Opens the file view_catalog_strip.write.test wrote (with either engine) under
+#              another alias: the views, from the checkpoint and from the WAL, stored their
+#              queries without their own catalog, so they still bind.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/view_catalog_strip.db' AS db2;
+
+query II
+SELECT view_name, trim(sql, chr(10)) FROM duckdb_views() WHERE database_name='db2' ORDER BY view_name;
+----
+v_base	CREATE VIEW v_base AS SELECT i FROM t;
+v_deferred	CREATE VIEW v_deferred AS SELECT i FROM t;
+v_full	CREATE VIEW v_full AS SELECT main.t.i, t.s.a FROM main.t;
+v_macro	CREATE VIEW v_macro AS SELECT main.twice(i) AS d, twice(i) AS e FROM t;
+v_nested	CREATE VIEW v_nested AS WITH c AS (SELECT * FROM t) SELECT (SELECT max(i) FROM s1.t) AS m, i FROM c;
+v_schema	CREATE VIEW s1.v_schema AS SELECT * FROM s1.t;
+
+query I
+SELECT * FROM db2.v_base;
+----
+42
+
+query II
+SELECT * FROM db2.v_full;
+----
+42	5
+
+query I
+SELECT * FROM db2.s1.v_schema;
+----
+84
+
+query II
+SELECT * FROM db2.v_macro;
+----
+84	84
+
+query II
+SELECT * FROM db2.v_nested;
+----
+84	42
+
+query I
+SELECT * FROM db2.v_deferred;
+----
+42
+
+statement ok
+DETACH db2;

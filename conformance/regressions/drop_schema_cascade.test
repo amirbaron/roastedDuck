@@ -1,0 +1,258 @@
+# name: conformance/regressions/drop_schema_cascade.test
+# description: DROP SCHEMA ... CASCADE drops each entry of the schema as DROP does
+#              (DuckCatalog::DropSchema -> CatalogSet::DropEntry -> DependencyManager::DropObject,
+#              which drops every dependent with its own DropEntry): what depends on an entry (also
+#              in other schemas), what it owns and a table's indexes go before it, so the WAL
+#              drops an index before its table. roastedDuck dropped the schema's entries one set
+#              at a time, tables before indexes, and every engine refused the WAL with
+#              "Index with name ... does not exist!" (re-review 4, N1). A rolled-back cascade
+#              keeps everything. conformance/regressions/cross/ has the other engine replay the
+#              WAL.
+#              Expectations are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/drop_schema_cascade.db' AS db;
+
+statement ok
+USE db;
+
+statement ok
+CREATE TABLE orders(id INT);
+
+statement ok
+INSERT INTO orders SELECT range FROM range(1000);
+
+statement ok
+CREATE SCHEMA sc;
+
+statement ok
+CREATE TABLE sc.t(i INT, j INT);
+
+statement ok
+CREATE INDEX ti ON sc.t(i);
+
+statement ok
+CREATE UNIQUE INDEX tj ON sc.t(j);
+
+statement ok
+INSERT INTO sc.t VALUES (1, 1), (2, 2);
+
+statement ok
+CREATE TABLE sc.p(id INT PRIMARY KEY);
+
+statement ok
+CREATE TABLE sc.c(id INT REFERENCES sc.p(id), k INT);
+
+statement ok
+CREATE INDEX ck ON sc.c(k);
+
+statement ok
+CREATE VIEW sc.v AS SELECT * FROM sc.t;
+
+statement ok
+CREATE MACRO sc.m(x) AS x + 1;
+
+statement ok
+CREATE MACRO sc.tm() AS TABLE SELECT 1 AS a;
+
+statement ok
+CREATE TYPE sc.mood AS ENUM ('a', 'b');
+
+statement ok
+CREATE TABLE sc.u(m sc.mood);
+
+statement ok
+CREATE TABLE feelings(m sc.mood, k INT);
+
+statement ok
+CREATE INDEX feelings_k ON feelings(k);
+
+statement ok
+CREATE SEQUENCE sc.s;
+
+statement ok
+CREATE TABLE sc.d(i INT DEFAULT nextval('sc.s'));
+
+statement ok
+CREATE SEQUENCE sc.os;
+
+statement ok
+ALTER SEQUENCE sc.os OWNED BY sc.t;
+
+# A rolled-back cascade keeps everything: the unique index still checks, and the owned sequence
+# still goes with its owner.
+statement ok
+BEGIN;
+
+statement ok
+DROP SCHEMA sc CASCADE;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'db';
+----
+1
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 'db' ORDER BY ALL;
+----
+ck
+feelings_k
+ti
+tj
+
+statement error
+INSERT INTO sc.t VALUES (3, 1);
+----
+<REGEX>:Constraint Error.*Duplicate key.*
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+c
+d
+feelings
+orders
+p
+t
+u
+
+# Left in the WAL, then replayed by this engine.
+statement ok
+CHECKPOINT db;
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+# The test configuration checkpoints at every commit (checkpoint_threshold 0b).
+statement ok
+SET checkpoint_threshold = '10GB';
+
+statement ok
+INSERT INTO orders VALUES (5000);
+
+statement ok
+DROP SCHEMA sc CASCADE;
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+orders
+
+# A schema created and dropped in one transaction. (Rows inserted in that transaction are left
+# out: C++ then fails the COMMIT, because a cascaded drop does not clear a table's local
+# storage, DuckSchemaEntry::OnDropEntry; roastedDuck commits.)
+statement ok
+BEGIN;
+
+statement ok
+CREATE SCHEMA staging;
+
+statement ok
+CREATE TABLE staging.load(k INT, v VARCHAR);
+
+statement ok
+CREATE INDEX load_k ON staging.load(k);
+
+statement ok
+DROP SCHEMA staging CASCADE;
+
+statement ok
+COMMIT;
+
+statement ok
+CREATE SCHEMA staging;
+
+statement ok
+CREATE TABLE staging.load(k INT, v VARCHAR);
+
+statement ok
+CREATE INDEX load_k ON staging.load(k);
+
+statement ok
+INSERT INTO staging.load VALUES (1, 'a');
+
+statement ok
+DROP SCHEMA staging CASCADE;
+
+statement ok
+INSERT INTO orders VALUES (5001);
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+PRAGMA enable_checkpoint_on_shutdown;
+
+statement ok
+SET checkpoint_threshold = '0b';
+
+statement ok
+ATTACH '__TEST_DIR__/drop_schema_cascade.db' AS db;
+
+query II
+SELECT count(*), sum(id) FROM db.orders;
+----
+1002	509501
+
+query T
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'db' ORDER BY ALL;
+----
+main
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'db' ORDER BY ALL;
+----
+orders
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'db';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_sequences() WHERE database_name = 'db';
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_functions() WHERE database_name = 'db' AND NOT internal;
+----
+0
+
+# The checkpoint and its reload.
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '__TEST_DIR__/drop_schema_cascade.db' AS db;
+
+query II
+SELECT count(*), sum(id) FROM db.orders;
+----
+1002	509501
+
+statement ok
+CREATE SCHEMA db.staging;
+
+statement ok
+CREATE TABLE db.staging.load(k INT);
+
+statement ok
+CREATE INDEX load_k ON db.staging.load(k);

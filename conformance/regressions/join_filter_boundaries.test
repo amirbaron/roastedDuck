@@ -1,0 +1,113 @@
+# name: conformance/regressions/join_filter_boundaries.test
+# description: Shared predicates, partial cast failures and NULL-extending joins
+# group: [regressions]
+
+statement ok
+SET threads=1
+
+statement ok
+SET operator_memory_limit='256KB'
+
+statement ok
+SET disabled_optimizers='cte_filter_pusher,build_side_probe_side'
+
+statement ok
+CREATE TABLE facts AS SELECT i AS k, repeat('x',64) AS payload FROM range(50000) t(i)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1),(3)) t(k)
+
+statement ok
+CREATE TABLE c AS SELECT * FROM (VALUES (3),(5)) t(k)
+
+# The two join orders have the same cost. Both small lookup tables
+# can publish before the shared scan, even beside a dependent build.
+query II
+EXPLAIN (ANALYZE, FORMAT JSON)
+WITH p AS MATERIALIZED (SELECT * FROM facts)
+SELECT count(*), sum(length(x.payload))
+FROM (SELECT p.* FROM p JOIN b USING(k)) x
+JOIN (SELECT p.* FROM p JOIN c USING(k)) y USING(k)
+----
+analyzed_plan	<REGEX>:(?s).*"Table": "[^"]*[.]facts"[^}]*"Dynamic Filters": "[^"]* OR [^"]*"[^}]*},\s*"intermediate_rows": 3,.*
+
+query II
+WITH p AS MATERIALIZED (SELECT * FROM facts)
+SELECT count(*), sum(length(x.payload))
+FROM (SELECT p.* FROM p JOIN b USING(k)) x
+JOIN (SELECT p.* FROM p JOIN c USING(k)) y USING(k)
+----
+1	64
+
+statement ok
+RESET operator_memory_limit
+
+statement ok
+SET disabled_optimizers='statistics_propagation,join_order,build_side_probe_side,compressed_materialization'
+
+statement ok
+CREATE TABLE nums AS SELECT k::BIGINT AS k
+FROM (VALUES (-129),(-128),(0),(127),(128),(NULL)) t(k), range(3000)
+
+statement ok
+CREATE TABLE lookup AS SELECT k::BIGINT AS k FROM (VALUES (-128),(127),(NULL)) t(k)
+
+# Two conversions produce new NULLs. They and the original NULL match
+# only when the join uses IS NOT DISTINCT FROM.
+query II
+SELECT count(*), count(n.k)
+FROM nums n JOIN lookup b ON TRY_CAST(n.k AS TINYINT)::BIGINT IS NOT DISTINCT FROM b.k
+----
+15000	12000
+
+query II
+SELECT count(*), count(n.k)
+FROM nums n JOIN lookup b ON TRY_CAST(n.k AS TINYINT)::BIGINT = b.k
+----
+6000	6000
+
+# The runtime predicate must keep a failing row for the ordinary CAST.
+statement error
+SELECT count(*) FROM nums n JOIN lookup b ON n.k::TINYINT = b.k::TINYINT
+----
+<REGEX>:Conversion Error:.*out of range.*
+
+# Do not turn late rows of a second group into unmatched NULL rows
+# by pushing an ORDER BY boundary through the null-supplying side.
+statement ok
+CREATE TABLE lhs AS SELECT i FROM range(400000) t(i)
+
+statement ok
+CREATE TABLE rhs AS SELECT i FROM range(-1,400000) t(i)
+
+query I
+SELECT lhs.i FROM lhs RIGHT JOIN rhs USING (i)
+ORDER BY lhs.i NULLS FIRST LIMIT 2
+----
+NULL
+0
+
+# Reordering a range comparison before <> also moves its filter index.
+statement ok
+SET nested_loop_join_threshold=0
+
+statement ok
+SET merge_join_threshold=1000000
+
+statement ok
+CREATE TABLE points AS SELECT i, i%2 AS grp FROM range(20) t(i)
+
+statement ok
+CREATE TABLE bounds AS SELECT * FROM (VALUES(3,5,0),(11,16,1)) t(lo,hi,grp)
+
+query II
+EXPLAIN ANALYZE SELECT count(*),sum(i)
+FROM points p JOIN bounds b ON p.grp<>b.grp AND p.i>=b.lo AND p.i<=b.hi
+----
+analyzed_plan	<REGEX>:(?s).*Piecewise Merge Join.*Dynamic Filters:.*i >= 3.*i <= 16.*
+
+query II
+SELECT count(*), sum(i) FROM points p JOIN bounds b
+ON p.grp<>b.grp AND p.i>=b.lo AND p.i<=b.hi
+----
+5	50

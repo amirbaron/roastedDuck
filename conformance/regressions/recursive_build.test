@@ -1,0 +1,38 @@
+# name: conformance/regressions/recursive_build.test
+# description: Recursive hash probes must execute a volatile build even for an empty final probe.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE SEQUENCE h START 1;
+
+query TI
+WITH RECURSIVE r(i,x) AS (
+ SELECT 0,NULL::BIGINT
+ UNION ALL
+ SELECT r.i+1,b.x FROM r JOIN (SELECT i k, nextval('h') x FROM range(100) s(i)) b ON b.k=r.i%100 WHERE r.i<3
+) SELECT list(x ORDER BY i),currval('h') FROM r;
+----
+[NULL, 1, 102, 203]	400
+
+statement ok
+CREATE SEQUENCE drain_sequence START 1;
+
+query III
+WITH RECURSIVE t(k,v,x) USING KEY(k) AS (
+ SELECT i,0,NULL::BIGINT FROM range(5000) r(i)
+ UNION ALL
+ SELECT n.k,n.v+1,b.x
+ FROM t n JOIN (SELECT i AS k,nextval('drain_sequence') AS x FROM range(5000) r(i)) b USING(k)
+ WHERE n.v<0
+)
+SELECT count(*),min(v),max(v) FROM t;
+----
+5000	0	0
+
+query I
+SELECT nextval('drain_sequence');
+----
+5001

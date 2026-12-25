@@ -20,7 +20,17 @@ pub(crate) fn is_ascii(bytes: &[u8]) -> bool {
 /// The number of code points (DuckDB's `Length`).
 #[inline]
 pub(crate) fn char_count(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&byte| byte & 0xc0 != 0x80).count()
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut continuations = 0;
+    for word in words {
+        let word = u64::from_ne_bytes(*word);
+        // The low bit of each byte that starts with 10; the product adds up the eight in its top byte.
+        let bits = (word >> 7) & !(word >> 6) & ONES;
+        continuations += (bits.wrapping_mul(ONES) >> 56) as usize;
+    }
+    continuations += rest.iter().filter(|&&byte| byte & 0xc0 == 0x80).count();
+    bytes.len() - continuations
 }
 
 /// The number of grapheme clusters (DuckDB's `GraphemeCount`).

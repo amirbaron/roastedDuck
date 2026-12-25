@@ -78,6 +78,14 @@ where
         }
     }
 
+    /// Takes the authenticated stream out of an idle connection, together with the bytes
+    /// already read from it: the caller speaks the protocol itself from here on.
+    #[doc(hidden)]
+    pub fn into_stream(self) -> (MaybeTlsStream<S, T>, BytesMut) {
+        let parts = self.stream.into_parts();
+        (parts.io, parts.read_buf)
+    }
+
     fn poll_response(
         &mut self,
         cx: &mut Context<'_>,

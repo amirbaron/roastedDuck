@@ -4,11 +4,12 @@
 
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::Arc;
 use std::time::Instant;
 
 use roastedduck::{
     Connection, Database, PendingExecutionResult, QueryResult, QueryResultMemoryType, Result, SqlStatement,
-    StatementReturnType, Value,
+    StatementReturnType, Streaming, Value,
 };
 use roastedduck_ast::{ExpressionType, QueryNodeKind, ShowType, SqlStatementKind, TableRefKind};
 use roastedduck_common::ByteString;
@@ -98,8 +99,28 @@ impl PromptContext for ConnectionPromptContext<'_> {
     fn setting(&mut self, name: &[u8]) -> Result<roastedduck_common::ByteString> {
         let conn = &mut *self.0;
         let human = |bytes: u64| bytes_to_human_readable(bytes, 1000);
+        // The connected database knows what is current there.
+        if conn.is_connected()
+            && let Some(query) = match name {
+                b"current_database" => Some("SELECT current_database()"),
+                b"current_schema" => Some("SELECT current_schema()"),
+                b"current_database_and_schema" => Some(
+                    "SELECT CASE WHEN current_schema() = 'main' THEN current_database() ELSE \
+                     current_database() || '.' || current_schema() END",
+                ),
+                _ => None,
+            }
+        {
+            return Ok(self.execute_sql(query.as_bytes()));
+        }
         let status = conn.database().memory_status();
         Ok(match name {
+            b"connect_name_prefix" | b"connect_display_prefix" => conn
+                .connected_to(name == b"connect_name_prefix")
+                .map_or_else(ByteString::new, |mut prefix| {
+                    prefix.push(b' ');
+                    prefix
+                }),
             b"memory_limit" => human(status.memory_limit).into(),
             b"memory_usage" => human(status.memory_usage).into(),
             b"swap_usage" => human(status.swap_usage).into(),
@@ -388,14 +409,14 @@ impl Timer {
         })
     }
 
-    fn end(timer: Option<Self>) {
+    fn end(timer: Option<Self>, digits: usize) {
         let Some(timer) = timer else {
             return;
         };
-        let real = timer.start.elapsed().as_millis() as f64 * 0.001;
+        let real = timer.start.elapsed().as_secs_f64();
         let (user, system) = resource_usage();
         ShellState::printf_stdout(format!(
-            "Run Time (s): real {real:.3} user {:.6} sys {:.6}\n",
+            "Run Time (s): real {real:.digits$} user {:.6} sys {:.6}\n",
             user - timer.user,
             system - timer.system
         ));
@@ -409,6 +430,7 @@ pub struct Shell {
     pub db: Option<Database>,
     pub conn: Option<Connection>,
     pub state: ShellState,
+    active_read_files: std::collections::HashSet<std::path::PathBuf>,
 }
 
 impl Shell {
@@ -417,6 +439,7 @@ impl Shell {
             db: None,
             conn: None,
             state,
+            active_read_files: Default::default(),
         }
     }
 
@@ -480,19 +503,27 @@ impl Shell {
             if flags == ShellOpenFlags::KeepAliveOnFailure {
                 self.connect(":memory:")?;
             } else {
+                self.state.exit_hint(1);
                 exit(1);
             }
+        }
+        if let Some(conn) = &mut self.conn {
+            conn.set_plan_presenter(Arc::clone(&self.state.plan_presenter) as _);
         }
         if let (Some(db), Some(conn)) = (&self.db, &mut self.conn)
             && let Err(error) = crate::extension::load_shell_extension(db, conn, &self.state.last_result)
         {
             self.state.print_database_error(error.to_bytes());
         }
+        self.execute_query("CALL add_grammar_extension('shell')");
+        if self.state.agent.active {
+            self.execute_query("SET errors_as_json=true");
+        }
         if self.state.safe_mode {
             self.execute_query("SET enable_external_access=false");
             self.execute_query("SET lock_configuration=true");
         }
-        if self.state.stdout_is_console {
+        if self.state.stdout_is_console || self.state.agent.active {
             self.execute_query("PRAGMA enable_progress_bar");
             self.execute_query("PRAGMA enable_print_progress_bar");
         }
@@ -555,7 +586,7 @@ impl Shell {
         };
         for row in 0..result.row_count() {
             let text = value_to_string(&result.value(0, row));
-            self.state.print(&text);
+            self.state.print_sql(&text);
             // A trailing `--` comment would swallow the semicolon.
             if text.contains("--") {
                 self.state.print("\n;\n");
@@ -605,7 +636,7 @@ impl Shell {
             let table = value_to_string(&result.value(0, row));
             let table_type = value_to_string(&result.value(1, row));
             let sql = value_to_string(&result.value(2, row));
-            self.state.print(ShellState::schema_line(&sql, ";\n"));
+            self.state.print_sql(ShellState::schema_line(&sql, ";\n"));
             if table_type != "table" {
                 continue;
             }
@@ -641,16 +672,22 @@ impl Shell {
         Ok(())
     }
 
-    /// Runs `statement` and returns its result: streaming unless `materialize`
-    /// (`Connection::SendQuery`). On a terminal with the progress bar on, the progress of
-    /// a long query is shown while it runs.
+    /// Runs `statement` and returns its result: unless `materialize`, a query that writes
+    /// nothing streams, and any other statement runs to completion
+    /// (`StreamsByDefault(..., reads_to_the_end = false)`: a renderer stops at its row cap
+    /// and a closed pipe stops the shell, so a stream is never read to its end). On a
+    /// terminal with the progress bar on, the progress of a long query is shown while it
+    /// runs.
     fn send_statement(&mut self, statement: SqlStatement, materialize: bool) -> Result<QueryResult> {
-        let Self { db, conn, state } = self;
+        let Self { db, conn, state, .. } = self;
         let Some(conn) = conn.as_mut() else {
             return Err(roastedduck::Error::internal_with_stack_trace(
                 "Attempted to dereference unique_ptr that is NULL!",
             ));
         };
+        if state.agent.active {
+            crate::agent::estimate(state, conn, &statement);
+        }
         let query = statement.query.clone();
         // A materialized result is buffer-managed, a streaming one is not
         // (`ShellState::ExecuteStatement`'s `QueryParameters`).
@@ -659,8 +696,13 @@ impl Shell {
         } else {
             QueryResultMemoryType::InMemory
         };
-        let pending = conn.pending_query_with(&query, statement, !materialize, memory_type)?;
-        if state.stdout_is_console
+        let stream = if materialize {
+            Streaming::Off
+        } else {
+            Streaming::ReadOnly
+        };
+        let pending = conn.pending_query_with(&query, statement, stream, memory_type)?;
+        if (state.stdout_is_console || state.agent.active)
             && let Some(wait_time) = progress_bar_wait_time(conn)
             // Direct statements such as SET never start a backend progress bar.
             && conn.client_handle().query_progress().percentage > -1.0
@@ -678,11 +720,47 @@ impl Shell {
             }
             display.finish(state, db.as_ref());
         }
-        conn.execute_pending(&pending)
+        conn.submit_pending(&pending)
     }
 
-    /// `UseDescribeRenderMode`: whether `statement` is `DESCRIBE table` or
-    /// `DESCRIBE query`, with the name to show.
+    /// `SetupPrettyExplain`: how an `EXPLAIN` that names no format shows its plan. On a
+    /// terminal it is colored, and an interactive session leaves out cheap operators, which
+    /// `.last` shows.
+    fn set_up_explain(&mut self, explain: &mut roastedduck_ast::ExplainStatement) -> Result<()> {
+        use roastedduck_ast::{ExplainFormat, ExplainType};
+        if explain.explain_type == ExplainType::ExplainSql || explain.explain_format != ExplainFormat::Default {
+            return Ok(());
+        }
+        if explain.explain_type == ExplainType::ExplainAnalyze
+            && !matches!(
+                self.conn()?.profiler_print_format(),
+                ExplainFormat::QueryTree | ExplainFormat::NoOutput
+            )
+        {
+            return Ok(());
+        }
+        if self.state.agent.active {
+            explain.explain_format = ExplainFormat::Compact;
+        } else if self.state.stdout_is_console {
+            if self.state.stdin_is_interactive {
+                self.conn()?.fold_plans();
+            }
+            explain.explain_format = ExplainFormat::ShellExplainPrinter;
+        }
+        Ok(())
+    }
+
+    /// `RenderedStatement`: the statement whose rows are shown. Of a statement that the
+    /// engine expands into several, only the last can return rows.
+    fn rendered_statement(statement: &mut SqlStatement) -> Option<&mut SqlStatement> {
+        match statement.kind {
+            SqlStatementKind::Multi(ref mut inner) => inner.last_mut(),
+            _ => Some(statement),
+        }
+    }
+
+    /// `UseDescribeRenderMode`: whether `statement` describes a table or query, with the name
+    /// to show. `SHOW name` may read a setting instead, which only its result tells.
     fn describe_table_name(statement: &SqlStatement) -> Option<roastedduck_common::ByteString> {
         let SqlStatementKind::Select(select) = &statement.kind else {
             return None;
@@ -698,32 +776,56 @@ impl Shell {
         let TableRefKind::Show(show) = &select_node.from_table.kind else {
             return None;
         };
-        if show.show_type != ShowType::Describe {
+        let shows_one = show.show_type == ShowType::Show && (!show.table_name().is_empty() || show.query.is_some());
+        if show.show_type != ShowType::Describe && !shows_one {
             return None;
         }
-        if !show.table_name.is_empty() {
-            return Some(show.table_name.clone());
+        if !show.table_name().clone().is_empty() {
+            return Some(show.table_name().clone().clone());
         }
         if let Some(query) = &show.query
             && let QueryNodeKind::Select(show_select) = &query.kind
             && let TableRefKind::BaseTable(base_table) = &show_select.from_table.kind
         {
-            return Some(base_table.table_name.clone());
+            return Some(base_table.table_name().clone().clone());
         }
         Some("Describe".into())
     }
 
+    /// Reports an error that DuckDB's shell does not catch, and exits.
+    pub fn fatal(&self, error: &roastedduck::Error) -> ! {
+        report_fatal(error);
+        self.state.exit_hint(1);
+        exit(1)
+    }
+
     /// `ExecuteStatement`: runs a statement and renders its result.
     pub fn execute_statement(&mut self, statement: SqlStatement) -> Result<SuccessState> {
-        if !statement.named_param_map.is_empty() {
+        // `has_anonymous_parameters`: positional parameters have no value to take; a named
+        // one may read the user variable of its name (DuckDB 2.0's `$name`).
+        if statement
+            .named_param_map
+            .iter_keys()
+            .any(|(name, _)| name.as_ref().first().is_some_and(u8::is_ascii_digit))
+        {
             self.print_database_error(
                 "Prepared statement parameters cannot be used directly\nTo use prepared statement parameters, use \
                  PREPARE to prepare a statement, followed by EXECUTE",
             );
             return Ok(SuccessState::Failure);
         }
+        self.state
+            .plan_presenter
+            .configure(self.state.safe_mode, self.state.stderr_is_console);
+        if matches!(
+            self.state.c_mode,
+            RenderMode::Duckbox | RenderMode::Describe | RenderMode::Explain
+        ) {
+            self.state.detect_dark_light_mode();
+        }
         let mut renderer = renderer_for(&self.state, self.state.c_mode);
         let materialize = renderer.require_materialized_result();
+        self.state.last_result.start_statement();
         let result = match self.send_statement(statement, materialize) {
             Ok(result) => result,
             Err(error) => {
@@ -731,6 +833,8 @@ impl Shell {
                 return Ok(SuccessState::Failure);
             }
         };
+        // Statements that have no plan, such as `SET`.
+        self.state.last_result.release_unreferenced();
         let (source, return_type) = match result {
             QueryResult::Materialized(result) => {
                 let return_type = result.return_type();
@@ -766,8 +870,14 @@ impl Shell {
         }
         if let ResultSource::Materialized(scanned) = &source {
             self.state.set_last_result(Some(scanned.clone()));
+            if self.state.c_mode == RenderMode::Describe && !describes_columns(&scanned.result) {
+                self.state.c_mode = self.state.mode;
+                renderer = renderer_for(&self.state, self.state.c_mode);
+            }
         }
-        self.render_query_result(renderer.as_mut(), source, PagerMode::Automatic)
+        let state = self.render_query_result(renderer.as_mut(), source, PagerMode::Automatic)?;
+        self.state.last_result_is_profiled = self.conn()?.profiled_latest_query();
+        Ok(state)
     }
 
     /// `ExecuteSQL`: runs every statement of `sql`, stopping at the first that fails.
@@ -775,7 +885,7 @@ impl Shell {
         let sql = sql.as_ref();
         // DuckDB dereferences the connection outside its error handling.
         if let Err(error) = self.conn() {
-            fatal(&error);
+            self.fatal(&error);
         }
         match self.execute_sql_statements(sql) {
             Ok(state) => state,
@@ -787,13 +897,20 @@ impl Shell {
     }
 
     fn execute_sql_statements(&mut self, sql: &[u8]) -> Result<SuccessState> {
-        let statements = self.conn()?.parse_statements_bytes(sql)?;
-        for statement in statements {
+        // Unlike execution errors, parse errors are rendered by the shell,
+        // independently of the engine setting errors_as_json.
+        let agent = self.state.agent.active;
+        let render = |error: roastedduck::Error| {
+            if agent { error.into_json() } else { error.with_query_context_bytes(sql) }
+        };
+        let mut statements = self.conn()?.iterate_statements(sql).map_err(render)?;
+        while let Some(mut statement) = statements.next_statement_to_run(self.conn()?).map_err(render)? {
             // The statement's text, without leading whitespace.
             let start = usize::try_from(statement.location).unwrap_or(0);
             let length = usize::try_from(statement.length).unwrap_or(0);
-            let text = sql
-                .get(start..(start + length).min(sql.len()))
+            let query = if statement.query.is_empty() { sql } else { statement.query.as_bytes() };
+            let text = query
+                .get(start..start.saturating_add(length).min(query.len()))
                 .unwrap_or_default();
             let text = &text[text.iter().take_while(|byte| is_space(**byte)).count()..];
             if self.state.has_flag(ShellFlag::Echo) {
@@ -803,16 +920,21 @@ impl Shell {
                 ));
             }
             self.state.c_mode = self.state.mode;
-            if statement.statement_type() == roastedduck::StatementType::ExplainStatement {
+            let mut rendered = Self::rendered_statement(&mut statement);
+            if let Some(SqlStatementKind::Explain(explain)) = rendered.as_mut().map(|rendered| &mut rendered.kind) {
                 self.state.c_mode = RenderMode::Explain;
+                self.set_up_explain(explain)?;
             }
             if self.state.mode == RenderMode::Duckbox
-                && let Some(name) = Self::describe_table_name(&statement)
+                && let Some(name) = rendered.and_then(|rendered| Self::describe_table_name(rendered))
             {
                 self.state.describe_table_name = name;
                 self.state.c_mode = RenderMode::Describe;
             }
             let rc = self.execute_statement(statement)?;
+            if self.state.agent.active {
+                crate::printer::flush_stdout();
+            }
             if rc != SuccessState::Success {
                 return Ok(rc);
             }
@@ -827,7 +949,7 @@ impl Shell {
         query: impl AsRef<[u8]>,
         pager: PagerMode,
     ) -> Result<SuccessState> {
-        let mut statements = match self.conn()?.parse_statements_bytes(query.as_ref()) {
+        let mut statements = match self.conn()?.extract_statements_to_run(query.as_ref()) {
             Ok(statements) => statements,
             Err(error) => {
                 self.print_database_error(error.to_bytes());
@@ -860,11 +982,32 @@ impl Shell {
         source: ResultSource,
         pager_overwrite: PagerMode,
     ) -> Result<SuccessState> {
+        let stream = match &source {
+            ResultSource::Stream(stream) => Some(stream.id()),
+            ResultSource::Materialized(_) => None,
+        };
+        let rendered = self.render_source(renderer, source, pager_overwrite);
+        // A value that cannot be printed leaves the rest of the result unread.
+        if let (Err(_), Some(id), Some(conn)) = (&rendered, stream, self.conn.as_mut()) {
+            conn.close_query(id);
+        }
+        rendered
+    }
+
+    fn render_source(
+        &mut self,
+        renderer: &mut dyn ShellRenderer,
+        source: ResultSource,
+        pager_overwrite: PagerMode,
+    ) -> Result<SuccessState> {
         let mut result = RenderingQueryResult::new(source);
         self.conn()?;
         let (Some(conn), state) = (self.conn.as_mut(), &mut self.state) else {
             return Ok(SuccessState::Failure);
         };
+        if renderer.prints_sql() {
+            state.detect_dark_light_mode();
+        }
         renderer.analyze(state, &mut result, conn)?;
         if interrupt::seen_interrupt() {
             return Ok(SuccessState::Failure);
@@ -877,7 +1020,7 @@ impl Shell {
             pager = PagerMode::On;
         }
         let pager_started = pager == PagerMode::On && state.setup_pager();
-        let mut out = StatePrintStream::new(state.out.clone());
+        let mut out = StatePrintStream::new(state);
         let rendered = renderer.render_query_result(&mut out, state, &mut result, conn);
         if pager_started {
             state.finish_pager();
@@ -920,7 +1063,7 @@ impl Shell {
             } else if z == b"-ascii" {
                 self.state
                     .print_err("-ascii mode is no longer supported for .import");
-                exit(1);
+                return Ok(false);
             } else if z == b"-csv" {
                 "read_csv".clone_into(&mut function);
             } else if z == b"-parquet" {
@@ -1119,18 +1262,23 @@ impl Shell {
             self.state.print_err(".read cannot be used in -safe mode\n");
             return false;
         }
-        let path = roastedduck_function::file_system::native_path(file).ok();
-        let opened = path
-            .as_ref()
-            .and_then(|path| std::fs::metadata(path).ok())
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|_| path.as_ref().and_then(|path| File::open(path).ok()));
-        let Some(handle) = opened else {
+        let opened = roastedduck_function::file_system::native_path(file)
+            .ok()
+            .and_then(|path| path.canonicalize().ok())
+            .filter(|path| path.is_file())
+            .and_then(|path| File::open(&path).ok().map(|file| (path, file)));
+        let Some((path, handle)) = opened else {
             self.state.print_err(roastedduck_common::byte_format!(
                 "Error: cannot open \"{file}\"\n"
             ));
             return false;
         };
+        if !self.active_read_files.insert(path.clone()) {
+            self.state.print_err(roastedduck_common::byte_format!(
+                "Error: recursive .read of \"{file}\"\n"
+            ));
+            return false;
+        }
         let saved_input = std::mem::replace(
             &mut self.state.input,
             Input::Reader(BufReader::new(Box::new(handle))),
@@ -1139,6 +1287,7 @@ impl Shell {
         let rc = self.process_input(InputMode::File);
         self.state.input = saved_input;
         self.state.lineno = saved_lineno;
+        self.active_read_files.remove(&path);
         rc == 0
     }
 
@@ -1147,22 +1296,33 @@ impl Shell {
         let args: Vec<ByteString> = args.iter().map(|arg| arg.as_ref().into()).collect();
         let mut name: Option<&[u8]> = None;
         let mut debug = false;
-        let mut mode = RenderMode::Semi;
+        let mut format = true;
+        const USAGE: &str = "Usage: .schema ?--indent|--no-indent? ?LIKE-PATTERN?\n";
         for arg in &args[1..] {
-            if option_match_bytes(arg, b"indent") {
-                mode = RenderMode::Pretty;
+            if option_match_bytes(arg, b"indent") || option_match_bytes(arg, b"format") {
+                format = true;
+            } else if option_match_bytes(arg, b"no-indent") || option_match_bytes(arg, b"no-format") {
+                format = false;
             } else if option_match_bytes(arg, b"debug") {
                 debug = true;
+            } else if arg.as_bytes().starts_with(b"-") {
+                self.state.print_err(roastedduck_common::byte_format!("Error: unknown option \"{arg}\"\n"));
+                self.state.print_err(USAGE);
+                return Ok(false);
             } else if name.is_none() {
                 name = Some(arg.as_bytes());
             } else {
-                self.state.print_err("Usage: .schema ?--indent? ?LIKE-PATTERN?\n");
+                self.state.print_err(USAGE);
                 return Ok(false);
             }
         }
-        let mut renderer = renderer_for(&self.state, mode);
+        let mut renderer = renderer_for(&self.state, RenderMode::Semi);
         renderer.settings_mut().show_header = false;
-        let mut select = ByteString::from("SELECT sql FROM sqlite_master WHERE ");
+        let mut select = ByteString::from(if format {
+            "SELECT duckdb_format_sql(sql) FROM sqlite_master WHERE "
+        } else {
+            "SELECT sql FROM sqlite_master WHERE "
+        });
         if let Some(name) = name {
             let glob = name.iter().any(|c| matches!(c, b'*' | b'?' | b'['));
             select += if name.contains(&b'.') {
@@ -1358,7 +1518,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             values.insert((index + 1).to_string(), Value::try_varchar(&value)?);
         }
         let mut names = Vec::new();
-        match self.conn()?.execute_prepared(&prepared, &values, false) {
+        match self.conn()?.execute_prepared(&prepared, &values, Streaming::Off) {
             Ok(QueryResult::Materialized(result)) => {
                 for row in 0..result.row_count() {
                     names.push(value_to_string(&result.value(0, row)));
@@ -1505,7 +1665,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         }
         let timer = Timer::begin(self.state.enable_timer);
         let success = self.execute_sql(sql);
-        Timer::end(timer);
+        Timer::end(timer, self.state.timer_digits);
         if success != SuccessState::Success {
             return 1;
         }
@@ -1529,7 +1689,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         } else {
             let timer = Timer::begin(self.state.enable_timer);
             let result = self.execute_sql(sql);
-            Timer::end(timer);
+            Timer::end(timer, self.state.timer_digits);
             if result == SuccessState::Failure && bail {
                 return 1;
             }
@@ -1552,7 +1712,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
                 self.generate_prompt()
             };
             let mut completion = |line: &[u8]| linenoise_completion(self.conn.as_mut(), line);
-            let line = crate::linenoise::linenoise(&prompt, Some(&mut completion))?;
+            let line = crate::linenoise::linenoise(&prompt, Some(&mut completion), self.state.auto_format)?;
             return Some(line);
         }
         // Without the line editor: print the prompt and read a line.
@@ -1572,7 +1732,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         let generated = self
             .conn()
             .and_then(|conn| prompt.generate_prompt(&mut ConnectionPromptContext(conn)));
-        generated.unwrap_or_else(|error| fatal(&error))
+        generated.unwrap_or_else(|error| self.fatal(&error))
     }
 
     /// `Prompt::PrintPrompt` of the main prompt.
@@ -1583,7 +1743,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             prompt.print_prompt(&mut ConnectionPromptContext(conn), &out, PrintOutput::Stdout)
         });
         if let Err(error) = printed {
-            fatal(&error);
+            self.fatal(&error);
         }
     }
 
@@ -1657,8 +1817,8 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
                         self.add_history(&line);
                     }
                     let rc = self.do_meta_command_bytes(&line);
-                    if rc == 2 {
-                        // Exit requested.
+                    if rc == 2 || self.state.exit_status.is_some() {
+                        // A nested .read can request an exit across input scopes.
                         break;
                     } else if rc != 0 {
                         err_count += 1;
@@ -1842,7 +2002,7 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             state.out.replace(OutputTarget::Pipe { child, stdin });
         } else {
             let Some(target) = state.open_output_file(&file) else {
-                if file == "off" {
+                if file != "off" {
                     state.print_err(roastedduck_common::byte_format!(
                         "Error: cannot write to \"{file}\"\n"
                     ));
@@ -1875,8 +2035,56 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
         SuccessState::Success
     }
 
-    /// `RenderLastResult` (`.last`): the last result again, without limits.
+    /// `RenderExpandedQueryTree`: the last profile with every operator, on a terminal. False
+    /// if there is none.
+    fn render_last_profile(&mut self) -> Result<bool> {
+        if !self.state.stdout_is_console {
+            return Ok(false);
+        }
+        let Some(tree) = self.conn()?.last_profile_tree() else {
+            return Ok(false);
+        };
+        self.state.detect_dark_light_mode();
+        let text = crate::plan_presenter::highlighted(&tree);
+        let line_count = text.as_bytes().split(|&byte| byte == b'\n').count() - 1;
+        let pager = self
+            .state
+            .should_use_pager_for_size(line_count, tree.max_render_width)
+            && self.state.setup_pager();
+        self.state.print(text);
+        if pager {
+            self.state.finish_pager();
+        }
+        Ok(true)
+    }
+
+    /// `OpenProfileInBrowser` (`.web`).
+    pub fn open_profile_in_browser(&mut self) -> Result<MetadataResult> {
+        self.state
+            .plan_presenter
+            .configure(self.state.safe_mode, self.state.stderr_is_console);
+        match self.conn()?.open_last_profile() {
+            Ok(true) => Ok(MetadataResult::Success),
+            Ok(false) => {
+                self.state
+                    .print_err("No query profile available - run EXPLAIN ANALYZE first.\n");
+                Ok(MetadataResult::Fail)
+            }
+            Err(error) => {
+                self.state
+                    .print_err(format!("Failed to render profile: {error}\n"));
+                Ok(MetadataResult::Fail)
+            }
+        }
+    }
+
+    /// `RenderLastResult` (`.last`): the last result again, without limits. A query that was
+    /// profiled shows its profile. DuckDB also does so after later queries, whose results
+    /// `.last` cannot show then.
     pub fn render_last_result(&mut self) -> Result<MetadataResult> {
+        if self.state.last_result_is_profiled && self.render_last_profile()? {
+            return Ok(MetadataResult::Success);
+        }
         let Some(last_result) = self.state.last_result() else {
             return Ok(MetadataResult::Success);
         };
@@ -1893,6 +2101,12 @@ SELECT DISTINCT display_name FROM disambiguated ORDER BY display_name
             MetadataResult::Success
         })
     }
+}
+
+/// `ResultIsDescribeShaped`: whether the result has the columns that `DESCRIBE` returns.
+fn describes_columns(result: &roastedduck::MaterializedResult) -> bool {
+    let names = result.names();
+    names.len() == 6 && names[0].as_bytes() == b"column_name" && names[1].as_bytes() == b"column_type"
 }
 
 /// `linenoise_completion`: dot commands complete from their names, SQL from
@@ -1970,16 +2184,21 @@ fn progress_bar_wait_time(conn: &Connection) -> Option<std::time::Duration> {
 }
 
 /// An error DuckDB's shell does not catch: `main` reports it and exits with code 1.
-pub fn fatal(error: &roastedduck::Error) -> ! {
+fn report_fatal(error: &roastedduck::Error) {
     crate::printer::write_stderr(format!("Exited due to error: {error}").as_bytes());
+}
+
+/// Such an error where the shell's state is out of reach, on a terminal.
+pub fn fatal(error: &roastedduck::Error) -> ! {
+    report_fatal(error);
     exit(1)
 }
 
 /// The generic parameters of `.import` (an `unordered_map<string, string>`), iterated in
-/// libc++'s order.
+/// the platform's order.
 #[derive(Debug, Default)]
 struct GenericParameters {
-    order: roastedduck_common::libcxx::UnorderedOrder<ByteString>,
+    order: roastedduck_common::platform_order::UnorderedOrder<ByteString>,
     values: Vec<ByteString>,
 }
 
@@ -1988,7 +2207,7 @@ impl GenericParameters {
     fn set(&mut self, name: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
         let name = name.as_ref();
         let value = value.as_ref();
-        let hash = roastedduck_common::libcxx::string_hash(name);
+        let hash = roastedduck_common::platform_order::string_hash(name);
         let (inserted, index) = self.order.insert(hash, ByteString::from(name), |a, b| a == b);
         if inserted {
             self.values.push(ByteString::from(value));
@@ -2074,7 +2293,7 @@ pub fn parse_qualified_name_components(
 /// quoted arguments, and C escapes resolved outside single quotes.
 /// The shell tokenizer owns C-string argument bytes, including escape-decoded bytes.
 pub fn split_meta_command_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut args = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
     // Skip the initial dot.
     let mut pos = 1;
     while pos < bytes.len() {
@@ -2082,6 +2301,15 @@ pub fn split_meta_command_bytes(bytes: &[u8]) -> Vec<Vec<u8>> {
             pos += 1;
         }
         if pos >= bytes.len() {
+            break;
+        }
+        // Leave the system shell's quoting and pipelines intact. Resolve prefixes
+        // through the same command table as dispatch (including .sh).
+        if args.len() == 1
+            && let Ok(command) = metadata_command::find_metadata_command_bytes(&args[0])
+            && matches!(command.command, "shell" | "system")
+        {
+            args.push(bytes[pos..].to_vec());
             break;
         }
         let mut arg = Vec::new();

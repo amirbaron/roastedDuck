@@ -7,7 +7,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, St
 
 use super::BoundCastInfo;
 use super::decimal::{ToDecimal, to_decimal_kernel};
-use super::executor::{RowError, addressable, cast_rows, try_map_values, values_to_string};
+use super::executor::{addressable, cast_rows, try_cast_values, values_to_string};
 
 /// A numeric value that takes part in casts.
 pub trait CastNumber: NativeType + Copy {
@@ -149,121 +149,91 @@ macro_rules! small_int_to_float {
         }
     )*};
 }
-small_int_to_float!(i8, i16, i32, i64, u8, u16, u32, u64);
+small_int_to_float!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
 
-/// DuckDB's HUGEINT to DOUBLE conversion, which combines the two 64-bit halves (and so
-/// may round twice): `lower + upper * 2^64`, with a special case for small negatives.
+/// Convert all 128 bits in one rounding step. Splitting at bit 64
+/// loses low bits that decide which side of a midpoint the input lies on.
 pub fn i128_to_f64(value: i128) -> f64 {
-    let lower = value as u64;
-    let upper = (value >> 64) as i64;
-    if upper == -1 {
-        -((u64::MAX - lower) as f64) - 1.0
-    } else {
-        lower as f64 + upper as f64 * (u64::MAX as f64 + 1.0)
-    }
+    value as f64
 }
 
-/// DuckDB's UHUGEINT to DOUBLE conversion: `lower + upper * 2^64`.
 pub fn u128_to_f64(value: u128) -> f64 {
-    let lower = value as u64;
-    let upper = (value >> 64) as u64;
-    lower as f64 + upper as f64 * u64::MAX as f64
+    value as f64
 }
 
-impl TryCastTo<f64> for i128 {
-    fn try_cast_to(self) -> Option<f64> {
-        Some(i128_to_f64(self))
-    }
-}
-
-impl TryCastTo<f32> for i128 {
-    fn try_cast_to(self) -> Option<f32> {
-        // Through DOUBLE, like DuckDB.
-        Some(i128_to_f64(self) as f32)
-    }
-}
-
-impl TryCastTo<f64> for u128 {
-    fn try_cast_to(self) -> Option<f64> {
-        Some(u128_to_f64(self))
-    }
-}
-
-impl TryCastTo<f32> for u128 {
-    fn try_cast_to(self) -> Option<f32> {
-        Some(u128_to_f64(self) as f32)
-    }
-}
-
-/// Floating point to integer: the value must lie in `[min, max)` and is rounded half to
-/// even. Rounding can still reach `max`; the conversion then behaves like the reference
-/// build (arm64), which converts through a 32-bit register and truncates for 8/16-bit
-/// targets but saturates for wider ones.
+/// DuckDB rounds half to even before testing the integer range. Use
+/// exclusive upper bounds because large integer maxima round up in FLOAT.
 macro_rules! float_to_int {
-    ($float:ty => $($dst:ty: $min:expr, $max:expr, $via:ty);* $(;)?) => {$(
+    ($float:ty => $($dst:ty: $min:expr, $max:expr);* $(;)?) => {$(
         impl TryCastTo<$dst> for $float {
             #[inline]
             fn try_cast_to(self) -> Option<$dst> {
-                if !($min..$max).contains(&self) {
-                    return None;
-                }
-                Some(self.round_ties_even() as $via as $dst)
+                let rounded = self.round_ties_even();
+                ($min..$max).contains(&rounded).then_some(rounded as $dst)
             }
         }
     )*};
 }
 
 float_to_int!(f32 =>
-    i8: -128.0, 128.0, i32;
-    i16: -32768.0, 32768.0, i32;
-    i32: -2_147_483_648.0, 2_147_483_648.0, i32;
-    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0, i64;
-    u8: 0.0, 256.0, u32;
-    u16: 0.0, 65536.0, u32;
-    u32: 0.0, 4_294_967_296.0, u32;
-    u64: 0.0, 18_446_744_073_709_551_616.0, u64;
+    i8: -128.0, 128.0;
+    i16: -32768.0, 32768.0;
+    i32: -2_147_483_648.0, 2_147_483_648.0;
+    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0;
+    u8: 0.0, 256.0;
+    u16: 0.0, 65536.0;
+    u32: 0.0, 4_294_967_296.0;
+    u64: 0.0, 18_446_744_073_709_551_616.0;
 );
 
 float_to_int!(f64 =>
-    i8: -128.0, 128.0, i32;
-    i16: -32768.0, 32768.0, i32;
-    i32: -2_147_483_648.0, 2_147_483_648.0, i32;
-    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0, i64;
-    u8: 0.0, 256.0, u32;
-    u16: 0.0, 65536.0, u32;
-    u32: 0.0, 4_294_967_296.0, u32;
-    u64: 0.0, 18_446_744_073_709_551_615.0, u64;
+    i8: -128.0, 128.0;
+    i16: -32768.0, 32768.0;
+    i32: -2_147_483_648.0, 2_147_483_648.0;
+    i64: -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0;
+    u8: 0.0, 256.0;
+    u16: 0.0, 65536.0;
+    u32: 0.0, 4_294_967_296.0;
+    u64: 0.0, 18_446_744_073_709_551_616.0;
 );
 
-/// DuckDB's `ConvertFloatingToBigint` (after `nearbyint`).
+/// The caller supplies the rounded input for SQL casts. Native API
+/// conversions use truncation. The signed lower bound is representable
+/// and the upper bound is exclusive in both cases.
 pub fn f64_to_i128(value: f64) -> Option<i128> {
-    if !value.is_finite()
-        || value <= -170_141_183_460_469_231_731_687_303_715_884_105_728.0
-        || value >= 1.701_411_834_604_692_3e38
-    {
-        return None;
-    }
-    let magnitude = value.abs();
-    let two_64 = u64::MAX as f64;
-    let lower = (magnitude % two_64) as u64;
-    let upper = (magnitude / two_64) as i64;
-    let result = (i128::from(upper) << 64) | i128::from(lower);
-    Some(if value < 0.0 {
-        result.wrapping_neg()
-    } else {
-        result
-    })
+    let minimum = i128::MIN as f64;
+    (minimum..-minimum).contains(&value).then_some(value as i128)
 }
 
-/// DuckDB's `ConvertFloatingToUhugeint` (after `nearbyint`).
-pub fn f64_to_u128(value: f64) -> Option<u128> {
-    if !value.is_finite() || value < 0.0 || value >= 3.402_823_669_209_385e38 {
-        return None;
+/// The generic `InterpolateOperator::Operation`: `lo + (hi - lo) * d` in DOUBLE, with the
+/// reference build's fused multiply-add. The caller narrows the sum, not the displacement.
+#[inline]
+pub fn interpolate_f64(lo: f64, d: f64, hi: f64) -> f64 {
+    (hi - lo).mul_add(d, lo)
+}
+
+/// DuckDB's HUGEINT `InterpolateOperator` for fill, quantiles and MAD.
+pub fn interpolate_i128(lo: i128, d: f64, hi: i128) -> roastedduck_common::Result<i128> {
+    use roastedduck_common::Error;
+    let convert = |value: f64| {
+        f64_to_i128(value)
+            .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for HUGEINT")))
+    };
+    // Retain the exact base even when its delta is inexact in DOUBLE.
+    // If the endpoints span more than an i128, weight them separately.
+    if let Some(delta) = hi.checked_sub(lo) {
+        let offset = convert(delta as f64 * d)?;
+        lo.checked_add(offset).ok_or_else(|| {
+            Error::out_of_range(format!("Overflow in HUGEINT addition: {lo} + {offset}"))
+        })
+    } else {
+        convert((lo as f64).mul_add(1.0 - d, hi as f64 * d))
     }
-    let two_64 = u64::MAX as f64;
-    let lower = (value % two_64) as u64;
-    let upper = (value / two_64) as u64;
-    Some((u128::from(upper) << 64) | u128::from(lower))
+}
+
+pub fn f64_to_u128(value: f64) -> Option<u128> {
+    // The unsigned maximum rounds up to exactly 2^128 in binary64.
+    (0.0..u128::MAX as f64).contains(&value).then_some(value as u128)
 }
 
 impl TryCastTo<i128> for f64 {
@@ -411,11 +381,14 @@ where
     D: NativeType,
 {
     BoundCastInfo::new(|source, result, count, params| {
-        try_map_values::<S, D>(source, result, count, params, |value| {
-            value
-                .try_cast_to()
-                .ok_or_else(|| RowError::Invalid(out_of_range_message::<S, D>(value)))
-        })
+        try_cast_values(
+            source,
+            result,
+            count,
+            params,
+            S::try_cast_to,
+            out_of_range_message::<S, D>,
+        )
     })
 }
 
@@ -473,14 +446,14 @@ mod tests {
 
     #[test]
     fn float_to_int_matches_reference_rounding() {
-        assert_eq!(TryCastTo::<i8>::try_cast_to(127.6f32), Some(-128));
-        assert_eq!(TryCastTo::<i8>::try_cast_to(127.5f64), Some(-128));
-        assert_eq!(TryCastTo::<u8>::try_cast_to(255.7f64), Some(0));
-        assert_eq!(TryCastTo::<i32>::try_cast_to(2_147_483_647.6f64), Some(i32::MAX));
-        assert_eq!(TryCastTo::<u32>::try_cast_to(4_294_967_295.7f64), Some(u32::MAX));
+        assert_eq!(TryCastTo::<i8>::try_cast_to(127.6f32), None);
+        assert_eq!(TryCastTo::<i8>::try_cast_to(127.5f64), None);
+        assert_eq!(TryCastTo::<u8>::try_cast_to(255.7f64), None);
+        assert_eq!(TryCastTo::<i32>::try_cast_to(2_147_483_647.6f64), None);
+        assert_eq!(TryCastTo::<u32>::try_cast_to(4_294_967_295.7f64), None);
         assert_eq!(TryCastTo::<i32>::try_cast_to(2.5f64), Some(2));
         assert_eq!(TryCastTo::<i32>::try_cast_to(-2.5f64), Some(-2));
-        assert_eq!(TryCastTo::<u8>::try_cast_to(-0.5f64), None);
+        assert_eq!(TryCastTo::<u8>::try_cast_to(-0.5f64), Some(0));
         assert_eq!(TryCastTo::<i64>::try_cast_to(9.223_372_036_854_776e18_f64), None);
         assert_eq!(TryCastTo::<f32>::try_cast_to(1e39f64), None);
         assert!(TryCastTo::<f32>::try_cast_to(f64::NAN).is_some_and(f32::is_nan));

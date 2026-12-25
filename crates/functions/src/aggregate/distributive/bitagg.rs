@@ -5,10 +5,14 @@ use std::marker::PhantomData;
 use std::ops::{BitAnd, BitOr, BitXor};
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed, Unary,
+    UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
 use roastedduck_types::{LogicalType, NativeType, StringT, Vector};
 
+use crate::aggregate::stored::{Bytes, StoredKind};
 use crate::bitstring::{BitwiseOp, bitwise_in_place};
 
 /// An integer type the bitwise aggregates accept.
@@ -67,6 +71,21 @@ impl<T: Bits, const OP: u8> UnaryAggregate for BitAgg<T, OP> {
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
         Ok(*state)
     }
+
+    // 2.0.1 `BitState::STATE_TYPE = OptionalStateType<StateTypedValue<T, StateReturnType>>`.
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        Some(input.return_type.clone())
+    }
+
+    fn export_states(states: &StateExport<'_, Option<T>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| *state);
+        Ok(())
+    }
+
+    fn import_states(states: &mut StateImport<'_, Option<T>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| *state = Some(value));
+        Ok(())
+    }
 }
 
 /// The bitwise aggregates over BIT strings (DuckDB's `BitStringBitwiseOperation`).
@@ -75,10 +94,11 @@ struct BitStringAgg {
 }
 
 impl BitStringAgg {
-    fn offer(&self, state: &mut Option<Vec<u8>>, value: &[u8]) -> Result<()> {
+    fn offer(&self, state: &mut Option<Vec<u8>>, value: &[u8], memory: AggregateInput<'_>) -> Result<()> {
         if let Some(current) = state {
             bitwise_in_place(self.op, current, value)
         } else {
+            memory.charge(value.len())?;
             *state = Some(value.to_vec());
             Ok(())
         }
@@ -87,6 +107,7 @@ impl BitStringAgg {
 
 impl Aggregate for BitStringAgg {
     type State = Option<Vec<u8>>;
+    const CHARGES_HASH_TABLE_MEMORY: bool = true;
 
     fn initialize(&self) -> Self::State {
         None
@@ -95,7 +116,7 @@ impl Aggregate for BitStringAgg {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        memory: AggregateInput<'_>,
         states: &mut States<'_, Self::State>,
         count: usize,
     ) -> Result<()> {
@@ -109,15 +130,20 @@ impl Aggregate for BitStringAgg {
         };
         for row in 0..rows {
             if let Some(value) = values.get(row) {
-                self.offer(states.get(row), input.string_value(&value))?;
+                self.offer(states.get(row), input.string_value(&value), memory)?;
             }
         }
         Ok(())
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        memory: AggregateInput<'_>,
+    ) -> Result<()> {
         if let Some(value) = source {
-            self.offer(target, value)?;
+            self.offer(target, value, memory)?;
         }
         Ok(())
     }
@@ -136,6 +162,29 @@ impl Aggregate for BitStringAgg {
             result.set_null(row);
         }
         Ok(())
+    }
+
+    // 2.0.1: `BitStringBitwiseOperation` has the same optional state over `string_t`.
+    fn state_type(&self, _: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(LogicalType::BIT))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        Bytes::export(states, result, Option::as_ref)
+    }
+
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        Bytes::import(states, values, |state, value| *state = value)
     }
 }
 

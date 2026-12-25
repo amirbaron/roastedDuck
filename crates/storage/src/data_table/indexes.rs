@@ -15,14 +15,48 @@ use crate::index::conflict_manager::ConflictManager;
 use crate::index::table_index_list::ForeignKeyType;
 use crate::index::unbound_index::BufferedIndexReplay as Replay;
 use crate::index::{
-    Art, BoundIndex, BufferLoader, BufferPointer, IndexAppendMode, IndexConstraintType, IndexKeyExpressions,
-    IndexRemovalType, TableIndexList, VerifyExistenceType,
+    Art, BoundIndex, BufferLoader, BufferPointer, BuildOptions, IndexAppendMode, IndexBlocks,
+    IndexConstraintType, IndexId, IndexKeyExpressions, IndexRemovalType, TableIndexList, VerifyExistenceType,
 };
 use crate::table::{
     CollectionScanState, FetchType, RowGroup, RowGroupCollection, ScanFilterInfo, StorageIndex, TableScanType,
 };
 use crate::table_filter::TableFilterSet;
 use crate::transaction::{LocalStorage, LocalTableStorage, Transaction, TransactionData};
+
+/// How a vacuum treats a table's indexes when it moves row ids (DuckDB's
+/// `VacuumIndexStrategy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VacuumIndexStrategy {
+    /// The indexes cannot follow moved row ids, so no row id moves.
+    KeepRowIds,
+    /// The moved rows are deleted from every index under their old row ids and inserted
+    /// under their new ones (`VacuumIndexRemapper`, storage version v2.0.0).
+    Remap,
+    /// The indexes are built anew after the vacuum (`vacuum_rebuild_indexes`).
+    Rebuild,
+    /// The table has no indexes.
+    NoIndexes,
+}
+
+/// The rows a vacuum merge moved, for the indexes (`VacuumIndexRemapper`'s buffer): their
+/// indexed columns and their old and new row ids.
+#[derive(Debug, Default)]
+pub struct IndexRemap {
+    /// The table's indexed columns, sorted (`TableIndexList::InitializeIndexChunk`).
+    pub columns: Vec<usize>,
+    /// The moved rows, a chunk at a time.
+    pub rows: Vec<RemappedRows>,
+}
+
+/// A chunk of rows a vacuum merge moved.
+#[derive(Debug)]
+pub struct RemappedRows {
+    /// The indexed columns of the rows, in the order of [`IndexRemap::columns`].
+    pub keys: DataChunk,
+    pub old_row_ids: Vec<i64>,
+    pub new_row_ids: Vec<i64>,
+}
 
 /// Lazy ART reads use the same block manager as the table: checksum validation and
 /// decryption happen when it pins the persisted block, not during catalog loading.
@@ -113,7 +147,7 @@ impl TableIndexList {
             .find_foreign_key_index(keys, fk_type)
             .ok_or_else(|| Error::internal("no index enforces the foreign key"))?;
         let state = entry.lock();
-        let delete_entry = storage.and_then(|s| s.delete_indexes.find(entry.name()));
+        let delete_entry = storage.and_then(|s| s.delete_indexes.find_id(entry.id()));
         let delete_guard = delete_entry.as_ref().map(|e| e.lock());
         let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
         state
@@ -210,13 +244,28 @@ impl DataTable {
             io.buffer_manager().clone(),
             io.block_manager().block_size(),
         )?;
+        // New nodes use the layout of the database's storage version; an ART read from
+        // the file keeps the layout of its buffers (`GetNode256LeafSegmentSize`).
+        art.use_layout_of(io.storage_version())?;
         // A new ART has the storage version of its database, one read from the file the
         // version it was stored with (`ART::ART`).
-        art.set_storage_version(self.info().index_storage_version(name, io.storage_version()));
+        art.set_storage_version(
+            self.info()
+                .index_storage_version(name, io.storage_version().raw()),
+        );
         if io.file_block_manager().is_some() {
             art.set_buffer_loader(self.index_buffer_loader());
         }
         Ok(art)
+    }
+
+    /// Where a secondary index of this table is stored, if the database is in a file.
+    pub fn index_blocks(&self) -> Option<IndexBlocks> {
+        let io = self.io();
+        io.file_block_manager().map(|_| IndexBlocks {
+            buffer_manager: io.buffer_manager().clone(),
+            block_size: io.block_manager().block_size(),
+        })
     }
 
     fn index_buffer_loader(&self) -> Arc<dyn BufferLoader> {
@@ -246,7 +295,8 @@ impl DataTable {
         let Some(manager) = self.io().file_block_manager() else {
             return Ok(false);
         };
-        if info.allocator_infos.is_empty() {
+        // A read-only database cannot write the buffers: the index is built from the table.
+        if info.allocator_infos.is_empty() || manager.is_read_only() {
             return Ok(false);
         }
         let mut writer = crate::checkpoint::table_writer::BlockWriter::new(Arc::clone(manager));
@@ -254,22 +304,29 @@ impl DataTable {
         self.restore_index(index, &info)
     }
 
-    /// Loads an unbound expression index from native disk/WAL allocator buffers.
+    /// Loads an unbound index from native disk/WAL allocator buffers.
     pub fn restore_unbound_index(
         &self,
-        index: &mut Art,
+        index: &mut BoundIndex,
         unbound: &crate::index::UnboundIndex,
     ) -> Result<bool> {
         let Some(manager) = self.io().file_block_manager() else {
             return Ok(false);
         };
+        if manager.is_read_only() && unbound.has_wal_buffers() {
+            // Building an ART from the table gives the same index; another type may differ.
+            let (Some(_), Some((info, loader))) = (index.as_secondary(), unbound.wal_storage()) else {
+                return Ok(false);
+            };
+            index.load_from_storage(&info, loader)?;
+            unbound.apply_buffered_replays(index, &self.types())?;
+            return Ok(true);
+        }
         let mut writer = crate::checkpoint::table_writer::BlockWriter::new(Arc::clone(manager));
         let Some(info) = unbound.storage_for_binding(&mut writer)? else {
             return Ok(false);
         };
-        if !self.restore_index(index, &info)? {
-            return Ok(false);
-        }
+        index.load_from_storage(&info, self.index_buffer_loader())?;
         unbound.apply_buffered_replays(index, &self.types())?;
         Ok(true)
     }
@@ -300,7 +357,7 @@ impl DataTable {
         let name =
             roastedduck_common::byte_format!("{}_{}_{constraint_index}", constraint.name(), self.name());
         let mut art = self.new_art(&name, constraint, column_ids)?;
-        self.build_index(&Transaction::system(), &mut art, false)?;
+        self.build_index(&Transaction::system(), &mut art, false, &BuildOptions::default())?;
         self.add_index(art)
     }
 
@@ -330,8 +387,12 @@ impl DataTable {
 
     /// Adds a built index to the table (`DataTable::AddIndex`).
     pub fn add_index(&self, index: impl Into<BoundIndex>) -> Result<()> {
+        self.add_index_with_id(IndexId::internal(), index)
+    }
+
+    pub fn add_index_with_id(&self, id: IndexId, index: impl Into<BoundIndex>) -> Result<()> {
         self.check_main_table("add an index to")?;
-        self.indexes().add(index);
+        self.indexes().add_with_id(id, index);
         Ok(())
     }
 
@@ -347,7 +408,7 @@ impl DataTable {
     /// table's rows (`DataTableInfo::BindIndexes`).
     pub fn bind_indexes(
         &self,
-        bind: &mut dyn FnMut(&crate::index::UnboundIndex) -> Result<Art>,
+        bind: &mut dyn FnMut(&crate::index::UnboundIndex) -> Result<BoundIndex>,
     ) -> Result<()> {
         self.indexes().bind(bind)
     }
@@ -375,12 +436,41 @@ impl DataTable {
         index: impl Into<BoundIndex>,
         check_unique_name: bool,
     ) -> Result<()> {
+        let id = IndexId::internal();
+        self.build_and_add_index(
+            transaction,
+            index.into(),
+            id,
+            check_unique_name,
+            &BuildOptions::default(),
+        )
+    }
+
+    /// SQL checks names against the visible catalog, independently of
+    /// constraint names and storage that is pending removal on commit.
+    pub fn create_catalog_index(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        index: BoundIndex,
+        oid: u64,
+        options: &BuildOptions,
+    ) -> Result<()> {
+        self.build_and_add_index(transaction, index, IndexId::Catalog(oid), false, options)
+    }
+
+    fn build_and_add_index(
+        &self,
+        transaction: &Transaction,
+        mut index: BoundIndex,
+        id: IndexId,
+        check_unique_name: bool,
+        options: &BuildOptions,
+    ) -> Result<()> {
         // A commit appends rows and updates the published indexes under this lock.
         // Keep it until publication so no append can escape both the build scan
         // and the normal maintenance of the new index.
         let _append_lock = self.append_lock();
-        let mut index = index.into();
-        self.build_bound_index(transaction, &mut index, false)?;
+        self.build_bound_index(transaction, &mut index, false, options)?;
         self.check_main_table_for_index_creation()?;
         if check_unique_name && self.indexes().contains(index.name()) {
             return Err(Error::new_bytes(
@@ -389,18 +479,20 @@ impl DataTable {
                     .into_bytes(),
             ));
         }
-        self.indexes().add(index);
+        self.indexes().add_with_id(id, index);
         Ok(())
     }
 
     /// Fills `index` with the table's committed rows. With `reject_nulls` (ALTER TABLE
     /// ADD PRIMARY KEY), a NULL key is an error naming the index.
-    pub fn build_index(&self, transaction: &Transaction, index: &mut Art, reject_nulls: bool) -> Result<()> {
-        let columns = Self::index_columns(index.column_ids());
-        let name = index.name().clone();
-        self.scan_index_rows(transaction, &name, &columns, reject_nulls, &mut |chunk, rows| {
-            index.append(chunk, rows, &[], IndexAppendMode::Default)
-        })?;
+    pub fn build_index(
+        &self,
+        transaction: &Transaction,
+        index: &mut Art,
+        reject_nulls: bool,
+        options: &BuildOptions,
+    ) -> Result<()> {
+        self.fill_art(transaction, index, reject_nulls, options)?;
         index.vacuum()
     }
 
@@ -410,28 +502,38 @@ impl DataTable {
         transaction: &Transaction,
         index: &mut BoundIndex,
         reject_nulls: bool,
+        options: &BuildOptions,
     ) -> Result<()> {
-        let columns = Self::index_columns(index.column_ids());
-        let name = index.name().clone();
+        let secondary = match index {
+            BoundIndex::Art(art) => return self.build_index(transaction, art, reject_nulls, options),
+            BoundIndex::Secondary(secondary) => secondary,
+        };
+        let spec = secondary.spec();
+        let columns = Self::index_columns(&spec.column_ids);
+        let name = spec.name.clone();
+        secondary.begin_build();
+        // These deletes predate this index, so its normal MainIndex callback never observed
+        // them. Retain their old-visible keys, but register retirement before publishing the
+        // new index.
+        let mut retired = Vec::new();
         self.scan_index_rows(transaction, &name, &columns, reject_nulls, &mut |chunk, rows| {
-            index.append(chunk, rows, &[], IndexAppendMode::Default)?;
-            if let Some(secondary) = index.as_secondary_mut() {
-                // These deletes predate this index, so its normal MainIndex
-                // callback never observed them. Retain their old-visible keys,
-                // but register retirement before publishing the new index.
-                let positions = self.row_groups.committed_deleted_positions(rows)?;
-                if !positions.is_empty() {
-                    let retired = positions
-                        .iter()
-                        .map(|&position| rows[position as usize])
-                        .collect::<Vec<_>>();
-                    let selection = roastedduck_types::SelectionVector::new(positions);
-                    let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), retired.len());
-                    secondary.remove(&keys, &retired, IndexRemovalType::MainIndex)?;
-                }
+            secondary.append(chunk, rows)?;
+            let positions = self.row_groups.committed_deleted_positions(rows)?;
+            if !positions.is_empty() {
+                let rows: Vec<i64> = positions
+                    .iter()
+                    .map(|&position| rows[position as usize])
+                    .collect();
+                let selection = roastedduck_types::SelectionVector::new(positions);
+                let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), rows.len());
+                retired.push((keys, rows));
             }
             Ok(())
         })?;
+        secondary.finish_build(options)?;
+        for (keys, rows) in retired {
+            secondary.remove(&keys, &rows, IndexRemovalType::MainIndex)?;
+        }
         index.vacuum()
     }
 
@@ -455,9 +557,10 @@ impl DataTable {
         self.row_groups
             .initialize_scan(&mut state, &column_ids, &mut filters)?;
         let mut chunk = DataChunk::with_types(&types, STANDARD_VECTOR_SIZE);
+        let snapshot = transaction.oldest_active_snapshot(self.database());
         while self.row_groups.scan_all(
             TableScanType::OmitPermanentlyDeleted,
-            transaction.oldest_active_snapshot(),
+            snapshot,
             &mut state,
             &column_ids,
             &mut filters,
@@ -539,7 +642,7 @@ impl DataTable {
                             Error::new_bytes(
                                 ErrorKind::Internal,
                                 roastedduck_common::byte_format!(
-                                    "Failed to rebuild index '{}' after vacuum: {}",
+                                    "Failed to rebuild index \"{}\" after vacuum: {}",
                                     index.name(),
                                     error.raw_message_bytes()
                                 )
@@ -563,8 +666,85 @@ impl DataTable {
         }
     }
 
+    /// How a vacuum treats the table's indexes when it moves row ids
+    /// (`RowGroupCollection::GetVacuumIndexStrategy`).
+    pub fn vacuum_index_strategy(&self) -> VacuumIndexStrategy {
+        if self.can_vacuum_remap() {
+            VacuumIndexStrategy::Remap
+        } else if self.can_rebuild_indexes_after_vacuum() {
+            VacuumIndexStrategy::Rebuild
+        } else if !self.has_indexes() {
+            VacuumIndexStrategy::NoIndexes
+        } else {
+            VacuumIndexStrategy::KeepRowIds
+        }
+    }
+
+    /// `CanVacuumRemap`: row-id gaps are kept (v2.0.0) and every index is a bound ART
+    /// whose keys can be built again from column values (no legacy GEOMETRY keys).
+    fn can_vacuum_remap(&self) -> bool {
+        if !self.io().can_persist_row_id_gaps() || self.indexes().has_unbound() {
+            return false;
+        }
+        let entries = self.indexes().entries();
+        !entries.is_empty()
+            && entries.iter().all(|entry| {
+                entry.is_bound_in_duckdb()
+                    && entry
+                        .lock()
+                        .index
+                        .as_art()
+                        .is_some_and(|art| !art.has_legacy_geometry_key_types())
+            })
+    }
+
+    /// `CanRebuildExistingIndexesAfterVacuum`: `vacuum_rebuild_indexes` is set, the table
+    /// has at most that many rows, and all its indexes are bound. (DuckDB also requires
+    /// them to be ARTs; roastedDuck's secondary indexes rebuild as well.)
+    fn can_rebuild_indexes_after_vacuum(&self) -> bool {
+        let threshold = self.io().vacuum_rebuild_index_threshold();
+        if threshold == 0 || self.row_groups.total_rows() > threshold || self.indexes().has_unbound() {
+            return false;
+        }
+        let entries = self.indexes().entries();
+        !entries.is_empty() && entries.iter().all(|entry| entry.is_bound_in_duckdb())
+    }
+
+    /// `IndexEntry::RemapRowIds` for every index: the rows `remap` moved get their new row
+    /// ids. Per index, the old row ids are deleted first, so that a key whose row id moved
+    /// onto another moved row's old one does not collide; the new ones are inserted without
+    /// uniqueness checks (the rows were checked when they were appended).
+    pub(crate) fn remap_index_row_ids(&self, remap: &IndexRemap) -> Result<()> {
+        if remap.rows.is_empty() {
+            return Ok(());
+        }
+        let chunks: Vec<(DataChunk, &[i64], &[i64])> = remap
+            .rows
+            .iter()
+            .map(|rows| {
+                (
+                    self.index_table_chunk(&remap.columns, &rows.keys),
+                    rows.old_row_ids.as_slice(),
+                    rows.new_row_ids.as_slice(),
+                )
+            })
+            .collect();
+        for entry in self.indexes().entries() {
+            let mut state = entry.lock();
+            for (table_chunk, from, _) in &chunks {
+                state.index.as_art_mut().map_or(Ok(()), |art| art.delete(table_chunk, from))?;
+            }
+            for (table_chunk, _, to) in &chunks {
+                state
+                    .index
+                    .append(table_chunk, to, &[], IndexAppendMode::InsertDuplicates)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The distinct columns an index reads, sorted.
-    fn index_columns(column_ids: &[usize]) -> Vec<usize> {
+    pub(super) fn index_columns(column_ids: &[usize]) -> Vec<usize> {
         let mut columns = column_ids.to_vec();
         columns.sort_unstable();
         columns.dedup();
@@ -606,6 +786,9 @@ impl DataTable {
         columns: &[usize],
         row_ids: &[i64],
     ) -> Result<DataChunk> {
+        if let Some(rows) = collection.fetch_part_of_vector(columns, row_ids)? {
+            return Ok(rows);
+        }
         let column_ids: Vec<StorageIndex> = columns.iter().map(|&c| StorageIndex::from(c)).collect();
         let types: Vec<LogicalType> = columns.iter().map(|&c| self.columns[c].ty.clone()).collect();
         let mut result = DataChunk::with_types(&types, row_ids.len().max(1));
@@ -634,7 +817,7 @@ impl DataTable {
             let result = {
                 let mut state = entry.lock();
                 let delete_entry = if state.index.is_unique() {
-                    delete_indexes.and_then(|list| list.find(entry.name()))
+                    delete_indexes.and_then(|list| list.find_id(entry.id()))
                 } else {
                     None
                 };
@@ -706,7 +889,7 @@ impl DataTable {
                 continue;
             }
             let state = entry.lock();
-            let delete_entry = storage.and_then(|s| s.delete_indexes.find(entry.name()));
+            let delete_entry = storage.and_then(|s| s.delete_indexes.find_id(entry.id()));
             let delete_guard = delete_entry.as_ref().map(|e| e.lock());
             let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
             state
@@ -759,7 +942,9 @@ impl DataTable {
                     manager.add_index(entry.name());
                 }
                 let state = entry.lock();
-                let delete_entry = storage.as_ref().and_then(|s| s.delete_indexes.find(entry.name()));
+                let delete_entry = storage
+                    .as_ref()
+                    .and_then(|s| s.delete_indexes.find_id(entry.id()));
                 let delete_guard = delete_entry.as_ref().map(|e| e.lock());
                 let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
                 state
@@ -769,7 +954,7 @@ impl DataTable {
                     .verify_append(chunk, &delete_arts, Some(&mut manager))?;
             }
         }
-        let data = transaction.data();
+        let data = transaction.snapshot(self.database());
         let mut visible = |row_id: i64| self.row_groups.can_fetch(data, row_id).unwrap_or(false);
         manager.finalize(&mut visible);
         Ok(manager.conflicts())
@@ -779,7 +964,6 @@ impl DataTable {
     /// (`DataTable::VerifyForeignKeyConstraint`).
     pub(crate) fn verify_foreign_key(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         foreign_key: &BoundForeignKey,
         chunk: &DataChunk,
     ) -> Result<()> {
@@ -803,17 +987,19 @@ impl DataTable {
         let dst_chunk = DataChunk::new(vectors, count);
         let keys = &foreign_key.other_columns;
 
+        // Check the referenced table's own deletes, even when the two
+        // tables happen to have identically named indexes.
+        let other_local = local_storage.storage(other);
         let mut global = ConflictManager::scanning(verify_type, count, false);
         other
             .indexes()
-            .verify_foreign_key(storage, keys, &dst_chunk, &mut global)?;
-        let other_local = local_storage.storage(other);
+            .verify_foreign_key(other_local.as_deref(), keys, &dst_chunk, &mut global)?;
         let mut local = ConflictManager::scanning(verify_type, count, false);
         let local_error = match &other_local {
-            Some(other_local) => {
-                other_local
+            Some(sibling) => {
+                sibling
                     .append_indexes
-                    .verify_foreign_key(storage, keys, &dst_chunk, &mut local)?;
+                    .verify_foreign_key(other_local.as_deref(), keys, &dst_chunk, &mut local)?;
                 is_foreign_key_error(&local, is_append, count)
             }
             None => false,
@@ -845,12 +1031,7 @@ impl DataTable {
             return Err(message(&index_entry, conflict)?);
         };
         if local_error && global_error && is_append {
-            let conflict = match (global.has_conflicts(), local.has_conflicts()) {
-                (false, false) => Some(0),
-                (false, true) => local.first_invalid_index(count, false),
-                (true, false) => global.first_invalid_index(count, false),
-                (true, true) => (0..count).find(|&row| !global.is_hit(row) && !local.is_hit(row)),
-            };
+            let conflict = (0..count).find(|&row| !global.is_hit(row) && !local.is_hit(row));
             return match conflict {
                 Some(conflict) => Err(message(&index_entry, conflict)?),
                 None => Ok(()),
@@ -874,13 +1055,12 @@ impl DataTable {
     /// Verifies every append-side foreign key of `constraints` for `chunk`.
     pub(crate) fn verify_append_foreign_keys(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         constraints: &TableConstraints,
         chunk: &DataChunk,
     ) -> Result<()> {
         for foreign_key in &constraints.foreign_keys {
             if foreign_key.kind == ForeignKeyKind::Append {
-                Self::verify_foreign_key(local_storage, storage, foreign_key, chunk)?;
+                Self::verify_foreign_key(local_storage, foreign_key, chunk)?;
             }
         }
         Ok(())
@@ -890,13 +1070,12 @@ impl DataTable {
     /// `chunk` (`VerifyDeleteConstraints`).
     pub(crate) fn verify_delete_foreign_keys(
         local_storage: &LocalStorage,
-        storage: Option<&LocalTableStorage>,
         constraints: &TableConstraints,
         chunk: &DataChunk,
     ) -> Result<()> {
         for foreign_key in &constraints.foreign_keys {
             if foreign_key.kind == ForeignKeyKind::Delete {
-                Self::verify_foreign_key(local_storage, storage, foreign_key, chunk)?;
+                Self::verify_foreign_key(local_storage, foreign_key, chunk)?;
             }
         }
         Ok(())
@@ -956,7 +1135,7 @@ impl DataTable {
         if !self.has_indexes() {
             return Ok(());
         }
-        let columns = self.indexes().required_columns();
+        let columns = self.indexes().columns_for_removal(removal);
         let fetched = self.fetch_columns(&self.row_groups, &columns, row_ids)?;
         let table_chunk = self.index_table_chunk(&columns, &fetched);
         for entry in self.indexes().entries() {
@@ -1019,8 +1198,8 @@ impl DataTable {
         if !self.has_indexes() {
             return Ok(());
         }
-        let total = self.row_groups.total_rows();
-        let end = (row_start + count).min(total);
+        // The appended rows end before the next row id (`GetNextRowId`).
+        let end = (row_start + count).min(self.row_groups.next_row_id());
         let columns = self.indexes().required_columns();
         let mut start = row_start;
         while start < end {

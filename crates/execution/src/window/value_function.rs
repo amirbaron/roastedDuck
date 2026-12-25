@@ -7,13 +7,15 @@
 //! selection.
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::WindowFrame;
+use roastedduck_function::cast::numeric::{interpolate_f64, interpolate_i128};
 use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, LogicalTypeId, PhysicalType, SelectionVector, Vector};
 
 use super::WindowExpression;
 use super::aggregator::{evaluate_subframes, init_subframes};
-use super::boundaries_state::{FrameBounds, WindowBound, WindowBoundariesState, WindowInputExpression};
+use super::boundaries_state::{WindowBound, WindowBoundariesState, WindowInputExpression};
 use super::executor::EvaluateInput;
 use super::mask::{WindowMask, find_next_start, find_prev_start};
 use super::merge_sort_tree::WindowMergeSortTree;
@@ -63,7 +65,7 @@ pub(crate) struct ValueGlobalState {
 /// Per thread: the subframes for `EXCLUDE`.
 #[derive(Debug)]
 pub(crate) struct ValueLocalState {
-    frames: Vec<FrameBounds>,
+    frames: Vec<WindowFrame>,
 }
 
 /// Where each output row's value comes from.
@@ -107,27 +109,17 @@ impl Sources {
             };
             let defaults = vector.slice(&sel);
             scatter(&defaults, &mut result, &self.defaults)?;
-            // `scatter` only writes NULLs; the gathered rows were NULL before.
-            let validity = result.validity_mut();
-            for (row, &position) in self.defaults.iter().enumerate() {
-                if !defaults.is_null(row) {
-                    validity.set_valid(position as usize);
-                }
-            }
         }
         Ok(result)
     }
 }
 
-/// `left + right` or `left - right` with DuckDB's overflow errors.
-fn offset_row(lead: bool, left: i64, right: i64) -> Result<i64> {
+/// An unrepresentable LEAD/LAG target is outside the partition.
+fn offset_row(lead: bool, row: i64, offset: i64) -> i64 {
     if lead {
-        left.checked_add(right)
-            .ok_or_else(|| Error::out_of_range(format!("Overflow in addition of INT64 ({left} + {right})!")))
+        row.saturating_add(offset)
     } else {
-        left.checked_sub(right).ok_or_else(|| {
-            Error::out_of_range(format!("Overflow in subtraction of INT64 ({left} - {right})!"))
-        })
+        row.saturating_sub(offset)
     }
 }
 
@@ -349,7 +341,7 @@ impl ValueExecutor {
 
         if let (Some(row_tree), Some(value_tree)) = (&global.row_tree, &global.value_tree) {
             local.frames.truncate(1);
-            local.frames.resize(1, FrameBounds::default());
+            local.frames.resize(1, WindowFrame::default());
             for i in 0..count {
                 let row = row_idx + i;
                 let mut offset = 1;
@@ -362,10 +354,21 @@ impl ValueExecutor {
                 }
                 // (1) the ROW_NUMBER of the own row, (2) shifted by the offset,
                 // (3) the row at that position, (4) its value.
-                let frame = FrameBounds::new(frame_begins[i], frame_ends[i]);
+                let frame = WindowFrame::new(frame_begins[i], frame_ends[i].max(frame_begins[i]));
                 local.frames[0] = frame;
                 let own_row = row_tree.rank(frame.start, frame.end, row) - 1;
-                let value_idx = offset_row(lead, own_row as i64, offset)?;
+                let mut value_idx = offset_row(lead, own_row as i64, offset);
+                if !(frame.start..frame.end).contains(&row) {
+                    // Outside the frame the rank is an insertion point.
+                    // The first forward step lands on that position.
+                    if offset == 0 {
+                        sources.row(row);
+                        continue;
+                    }
+                    if lead == (offset > 0) {
+                        value_idx -= 1;
+                    }
+                }
                 let frame_width = (frame.end - frame.start) as i64;
                 if (0..frame_width).contains(&value_idx) {
                     let (nth, overflow) = value_tree.select_nth(&local.frames, value_idx as usize);
@@ -412,16 +415,22 @@ impl ValueExecutor {
                 }
                 offset = offsets.cell::<i64>(i);
             }
-            let mut value_idx = offset_row(lead, row as i64, offset)?;
+            let mut value_idx = offset_row(lead, row as i64, offset);
             let mut delta = 0;
             // Unsigned differences, as in DuckDB.
             if value_idx < row as i64 {
                 // Count backwards (skipping NULLs if requested).
                 delta = (row as u64).wrapping_sub(value_idx as u64) as usize;
-                value_idx = find_prev_start(ignore_nulls, begins[i], row, &mut delta) as i64;
+                let end = row.min(ends[i]);
+                if begins[i] < end {
+                    value_idx = find_prev_start(ignore_nulls, begins[i], end, &mut delta) as i64;
+                }
             } else if value_idx > row as i64 {
                 delta = (value_idx as u64).wrapping_sub(row as u64) as usize;
-                value_idx = find_next_start(ignore_nulls, row + 1, ends[i], &mut delta) as i64;
+                let start = (row + 1).max(begins[i]);
+                if start < ends[i] {
+                    value_idx = find_next_start(ignore_nulls, start, ends[i], &mut delta) as i64;
+                }
             }
             if !can_shift {
                 if delta == 0 {
@@ -460,7 +469,7 @@ impl ValueExecutor {
     }
 
     /// The total width of the subframes.
-    fn frame_width(frames: &[FrameBounds]) -> usize {
+    fn frame_width(frames: &[WindowFrame]) -> usize {
         frames.iter().map(|frame| frame.end - frame.start).sum()
     }
 
@@ -648,7 +657,7 @@ impl ValueExecutor {
                 .ok_or_else(|| Error::internal("FILL without ordering values"))?;
             let order_ok = |row: usize| fill_value_ok(order_column, row);
             local.frames.truncate(1);
-            local.frames.resize(1, FrameBounds::default());
+            local.frames.resize(1, WindowFrame::default());
             let mut i = 0;
             while i < count {
                 if !result.is_null(i) || !order_ok(row_idx) {
@@ -657,7 +666,7 @@ impl ValueExecutor {
                     continue;
                 }
                 // The frame is the entire partition.
-                let frame = FrameBounds::new(partition_begins[i], partition_ends[i]);
+                let frame = WindowFrame::new(partition_begins[i], partition_ends[i]);
                 local.frames[0] = frame;
                 let frames = &local.frames;
                 let frame_width = frame.end - frame.start;
@@ -858,6 +867,7 @@ fn fill_value_ok(column: &Vector, row: usize) -> bool {
         }
         LogicalTypeId::Timestamp
         | LogicalTypeId::TimestampTz
+        | LogicalTypeId::TimestampTzNs
         | LogicalTypeId::TimestampSec
         | LogicalTypeId::TimestampMs
         | LogicalTypeId::TimestampNs => {
@@ -878,7 +888,7 @@ trait FillValue: roastedduck_types::NativeType {
     /// `LossyFillCast<double>`.
     fn to_f64(self) -> f64;
     /// `InterpolateOperator::Operation`: `lo + (hi - lo) * d`.
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self;
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self>;
     /// `TryExtrapolateOperator::Operation`, `None` on overflow.
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self>;
 }
@@ -899,22 +909,30 @@ macro_rules! try_cast_double {
 }
 
 macro_rules! fill_integer {
-    ($($ty:ty => $wide:ty),*) => {$(
+    ($($ty:ty),*) => {$(
         impl FillValue for $ty {
             fn to_f64(self) -> f64 {
                 self as f64
             }
-            fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
-                // C++ arithmetic: the difference in the promoted type, the step truncated.
-                let delta = (hi as $wide).wrapping_sub(lo as $wide) as f64;
-                let step = (delta * d) as $ty;
-                (lo as $wide).wrapping_add(step as $wide) as $ty
+            fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+                // The endpoints fit even when their difference does not.
+                // Clamp before converting the result back because rounding
+                // to DOUBLE can put an endpoint outside the integer range.
+                let value = interpolate_f64(lo as f64, d, hi as f64);
+                let (min, max) = (lo.min(hi), lo.max(hi));
+                Ok(if value <= min as f64 {
+                    min
+                } else if value >= max as f64 {
+                    max
+                } else {
+                    value as $ty
+                })
             }
             fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
                 if lo > hi {
-                    return Self::extrapolate(hi, -d, lo);
+                    return Self::extrapolate(hi, 1.0 - d, lo);
                 }
-                let delta = (hi as $wide).wrapping_sub(lo as $wide) as f64;
+                let delta = hi as f64 - lo as f64;
                 if d < 0.0 {
                     let offset = try_cast_double!(delta * -d, $ty)?;
                     lo.checked_sub(offset)
@@ -926,37 +944,53 @@ macro_rules! fill_integer {
         }
     )*};
 }
-fill_integer!(i8 => i32, i16 => i32, i32 => i32, i64 => i64, u8 => i32, u16 => i32, u32 => u32, u64 => u64);
+fill_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
-macro_rules! fill_huge {
-    ($($ty:ty),*) => {$(
-        impl FillValue for $ty {
-            fn to_f64(self) -> f64 {
-                self as f64
-            }
-            fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
-                f64::interpolate(lo as f64, d, hi as f64) as $ty
-            }
-            fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-                let value = f64::interpolate(lo as f64, d, hi as f64);
-                try_cast_double!(value, $ty)
-            }
-        }
-    )*};
+fn weighted_sum(lo: f64, d: f64, hi: f64) -> f64 {
+    lo.mul_add(1.0 - d, hi * d)
 }
-fill_huge!(i128, u128);
+
+impl FillValue for i128 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+        interpolate_i128(lo, d, hi)
+    }
+
+    fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
+        try_cast_double!(weighted_sum(lo as f64, d, hi as f64), i128)
+    }
+}
+
+impl FillValue for u128 {
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+        let value = weighted_sum(lo as f64, d, hi as f64);
+        roastedduck_function::cast::numeric::f64_to_u128(value)
+            .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for UHUGEINT")))
+    }
+
+    fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
+        try_cast_double!(weighted_sum(lo as f64, d, hi as f64), u128)
+    }
+}
 
 impl FillValue for f64 {
     fn to_f64(self) -> f64 {
         self
     }
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
         // `lo * (1.0 - d) + hi * d` as DuckDB's release build computes it (contracted to a
         // fused multiply-add).
-        lo.mul_add(1.0 - d, hi * d)
+        Ok(weighted_sum(lo, d, hi))
     }
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-        Some(Self::interpolate(lo, d, hi))
+        Self::interpolate(lo, d, hi).ok()
     }
 }
 
@@ -964,12 +998,11 @@ impl FillValue for f32 {
     fn to_f64(self) -> f64 {
         f64::from(self)
     }
-    fn interpolate(lo: Self, d: f64, hi: Self) -> Self {
-        let delta = f64::from(hi - lo);
-        lo + (delta * d) as f32
+    fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
+        Ok(interpolate_f64(f64::from(lo), d, f64::from(hi)) as f32)
     }
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
-        Some(Self::interpolate(lo, d, hi))
+        Self::interpolate(lo, d, hi).ok()
     }
 }
 
@@ -1039,7 +1072,16 @@ fn fill_slope(order: &Vector, row: usize, prev: usize, next: usize) -> Result<f6
             let values = order.values::<T>();
             let (x, x0, x1) = (values[row].to_f64(), values[prev].to_f64(), values[next].to_f64());
             let den = x1 - x0;
-            Ok(if den == 0.0 { 0.0 } else { (x - x0) / den })
+            if den == 0.0 {
+                Ok(0.0)
+            } else if den.is_finite() {
+                Ok((x - x0) / den)
+            } else {
+                // Opposite finite endpoints can have an infinite span.
+                // Scale both differences before taking their ratio.
+                let scale = x0.abs().max(x1.abs());
+                Ok((x / scale - x0 / scale) / (x1 / scale - x0 / scale))
+            }
         }
     )
 }
@@ -1061,17 +1103,55 @@ fn fill_interpolate(
             let values = column.values::<T>();
             let (y0, y1) = (values[lo], values[hi]);
             let value = if (0.0..=1.0).contains(&slope) {
-                Some(T::interpolate(y0, slope, y1))
+                Some(T::interpolate(y0, slope, y1)?)
             } else {
                 T::extrapolate(y0, slope, y1)
             };
             if let Some(value) = value {
                 result.values_mut::<T>()[i] = value;
-                result.validity_mut().set_valid(i);
+                if fill_in_range(result, i) {
+                    result.validity_mut().set_valid(i);
+                }
             }
             Ok(())
         }
     )
+}
+
+/// A physically representable interpolation may still be outside the
+/// declared decimal precision, a clock day, or the finite temporal range.
+fn fill_in_range(result: &Vector, row: usize) -> bool {
+    use roastedduck_types::{Interval, LogicalTypeId as L, Timestamp};
+    let ty = result.logical_type();
+    let raw = || result.values::<i64>()[row];
+    match ty.id() {
+        L::Time => (0..=Interval::MICROS_PER_DAY).contains(&raw()),
+        L::TimeNs => (0..=Interval::MICROS_PER_DAY * Interval::NANOS_PER_MICRO).contains(&raw()),
+        L::Date => roastedduck_types::Date(result.values::<i32>()[row]).is_finite(),
+        L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampTzNs => Timestamp::is_finite_raw(raw()),
+        L::TimestampSec | L::TimestampMs => {
+            let scale = if ty.id() == L::TimestampSec {
+                Interval::MICROS_PER_SEC
+            } else {
+                Interval::MICROS_PER_MSEC
+            };
+            raw().checked_mul(scale).is_some_and(Timestamp::is_finite_raw)
+        }
+        L::Decimal => {
+            let Some((width, _)) = ty.decimal_properties() else {
+                return false;
+            };
+            let value = match ty.physical_type() {
+                PhysicalType::Int16 => i128::from(result.values::<i16>()[row]),
+                PhysicalType::Int32 => i128::from(result.values::<i32>()[row]),
+                PhysicalType::Int64 => i128::from(raw()),
+                PhysicalType::Int128 => result.values::<i128>()[row],
+                _ => return false,
+            };
+            value.unsigned_abs() < 10_u128.pow(u32::from(width))
+        }
+        _ => true,
+    }
 }
 
 /// Copies row `row` of `column` into row `i` of `result`.

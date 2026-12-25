@@ -1,0 +1,67 @@
+# name: conformance/regressions/join_null_arrays.test
+# description: The elements of NULL arrays that a join returns are NULL, too.
+# group: [regressions]
+
+require json
+
+require parquet
+
+statement ok
+CREATE TABLE a AS SELECT i, CASE WHEN i % 3 > 0 THEN ['x' || i, 'y']::VARCHAR[2] END s, CASE WHEN i % 4 > 0 THEN [[i, i], [i, i]]::INTEGER[2][2] END n, CASE WHEN i % 5 > 0 THEN {'v': [i::VARCHAR]::VARCHAR[1]} END st, CASE WHEN i % 2 > 0 THEN ['{"a": 1}'::JSON]::JSON[1] END j FROM range(10) r(i);
+
+statement ok
+CREATE TABLE b AS SELECT i + 100 i, [(i + 1)::VARCHAR]::VARCHAR[1] v FROM range(10) r(i);
+
+statement ok
+INSERT INTO b VALUES (3, NULL), (4, ['7']);
+
+query III
+SELECT a.i, b.v::INTEGER[1], b.v FROM a JOIN b ON a.i = b.i ORDER BY ALL;
+----
+3	NULL	NULL
+4	[7]	[7]
+
+query IIIII
+SELECT a.i, a.s, a.n::VARCHAR[2][2], a.st, a.j::VARCHAR[1] FROM range(10) r(k) JOIN a ON a.i = r.k ORDER BY ALL;
+----
+0	NULL	NULL	NULL	NULL
+1	[x1, y]	[[1, 1], [1, 1]]	{'v': [1]}	['{"a": 1}']
+2	[x2, y]	[[2, 2], [2, 2]]	{'v': [2]}	NULL
+3	NULL	[[3, 3], [3, 3]]	{'v': [3]}	['{"a": 1}']
+4	[x4, y]	NULL	{'v': [4]}	NULL
+5	[x5, y]	[[5, 5], [5, 5]]	NULL	['{"a": 1}']
+6	NULL	[[6, 6], [6, 6]]	{'v': [6]}	NULL
+7	[x7, y]	[[7, 7], [7, 7]]	{'v': [7]}	['{"a": 1}']
+8	[x8, y]	NULL	{'v': [8]}	NULL
+9	NULL	[[9, 9], [9, 9]]	{'v': [9]}	['{"a": 1}']
+
+query III
+SELECT a.i, a.st::STRUCT(v INTEGER[1]), a.j::VARIANT::VARCHAR FROM range(10) r(k) JOIN a ON a.i = r.k ORDER BY ALL;
+----
+0	NULL	NULL
+1	{'v': [1]}	[{'a': 1}]
+2	{'v': [2]}	NULL
+3	{'v': [3]}	[{'a': 1}]
+4	{'v': [4]}	NULL
+5	NULL	[{'a': 1}]
+6	{'v': [6]}	NULL
+7	{'v': [7]}	[{'a': 1}]
+8	{'v': [8]}	NULL
+9	{'v': [9]}	[{'a': 1}]
+
+statement ok
+COPY (SELECT a.* FROM range(10) r(k) JOIN a ON a.i = r.k) TO '{TEST_DIR}/null_arrays.parquet';
+
+query IIIII
+SELECT * FROM '{TEST_DIR}/null_arrays.parquet' ORDER BY i;
+----
+0	NULL	NULL	NULL	NULL
+1	[x1, y]	[[1, 1], [1, 1]]	{'v': [1]}	[{"a": 1}]
+2	[x2, y]	[[2, 2], [2, 2]]	{'v': [2]}	NULL
+3	NULL	[[3, 3], [3, 3]]	{'v': [3]}	[{"a": 1}]
+4	[x4, y]	NULL	{'v': [4]}	NULL
+5	[x5, y]	[[5, 5], [5, 5]]	NULL	[{"a": 1}]
+6	NULL	[[6, 6], [6, 6]]	{'v': [6]}	NULL
+7	[x7, y]	[[7, 7], [7, 7]]	{'v': [7]}	[{"a": 1}]
+8	[x8, y]	NULL	{'v': [8]}	NULL
+9	NULL	[[9, 9], [9, 9]]	{'v': [9]}	[{"a": 1}]

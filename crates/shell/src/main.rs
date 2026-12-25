@@ -1,14 +1,18 @@
 //! `roastedDuck`: the command-line shell, a port of DuckDB's (`tools/shell`).
 
+mod agent;
 mod box_renderer;
 mod command_line_option;
+mod connection_command;
 mod extension;
 mod helpers;
 mod highlight;
 mod interrupt;
 mod linenoise;
+mod manual;
 mod metadata_command;
 mod output;
+mod plan_presenter;
 mod printer;
 mod progress;
 mod progress_bar;
@@ -43,6 +47,9 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
     state.stdout_is_console = std::io::stdout().is_terminal();
     state.stderr_is_console = std::io::stderr().is_terminal();
     state.initialize();
+    if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+        highlight::set_highlighting(false);
+    }
     if let Some(program_name) = args.first() {
         program_name.clone_into(&mut state.program_name);
     }
@@ -76,6 +83,10 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
                 return 1;
             }
         };
+        if matches!(option.option, "ascii" | "box" | "column" | "csv" | "html" | "json" | "jsonlines"
+            | "line" | "list" | "markdown" | "quote" | "table") {
+            shell.state.agent.format_flag = true;
+        }
         let mut arguments = vec![ByteString::from(option.option)];
         for arg_idx in 0..option.argument_count {
             if i + 1 >= args.len() {
@@ -95,19 +106,35 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
             i += 1;
             arguments.push(args[i].clone());
         }
-        if let Some(callback) = option.pre_init_callback
-            && callback(shell, &arguments) == MetadataResult::Exit
+        if matches!(option.option, "serve" | "connect")
+            && let Some(target) = args.get(i + 1).filter(|arg| !arg.starts_with(b"-"))
         {
-            return 0;
+            arguments.push(target.clone());
+            i += 1;
+        }
+        if let Some(callback) = option.pre_init_callback {
+            match callback(shell, &arguments) {
+                MetadataResult::Success => {}
+                MetadataResult::Exit => return 0,
+                MetadataResult::Fail | MetadataResult::PrintUsage => return 1,
+            }
         }
         command_line_calls.push(CommandLineCall { option, arguments });
         i += 1;
     }
+    if shell.state.connection_commands.client && !shell.state.db_filename.is_empty() {
+        shell.state.print_err(roastedduck_common::byte_format!(
+            "Invalid Input Error: cannot open a database ({}) together with -connect\n-connect uses the database of the server it connects to\n",
+            shell.state.db_filename
+        ));
+        return 1;
+    }
     if shell.state.db_filename.is_empty() {
         shell.state.db_filename = ":memory:".into();
     }
+    shell.state.detect_agent();
     if let Err(error) = shell.open_db(ShellOpenFlags::ExitOnFailure) {
-        shell::fatal(&error);
+        shell.fatal(&error);
     }
 
     // The init file (`~/.duckdbrc` unless `-init` names one).
@@ -124,14 +151,25 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
             return 1;
         }
     }
-    shell.state.detect_dark_light_mode();
+    if let Some(status) = shell.state.exit_status {
+        return status;
+    }
+    if shell.state.agent.active && shell.state.startup_text != StartupText::None {
+        shell.state.agent_preamble();
+    }
 
     // A second pass: the options apply after the init file, overriding it.
     for call in &command_line_calls {
-        if let Some(callback) = call.option.post_init_callback
-            && callback(shell, &call.arguments) == MetadataResult::Exit
-        {
-            return 0;
+        if let Some(callback) = call.option.post_init_callback {
+            let result = callback(shell, &call.arguments);
+            if let Some(status) = shell.state.exit_status {
+                return status;
+            }
+            match result {
+                MetadataResult::Exit => return 0,
+                MetadataResult::Success => {}
+                MetadataResult::Fail | MetadataResult::PrintUsage => return 1,
+            }
         }
     }
 
@@ -141,6 +179,9 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
         for command in &extra_commands {
             if command.starts_with(b".") {
                 rc = shell.do_meta_command_bytes(command);
+                if let Some(status) = shell.state.exit_status {
+                    return status;
+                }
                 if rc != 0 {
                     return if rc == 2 { 0 } else { rc };
                 }
@@ -149,6 +190,7 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
             }
         }
     } else if shell.state.stdin_is_interactive {
+        shell.state.detect_dark_light_mode();
         print_startup_text(&shell.state);
         let history_file = std::env::var("DUCKDB_HISTORY")
             .unwrap_or_else(|_| format!("{}/.duckdb_history", state::home_directory()));
@@ -199,13 +241,16 @@ fn main() -> ExitCode {
         .collect();
     let mut shell = Shell::new(ShellState::new());
     let rc = run_shell(&mut shell, &args);
+    let rc = shell.state.exit_status.unwrap_or(rc);
+    shell.state.exit_hint(rc);
     // `RunShell`'s clean-up: SIGINT is ignored while the database closes.
     interrupt::ignore(libc::SIGINT);
     shell.state.set_table_name(None);
     shell.state.set_last_result(None);
     shell.close_db();
-    shell.state.reset_output();
+    // Shutdown must never launch a viewer for an unfinished .once file.
     shell.state.do_xdg_open = false;
+    shell.state.reset_output();
     shell.state.clear_temp_file();
     printer::flush_stdout();
     ExitCode::from(rc as u8)

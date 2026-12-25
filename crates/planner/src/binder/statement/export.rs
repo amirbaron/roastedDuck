@@ -45,7 +45,7 @@ fn create_file_name(id_suffix: &str, schema: &[u8], table: &[u8], extension: &st
 /// The `SELECT <physical columns> FROM table` of an exported table.
 fn export_select(
     catalog: &[u8],
-    schema: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
     table: &[u8],
     columns: &[roastedduck_common::ByteString],
 ) -> QueryNode {
@@ -62,13 +62,10 @@ fn export_select(
                 alias: roastedduck_common::ByteString::new(),
                 sample: None,
                 query_location: None,
-                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef {
-                    catalog_name: catalog.into(),
-                    schema_name: schema.into(),
-                    table_name: table.into(),
-                    column_name_alias: Vec::new(),
-                    at_clause: None,
-                })),
+                kind: TableRefKind::BaseTable(Box::new(roastedduck_ast::BaseTableRef::new(
+                    catalog, schema, table,
+                ))),
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -86,6 +83,9 @@ fn export_select(
 pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Result<BoundStatement> {
     let info = &mut stmt.info;
     bind_copy_options(scope, info)?;
+    // BindExport canonicalizes the format before looking up writer defaults
+    // and filtering the options included in the reload script.
+    info.format = info.format.to_ascii_lowercase();
     let function = copy_function(scope, &info.format.clone(), false)?
         .ok_or_else(|| Error::internal("copy function lookup returned nothing"))?;
     if function.copy_to_bind.is_none() && function.plan.is_none() {
@@ -109,20 +109,24 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
     })?;
     let transaction = Arc::clone(&scope.context.transaction);
     let mut tables = Vec::new();
-    for schema in catalog.scan_entries(
-        &scope.context.function_client,
-        &transaction,
-        roastedduck_catalog::CatalogType::Schema,
-        b"",
-    )? {
+    // Every schema with its schema key: the tables of nested schemas too.
+    for (schema, _) in catalog.scan_schemas(&scope.context.function_client, &transaction)? {
         for entry in catalog.scan_entries(
             &scope.context.function_client,
             &transaction,
             roastedduck_catalog::CatalogType::Table,
-            schema.name(),
+            &schema,
         )? {
-            if matches!(entry.kind, EntryKind::Table(_)) {
-                tables.push((schema.name().to_owned(), entry));
+            if let EntryKind::Table(table) = &entry.kind {
+                if table.constraints.iter().any(|constraint| matches!(constraint,
+                    Constraint::ForeignKey(fk) if fk.fk_type == roastedduck_ast::ForeignKeyType::FkTypeSelfReferenceTable
+                )) {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Failed to export database: table \"{}\" has a self-referencing foreign key constraint which is currently not supported for exporting",
+                        entry.name()
+                    )));
+                }
+                tables.push((schema.clone(), entry));
             }
         }
     }
@@ -138,7 +142,8 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         let mut id = 0;
         let file_path = loop {
             let suffix = if id == 0 { String::new() } else { format!("_{id}") };
-            let name = create_file_name(&suffix, schema, entry.name(), &function.extension);
+            // Named by the table's own schema (`table.schema.name`).
+            let name = create_file_name(&suffix, &schema.leaf(), entry.name(), &function.extension);
             let separator = if info.file_path.ends_with(b"/") { "" } else { "/" };
             let full_path = roastedduck_common::byte_format!("{}{separator}{name}", info.file_path);
             if taken_names.insert(full_path.clone()) {
@@ -169,9 +174,11 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
             not_null_columns,
         });
         let mut copy_info = CopyInfo {
-            catalog: requested_catalog.clone(),
-            schema: schema.clone(),
-            table: entry.name().to_owned(),
+            qualified_name: roastedduck_ast::QualifiedName::from_parts(
+                requested_catalog.clone(),
+                schema,
+                entry.name().to_owned(),
+            ),
             select_list: Vec::new(),
             is_from: false,
             format: info.format.clone(),
@@ -202,7 +209,6 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         export_nodes.push(bound.plan);
     }
     // Binder::UnionOperators keeps all COPY children in one logical UNION.
-    // Physical planning lowers that logical shape to the executor's binary unions.
     let child_operator = match export_nodes.len() {
         0 => None,
         1 => export_nodes.pop(),
@@ -237,7 +243,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
             })?;
         }
     }
-    info.catalog.clone_from(&requested_catalog);
+    info.catalog().clone().clone_from(&requested_catalog);
     if info.format == "csv" {
         if info.options.get("header").is_none() {
             info.options.insert("header".to_owned(), vec![Value::integer(1)]);
@@ -257,7 +263,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
     // BindCopyOptions inserts evaluated values into C++'s case-insensitive
     // unordered map, then EXPORT inserts CSV defaults. Retain that real map's
     // iteration order, including its bucket growth before write-only erasure.
-    let mut option_order = roastedduck_common::libcxx::UnorderedOrder::default();
+    let mut option_order = roastedduck_common::platform_order::UnorderedOrder::default();
     for (name, _) in info.options.iter() {
         option_order.insert(roastedduck_common::libcxx::ci_hash(name), name.clone(), |a, b| {
             a.eq_ignore_ascii_case(b)

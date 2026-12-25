@@ -1,0 +1,2890 @@
+# name: conformance/regressions/decorrelation_projection_maps.test
+# description: Decorrelated plans keep their joins' projection maps consistent when a pass removes or reorders
+#              columns below them (2.0.1's RemapProjectionMap in the visitor and filter pushdown, PromoteJoinSide
+#              in statistics propagation). The M3 part 2 review's B2 reproduction (a hash join read past its build
+#              side after common aggregate elimination below a correlated > ALL whose inner side statistics prove
+#              empty) panicked; with a sample of the review's decorrelation fuzzer. Expectations are C++ 2.0.1's.
+# group: [regressions]
+
+# The B2 reproduction
+
+statement ok
+CREATE TABLE t1(a INT, b INT)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10), (2, 20), (NULL, 30)
+
+statement ok
+CREATE TABLE t2(a INT, b INT)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5), (3, 30), (20, 25)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER)
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM t2 s1 WHERE s1.a > 1000 AND s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM t2 s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT o.a FROM t1 o WHERE NOT EXISTS (SELECT 1 FROM t2 s1 WHERE s1.a > 1000 AND s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM t2 s2 WHERE s2.a > s1.a)) ORDER BY 1
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM e s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM e s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM e s1 WHERE s1.b = o.b AND s1.b > ALL (SELECT s2.a FROM e s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM e s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM e s2)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM e s1 WHERE s1.b < o.b AND s1.b IN (SELECT s2.a FROM e s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT (SELECT count(*) FROM e s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM e s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+0
+0
+0
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM e s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM t2 s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+false
+false
+false
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM t2 s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM e s2 WHERE s2.a > s1.a)) FROM t1 o
+----
+true
+true
+true
+
+query I rowsort
+SELECT EXISTS (SELECT 1 FROM t2 s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM t2 s2 WHERE s2.a > s1.a AND false)) FROM t1 o
+----
+true
+true
+true
+
+statement ok
+EXPLAIN SELECT o.a FROM t1 o WHERE NOT EXISTS (SELECT 1 FROM t2 s1 WHERE s1.a > 1000 AND s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM t2 s2 WHERE s2.a > s1.a))
+
+statement ok
+DROP TABLE t1
+
+statement ok
+DROP TABLE t2
+
+statement ok
+DROP TABLE e
+
+# Fuzzer file q1
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'x'), (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 30, NULL),
+  (4, 40, 'x'), (NULL, NULL, 'y'), (2, 25, NULL)
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5, 'x'), (1, 15, 'y'), (2, 20, 'y'), (2, 20, 'y'), (NULL, 7, 'z'), (5, NULL, NULL),
+  (3, 30, 'x'), (NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE t3(x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER, c VARCHAR)
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t2 i1 WHERE i1.c = o.c AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	1
+2	25	NULL
+3	NULL	NULL
+4	40	1
+NULL	30	NULL
+NULL	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.a + o.b) FROM t2 i1 WHERE i1.c = o.c) AS s FROM t1 o
+----
+1	10	24
+1	10	24
+2	20	65
+2	25	NULL
+3	NULL	NULL
+4	40	84
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT count(i1.y) FROM t3 i1 WHERE i1.x < o.b) AS s FROM t1 o
+----
+1	10	3
+1	10	3
+2	20	4
+2	25	4
+3	NULL	0
+4	40	4
+NULL	30	4
+NULL	NULL	0
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT count(*) AS v FROM t2 l WHERE l.a >= o.a AND l.a <= o.a + 10) lt ON true
+----
+1	10	6
+1	10	6
+2	20	4
+2	25	4
+3	NULL	2
+4	40	1
+NULL	30	0
+NULL	NULL	0
+
+query III rowsort
+SELECT o.a, o.b, (SELECT min(i1.b) FROM t2 i1 WHERE i1.a + o.a > 12 AND EXISTS (SELECT s2.a FROM e s2 WHERE s2.a < o.b AND coalesce((SELECT i3.b FROM t2 i3 WHERE i3.a + s2.b > 12 ORDER BY i3.b NULLS LAST, i3.a NULLS LAST LIMIT 1), -1) > 1 ORDER BY s2.a NULLS LAST LIMIT 2)) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(i1.b) FROM t2 i1 WHERE i1.a = o.b AND o.a = (SELECT sum(i2.a + o.a) FROM e i2 WHERE (o.b IS NULL OR i2.b = o.b) AND i1.b = (SELECT count(*) FROM t1 i3 WHERE i3.b + i1.a > 12))) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON o.a = p.x OR o.a < ANY (SELECT s1.a FROM t2 s1 WHERE (o.a IS NULL OR s1.a = o.a) ORDER BY s1.a NULLS LAST LIMIT 2)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	2	NULL
+2	25	2	NULL
+3	NULL	3	3
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.b IN (SELECT s1.a FROM t2 s1 WHERE s1.a + o.b > 12 UNION ALL SELECT NULL)) IS NULL
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT l.a + o.b AS v FROM t1 l WHERE l.b = o.b UNION ALL SELECT o.a) lt ON true
+----
+1	10	1
+1	10	1
+1	10	11
+1	10	11
+1	10	11
+1	10	11
+2	20	2
+2	20	22
+2	25	2
+2	25	27
+3	NULL	3
+4	40	4
+4	40	44
+NULL	30	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT l.a + o.b AS v FROM t2 l WHERE (o.a IS NULL OR l.a = o.a) UNION ALL SELECT o.a) lt ON true
+----
+1	10	1
+1	10	1
+1	10	11
+1	10	11
+1	10	11
+1	10	11
+2	20	2
+2	20	22
+2	20	22
+2	25	2
+2	25	27
+2	25	27
+3	NULL	3
+3	NULL	NULL
+4	40	4
+NULL	30	31
+NULL	30	31
+NULL	30	32
+NULL	30	32
+NULL	30	33
+NULL	30	35
+NULL	30	NULL
+NULL	30	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.a NOT IN (SELECT s1.a FROM e s1 WHERE s1.b < o.b AND s1.b > ALL (SELECT s2.a FROM e s2 WHERE s2.a + s1.a > 12 ORDER BY s2.a NULLS LAST LIMIT 2) UNION ALL SELECT NULL) AS p FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, p.x, (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE (p.y IS NULL OR i1.a = p.y) UNION ALL SELECT p.x) uu) AS s FROM t1 o RIGHT JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	4
+2	2	4
+3	3	3
+NULL	10	10
+NULL	NULL	3
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT count(*) FROM e i1 WHERE i1.a + o.b > 12) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.y FROM t3 i1 WHERE i1.y = o.a ORDER BY i1.y NULLS LAST, i1.x NULLS LAST LIMIT 1) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	NULL
+2	25	NULL
+3	NULL	3
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT count(*) FROM t2 i1 WHERE i1.c = o.c) AS s FROM t1 o
+----
+1	10	2
+1	10	2
+2	20	3
+2	25	0
+3	NULL	1
+4	40	2
+NULL	30	0
+NULL	NULL	3
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.a + o.a) FROM e i1 WHERE i1.a >= o.b AND i1.a <= o.b + 10) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT count(*) FROM t2 i1 WHERE i1.a >= o.a AND i1.a <= o.a + 10), -1) > 18
+----
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT sum(l.b) AS v FROM t1 l WHERE l.b = o.b) lt ON true
+----
+1	10	20
+1	10	20
+2	20	20
+2	25	25
+3	NULL	NULL
+4	40	40
+NULL	30	30
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT min(i1.b) FROM t2 i1 WHERE i1.b IS NOT DISTINCT FROM o.b) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	20
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	30
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT sum(l.y) AS v FROM t3 l WHERE l.y <> o.a) lt ON true
+----
+1	10	26
+1	10	26
+2	20	28
+2	25	28
+3	NULL	22
+4	40	28
+NULL	30	NULL
+NULL	NULL	NULL
+
+query IIII
+SELECT o.a, o.b, p.x, p.y FROM t1 o JOIN t3 p ON o.a = p.x AND EXISTS (SELECT DISTINCT s1.b FROM e s1 WHERE s1.b >= o.b AND s1.b <= o.b + 10 AND coalesce((SELECT i2.x FROM t3 i2 WHERE (o.b IS NULL OR i2.x = o.b) AND i2.x IS NOT NULL ORDER BY i2.x LIMIT 1), -1) > 20)
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM e i1 WHERE i1.a = o.a) w) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT l.a + o.b AS v FROM t2 l WHERE l.c = o.c UNION ALL SELECT o.a) lt ON true
+----
+1	10	1
+1	10	1
+1	10	11
+1	10	11
+1	10	13
+1	10	13
+2	20	2
+2	20	21
+2	20	22
+2	20	22
+2	25	2
+3	NULL	3
+3	NULL	NULL
+4	40	4
+4	40	41
+4	40	43
+NULL	30	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a NOT IN (SELECT s1.a FROM e s1 WHERE (o.b IS NULL OR s1.a = o.b) ORDER BY s1.a NULLS LAST LIMIT 2)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND coalesce((SELECT sum(i1.a + o.a) FROM t2 i1 WHERE i1.b + o.a > 12), -1) > 14
+----
+2	45	2
+3	NULL	1
+4	40	1
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT DISTINCT s1.b FROM t2 s1 WHERE s1.a = o.b)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.x + o.b) FROM t3 i1 WHERE (o.b IS NULL OR i1.x = o.b)) AS s FROM t1 o
+----
+1	10	20
+1	10	20
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS e
+
+# Fuzzer file q2
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'x'), (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 30, NULL),
+  (4, 40, 'x'), (NULL, NULL, 'y'), (2, 25, NULL)
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5, 'x'), (1, 15, 'y'), (2, 20, 'y'), (2, 20, 'y'), (NULL, 7, 'z'), (5, NULL, NULL),
+  (3, 30, 'x'), (NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE t3(x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER, c VARCHAR)
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(i1.b) FROM t2 i1 WHERE (o.a IS NULL OR i1.b = o.a) AND o.a IN (SELECT s2.a FROM t1 s2 WHERE s2.b = i1.b AND coalesce((SELECT sum(i3.a + s2.a) FROM t1 i3 WHERE i3.b = i1.b), -1) > 7 ORDER BY s2.a NULLS LAST LIMIT 2)) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT s1.a FROM t2 s1 WHERE s1.a + o.b > 12 AND s1.b IN (SELECT s2.x FROM t3 s2 WHERE s2.x <> s1.b AND (s2.x IN (SELECT s3.a FROM t1 s3 WHERE s3.b = s2.x UNION ALL SELECT NULL)) IS NULL ORDER BY s2.x NULLS LAST LIMIT 2) UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT l.a + o.b AS v FROM e l WHERE l.a + o.a > 12 UNION ALL SELECT o.a) lt
+----
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT DISTINCT s1.b FROM e s1 WHERE s1.b + o.b > 12)
+----
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (o.a IN (SELECT s1.a FROM t1 s1 WHERE s1.a >= o.a AND s1.a <= o.a + 10 UNION SELECT x FROM t3 WHERE t3.y IS NULL))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE i1.b IS NOT DISTINCT FROM o.b) w) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+1	10	x
+1	10	x
+2	25	NULL
+4	40	x
+NULL	30	NULL
+
+query III rowsort
+SELECT o.a, o.b, coalesce((SELECT max(u) FROM (SELECT i1.a AS u FROM e i1 WHERE i1.a <> o.a UNION ALL SELECT o.a) uu), -1) > 23 AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a = (SELECT sum(i1.x + o.b) FROM t3 i1 WHERE i1.x IS NOT DISTINCT FROM o.a AND (i1.y IN (SELECT s2.a FROM t1 s2 WHERE s2.a + o.a > 12 AND s2.a >= ANY (SELECT s3.a FROM t1 s3 WHERE s3.b <> s2.b UNION ALL SELECT NULL) UNION SELECT x FROM t3 WHERE t3.y IS NULL)) IS NULL)
+----
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (coalesce((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE i1.a = o.a) w), -1) > 20)
+----
+3	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, NOT EXISTS (SELECT s1.a FROM t2 s1 WHERE s1.b < o.b UNION SELECT x FROM t3 WHERE t3.y IS NULL) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT s1.a FROM e s1 WHERE s1.a = o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE i1.a >= o.a AND i1.a <= o.a + 10 UNION ALL SELECT o.b) uu) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+3	NULL	z
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT l.b AS v FROM e l WHERE l.a >= o.b AND l.a <= o.b + 10 ORDER BY l.b NULLS FIRST LIMIT 1) lt ON true
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.b FROM t2 i1 WHERE i1.a <> o.a ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1) AS s FROM t1 o
+----
+1	10	20
+1	10	20
+2	20	15
+2	25	15
+3	NULL	15
+4	40	15
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a <> ANY (SELECT s1.a FROM e s1 WHERE s1.b = o.a AND s1.b IN (SELECT s2.a FROM t2 s2 WHERE s2.b <> s1.a AND o.b = (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i3.y) AS rn FROM t3 i3 WHERE (s1.a IS NULL OR i3.x = s1.a)) w) UNION ALL SELECT NULL) ORDER BY s1.a NULLS LAST LIMIT 2)
+----
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT max(s1.b) FROM t2 s1 WHERE s1.a IS NOT DISTINCT FROM o.b GROUP BY s1.a)
+----
+3	NULL	z
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(i1.b) FROM e i1 WHERE i1.b = o.b) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.x FROM t3 i1 WHERE (o.b IS NULL OR i1.x = o.b) AND o.a > ANY (SELECT s2.a FROM t2 s2 WHERE s2.a = i1.x UNION ALL SELECT NULL) AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t1 i1 WHERE i1.a + o.a > 12 AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, coalesce((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE i1.a < o.a AND i1.a = (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i2.b) AS rn FROM t1 i2 WHERE i2.b >= o.b AND i2.b <= o.b + 10) w)) w), -1) > 1 AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	true
+NULL	30	false
+NULL	NULL	false
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.b FROM e i1 WHERE i1.a <> o.a ORDER BY i1.b DESC NULLS LAST, i1.a NULLS LAST LIMIT 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.a AS u FROM t2 i1 WHERE i1.a < o.a AND i1.a > ANY (SELECT DISTINCT s2.b FROM t1 s2 WHERE s2.c = o.c AND (i1.a IN (SELECT s3.b FROM t2 s3 WHERE s3.b <> s2.b)) IS NULL) UNION ALL SELECT o.a) uu) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a = (SELECT i1.a FROM t2 i1 WHERE i1.a IS NOT DISTINCT FROM o.a AND NOT EXISTS (SELECT s2.x FROM t3 s2 WHERE s2.y = o.a UNION ALL SELECT NULL) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1)
+----
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT count(*) FROM t1 i1 WHERE i1.b <> o.a) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, EXISTS (SELECT s1.a FROM e s1 WHERE s1.b <> o.b AND s1.a IN (SELECT s2.a FROM e s2 WHERE s2.a IS NOT DISTINCT FROM o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL) ORDER BY s1.a NULLS LAST LIMIT 2) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.a, o.b, (SELECT min(i1.b) FROM t1 i1 WHERE (o.b IS NULL OR i1.b = o.b)) AS s FROM t1 o
+----
+1	10	10
+1	10	10
+2	20	20
+2	25	25
+3	NULL	10
+4	40	40
+NULL	30	30
+NULL	NULL	10
+
+query III rowsort
+SELECT o.a, o.b, o.b = (SELECT i1.a FROM t1 i1 WHERE i1.b >= o.b AND i1.b <= o.b + 10 AND i1.b <= ANY (SELECT max(s2.b) FROM e s2 WHERE s2.b <> i1.a GROUP BY s2.a) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS p FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT max(s1.y) FROM t3 s1 WHERE s1.x >= o.a AND s1.x <= o.a + 10 GROUP BY s1.x)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+
+query III rowsort
+SELECT o.c, max((SELECT count(*) FROM t1 i1 WHERE i1.a IS NOT DISTINCT FROM o.b)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	0	1
+x	0	1
+x	0	2
+y	0	1
+y	2	1
+z	2	1
+
+query III
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (coalesce((SELECT count(*) FROM t3 i1 WHERE i1.x = o.a AND EXISTS (SELECT s2.a FROM t1 s2 WHERE s2.a >= o.a AND s2.a <= o.a + 10 AND i1.x = (SELECT count(*) FROM t3 i3 WHERE i3.y < i1.x) ORDER BY s2.a NULLS LAST LIMIT 2)), -1) > 16)
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS e
+
+# Fuzzer file q3
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'x'), (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 30, NULL),
+  (4, 40, 'x'), (NULL, NULL, 'y'), (2, 25, NULL)
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5, 'x'), (1, 15, 'y'), (2, 20, 'y'), (2, 20, 'y'), (NULL, 7, 'z'), (5, NULL, NULL),
+  (3, 30, 'x'), (NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE t3(x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER, c VARCHAR)
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.b IN (SELECT s1.a FROM t2 s1 WHERE s1.b = o.b AND s1.b = (SELECT count(*) FROM t3 i2 WHERE i2.x = o.b) ORDER BY s1.a NULLS LAST LIMIT 2)) IS NULL
+----
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.x FROM t3 i1 WHERE i1.x IS NOT DISTINCT FROM o.b AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+2	20	y
+2	25	NULL
+3	NULL	z
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON o.a = p.x AND p.y = (SELECT count(*) FROM t3 i1 WHERE (o.b IS NULL OR i1.x = o.b))
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	NULL	NULL
+2	25	NULL	NULL
+3	NULL	NULL	NULL
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT count(*) AS v FROM t1 l WHERE l.a <> o.b) lt ON true
+----
+1	10	6
+1	10	6
+2	20	6
+2	25	6
+3	NULL	0
+4	40	6
+NULL	30	6
+NULL	NULL	0
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o JOIN t3 p ON o.a = p.x OR o.b = (SELECT i1.a FROM e i1 WHERE i1.b IS NOT DISTINCT FROM o.a AND i1.b IN (SELECT s2.y FROM t3 s2 WHERE s2.x <> i1.a) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	2	NULL
+2	25	2	NULL
+3	NULL	3	3
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t1 i1 WHERE i1.b >= o.b AND i1.b <= o.b + 10) w) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+3	NULL	z
+4	40	x
+NULL	30	NULL
+2	25	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT i1.y FROM t3 i1 WHERE i1.x = o.a ORDER BY i1.y NULLS LAST, i1.x NULLS LAST LIMIT 1), -1) > 29
+----
+
+query III rowsort
+SELECT o.c, max((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t1 i1 WHERE i1.b = o.a) w)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (coalesce((SELECT i1.b FROM t2 i1 WHERE i1.a <> o.a AND i1.b NOT IN (SELECT s2.a FROM t1 s2 WHERE s2.b = i1.b UNION ALL SELECT NULL) ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1), -1) > 13)
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM e i1 WHERE i1.c = o.c AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE i1.b <> o.b UNION ALL SELECT o.a) uu) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+3	NULL	z
+NULL	30	NULL
+1	10	x
+1	10	x
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b NOT IN (SELECT s1.x FROM t3 s1 WHERE s1.y < o.b AND NOT EXISTS (SELECT DISTINCT s2.y FROM t3 s2 WHERE s2.y = o.b) UNION ALL SELECT NULL)
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t1 i1 WHERE i1.a = o.b) w) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT i1.a FROM e i1 WHERE i1.b = o.b AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1), -1) > 20
+----
+
+query III
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (coalesce((SELECT i1.b FROM t2 i1 WHERE i1.b IS NOT DISTINCT FROM o.a ORDER BY i1.b DESC NULLS LAST, i1.a NULLS LAST LIMIT 1), -1) > 3)
+----
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a IN (SELECT s1.b FROM e s1 WHERE s1.a IS NOT DISTINCT FROM o.a)
+----
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT sum(l.y) AS v FROM t3 l WHERE l.x + o.b > 12) lt ON true
+----
+1	10	23
+1	10	23
+2	20	25
+2	25	25
+3	NULL	NULL
+4	40	25
+NULL	30	25
+NULL	NULL	NULL
+
+query III
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (o.a NOT IN (SELECT s1.a FROM t2 s1 WHERE s1.a = o.a AND (o.a IN (SELECT s2.a FROM e s2 WHERE s2.c = s1.c ORDER BY s2.a NULLS LAST LIMIT 2)) IS NULL UNION ALL SELECT NULL))
+----
+
+query III rowsort
+SELECT o.c, max((SELECT count(*) FROM t1 i1 WHERE i1.b IS NOT DISTINCT FROM o.b)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	1	1
+NULL	1	1
+x	1	1
+x	2	2
+y	1	1
+y	2	1
+z	2	1
+
+query III rowsort
+SELECT o.a, o.b, o.a IN (SELECT DISTINCT s1.y FROM t3 s1 WHERE s1.x + o.a > 12) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT min(i1.b) FROM t2 i1 WHERE i1.b = o.b), -1) > 7
+----
+2	20	y
+NULL	30	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE i1.b + o.a > 12) w)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	4	1
+NULL	NULL	1
+x	4	1
+x	4	2
+y	4	1
+y	NULL	1
+z	4	1
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t1 i1 WHERE (o.a IS NULL OR i1.a = o.a) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	1
+NULL	NULL	1
+
+query III rowsort
+SELECT o.c, max((SELECT count(i1.b) FROM e i1 WHERE (o.b IS NULL OR i1.b = o.b))) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	0	1
+x	0	1
+x	0	2
+y	0	1
+y	0	1
+z	0	1
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM e i1 WHERE i1.c = o.c AND NOT EXISTS (SELECT DISTINCT s2.b FROM t1 s2 WHERE s2.c = i1.c) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT l.a AS v FROM t1 l WHERE l.b = o.b) lt
+----
+1	10	1
+1	10	1
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+4	40	4
+NULL	30	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.b = (SELECT count(*) FROM t3 i1 WHERE i1.y <> o.b) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	NULL
+4	40	false
+NULL	30	false
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(u) FROM (SELECT i1.x AS u FROM t3 i1 WHERE i1.y < o.b UNION ALL SELECT o.a) uu) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+1	10	x
+1	10	x
+2	20	y
+3	NULL	z
+
+query III rowsort
+SELECT o.a, p.x, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.y) AS rn FROM t3 i1 WHERE i1.y = p.x) w) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	2
+1	1	2
+1	1	2
+1	1	2
+2	2	NULL
+2	2	NULL
+3	3	2
+4	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.y IS NOT DISTINCT FROM o.a AND coalesce((SELECT min(i2.b) FROM e i2 WHERE (s1.x IS NULL OR i2.b = s1.x) AND coalesce((SELECT max(u) FROM (SELECT i3.x AS u FROM t3 i3 WHERE i3.x = o.a UNION ALL SELECT s1.y) uu), -1) > 15), -1) > 21 ORDER BY s1.x NULLS LAST LIMIT 2) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.a, p.x, (SELECT i1.a FROM t2 i1 WHERE i1.c = o.c AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o RIGHT JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	1
+2	2	NULL
+3	3	NULL
+NULL	10	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT count(*) FROM e i1 WHERE i1.a >= o.a AND i1.a <= o.a + 10)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	0	1
+x	0	1
+x	0	2
+y	0	1
+y	0	1
+z	0	1
+
+query III rowsort
+SELECT o.c, max((SELECT count(*) FROM t3 i1 WHERE i1.x >= o.a AND i1.x <= o.a + 10)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	3	1
+x	1	1
+x	5	2
+y	0	1
+y	3	1
+z	2	1
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (coalesce((SELECT sum(i1.x + o.a) FROM t3 i1 WHERE (o.a IS NULL OR i1.y = o.a) AND o.a = (SELECT i2.b FROM t1 i2 WHERE (i1.x IS NULL OR i2.a = i1.x) AND NOT EXISTS (SELECT s3.a FROM t1 s3 WHERE (o.a IS NULL OR s3.b = o.a) ORDER BY s3.a NULLS LAST LIMIT 2) ORDER BY i2.b DESC NULLS LAST, i2.a NULLS LAST LIMIT 1)), -1) > 1)
+----
+3	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT sum(l.b) AS v FROM e l WHERE l.b = o.a) lt
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, p.x, (SELECT i1.b FROM t1 i1 WHERE i1.a < p.x ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1) AS s FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x
+----
+1	1	NULL
+1	1	NULL
+1	1	NULL
+1	1	NULL
+2	2	10
+2	2	10
+3	3	10
+4	NULL	NULL
+NULL	10	10
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON o.a = p.x AND o.a <= ALL (SELECT s1.a FROM t2 s1 WHERE s1.a <> o.a AND NOT EXISTS (SELECT max(s2.b) FROM t2 s2 WHERE s2.a <> s1.a AND NOT EXISTS (SELECT s3.x FROM t3 s3 WHERE s3.y >= o.a AND s3.y <= o.a + 10 UNION SELECT x FROM t3 WHERE t3.y IS NULL) GROUP BY s2.a) UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	NULL	NULL
+2	25	NULL	NULL
+3	NULL	NULL	NULL
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.a IN (SELECT s1.x FROM t3 s1 WHERE s1.x = o.a UNION ALL SELECT NULL)) IS NULL
+----
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b NOT IN (SELECT s1.y FROM t3 s1 WHERE s1.x < o.b)
+----
+3	NULL	z
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.a IN (SELECT DISTINCT s1.y FROM t3 s1 WHERE s1.x < o.b)) IS NULL
+----
+2	20	y
+2	25	NULL
+4	40	x
+NULL	30	NULL
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (NOT EXISTS (SELECT DISTINCT s1.b FROM e s1 WHERE s1.b IS NOT DISTINCT FROM o.a AND s1.b = (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i2.b) AS rn FROM t1 i2 WHERE i2.b = o.a) w)))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+NULL	30	2
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.x FROM t3 i1 WHERE i1.x <> o.a AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) AS s FROM t1 o
+----
+1	10	2
+1	10	2
+2	20	1
+2	25	1
+3	NULL	1
+4	40	1
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a > ANY (SELECT s1.a FROM t2 s1 WHERE s1.a + o.a > 12 UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+3	NULL	z
+4	40	x
+
+query III rowsort
+SELECT o.a, p.x, (SELECT sum(i1.a + o.a) FROM t1 i1 WHERE i1.b = p.x AND coalesce((SELECT count(*) FROM e i2 WHERE i2.a = p.y AND (i1.a IN (SELECT s3.b FROM t2 s3 WHERE s3.b <> i1.a)) IS NULL), -1) > 24) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	NULL
+1	1	NULL
+1	1	NULL
+1	1	NULL
+2	2	NULL
+2	2	NULL
+3	3	NULL
+4	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT i1.y FROM t3 i1 WHERE i1.x <> o.a AND (o.b IN (SELECT s2.x FROM t3 s2 WHERE s2.x = o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL)) IS NULL ORDER BY i1.y NULLS LAST, i1.x NULLS LAST LIMIT 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	1	1
+
+query III rowsort
+SELECT o.a, o.b, o.a = ANY (SELECT s1.b FROM e s1 WHERE s1.a >= o.b AND s1.a <= o.b + 10) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.c, max((SELECT sum(i1.y) FROM t3 i1 WHERE i1.x = o.b)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	20	2
+x	NULL	1
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT min(i1.y) FROM t3 i1 WHERE (o.b IS NULL OR i1.y = o.b) AND o.a NOT IN (SELECT s2.a FROM t1 s2 WHERE s2.a >= i1.x AND s2.a <= i1.x + 10 ORDER BY s2.a NULLS LAST LIMIT 2)) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	30	NULL
+1	10	x
+1	10	x
+2	25	NULL
+4	40	x
+
+query III rowsort
+SELECT o.c, max((SELECT i1.b FROM e i1 WHERE (o.a IS NULL OR i1.b = o.a) AND NOT EXISTS (SELECT DISTINCT s2.b FROM e s2 WHERE s2.b IS NOT DISTINCT FROM i1.a) ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b > ANY (SELECT max(s1.b) FROM t2 s1 WHERE s1.a < o.a GROUP BY s1.a)
+----
+2	20	y
+2	25	NULL
+4	40	x
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.b IN (SELECT s1.a FROM t2 s1 WHERE (o.b IS NULL OR s1.a = o.b) UNION SELECT x FROM t3 WHERE t3.y IS NULL)) IS NULL
+----
+3	NULL	z
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, p.x, (SELECT sum(i1.x + p.x) FROM t3 i1 WHERE i1.y >= o.b AND i1.y <= o.b + 10 AND i1.x NOT IN (SELECT s2.y FROM t3 s2 WHERE s2.x = o.a)) AS s FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x
+----
+1	1	11
+1	1	11
+1	1	11
+1	1	11
+2	2	NULL
+2	2	NULL
+3	3	NULL
+4	NULL	NULL
+NULL	10	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT count(i1.y) FROM t3 i1 WHERE i1.y = o.b AND i1.y <= ANY (SELECT s2.y FROM t3 s2 WHERE s2.x + i1.y > 12)) AS s FROM t1 o
+----
+1	10	0
+1	10	0
+2	20	1
+2	25	0
+3	NULL	0
+4	40	0
+NULL	30	0
+NULL	NULL	0
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t2 i1 WHERE i1.b >= o.a AND i1.b <= o.a + 10 AND o.b NOT IN (SELECT DISTINCT s2.b FROM t1 s2 WHERE s2.a + i1.b > 12 AND i1.a IN (SELECT s3.a FROM t1 s3 WHERE s3.b <> s2.a ORDER BY s3.a NULLS LAST LIMIT 2)) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	1
+2	25	1
+3	NULL	1
+4	40	1
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.x + o.a) FROM t3 i1 WHERE i1.y + o.b > 12) AS s FROM t1 o
+----
+1	10	15
+1	10	15
+2	20	23
+2	25	23
+3	NULL	NULL
+4	40	31
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT l.a AS v FROM t1 l WHERE l.b + o.b > 12) lt ON true
+----
+1	10	1
+1	10	1
+1	10	1
+1	10	1
+1	10	2
+1	10	2
+1	10	2
+1	10	2
+1	10	4
+1	10	4
+1	10	NULL
+1	10	NULL
+2	20	1
+2	20	1
+2	20	2
+2	20	2
+2	20	4
+2	20	NULL
+2	25	1
+2	25	1
+2	25	2
+2	25	2
+2	25	4
+2	25	NULL
+4	40	1
+4	40	1
+4	40	2
+4	40	2
+4	40	4
+4	40	NULL
+NULL	30	1
+NULL	30	1
+NULL	30	2
+NULL	30	2
+NULL	30	4
+NULL	30	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT count(i1.b) FROM t1 i1 WHERE i1.a >= o.b AND i1.a <= o.b + 10)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	0	1
+x	0	1
+x	0	2
+y	0	1
+y	0	1
+z	0	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT i1.b FROM t2 i1 WHERE i1.a = o.b ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1), -1) > 26
+----
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS e
+
+# Fuzzer file q4
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'x'), (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 30, NULL),
+  (4, 40, 'x'), (NULL, NULL, 'y'), (2, 25, NULL)
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5, 'x'), (1, 15, 'y'), (2, 20, 'y'), (2, 20, 'y'), (NULL, 7, 'z'), (5, NULL, NULL),
+  (3, 30, 'x'), (NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE t3(x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER, c VARCHAR)
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a = (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t1 i1 WHERE i1.a = o.a) w)
+----
+2	20	y
+2	25	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT i1.b FROM t2 i1 WHERE i1.a < o.a AND o.a NOT IN (SELECT s2.a FROM t2 s2 WHERE s2.a >= i1.b AND s2.a <= i1.b + 10 ORDER BY s2.a NULLS LAST LIMIT 2) ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	15	1
+NULL	NULL	1
+x	15	1
+x	NULL	2
+y	15	1
+y	NULL	1
+z	15	1
+
+query III
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT l.b AS v FROM t1 l WHERE l.a = o.b ORDER BY l.b NULLS FIRST LIMIT 1) lt ON true
+----
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o RIGHT JOIN t3 p ON o.a = p.x OR o.a NOT IN (SELECT max(s1.b) FROM e s1 WHERE s1.c = o.c AND s1.a = (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i2.y) AS rn FROM t3 i2 WHERE i2.y < s1.b) w) GROUP BY s1.a)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	10	20
+1	10	10	20
+1	10	2	NULL
+1	10	2	NULL
+1	10	3	3
+1	10	3	3
+1	10	NULL	3
+1	10	NULL	3
+2	20	1	1
+2	20	1	1
+2	20	10	20
+2	20	2	NULL
+2	20	3	3
+2	20	NULL	3
+2	25	1	1
+2	25	1	1
+2	25	10	20
+2	25	2	NULL
+2	25	3	3
+2	25	NULL	3
+3	NULL	1	1
+3	NULL	1	1
+3	NULL	10	20
+3	NULL	2	NULL
+3	NULL	3	3
+3	NULL	NULL	3
+4	40	1	1
+4	40	1	1
+4	40	10	20
+4	40	2	NULL
+4	40	3	3
+4	40	NULL	3
+NULL	30	1	1
+NULL	30	1	1
+NULL	30	10	20
+NULL	30	2	NULL
+NULL	30	3	3
+NULL	30	NULL	3
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x OR NOT EXISTS (SELECT s1.a FROM e s1 WHERE s1.b = o.a UNION ALL SELECT NULL)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	2	NULL
+2	25	2	NULL
+3	NULL	3	3
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	10	20
+NULL	NULL	NULL	3
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT sum(i1.x + o.a) FROM t3 i1 WHERE i1.y + o.b > 12 AND NOT EXISTS (SELECT s2.b FROM t2 s2 WHERE s2.b = i1.x))) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	23	1
+NULL	NULL	1
+x	15	2
+x	31	1
+y	23	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.c, max((SELECT i1.b FROM e i1 WHERE i1.a >= o.a AND i1.a <= o.a + 10 ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.a + o.a) FROM t2 i1 WHERE i1.a = o.a AND (o.a IN (SELECT s2.b FROM t1 s2 WHERE s2.c = o.c AND NOT EXISTS (SELECT s3.a FROM t2 s3 WHERE s3.c = s2.c ORDER BY s3.a NULLS LAST LIMIT 2))) IS NULL) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.a >= ANY (SELECT s1.a FROM t1 s1 WHERE s1.a <> o.a AND s1.a = (SELECT count(i2.y) FROM t3 i2 WHERE i2.y = o.b AND s1.b = (SELECT i3.x FROM t3 i3 WHERE i3.y < o.b AND i3.x IS NOT NULL ORDER BY i3.x LIMIT 1)) UNION ALL SELECT NULL) AS p FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, NOT EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.y <> o.b ORDER BY s1.x NULLS LAST LIMIT 2) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	true
+4	40	false
+NULL	30	false
+NULL	NULL	true
+
+query III rowsort
+SELECT o.c, max((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE i1.a = o.b AND o.b = (SELECT count(i2.b) FROM e i2 WHERE i2.a IS NOT DISTINCT FROM i1.a AND i1.a IN (SELECT DISTINCT s3.y FROM t3 s3 WHERE s3.x + i1.a > 12))) w)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.c, max((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM e i1 WHERE i1.a + o.b > 12) w)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (o.a = (SELECT count(*) FROM e i1 WHERE i1.a < o.a AND i1.a = ALL (SELECT max(s2.b) FROM t2 s2 WHERE s2.a < o.a AND NOT EXISTS (SELECT max(s3.b) FROM e s3 WHERE s3.b <> i1.a GROUP BY s3.a) GROUP BY s2.a)))
+----
+3	NULL	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT s1.a FROM t2 s1 WHERE s1.b >= o.b AND s1.b <= o.b + 10 UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+
+query III rowsort
+SELECT o.c, max((SELECT i1.y FROM t3 i1 WHERE i1.y = o.a ORDER BY i1.y DESC NULLS LAST, i1.x NULLS LAST LIMIT 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	1	2
+x	NULL	1
+y	NULL	1
+y	NULL	1
+z	3	1
+
+query III rowsort
+SELECT o.c, max((SELECT min(i1.y) FROM t3 i1 WHERE i1.y >= o.a AND i1.y <= o.a + 10)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	3	1
+NULL	NULL	1
+x	1	2
+x	NULL	1
+y	3	1
+y	NULL	1
+z	3	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.a + o.b) FROM t1 i1 WHERE i1.b = o.a) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.b FROM t1 i1 WHERE i1.b = o.b AND coalesce((SELECT count(i2.b) FROM t1 i2 WHERE i2.a + o.a > 12), -1) > 6 ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t1 i1 WHERE i1.a < o.a AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	1
+2	25	1
+3	NULL	1
+4	40	1
+NULL	30	NULL
+NULL	NULL	NULL
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o FULL OUTER JOIN t3 p ON NOT EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.x <> p.x ORDER BY s1.x NULLS LAST LIMIT 2)
+----
+1	10	NULL	3
+1	10	NULL	3
+2	20	NULL	3
+2	25	NULL	3
+3	NULL	NULL	3
+4	40	NULL	3
+NULL	30	NULL	3
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (o.a <> ANY (SELECT s1.a FROM e s1 WHERE s1.b < o.a ORDER BY s1.a NULLS LAST LIMIT 2))
+----
+3	NULL	1
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o RIGHT JOIN t3 p ON o.a = p.x AND p.x IN (SELECT s1.a FROM t2 s1 WHERE s1.b >= p.y AND s1.b <= p.y + 10 AND coalesce((SELECT count(i2.b) FROM t1 i2 WHERE i2.b + p.y > 12), -1) > 12 UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+2	20	2	NULL
+2	25	2	NULL
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.a, o.b, NOT EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.y >= o.b AND s1.y <= o.b + 10 UNION SELECT x FROM t3 WHERE t3.y IS NULL) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.y) AS rn FROM t3 i1 WHERE i1.x < o.b) w) AS s FROM t1 o
+----
+1	10	4
+1	10	4
+2	20	5
+2	25	5
+3	NULL	NULL
+4	40	5
+NULL	30	5
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT sum(l.b) AS v FROM e l WHERE l.a < o.a) lt
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.y) FROM t3 i1 WHERE i1.y = o.b) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	25	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a IN (SELECT s1.a FROM t1 s1 WHERE s1.a = o.b UNION ALL SELECT NULL)
+----
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o RIGHT JOIN t3 p ON o.a = p.x AND o.b NOT IN (SELECT DISTINCT s1.b FROM t2 s1 WHERE s1.b = p.x AND EXISTS (SELECT max(s2.b) FROM t2 s2 WHERE s2.b < o.a GROUP BY s2.a))
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	2	NULL
+2	25	2	NULL
+3	NULL	3	3
+NULL	NULL	10	20
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b NOT IN (SELECT max(s1.b) FROM t1 s1 WHERE s1.b = o.a GROUP BY s1.a)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a NOT IN (SELECT s1.a FROM t2 s1 WHERE s1.a < o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+1	10	x
+1	10	x
+3	NULL	z
+4	40	x
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND ((o.a IN (SELECT s1.a FROM t2 s1 WHERE s1.b + o.a > 12 AND s1.b = (SELECT count(i2.b) FROM t2 i2 WHERE i2.b = s1.b) UNION ALL SELECT NULL)) IS NULL)
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+NULL	30	2
+
+query III rowsort
+SELECT o.a, p.x, (SELECT sum(i1.b) FROM t2 i1 WHERE (o.b IS NULL OR i1.b = o.b)) AS s FROM t1 o RIGHT JOIN t3 p ON o.a = p.x
+----
+1	1	NULL
+1	1	NULL
+1	1	NULL
+1	1	NULL
+2	2	40
+2	2	NULL
+3	3	97
+NULL	10	97
+NULL	NULL	97
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.x + o.a) FROM t3 i1 WHERE i1.y <> o.a) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+3	NULL	z
+
+query III rowsort
+SELECT o.a, p.x, (SELECT i1.a FROM t2 i1 WHERE i1.a <> o.b AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	1
+2	2	1
+3	3	NULL
+4	NULL	1
+NULL	10	NULL
+NULL	NULL	1
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT count(*) FROM e i1 WHERE i1.b < o.a) AS s FROM t1 o
+----
+1	10	0
+1	10	0
+2	20	0
+2	25	0
+3	NULL	0
+4	40	0
+NULL	30	0
+NULL	NULL	0
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(i1.y) FROM t3 i1 WHERE (o.a IS NULL OR i1.x = o.a)) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	NULL
+2	25	NULL
+3	NULL	3
+4	40	NULL
+NULL	30	20
+NULL	NULL	20
+
+query III rowsort
+SELECT o.a, o.b, (SELECT min(i1.b) FROM e i1 WHERE i1.a = o.b) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE (o.a IS NULL OR i1.b = o.a) UNION ALL SELECT o.a) uu) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	4
+NULL	NULL	4
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.a + o.a) FROM e i1 WHERE i1.a >= o.a AND i1.a <= o.a + 10 AND o.a < ANY (SELECT s2.b FROM t1 s2 WHERE s2.b = i1.b)) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x AND NOT EXISTS (SELECT s1.a FROM t1 s1 WHERE (p.x IS NULL OR s1.a = p.x) UNION ALL SELECT NULL)
+----
+1	10	NULL	NULL
+1	10	NULL	NULL
+2	20	NULL	NULL
+2	25	NULL	NULL
+3	NULL	NULL	NULL
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.a AS u FROM t2 i1 WHERE i1.c = o.c UNION ALL SELECT o.a) uu) AS s FROM t1 o
+----
+1	10	3
+1	10	3
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	NULL
+NULL	NULL	2
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o FULL OUTER JOIN t3 p ON p.y IN (SELECT s1.x FROM t3 s1 WHERE (p.x IS NULL OR s1.x = p.x) UNION ALL SELECT NULL)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	3	3
+1	10	3	3
+1	10	NULL	3
+1	10	NULL	3
+2	20	1	1
+2	20	1	1
+2	20	3	3
+2	20	NULL	3
+2	25	1	1
+2	25	1	1
+2	25	3	3
+2	25	NULL	3
+3	NULL	1	1
+3	NULL	1	1
+3	NULL	3	3
+3	NULL	NULL	3
+4	40	1	1
+4	40	1	1
+4	40	3	3
+4	40	NULL	3
+NULL	30	1	1
+NULL	30	1	1
+NULL	30	3	3
+NULL	30	NULL	3
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x AND p.x = (SELECT i1.y FROM t3 i1 WHERE i1.x = p.y ORDER BY i1.y DESC NULLS LAST, i1.x NULLS LAST LIMIT 1 OFFSET 1)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+2	20	NULL	NULL
+2	25	NULL	NULL
+3	NULL	NULL	NULL
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.a AS u FROM t2 i1 WHERE i1.b = o.a UNION ALL SELECT o.b) uu) AS s FROM t1 o
+----
+1	10	10
+1	10	10
+2	20	20
+2	25	25
+3	NULL	NULL
+4	40	40
+NULL	30	30
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (EXISTS (SELECT s1.a FROM e s1 WHERE s1.a = o.a AND coalesce((SELECT i2.y FROM t3 i2 WHERE i2.x = s1.b ORDER BY i2.y DESC NULLS LAST, i2.x NULLS LAST LIMIT 1), -1) > 28 UNION SELECT x FROM t3 WHERE t3.y IS NULL))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+NULL	30	2
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t1 i1 WHERE i1.a = o.b) w) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.y = o.b UNION ALL SELECT NULL)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, p.x, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.b) AS rn FROM t2 i1 WHERE (o.a IS NULL OR i1.a = o.a)) w) AS s FROM t1 o RIGHT JOIN t3 p ON o.a = p.x
+----
+1	1	2
+1	1	2
+1	1	2
+1	1	2
+2	2	2
+2	2	2
+3	3	1
+NULL	10	8
+NULL	NULL	8
+
+query III rowsort
+SELECT o.a, p.x, (SELECT max(u) FROM (SELECT i1.a AS u FROM t2 i1 WHERE i1.a = o.b AND coalesce((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i2.y) AS rn FROM t3 i2 WHERE i2.x <> p.x AND p.y NOT IN (SELECT s3.a FROM t1 s3 WHERE s3.a = i1.b UNION ALL SELECT NULL)) w), -1) > 2 UNION ALL SELECT p.y) uu) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	NULL
+2	2	NULL
+3	3	3
+4	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.b NOT IN (SELECT DISTINCT s1.b FROM t1 s1 WHERE s1.a = o.a) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	NULL
+4	40	false
+NULL	30	true
+NULL	NULL	true
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.a AS u FROM e i1 WHERE i1.b = o.a UNION ALL SELECT o.a) uu) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	2
+2	25	2
+3	NULL	3
+4	40	4
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.a FROM t2 i1 WHERE i1.b + o.b > 12 AND o.a NOT IN (SELECT DISTINCT s2.y FROM t3 s2 WHERE s2.x IS NOT DISTINCT FROM o.a) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	1
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, lt.v FROM t1 o INNER JOIN LATERAL (SELECT l.b AS v FROM t1 l WHERE l.b = o.a ORDER BY l.b NULLS FIRST LIMIT 1) lt ON true
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(u) FROM (SELECT i1.x AS u FROM t3 i1 WHERE (o.b IS NULL OR i1.y = o.b) AND i1.y NOT IN (SELECT s2.x FROM t3 s2 WHERE s2.x = i1.y UNION SELECT x FROM t3 WHERE t3.y IS NULL) UNION ALL SELECT o.b) uu) AS s FROM t1 o
+----
+1	10	10
+1	10	10
+2	20	20
+2	25	25
+3	NULL	10
+4	40	40
+NULL	30	30
+NULL	NULL	10
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.x FROM t3 i1 WHERE i1.y <> o.a AND NOT EXISTS (SELECT s2.b FROM t2 s2 WHERE s2.a < i1.x AND s2.a IN (SELECT s3.a FROM t1 s3 WHERE s3.b < s2.a UNION ALL SELECT NULL)) AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) AS s FROM t1 o
+----
+1	10	3
+1	10	3
+2	20	1
+2	25	1
+3	NULL	1
+4	40	1
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.y FROM t3 i1 WHERE i1.y = o.a ORDER BY i1.y DESC NULLS LAST, i1.x NULLS LAST LIMIT 1) AS s FROM t1 o
+----
+1	10	1
+1	10	1
+2	20	NULL
+2	25	NULL
+3	NULL	3
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.b = (SELECT max(i1.b) FROM e i1 WHERE i1.b IS NOT DISTINCT FROM o.b) AS p FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS e
+
+# Fuzzer file q5
+
+statement ok
+CREATE TABLE t1(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t1 VALUES (1, 10, 'x'), (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z'), (NULL, 30, NULL),
+  (4, 40, 'x'), (NULL, NULL, 'y'), (2, 25, NULL)
+
+statement ok
+CREATE TABLE t2(a INTEGER, b INTEGER, c VARCHAR)
+
+statement ok
+INSERT INTO t2 VALUES (1, 5, 'x'), (1, 15, 'y'), (2, 20, 'y'), (2, 20, 'y'), (NULL, 7, 'z'), (5, NULL, NULL),
+  (3, 30, 'x'), (NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE t3(x INTEGER, y INTEGER)
+
+statement ok
+INSERT INTO t3 VALUES (1, 1), (2, NULL), (NULL, 3), (3, 3), (1, 1), (10, 20)
+
+statement ok
+CREATE TABLE e(a INTEGER, b INTEGER, c VARCHAR)
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (coalesce((SELECT count(*) FROM t2 i1 WHERE i1.a = o.a), -1) > 11)
+----
+3	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.a + o.a) FROM t2 i1 WHERE i1.b + o.b > 12) AS s FROM t1 o
+----
+1	10	14
+1	10	14
+2	20	19
+2	25	19
+3	NULL	NULL
+4	40	29
+NULL	30	NULL
+NULL	NULL	NULL
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o RIGHT JOIN t3 p ON p.y = (SELECT sum(i1.x + p.x) FROM t3 i1 WHERE i1.y + o.b > 12)
+----
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.c, max((SELECT i1.a FROM t1 i1 WHERE (o.a IS NULL OR i1.a = o.a) AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	1	1
+NULL	2	1
+x	1	2
+x	4	1
+y	1	1
+y	2	1
+z	3	1
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT sum(l.b) AS v FROM e l WHERE (o.a IS NULL OR l.a = o.a)) lt
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON o.a = p.x OR o.b NOT IN (SELECT s1.a FROM t1 s1 WHERE s1.b = o.a AND NOT EXISTS (SELECT DISTINCT s2.b FROM e s2 WHERE s2.a < o.a) ORDER BY s1.a NULLS LAST LIMIT 2)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	10	20
+1	10	10	20
+1	10	2	NULL
+1	10	2	NULL
+1	10	3	3
+1	10	3	3
+1	10	NULL	3
+1	10	NULL	3
+2	20	1	1
+2	20	1	1
+2	20	10	20
+2	20	2	NULL
+2	20	3	3
+2	20	NULL	3
+2	25	1	1
+2	25	1	1
+2	25	10	20
+2	25	2	NULL
+2	25	3	3
+2	25	NULL	3
+3	NULL	1	1
+3	NULL	1	1
+3	NULL	10	20
+3	NULL	2	NULL
+3	NULL	3	3
+3	NULL	NULL	3
+4	40	1	1
+4	40	1	1
+4	40	10	20
+4	40	2	NULL
+4	40	3	3
+4	40	NULL	3
+NULL	30	1	1
+NULL	30	1	1
+NULL	30	10	20
+NULL	30	2	NULL
+NULL	30	3	3
+NULL	30	NULL	3
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(i1.b) FROM e i1 WHERE i1.a + o.a > 12 AND i1.a NOT IN (SELECT s2.y FROM t3 s2 WHERE (o.a IS NULL OR s2.y = o.a))) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.b FROM t1 i1 WHERE i1.a + o.a > 12 ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.y FROM t3 i1 WHERE i1.y = o.a ORDER BY i1.y DESC NULLS LAST, i1.x NULLS LAST LIMIT 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+2	20	y
+2	25	NULL
+4	40	x
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT i1.b FROM t2 i1 WHERE i1.a IS NOT DISTINCT FROM o.b ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1 OFFSET 1) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT count(*) AS v FROM t2 l WHERE l.b = o.b) lt
+----
+1	10	0
+1	10	0
+2	20	2
+2	25	0
+3	NULL	0
+4	40	0
+NULL	30	1
+NULL	NULL	0
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON p.y <> ANY (SELECT s1.a FROM e s1 WHERE s1.a IS NOT DISTINCT FROM o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	10	20
+1	10	10	20
+1	10	3	3
+1	10	3	3
+1	10	NULL	3
+1	10	NULL	3
+2	20	1	1
+2	20	1	1
+2	20	10	20
+2	20	3	3
+2	20	NULL	3
+2	25	1	1
+2	25	1	1
+2	25	10	20
+2	25	3	3
+2	25	NULL	3
+3	NULL	1	1
+3	NULL	1	1
+3	NULL	10	20
+3	NULL	3	3
+3	NULL	NULL	3
+4	40	1	1
+4	40	1	1
+4	40	10	20
+4	40	3	3
+4	40	NULL	3
+NULL	30	1	1
+NULL	30	1	1
+NULL	30	10	20
+NULL	30	3	3
+NULL	30	NULL	3
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE coalesce((SELECT i1.b FROM t1 i1 WHERE i1.b = o.b AND i1.a IN (SELECT s2.a FROM e s2 WHERE s2.a < i1.b UNION SELECT x FROM t3 WHERE t3.y IS NULL) ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1), -1) > 27
+----
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT DISTINCT s1.b FROM t2 s1 WHERE s1.a >= o.a AND s1.a <= o.a + 10 AND s1.b < ALL (SELECT s2.a FROM t2 s2 WHERE s2.b <> s1.b ORDER BY s2.a NULLS LAST LIMIT 2))
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o JOIN t3 p ON o.a NOT IN (SELECT max(s1.b) FROM t2 s1 WHERE s1.a = p.y GROUP BY s1.a)
+----
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	1	1
+1	10	10	20
+1	10	10	20
+1	10	2	NULL
+1	10	2	NULL
+1	10	3	3
+1	10	3	3
+1	10	NULL	3
+1	10	NULL	3
+2	20	1	1
+2	20	1	1
+2	20	10	20
+2	20	2	NULL
+2	20	3	3
+2	20	NULL	3
+2	25	1	1
+2	25	1	1
+2	25	10	20
+2	25	2	NULL
+2	25	3	3
+2	25	NULL	3
+3	NULL	1	1
+3	NULL	1	1
+3	NULL	10	20
+3	NULL	2	NULL
+3	NULL	3	3
+3	NULL	NULL	3
+4	40	1	1
+4	40	1	1
+4	40	10	20
+4	40	2	NULL
+4	40	3	3
+4	40	NULL	3
+NULL	30	10	20
+NULL	30	2	NULL
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.b IN (SELECT s1.a FROM t2 s1 WHERE s1.a = o.b ORDER BY s1.a NULLS LAST LIMIT 2) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o LEFT JOIN LATERAL (SELECT sum(l.y) AS v FROM t3 l WHERE l.x <> o.b) lt ON true
+----
+1	10	5
+1	10	5
+2	20	25
+2	25	25
+3	NULL	NULL
+4	40	25
+NULL	30	25
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (EXISTS (SELECT s1.a FROM t1 s1 WHERE s1.b IS NOT DISTINCT FROM o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+NULL	30	2
+
+query III rowsort
+SELECT o.a, o.b, o.b NOT IN (SELECT s1.a FROM e s1 WHERE s1.a >= o.a AND s1.a <= o.a + 10 ORDER BY s1.a NULLS LAST LIMIT 2) AS p FROM t1 o
+----
+1	10	true
+1	10	true
+2	20	true
+2	25	true
+3	NULL	true
+4	40	true
+NULL	30	true
+NULL	NULL	true
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.y) AS rn FROM t3 i1 WHERE i1.y = o.a) w) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+2	20	y
+2	25	NULL
+4	40	x
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.a = (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE i1.a + o.b > 12 AND NOT EXISTS (SELECT s2.a FROM t2 s2 WHERE s2.a = o.b ORDER BY s2.a NULLS LAST LIMIT 2) UNION ALL SELECT o.b) uu)
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i1.y) AS rn FROM t3 i1 WHERE (o.a IS NULL OR i1.y = o.a) AND (i1.y IN (SELECT s2.x FROM t3 s2 WHERE s2.x <> o.a ORDER BY s2.x NULLS LAST LIMIT 2)) IS NULL) w) AS s FROM t1 o
+----
+1	10	NULL
+1	10	NULL
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(i1.b) FROM e i1 WHERE (o.b IS NULL OR i1.b = o.b)) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, p.x, (SELECT count(*) FROM t3 i1 WHERE i1.x >= o.a AND i1.x <= o.a + 10) AS s FROM t1 o RIGHT JOIN t3 p ON o.a = p.x
+----
+1	1	5
+1	1	5
+1	1	5
+1	1	5
+2	2	3
+2	2	3
+3	3	2
+NULL	10	0
+NULL	NULL	0
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o RIGHT JOIN t3 p ON o.a = p.x AND p.x IN (SELECT s1.a FROM t2 s1 WHERE s1.b = p.y AND p.x < ANY (SELECT DISTINCT s2.b FROM t1 s2 WHERE s2.a = o.b) UNION ALL SELECT NULL)
+----
+NULL	NULL	1	1
+NULL	NULL	1	1
+NULL	NULL	10	20
+NULL	NULL	2	NULL
+NULL	NULL	3	3
+NULL	NULL	NULL	3
+
+query III rowsort
+SELECT o.a, p.x, (SELECT max(u) FROM (SELECT i1.x AS u FROM t3 i1 WHERE i1.x = p.y UNION ALL SELECT p.x) uu) AS s FROM t1 o FULL OUTER JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	2
+2	2	2
+3	3	3
+4	NULL	NULL
+NULL	10	10
+NULL	NULL	3
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b IN (SELECT s1.b FROM t1 s1 WHERE s1.c = o.c)
+----
+1	10	x
+1	10	x
+2	20	y
+4	40	x
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE (o.a IN (SELECT max(s1.b) FROM t2 s1 WHERE s1.a >= o.b AND s1.a <= o.b + 10 GROUP BY s1.a)) IS NULL
+----
+
+query III rowsort
+SELECT o.a, p.x, (SELECT sum(i1.b) FROM t1 i1 WHERE i1.a IS NOT DISTINCT FROM p.x) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	20
+1	1	20
+1	1	20
+1	1	20
+2	2	45
+2	2	45
+3	3	NULL
+4	NULL	30
+NULL	NULL	30
+NULL	NULL	30
+
+query III rowsort
+SELECT o.c, max((SELECT i1.b FROM t1 i1 WHERE i1.b IS NOT DISTINCT FROM o.a AND NOT EXISTS (SELECT max(s2.b) FROM t2 s2 WHERE s2.b <> i1.a GROUP BY s2.a) ORDER BY i1.b DESC NULLS LAST, i1.a NULLS LAST LIMIT 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	NULL	1
+NULL	NULL	1
+x	NULL	1
+x	NULL	2
+y	NULL	1
+y	NULL	1
+z	NULL	1
+
+query III rowsort
+SELECT o.c, max((SELECT count(*) FROM t2 i1 WHERE i1.a <> o.a AND coalesce((SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY i2.b) AS rn FROM e i2 WHERE i2.a IS NOT DISTINCT FROM o.a) w), -1) > 29)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	0	1
+NULL	0	1
+x	0	1
+x	0	2
+y	0	1
+y	0	1
+z	0	1
+
+query III rowsort
+SELECT o.a, p.x, (SELECT i1.a FROM t2 i1 WHERE i1.b <> p.y AND i1.a IS NOT NULL ORDER BY i1.a LIMIT 1) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	1
+1	1	1
+1	1	1
+1	1	1
+2	2	NULL
+2	2	NULL
+3	3	1
+4	NULL	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query IIII rowsort
+SELECT o.a, o.b, p.x, p.y FROM t1 o LEFT JOIN t3 p ON (p.y IN (SELECT max(s1.b) FROM e s1 WHERE s1.b < p.x GROUP BY s1.a)) IS NULL
+----
+1	10	NULL	NULL
+1	10	NULL	NULL
+2	20	NULL	NULL
+2	25	NULL	NULL
+3	NULL	NULL	NULL
+4	40	NULL	NULL
+NULL	30	NULL	NULL
+NULL	NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT l.a AS v FROM t2 l WHERE l.a >= o.a AND l.a <= o.a + 10) lt
+----
+1	10	1
+1	10	1
+1	10	1
+1	10	1
+1	10	2
+1	10	2
+1	10	2
+1	10	2
+1	10	3
+1	10	3
+1	10	5
+1	10	5
+2	20	2
+2	20	2
+2	20	3
+2	20	5
+2	25	2
+2	25	2
+2	25	3
+2	25	5
+3	NULL	3
+3	NULL	5
+4	40	5
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT sum(i1.a + o.b) FROM e i1 WHERE i1.b + o.b > 12 AND i1.b IN (SELECT s2.a FROM t1 s2 WHERE s2.c = o.c UNION ALL SELECT NULL)) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING sum(o.b) IS NULL OR sum(o.b) > 0 AND (NOT EXISTS (SELECT s1.b FROM t1 s1 WHERE s1.b = o.a))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+NULL	30	2
+
+query III rowsort
+SELECT o.a, o.b, o.b = (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE i1.a = o.a UNION ALL SELECT o.b) uu) AS p FROM t1 o
+----
+1	10	true
+1	10	true
+2	20	true
+2	25	true
+3	NULL	NULL
+4	40	true
+NULL	30	true
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE o.b NOT IN (SELECT max(s1.b) FROM t2 s1 WHERE s1.b = o.b AND (s1.b IN (SELECT s2.b FROM t1 s2 WHERE s2.a = o.b)) IS NULL GROUP BY s1.a)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+NULL	30	NULL
+NULL	NULL	y
+
+query III rowsort
+SELECT o.a, o.b, (SELECT count(*) FROM e i1 WHERE (o.b IS NULL OR i1.b = o.b) AND i1.b < ALL (SELECT DISTINCT s2.b FROM e s2 WHERE (i1.a IS NULL OR s2.a = i1.a))) AS s FROM t1 o
+----
+1	10	0
+1	10	0
+2	20	0
+2	25	0
+3	NULL	0
+4	40	0
+NULL	30	0
+NULL	NULL	0
+
+query III rowsort
+SELECT o.a, o.b, o.b IN (SELECT s1.b FROM e s1 WHERE s1.c = o.c) AS p FROM t1 o
+----
+1	10	false
+1	10	false
+2	20	false
+2	25	false
+3	NULL	false
+4	40	false
+NULL	30	false
+NULL	NULL	false
+
+query III
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (NOT EXISTS (SELECT s1.x FROM t3 s1 WHERE (o.a IS NULL OR s1.x = o.a) UNION SELECT x FROM t3 WHERE t3.y IS NULL))
+----
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (o.a IN (SELECT s1.y FROM t3 s1 WHERE (o.a IS NULL OR s1.y = o.a)))
+----
+1	20	2
+3	NULL	1
+
+query III rowsort
+SELECT o.a, o.b, o.c FROM t1 o WHERE EXISTS (SELECT max(s1.b) FROM t2 s1 WHERE s1.b <> o.a GROUP BY s1.a)
+----
+1	10	x
+1	10	x
+2	20	y
+2	25	NULL
+3	NULL	z
+4	40	x
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (o.a = ANY (SELECT s1.a FROM e s1 WHERE (o.a IS NULL OR s1.b = o.a) UNION SELECT x FROM t3 WHERE t3.y IS NULL))
+----
+2	45	2
+
+query III
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT l.b AS v FROM e l WHERE l.a <> o.a ORDER BY l.b NULLS FIRST LIMIT 1) lt
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT sum(i1.a + o.a) FROM t1 i1 WHERE i1.b IS NOT DISTINCT FROM o.b) AS s FROM t1 o
+----
+1	10	4
+1	10	4
+2	20	4
+2	25	4
+3	NULL	6
+4	40	8
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.x FROM t3 i1 WHERE i1.x = o.b AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) AS s FROM t1 o
+----
+1	10	10
+1	10	10
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.a, o.b, lt.v FROM t1 o CROSS JOIN LATERAL (SELECT l.y AS v FROM t3 l WHERE l.y + o.a > 12 ORDER BY l.y NULLS FIRST LIMIT 1) lt
+----
+1	10	20
+1	10	20
+2	20	20
+2	25	20
+3	NULL	20
+4	40	20
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT s1.x FROM t3 s1 WHERE s1.y + o.b > 12 UNION ALL SELECT NULL)
+----
+
+query III rowsort
+SELECT o.a, o.b, (SELECT i1.x FROM t3 i1 WHERE i1.x IS NOT DISTINCT FROM o.b AND i1.x IS NOT NULL ORDER BY i1.x LIMIT 1) AS s FROM t1 o
+----
+1	10	10
+1	10	10
+2	20	NULL
+2	25	NULL
+3	NULL	NULL
+4	40	NULL
+NULL	30	NULL
+NULL	NULL	NULL
+
+query III rowsort
+SELECT o.c, max((SELECT min(i1.b) FROM t1 i1 WHERE i1.b IS NOT DISTINCT FROM o.b)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	25	1
+NULL	30	1
+x	10	2
+x	40	1
+y	20	1
+y	NULL	1
+z	NULL	1
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o WHERE NOT EXISTS (SELECT s1.a FROM t2 s1 WHERE s1.a = o.a UNION SELECT x FROM t3 WHERE t3.y IS NULL)
+----
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT count(*) FROM t3 i1 WHERE (o.a IS NULL OR i1.x = o.a)) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+4	40	x
+2	20	y
+2	25	NULL
+3	NULL	z
+1	10	x
+
+query III rowsort
+SELECT o.a, p.x, (SELECT count(i1.b) FROM t1 i1 WHERE i1.a <> o.b AND i1.a = (SELECT min(i2.y) FROM t3 i2 WHERE i2.y = i1.b)) AS s FROM t1 o LEFT JOIN t3 p ON o.a = p.x
+----
+1	1	0
+1	1	0
+1	1	0
+1	1	0
+2	2	0
+2	2	0
+3	3	0
+4	NULL	0
+NULL	NULL	0
+NULL	NULL	0
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT max(u) FROM (SELECT i1.a AS u FROM t1 i1 WHERE i1.b <> o.a UNION ALL SELECT o.b) uu) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+3	NULL	z
+1	10	x
+1	10	x
+2	20	y
+
+query III
+SELECT o.a, o.b, o.c FROM t1 o ORDER BY (SELECT count(*) FROM e i1 WHERE i1.b >= o.a AND i1.b <= o.a + 10) NULLS FIRST, o.a NULLS FIRST, o.b NULLS FIRST, o.c NULLS FIRST LIMIT 5
+----
+NULL	NULL	y
+NULL	30	NULL
+1	10	x
+1	10	x
+2	20	y
+
+query III rowsort
+SELECT o.a, sum(o.b) AS sb, count(*) AS n FROM t1 o GROUP BY o.a HAVING count(*) >= 1 AND (o.a IN (SELECT s1.a FROM t1 s1 WHERE s1.a >= o.a AND s1.a <= o.a + 10 ORDER BY s1.a NULLS LAST LIMIT 2))
+----
+1	20	2
+2	45	2
+3	NULL	1
+4	40	1
+
+query III rowsort
+SELECT o.c, max((SELECT i1.b FROM t2 i1 WHERE i1.a = o.a ORDER BY i1.b NULLS LAST, i1.a NULLS LAST LIMIT 1)) AS s, count(*) FROM t1 o GROUP BY o.c, o.a, o.b
+----
+NULL	20	1
+NULL	NULL	1
+x	5	2
+x	NULL	1
+y	20	1
+y	NULL	1
+z	30	1
+
+statement ok
+DROP TABLE IF EXISTS t1
+
+statement ok
+DROP TABLE IF EXISTS t2
+
+statement ok
+DROP TABLE IF EXISTS t3
+
+statement ok
+DROP TABLE IF EXISTS e

@@ -1,8 +1,8 @@
 # Python
 
-The `roastedduck` wheel provides the familiar `duckdb` import using the Rust
-engine. [Install from PyPI](install.md#python) in a fresh virtual environment
-with `python -m pip install roastedduck`.
+The `roastedduck` wheel provides the familiar `duckdb` import on the Rust engine.
+[Install it from PyPI](install.md#python) in a fresh virtual environment with
+`python -m pip install roastedduck`.
 
 ```python
 import duckdb
@@ -13,46 +13,58 @@ with duckdb.connect("example.duckdb") as connection:
     print(connection.execute("SELECT sum(value) FROM readings").fetchall())
 ```
 
-## Package and engine versions
+This page describes version 2.0.1, which follows duckdb-python 2.0.1. Its
+[release notes](https://github.com/duckdb/duckdb-python/releases) list what changed from 1.5 and which
+names were removed.
+
+## The same package on another engine
+
+The Python files are those of duckdb-python 2.0.1: relations, expressions, the Spark API, the Polars
+integration, type stubs and the ADBC driver `adbc_driver_duckdb`. Only the native module below them is
+new. Do not install the official `duckdb` package in the same environment, because both provide
+`import duckdb`.
+
+## Versions
 
 ```python
 from importlib.metadata import version
 import duckdb
 
-print(version("roastedduck"))  # 1.5.6.post6 public Python distribution
-print(duckdb.__duckdb_version__)  # separately reported compatibility engine version
+version("roastedduck")       # the installed distribution
+duckdb.__version__           # the same
+duckdb.__duckdb_version__    # the DuckDB version it is compatible with
+duckdb.build_info()          # both, and the commit of the engine
 ```
 
-`duckdb.__version__` and `duckdb.__duckdb_version__` retain `1.5.6` for
-version-gated client compatibility. Use `version("roastedduck")` for the public
-distribution version; `duckdb.version()` reports both. The package
-metadata distinguishes security/packaging revisions from the compatibility
-target. Version 1.5.6.post6 adds bundled Avro and Excel. Load Avro at startup
-with `con.load_extension("avro")`. The other bundled extensions are listed in the
-[extension guide](extensions.md).
-Release manifests bind the tested wheel bytes and their installed native images.
+## Supported Pythons and platforms
 
-## Optional integrations
+CPython 3.11 to 3.15 on macOS arm64 and on Linux arm64 and x86_64. One wheel serves Python 3.12 and every
+later version (`cp312-abi3`), and one serves 3.11. Free-threaded builds of Python, PyPy and Windows are
+not supported.
 
-Install pandas, NumPy, or PyArrow separately when your application needs them.
-The preview's recorded upstream testing covers selected pinned dependency
-environments; it does not establish compatibility with every future dependency
-release. The installed ADBC facade is also included.
+## Optional packages
 
-## Compatibility boundaries
+Install NumPy, pandas, Polars, PyArrow or fsspec when your application uses them. `pip install
+"roastedduck[all]"` installs those that the package can use.
 
-Normal CPython 3.10–3.14 on macOS arm64 and Linux arm64/x86_64 is in scope.
-All 15 release wheels run the pinned upstream fast suite against the matching
-C++ control, preserving matching skips and expected failures. A separate hosted
-matrix verifies ordinary PyPI installation, native identity, SQL, and encryption. See [compatibility](compatibility.md).
+## Bundled extensions
+
+The [extensions](extensions.md) are part of the wheel. Load one with
+`connection.load_extension("excel")` or with `LOAD excel` in SQL; there is nothing to download.
+
+## Differences
+
+The upstream tests give the same verdicts, except where they test a defect of DuckDB that roastedDuck does
+not have or the internals of the C++ binding. The
+[list of differences](https://github.com/amirbaron/roastedDuck/blob/main/conformance/divergences.md#python-client)
+is complete.
 
 ## Build a wheel
 
+From the repository root, with the pinned Rust toolchain:
+
 ```sh
-python -m pip install maturin==1.16.0
-# Run from the repository root.
-maturin build --locked --release --out /path/to/wheel-output
+python -m pip wheel --no-deps --wheel-dir /path/to/output .
 ```
 
-Choose an external output/cache directory when disk space is limited. The build
-requires the pinned Rust toolchain and the native interpreter for the desired ABI.
+The build needs several gigabytes. Point `CARGO_TARGET_DIR` to a disk that has them.

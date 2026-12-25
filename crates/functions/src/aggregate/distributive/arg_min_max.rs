@@ -9,7 +9,11 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, AggregateOps, States, Typed};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
+    Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Vector};
 
@@ -173,6 +177,45 @@ impl<A: StoredKind, B: StoredKind, const GREATER: bool> Aggregate for ArgMinMax<
             }
         }
     }
+
+    // 2.0.1 `ArgMinMaxState::STATE_TYPE = OptionalStateType<StructStateType<
+    // OptionalStateType<StateTypedValue<A, StateReturnType>>, OptionalStateType<
+    // StateTypedValue<B, StateInputType<1>>>>>` (or sort keys of those types): NULL before
+    // the first row, then `{'arg': ..., 'by': ...}`, either field possibly NULL.
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        let by = input.arguments.get(1)?.clone();
+        Some(StateLayout::new(LogicalType::struct_type(vec![
+            ("arg".into(), input.return_type.clone()),
+            ("by".into(), by),
+        ])))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        A::export(states, &mut fields[0], |state| state.arg.as_ref())?;
+        B::export(states, &mut fields[1], |state| state.value.as_ref())?;
+        states.null_unless(result, |state| state.initialized);
+        Ok(())
+    }
+
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        let fields = states.fields(values)?;
+        A::import(states, &fields[0], |state, arg| {
+            state.initialized = true;
+            state.arg = arg;
+        })?;
+        B::import(states, &fields[1], |state, value| state.value = value)
+    }
 }
 
 /// Builds the operations for an argument kind and a key physical type.
@@ -227,6 +270,11 @@ fn bind_typed(
     move |function, input| {
         let ty = input.argument_types[0].clone();
         function.arguments[0] = ty.clone();
+        // Keep the actual ordering key's collation in the exported state
+        // signature, without changing its physical implementation.
+        if function.arguments[1] == input.argument_types[1] {
+            function.arguments[1] = input.argument_types[1].clone();
+        }
         function.return_type = ty;
         Ok(Some(Arc::new(ArgMinMaxData { null_handling })))
     }
@@ -264,8 +312,8 @@ fn bind_decimal<const MAX: bool>(
 fn add_arg_min_max<const MAX: bool>(set: &mut AggregateFunctionSet, null_handling: NullHandling) {
     let first = set.functions.len();
     add_arg_min_max_overloads::<MAX>(set, null_handling);
-    // `ArgMinMaxBase::Bind` / `VectorArgMinMaxBase::Bind`: a VARCHAR ordering argument is
-    // compared collated.
+    // `ArgMinMaxBase::Bind` / `VectorArgMinMaxBase::Bind`: the ordering argument is compared
+    // collated.
     for function in &mut set.functions[first..] {
         function.collation = roastedduck_function::AggregateCollation::Argument(1);
     }
@@ -532,7 +580,9 @@ fn arg_set<const MAX: bool>(name: &str, null_handling: NullHandling, top_n: bool
     let mut set = AggregateFunctionSet::new(name);
     add_arg_min_max::<MAX>(&mut set, null_handling);
     if top_n {
-        set.add(arg_min_max_n::<MAX>(null_handling));
+        let mut function = arg_min_max_n::<MAX>(null_handling);
+        function.collation = roastedduck_function::AggregateCollation::Argument(1);
+        set.add(function);
     }
     set.renamed(name)
 }

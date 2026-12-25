@@ -43,12 +43,26 @@ impl Art {
 
     /// A new prefix holding `data` with an empty child (`Prefix::NewInternal`).
     pub(crate) fn new_prefix(&mut self, data: &[u8]) -> Result<Node> {
+        self.new_prefix_to(data, Node::default())
+    }
+
+    /// `child` below the chain of prefixes that hold `data`: `child` itself if there is none
+    /// (`Prefix::New`).
+    pub(crate) fn prefixed(&mut self, data: &[u8], child: Node) -> Result<Node> {
+        let mut node = child;
+        for part in data.chunks(self.pc()).rev() {
+            node = self.new_prefix_to(part, node)?;
+        }
+        Ok(node)
+    }
+
+    fn new_prefix_to(&mut self, data: &[u8], child: Node) -> Result<Node> {
         let pc = self.pc();
         let node = self.alloc(NType::Prefix)?;
         let bytes = self.seg_mut(node)?;
         bytes[pc] = data.len() as u8;
         bytes[..data.len()].copy_from_slice(data);
-        write_node(bytes, pc + 1, Node::default());
+        write_node(bytes, pc + 1, child);
         Ok(node)
     }
 

@@ -14,6 +14,12 @@ use crate::extensions::native_path;
 use roastedduck_ast::{OnCreateConflict, OnEntryNotFound, SecretPersistType};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::extension_entries::{
+    EXTENSION_SECRET_PROVIDERS, EXTENSION_SECRET_TYPES, find_extension,
+};
+use roastedduck_function::file_system::{
+    create_directories, verify_can_access_directory, verify_can_access_file, verify_file_system_enabled,
+};
 use roastedduck_function::logging::FileSystemLogger;
 use roastedduck_planner::operator::CreateSecretInput;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -22,10 +28,32 @@ use roastedduck_types::{LogicalType, Value};
 
 mod azure;
 mod catalog;
+mod huggingface;
+mod parameters;
+mod s3;
+pub(crate) use s3::{cast_options, default_scope};
+pub(crate) use parameters::Parameters;
 pub(crate) mod postgres;
 pub(crate) use azure::AzureSecretLookup;
+pub(crate) use huggingface::HuggingFaceSecretLookup;
+pub(crate) use s3::S3SecretLookup;
 use catalog::SecretCatalog;
+use crate::aws::DefaultSecrets;
 use roastedduck_storage::transaction::Transaction;
+
+const CONNECTION_STORAGE: &str = "connection";
+
+/// The active opener follows the client into worker threads. Store the
+/// versioned catalog with that client so unrelated connections cannot
+/// enumerate it and a dropped connection cannot leave an entry behind.
+fn connection_catalog() -> Option<Arc<SecretCatalog>> {
+    let client = roastedduck_function::file_system::opener()?;
+    Some(
+        client
+            .connection_cache()
+            .get_or_insert_with("connection_secrets", SecretCatalog::default),
+    )
+}
 
 /// The storage of temporary secrets (`SecretManager::TEMPORARY_STORAGE_NAME`).
 pub(crate) const TEMPORARY_STORAGE: &str = "memory";
@@ -34,72 +62,17 @@ pub(crate) const LOCAL_FILE_STORAGE: &str = "local_file";
 /// The extension of persistent secret files.
 const SECRET_FILE_EXTENSION: &str = ".duckdb_secret";
 
-/// `EXTENSION_SECRET_TYPES`.
-const EXTENSION_SECRET_TYPES: [(&str, &str); 14] = [
-    ("aws", "httpfs"),
-    ("azure", "azure"),
-    ("ducklake", "ducklake"),
-    ("gcs", "httpfs"),
-    ("huggingface", "httpfs"),
-    ("iceberg", "iceberg"),
-    ("mysql", "mysql_scanner"),
-    ("postgres", "postgres_scanner"),
-    ("quack", "quack"),
-    ("r2", "httpfs"),
-    ("rds", "postgres_scanner"),
-    ("s3", "httpfs"),
-    ("uc", "unity_catalog"),
-    ("unity_catalog", "unity_catalog"),
-];
-
-/// `EXTENSION_SECRET_PROVIDERS` (DuckDB spells one extension `httfps`).
-const EXTENSION_SECRET_PROVIDERS: [(&str, &str); 17] = [
-    ("s3/config", "httpfs"),
-    ("gcs/config", "httpfs"),
-    ("r2/config", "httpfs"),
-    ("s3/credential_chain", "aws"),
-    ("gcs/credential_chain", "aws"),
-    ("r2/credential_chain", "aws"),
-    ("aws/credential_chain", "aws"),
-    ("rds/credential_chain", "aws"),
-    ("azure/access_token", "azure"),
-    ("azure/config", "azure"),
-    ("azure/credential_chain", "azure"),
-    ("azure/service_principal", "azure"),
-    ("huggingface/config", "httfps"),
-    ("huggingface/credential_chain", "httpfs"),
-    ("bearer/config", "httpfs"),
-    ("mysql/config", "mysql_scanner"),
-    ("postgres/config", "postgres_scanner"),
-];
-
 /// Compiled-in providers needed for the type and the explicitly named provider.
 /// The connection checks the autoload setting before using these hints.
 pub(crate) fn autoload_extensions(input: &CreateSecretInput) -> [Option<&'static str>; 2] {
-    let secret_type = EXTENSION_SECRET_TYPES
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(&input.secret_type))
-        .map(|(_, extension)| *extension);
+    let secret_type = find_extension(&input.secret_type, EXTENSION_SECRET_TYPES);
     let key = format!("{}/{}", input.secret_type, input.provider);
     let provider = if input.secret_type == "rds" && input.provider.is_empty() {
         Some("aws")
     } else {
-        EXTENSION_SECRET_PROVIDERS
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&key))
-            .map(|(_, extension)| *extension)
+        find_extension(&key, EXTENSION_SECRET_PROVIDERS)
     };
     [secret_type, provider]
-}
-
-/// The named parameters of the `http` secret functions (`CreateHTTPSecretFunctions`).
-fn http_parameter_type(name: &str) -> Option<LogicalType> {
-    Some(match name {
-        "verify_ssl" => LogicalType::BOOLEAN,
-        "http_proxy" | "http_proxy_password" | "http_proxy_username" | "bearer_token" => LogicalType::VARCHAR,
-        "extra_http_headers" => LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR),
-        _ => return None,
-    })
 }
 
 /// A secret as a map of keys to values (DuckDB's `KeyValueSecret`).
@@ -113,6 +86,22 @@ pub(crate) struct KeyValueSecret {
     pub map: BTreeMap<String, Value>,
     /// Keys whose values are shown as `redacted`.
     pub redact_keys: BTreeSet<String>,
+}
+
+/// Authority-only URI scopes match the complete authority. Scope prefixes
+/// that include a path, and bare schemes, retain normal prefix semantics.
+fn scope_matches(prefix: &str, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some((scheme, authority)) = prefix.split_once("://") else {
+        return true;
+    };
+    let authority_only = !scheme.is_empty()
+        && !scheme.contains(['/', '\\'])
+        && !authority.is_empty()
+        && !authority.contains(['/', '\\', '?', '#']);
+    !authority_only || rest.is_empty() || rest.starts_with('/')
 }
 
 impl KeyValueSecret {
@@ -134,7 +123,12 @@ impl KeyValueSecret {
             .map
             .iter()
             .map(|(key, value)| {
-                let shown = if redact && self.redact_keys.contains(key) {
+                let shown = if redact
+                    && (self.redact_keys.contains(key)
+                        // It repeats the options of the secret.
+                        || key == "refresh_info"
+                        || self.secret_type == "http" && key == "extra_http_headers")
+                {
                     ByteString::from("redacted")
                 } else {
                     value.to_varchar_bytes()?
@@ -153,7 +147,7 @@ impl KeyValueSecret {
         }
         self.scope
             .iter()
-            .filter(|prefix| prefix.is_empty() || path.starts_with(prefix.as_str()))
+            .filter(|prefix| scope_matches(prefix, path))
             .map(|prefix| i64::try_from(prefix.len()).unwrap_or(i64::MAX))
             .max()
     }
@@ -264,412 +258,13 @@ pub(crate) struct SecretEntry {
 
 pub(crate) struct HttpSecretLookup(pub Arc<SecretManager>);
 
-pub(crate) struct S3SecretLookup(pub Arc<SecretManager>);
-
-pub(crate) struct HuggingFaceSecretLookup(pub Arc<SecretManager>);
-impl std::fmt::Debug for HuggingFaceSecretLookup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HuggingFaceSecretLookup").finish_non_exhaustive()
-    }
-}
-impl roastedduck_httpfs::huggingface::ResolveSecret for HuggingFaceSecretLookup {
-    fn token(&self, path: &str) -> Result<Option<String>> {
-        self.0
-            .lookup_secret(path, "huggingface")?
-            .map(|entry| {
-                entry
-                    .secret
-                    .map
-                    .get("token")
-                    .ok_or_else(|| Error::internal("HuggingFace secret missing token"))?
-                    .to_varchar()
-            })
-            .transpose()
-    }
-}
-
-fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
-    let provider = if input.provider.is_empty() {
-        "config"
-    } else {
-        &input.provider
-    };
-    if !matches!(provider, "config" | "credential_chain") {
-        return Err(provider_not_found(
-            "huggingface",
-            provider,
-            input.provider.is_empty(),
-        ));
-    }
-    let mut token = String::new();
-    for (name, value) in &input.options {
-        if provider != "config" || !name.as_bytes().eq_ignore_ascii_case(b"token") {
-            let default_string = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(byte_format!(
-                "Unknown parameter '{name}' for secret type 'huggingface' with {default_string}provider '{provider}'"
-            )));
-        }
-        token = value
-            .default_cast_as(&LogicalType::VARCHAR)
-            .map_err(|error| {
-                Error::binder(format!(
-                    "Failed to cast option 'token' to type 'VARCHAR': '{}'",
-                    error.raw_message()
-                ))
-            })?
-            .to_varchar()?;
-    }
-    if provider == "credential_chain" {
-        token = if let Ok(token) = std::env::var("HF_TOKEN") {
-            token
-        } else if let Ok(path) = std::env::var("HF_TOKEN_PATH") {
-            read_huggingface_token(&path, " fetched from HF_TOKEN_PATH env variable", true)?
-        } else if let Ok(home) = std::env::var("HF_HOME") {
-            read_huggingface_token(
-                &if home.is_empty() {
-                    "token".into()
-                } else {
-                    format!("{home}/token")
-                },
-                " constructed using the HF_HOME variable: '$HF_HOME/token'",
-                true,
-            )?
-        } else {
-            read_huggingface_token("~/.cache/huggingface/token", "", false)?
-        };
-    }
-    Ok(KeyValueSecret {
-        name: input.name.clone(),
-        secret_type: "huggingface".into(),
-        provider: provider.into(),
-        scope: if input.scope.is_empty() {
-            vec!["hf://".into()]
-        } else {
-            input.scope.clone()
-        },
-        map: [("token".into(), Value::varchar(token))].into(),
-        redact_keys: ["token".into()].into(),
-    })
-}
-
-fn read_huggingface_token(path: &str, source: &str, fail: bool) -> Result<String> {
-    use std::io::BufRead as _;
-    let expanded = roastedduck_function::file_system::expand_path(&expand_home(path));
-    let result = (|| {
-        let file = std::fs::File::open(&expanded).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Cannot open file \"{expanded}\": {}",
-                    roastedduck_common::os_error_text(&e)
-                ),
-            )
-        })?;
-        let mut bytes = Vec::new();
-        std::io::BufReader::new(file)
-            .read_until(b'\n', &mut bytes)
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::Io,
-                    format!(
-                        "Could not read from file \"{expanded}\": {}",
-                        roastedduck_common::os_error_text(&e)
-                    ),
-                )
-            })?;
-        bytes.retain(|b| !matches!(b, b'\n' | b'\r'));
-        String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::Io, e.to_string()))
-    })();
-    match result {
-        Ok(token) => Ok(token),
-        Err(error) if fail => Err(Error::new(
-            ErrorKind::Io,
-            format!(
-                "Failed to read token path '{path}'{source}. (error: {})",
-                error.raw_message()
-            ),
-        )),
-        Err(_) => Ok(String::new()),
-    }
-}
-
-impl std::fmt::Debug for S3SecretLookup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("S3SecretLookup").finish_non_exhaustive()
-    }
-}
-
-impl roastedduck_httpfs::s3::ResolveS3Secret for S3SecretLookup {
-    fn resolve(&self, path: &str) -> Result<Option<BTreeMap<String, Value>>> {
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            if let Some(entry) = self.0.lookup_secret(path, kind)? {
-                return Ok(Some(entry.secret.map));
-            }
-        }
-        Ok(None)
-    }
-    fn refresh(&self, path: &str) -> Result<bool> {
-        let Some(context) = roastedduck_function::file_system::opener()
-            .and_then(|client| client.transaction_context())
-            .and_then(|context| context.downcast::<roastedduck_planner::ClientContext>().ok())
-        else {
-            return Ok(false);
-        };
-        let _refresh = self.0.refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut refreshed = false;
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            let Some(entry) = self.0.lookup_secret(path, kind)? else {
-                continue;
-            };
-            let Some(info) = entry.secret.map.get("refresh_info") else {
-                continue;
-            };
-            let fields = info
-                .logical_type()
-                .struct_children()
-                .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-            let values = info
-                .children()
-                .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-            let input = CreateSecretInput {
-                secret_type: entry.secret.secret_type.clone(),
-                provider: entry.secret.provider.clone(),
-                name: entry.secret.name.clone(),
-                storage: entry.storage.as_str().into(),
-                scope: entry.secret.scope.clone(),
-                options: fields
-                    .iter()
-                    .zip(values)
-                    .map(|((name, _), value)| (name.clone(), value.clone()))
-                    .collect(),
-                on_conflict: OnCreateConflict::ReplaceOnConflict,
-                persist_type: if entry.persistent {
-                    SecretPersistType::Persistent
-                } else {
-                    SecretPersistType::Temporary
-                },
-            };
-            self.0.create_refreshed_secret(&input, &context.transaction).map_err(|error| {
-                Error::new_bytes(error.kind(), byte_format!(
-                    "Exception thrown while trying to refresh secret {}. To fix this, please recreate or remove the secret and try again. Error: '{}'",
-                    entry.secret.name.as_bytes(), error.raw_message_bytes()
-                ))
-            })?;
-            if let Some(logger) = context.function_client.logger()
-                && logger.should_log(
-                    roastedduck_function::logging::LogScope::Connection,
-                    "",
-                    roastedduck_function::logging::LogLevel::Info,
-                )
-                && let Some(new_secret) =
-                    self.0
-                        .secret_in_storage(&entry.secret.name, &entry.storage, &context.transaction)?
-            {
-                let changed = [
-                    "key_id",
-                    "secret",
-                    "session_token",
-                    "region",
-                    "endpoint",
-                    "kms_key_id",
-                    "url_style",
-                    "use_ssl",
-                    "url_compatibility_mode",
-                    "requester_pays",
-                    "bearer_token",
-                    "account_id",
-                ]
-                .into_iter()
-                .any(|key| match (entry.secret.map.get(key), new_secret.map.get(key)) {
-                    (None, None) => false,
-                    (Some(old), Some(new)) => {
-                        old.compare_not_distinct(new) != Some(std::cmp::Ordering::Equal)
-                    }
-                    _ => true,
-                });
-                if changed {
-                    let key = new_secret
-                        .map
-                        .get("key_id")
-                        .cloned()
-                        .unwrap_or_else(|| Value::null(LogicalType::VARCHAR));
-                    let message = byte_format!(
-                        "Successfully refreshed secret: {}, new key_id: {}",
-                        entry.secret.name.as_bytes(),
-                        key.to_varchar_bytes()?
-                    );
-                    logger.write_log_bytes(
-                        roastedduck_function::logging::LogScope::Connection,
-                        "",
-                        roastedduck_function::logging::LogLevel::Info,
-                        message.as_bytes(),
-                    )?;
-                }
-            }
-            refreshed = true;
-        }
-        Ok(refreshed)
-    }
-    fn batch_identity(&self, path: &str) -> Result<Vec<Vec<u8>>> {
-        let mut result = Vec::new();
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            result.push(kind.as_bytes().to_vec());
-            if let Some(entry) = self.0.lookup_secret(path, kind)? {
-                result.push(b"1".to_vec());
-                result.push(entry.secret.name.as_bytes().to_vec());
-                result.push(entry.secret.provider.as_bytes().to_vec());
-                result.push(entry.storage.as_bytes().to_vec());
-                result.push(entry.persistent.to_string().into_bytes());
-                result.push(
-                    entry
-                        .secret
-                        .match_score(path)
-                        .unwrap_or_default()
-                        .to_string()
-                        .into_bytes(),
-                );
-                result.push(entry.secret.scope.len().to_string().into_bytes());
-                result.extend(entry.secret.scope.iter().map(|s| s.as_bytes().to_vec()));
-            } else {
-                result.push(b"0".to_vec());
-            }
-        }
-        Ok(result)
-    }
-}
-
-fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
-    let provider = if input.provider.is_empty() {
-        "config"
-    } else {
-        input.provider.as_str()
-    };
-    if provider != "config" {
-        return Err(provider_not_found(
-            &input.secret_type,
-            provider,
-            input.provider.is_empty(),
-        ));
-    }
-    let default_string = if input.provider.is_empty() { "default " } else { "" };
-    let mut map = BTreeMap::new();
-    // r2 defaults precede explicit endpoint/url_style overrides.
-    if input.secret_type == "r2" {
-        for (name, value) in &input.options {
-            if name.as_bytes().eq_ignore_ascii_case(b"account_id") {
-                map.insert(
-                    "endpoint".into(),
-                    Value::varchar(format!("{}.r2.cloudflarestorage.com", value.to_varchar()?)),
-                );
-                map.insert("url_style".into(), Value::varchar("path"));
-            }
-        }
-    }
-    let mut refresh_fields = Vec::new();
-    for (name, value) in &input.options {
-        let native = name.to_ascii_lowercase();
-        let lower = std::str::from_utf8(native.as_bytes()).unwrap_or("").to_owned();
-        let ty = match lower.as_str() {
-            "key_id"
-            | "secret"
-            | "region"
-            | "session_token"
-            | "endpoint"
-            | "url_style"
-            | "kms_key_id"
-            | "refresh"
-            | "http_proxy"
-            | "http_proxy_password"
-            | "http_proxy_username" => LogicalType::VARCHAR,
-            "use_ssl" | "verify_ssl" | "url_compatibility_mode" | "requester_pays" => LogicalType::BOOLEAN,
-            "bearer_token" if input.secret_type == "gcs" => LogicalType::VARCHAR,
-            "account_id" if input.secret_type == "r2" => LogicalType::VARCHAR,
-            "extra_http_headers" | "refresh_info" => {
-                LogicalType::map(LogicalType::VARCHAR, LogicalType::VARCHAR)
-            }
-            _ => {
-                return Err(Error::binder(byte_format!(
-                    "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
-                    input.secret_type
-                )));
-            }
-        };
-        let cast = value.default_cast_as(&ty).map_err(|error| {
-            let message = error.raw_message();
-            let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
-            Error::binder(format!(
-                "Failed to cast option '{lower}' to type '{ty}': '{message}'"
-            ))
-        })?;
-        refresh_fields.push((native, cast.clone()));
-        if lower == "refresh_info" {
-            if map.contains_key("refresh") || map.contains_key("refresh_info") {
-                return Err(Error::invalid_input(
-                    "Can not set `refresh` and `refresh_info` at the same time",
-                ));
-            }
-            let mut fields = Vec::new();
-            for pair in cast.children().unwrap_or_default() {
-                let values = pair
-                    .children()
-                    .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-                let [key, value] = values else {
-                    return Err(Error::invalid_input("Invalid input passed to refresh_info"));
-                };
-                fields.push((key.to_varchar_bytes()?, value.clone()));
-            }
-            map.insert(lower, Value::struct_value(fields));
-        } else if lower == "refresh" {
-            if map.contains_key("refresh_info") {
-                return Err(Error::invalid_input(
-                    "Can not set `refresh` and `refresh_info` at the same time",
-                ));
-            }
-            map.insert(lower, Value::varchar("auto"));
-        } else if lower != "account_id" {
-            map.insert(lower, cast);
-        }
-    }
-    if map.contains_key("refresh") {
-        map.insert("refresh_info".into(), Value::struct_value(refresh_fields));
-    }
-    let mut scope = input.scope.clone();
-    if scope.is_empty() {
-        scope = match input.secret_type.as_str() {
-            "s3" => vec!["s3://".into(), "s3n://".into(), "s3a://".into()],
-            "r2" => vec!["r2://".into()],
-            "gcs" => vec!["gcs://".into(), "gs://".into()],
-            _ => vec![String::new()],
-        };
-    }
-    let mut redact_keys: BTreeSet<String> = ["secret", "session_token"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if map.contains_key("refresh_info") {
-        // Nested refresh options can contain replacement credentials too.
-        redact_keys.insert("refresh_info".into());
-    }
-    if input.secret_type == "gcs" && map.contains_key("bearer_token") {
-        redact_keys.insert("bearer_token".into());
-    }
-    Ok(KeyValueSecret {
-        name: input.name.clone(),
-        secret_type: input.secret_type.clone(),
-        provider: provider.into(),
-        scope,
-        map,
-        redact_keys,
-    })
-}
-
 impl std::fmt::Debug for HttpSecretLookup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpSecretLookup").finish_non_exhaustive()
     }
 }
 
-fn http_user_agent() -> String {
+pub(crate) fn http_user_agent() -> String {
     let mut value = format!(
         "duckdb/{}({})",
         crate::Database::library_version(),
@@ -696,54 +291,97 @@ impl roastedduck_httpfs::ResolveHttpSecret for HttpSecretLookup {
     fn user_agent(&self) -> String {
         http_user_agent()
     }
-    fn resolve(&self, url: &str) -> Result<Option<roastedduck_httpfs::HttpSecret>> {
-        let Some(entry) = self.0.lookup_secret(url, "http")? else {
-            return Ok(None);
-        };
-        let text = |key| {
-            entry
-                .secret
-                .map
-                .get(key)
-                .filter(|v| !v.is_null())
-                .map(Value::to_varchar)
-                .transpose()
-        };
-        let mut result = roastedduck_httpfs::HttpSecret {
-            verify_ssl: entry
-                .secret
-                .map
-                .get("verify_ssl")
-                .filter(|v| !v.is_null())
-                .and_then(Value::as_bool),
-            proxy: text("http_proxy")?,
-            proxy_user: text("http_proxy_username")?,
-            proxy_password: text("http_proxy_password")?,
-            ..Default::default()
-        };
-        if let Some(bearer) = text("bearer_token")?.filter(|v| !v.is_empty()) {
-            result.bearer_token = Some(bearer);
-        }
-        if let Some(headers) = entry
-            .secret
-            .map
-            .get("extra_http_headers")
-            .and_then(Value::children)
-        {
-            for pair in headers {
-                let values = pair
-                    .children()
-                    .ok_or_else(|| Error::internal("HTTP header must be a key/value pair"))?;
-                let [key, value] = values else {
-                    return Err(Error::internal("HTTP header must be a key/value pair"));
-                };
-                let name = key.to_varchar()?;
-                result.headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
-                result.headers.push((name, value.to_varchar()?));
+    fn resolve(&self, url: &str, kinds: &[&str]) -> Result<Option<roastedduck_httpfs::HttpSecret>> {
+        for kind in kinds {
+            if let Some(entry) = self.0.lookup_secret(url, kind)? {
+                return http_settings(&entry.secret).map(Some);
             }
         }
-        Ok(Some(result))
+        Ok(None)
     }
+}
+
+/// What `secret` says about HTTP.
+fn http_settings(secret: &KeyValueSecret) -> Result<roastedduck_httpfs::HttpSecret> {
+    let value = |key| secret.map.get(key).filter(|value| !value.is_null());
+    let text = |key| value(key).map(Value::to_varchar).transpose();
+    let headers = value("extra_http_headers").map(roastedduck_httpfs::headers_of);
+    Ok(roastedduck_httpfs::HttpSecret {
+        headers: headers.transpose()?.unwrap_or_default(),
+        bearer_token: text("bearer_token")?.filter(|token| !token.is_empty()),
+        verify_ssl: value("verify_ssl").and_then(Value::as_bool),
+        proxy: text("http_proxy")?,
+        proxy_user: text("http_proxy_username")?,
+        proxy_password: text("http_proxy_password")?,
+    })
+}
+
+/// DuckDB 2.0.1's `LocalFileSecretStorage` escapes individual bytes.
+/// Escaping '%' itself keeps literal escape sequences distinct.
+const SECRET_ESCAPES: &[(u8, &[u8; 3])] = &[
+    (b'%', b"%25"),
+    (b'/', b"%2F"),
+    (b'\\', b"%5C"),
+    (b':', b"%3A"),
+    (0, b"%00"),
+    (b'.', b"%2E"),
+];
+
+fn secret_file_stem(name: &[u8]) -> ByteString {
+    let mut result = ByteString::new();
+    for (index, &byte) in name.iter().enumerate() {
+        if (byte != b'.' || index == 0)
+            && let Some((_, escape)) = SECRET_ESCAPES.iter().find(|(c, _)| *c == byte)
+        {
+            result.push_bytes(escape);
+        } else {
+            result.push(byte);
+        }
+    }
+    result
+}
+
+fn secret_name_from_stem(mut stem: &[u8]) -> ByteString {
+    let mut name = ByteString::new();
+    while let Some(&byte) = stem.first() {
+        if byte == b'%'
+            && let Some((c, _)) = SECRET_ESCAPES
+                .iter()
+                .find(|(_, escape)| stem.starts_with(*escape))
+        {
+            name.push(*c);
+            stem = &stem[3..];
+        } else {
+            name.push(byte);
+            stem = &stem[1..];
+        }
+    }
+    name
+}
+
+/// An older file can have a literal '%' sequence in its name. Both wire
+/// formats start with the same three fields. Leave the data lazy.
+fn stored_secret_name(path: &std::path::Path) -> Option<ByteString> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    // Only a prefix is needed to disambiguate a filesystem component.
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut reader = BinaryDeserializer::new(&bytes);
+    reader.begin().ok()?;
+    let fields = &mut reader as &mut dyn Deserializer;
+    let _: ByteString = fields.read_property(100, "type").ok()?;
+    let _: ByteString = fields.read_property(101, "provider").ok()?;
+    fields.read_property(102, "name").ok()
+}
+
+#[derive(Debug)]
+struct SecretFile {
+    path: ByteString,
+    loaded: Option<KeyValueSecret>,
 }
 
 /// The `local_file` storage: one file per secret, read when first needed
@@ -751,59 +389,97 @@ impl roastedduck_httpfs::ResolveHttpSecret for HttpSecretLookup {
 #[derive(Debug)]
 struct LocalFileStorage {
     path: String,
-    /// Secrets by lower-cased name; `None` until the file was read.
-    secrets: BTreeMap<ByteString, Option<KeyValueSecret>>,
+    /// The actual on-disk spelling survives case changes and replacement.
+    files: BTreeMap<ByteString, SecretFile>,
     catalog: Arc<SecretCatalog>,
 }
 
 impl LocalFileStorage {
     fn new(path: &str) -> Self {
-        let mut secrets = BTreeMap::new();
-        if let Ok(files) = std::fs::read_dir(path) {
-            for file in files.flatten() {
+        let mut files = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for file in entries.flatten() {
                 let file_name = file.file_name();
                 let file_name = ByteString::from(file_name.as_encoded_bytes());
-                if let Some(name) = file_name.strip_suffix(SECRET_FILE_EXTENSION.as_bytes()) {
-                    secrets.insert(ByteString::from(name.to_ascii_lowercase()), None);
+                let Some(stem) = file_name.strip_suffix(SECRET_FILE_EXTENSION.as_bytes()) else {
+                    continue;
+                };
+                // `ListFiles` follows links; a broken one is skipped.
+                if !std::fs::metadata(file.path()).is_ok_and(|status| status.is_file() || status.is_dir()) {
+                    continue;
                 }
+                let mut name = secret_name_from_stem(stem);
+                if name.as_bytes() != stem
+                    && let Some(original) = stored_secret_name(&file.path())
+                {
+                    name = original;
+                }
+                files.insert(
+                    name.to_ascii_lowercase(),
+                    SecretFile {
+                        path: byte_format!("{path}/{file_name}"),
+                        loaded: None,
+                    },
+                );
             }
         }
         Self {
+            files,
+            ..Self::without_files(path)
+        }
+    }
+
+    /// The storage while `LocalFileSystem` is disabled: it finds no secrets.
+    fn without_files(path: &str) -> Self {
+        Self {
             path: path.to_owned(),
-            secrets,
+            files: BTreeMap::new(),
             catalog: Arc::default(),
         }
     }
 
-    fn file_path(&self, name: &[u8]) -> ByteString {
-        byte_format!("{}/{name}{SECRET_FILE_EXTENSION}", self.path)
+    fn file_path(&self, name: &[u8]) -> Result<ByteString> {
+        let key = ByteString::from(name.to_ascii_lowercase());
+        if let Some(file) = self.files.get(&key) {
+            return Ok(file.path.clone());
+        }
+        let stem = secret_file_stem(name);
+        let path = byte_format!("{}/{stem}{SECRET_FILE_EXTENSION}", self.path);
+        if let Some((other, _)) = self
+            .files
+            .iter()
+            .find(|(_, file)| file.path.eq_ignore_ascii_case(&path))
+        {
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                byte_format!(
+                    "Failed to write the file '{path}' of the secret \"{name}\": the file belongs to the secret \"{other}\""
+                ),
+            ));
+        }
+        Ok(path)
     }
 
     /// The secret `name`, read from its file if needed.
     fn get(&mut self, name: &[u8]) -> Result<Option<KeyValueSecret>> {
         let key = ByteString::from(name.to_ascii_lowercase());
-        let Some(slot) = self.secrets.get(&key) else {
+        let Some(file) = self.files.get_mut(&key) else {
             return Ok(None);
         };
-        if let Some(secret) = slot {
+        if let Some(secret) = &file.loaded {
             return Ok(Some(secret.clone()));
         }
-        let path = self.file_path(&key);
-        // `BufferedFileReader`: one read of the whole file.
-        let logger = FileSystemLogger::open(&path);
-        let bytes = std::fs::read(native_path(&path)?);
-        if let Some(logger) = &logger {
-            if let Ok(bytes) = &bytes {
-                logger.read(bytes.len() as u64, 0);
+        let path = file.path.clone();
+        let bytes = read_secret_file(&path).map_err(|error| {
+            if error.kind() != ErrorKind::Io {
+                return error;
             }
-            logger.close();
-        }
-        let bytes = bytes.map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
                 byte_format!(
                     "Failed to open the persistent secret file: '{path}'. Some other process may have removed it, \
-                     please restart and try again. (error message: '{error}')"
+                     please restart and try again. (error message: '{}')",
+                    error.raw_message_bytes()
                 ),
             )
         })?;
@@ -811,7 +487,7 @@ impl LocalFileStorage {
             return Err(Error::new_bytes(
                 ErrorKind::Serialization,
                 byte_format!(
-                    "Failed to deserialize secret '{key}' from '{path}': file appears empty! Please remove the file, \
+                    "Failed to deserialize secret \"{key}\" from '{path}': file appears empty! Please remove the file, \
                      restart and try again"
                 ),
             ));
@@ -832,7 +508,7 @@ impl LocalFileStorage {
                 ),
             )
         })?;
-        self.secrets.insert(key, Some(secret.clone()));
+        file.loaded = Some(secret.clone());
         Ok(Some(secret))
     }
 
@@ -850,7 +526,7 @@ impl LocalFileStorage {
     }
 
     fn all(&mut self) -> Result<Vec<KeyValueSecret>> {
-        let names: Vec<ByteString> = self.secrets.keys().cloned().collect();
+        let names: Vec<ByteString> = self.files.keys().cloned().collect();
         let mut result = Vec::with_capacity(names.len());
         for name in names {
             result.extend(self.get(&name)?);
@@ -861,20 +537,25 @@ impl LocalFileStorage {
     /// `LocalFileSecretStorage::WriteSecret`: a private file, written to a temporary
     /// path first.
     fn write(&mut self, secret: &KeyValueSecret) -> Result<()> {
-        std::fs::create_dir_all(&self.path).map_err(|error| {
+        create_directories(self.path.as_bytes()).map_err(|error| {
+            if error.kind() != ErrorKind::Io {
+                return error;
+            }
             Error::new_bytes(
                 ErrorKind::Io,
                 byte_format!(
-                    "Failed to initialize persistent storage directory. (original error: '{error}')"
+                    "Failed to initialize persistent storage directory. (original error: '{}')",
+                    error.raw_message_bytes()
                 ),
             )
         })?;
         let key = secret.name.to_ascii_lowercase();
-        let path = self.file_path(&key);
+        let path = self.file_path(&secret.name)?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let temp_path = byte_format!("{path}.tmp-{}-{nonce}", std::process::id());
+        verify_can_access_file(&temp_path)?;
         let bytes = BinarySerializer::serialize(secret, SerializationOptions::default())?;
         let io_error = |error: std::io::Error| {
             Error::new_bytes(
@@ -882,10 +563,14 @@ impl LocalFileStorage {
                 byte_format!("Could not write file \"{path}\": {error}"),
             )
         };
-        let _ = std::fs::remove_file(native_path(&path)?);
+        let temporary = native_path(&temp_path)?;
+        let destination = native_path(&path)?;
         // `BufferedFileWriter`: one write when flushed.
         let logger = FileSystemLogger::open(&temp_path);
-        let written = write_private_file(&native_path(&temp_path)?, &bytes);
+        let written = replace_private_file(&temporary, &destination, |file| {
+            use std::io::Write as _;
+            file.write_all(&bytes)
+        });
         if let Some(logger) = &logger {
             if written.is_ok() {
                 logger.write(bytes.len() as u64, 0);
@@ -893,14 +578,14 @@ impl LocalFileStorage {
             logger.close();
         }
         written.map_err(io_error)?;
-        std::fs::rename(native_path(&temp_path)?, native_path(&path)?).map_err(io_error)?;
+        self.files.insert(key, SecretFile { path, loaded: Some(secret.clone()) });
         Ok(())
     }
 
     fn remove(&mut self, name: &[u8]) -> Result<()> {
         let key = ByteString::from(name.to_ascii_lowercase());
-        self.secrets.remove(&key);
-        let file = self.file_path(&key);
+        let file = self.file_path(name)?;
+        verify_can_access_file(&file)?;
         std::fs::remove_file(native_path(&file)?).map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
@@ -909,13 +594,72 @@ impl LocalFileStorage {
                      instance. (original error: '{error}')"
                 ),
             )
-        })
+        })?;
+        self.files.remove(&key);
+        Ok(())
     }
 }
 
-/// Writes `bytes` to a new file only the owner can read (`FILE_FLAGS_PRIVATE`).
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// Reads a secret file (`DefaultSecretGenerator::CreateDefaultEntryInternal`), which only its
+/// owner may access.
+fn read_secret_file(path: &ByteString) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let failed = |action: &str, error: &std::io::Error| {
+        Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!(
+                "{action} file \"{path}\": {}",
+                roastedduck_common::os_error_text(error)
+            ),
+        )
+    };
+    verify_can_access_file(path)?;
+    let native = native_path(path)?;
+    let mut file = std::fs::File::open(&native).map_err(|error| failed("Cannot open", &error))?;
+    let logger = FileSystemLogger::open(path);
+    let read = if is_private_file(&native) {
+        // `BufferedFileReader`: one read of the whole file.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|error| failed("Could not read from", &error))
+    } else {
+        Err(Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!(
+                "The secret file '{path}' has incorrect permissions! Please set correct permissions or remove file"
+            ),
+        ))
+    };
+    if let Some(logger) = &logger {
+        if let Ok(bytes) = &read {
+            logger.read(bytes.len() as u64, 0);
+        }
+        logger.close();
+    }
+    read
+}
+
+/// `LocalFileSystem::IsPrivateFile`: the group and others have no permission. A link counts
+/// with its own permissions.
+#[cfg(unix)]
+fn is_private_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|status| status.mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+fn is_private_file(_path: &std::path::Path) -> bool {
+    true
+}
+
+/// Publish only after the private file is complete and synced. An open
+/// failure must not clean up a temporary file created by someone else.
+fn replace_private_file(
+    temporary: &std::path::Path,
+    destination: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -923,9 +667,14 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let mut file = options.open(temporary)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(temporary, destination));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 /// The secret manager's settings (DuckDB's `SecretManagerConfig`).
@@ -945,13 +694,14 @@ struct SecretConfig {
 struct ManagerState {
     config: SecretConfig,
     initialized: bool,
-    temporary_storage_registered: bool,
     temporary: Arc<SecretCatalog>,
     local_file: Option<LocalFileStorage>,
     httpfs_registered: bool,
-    aws_registered: bool,
+    /// The default secrets of the `aws` extension, once it is loaded.
+    aws_defaults: Option<Arc<DefaultSecrets>>,
     azure_registered: bool,
     postgres_registered: bool,
+    quack_registered: bool,
     remote: BTreeMap<String, Arc<crate::postgres::secret_storage::PostgresSecretStorage>>,
 }
 
@@ -980,26 +730,29 @@ impl Default for SecretManager {
                     default_storage: LOCAL_FILE_STORAGE.to_owned(),
                 },
                 initialized: false,
-                temporary_storage_registered: false,
                 temporary: Arc::default(),
                 local_file: None,
                 httpfs_registered: false,
-                aws_registered: false,
+                aws_defaults: None,
                 azure_registered: false,
                 postgres_registered: false,
+                quack_registered: false,
                 remote: BTreeMap::new(),
             }),
         }
     }
 }
 
-/// `ExtensionHelper::AddExtensionInstallHintToErrorMsg` under the default settings (known
-/// extensions are neither autoloaded nor autoinstalled).
+/// `ExtensionHelper::AddExtensionInstallHintToErrorMsg` under the settings of the running
+/// statement.
 fn install_hint(message: &str, extension: &str) -> String {
-    roastedduck_function::extension_entries::add_install_hint(message, extension, false, false)
+    use roastedduck_function::extension_entries::{add_client_install_hint, add_install_hint};
+    match roastedduck_function::file_system::opener() {
+        Some(client) => add_client_install_hint(&client, message, extension),
+        None => add_install_hint(message, extension, false, false),
+    }
 }
 
-/// `SecretManager::ThrowTypeNotFoundError`.
 /// A secret type the secret manager knows (DuckDB's `SecretType`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SecretType {
@@ -1016,26 +769,37 @@ pub(crate) const SECRET_TYPES: [SecretType; 1] = [SecretType {
     extension: "",
 }];
 
+/// `SecretManager::ThrowTypeNotFoundError`.
 fn type_not_found(secret_type: &str) -> Error {
-    let lower = secret_type.to_lowercase();
-    match EXTENSION_SECRET_TYPES.iter().find(|(name, _)| *name == lower) {
-        Some((_, extension)) => Error::invalid_input(install_hint(
+    match find_extension(secret_type, EXTENSION_SECRET_TYPES) {
+        Some(extension) => Error::invalid_input(install_hint(
             &format!(
                 "Secret type '{secret_type}' does not exist, but it exists in the {extension} extension."
             ),
             extension,
         )),
-        None => Error::invalid_input(format!("Secret type '{secret_type}' not found")),
+        None => Error::invalid_input(format!("Secret type \"{secret_type}\" not found")),
     }
 }
 
+/// The error of an option that a secret of this type and provider does not have
+/// (`SecretManager::BindCreateSecret`).
+fn unknown_parameter(name: &ByteString, secret_type: &str, provider: &str, was_default: bool) -> Error {
+    Error::binder(byte_format!(
+        "Unknown parameter \"{name}\" for secret type \"{secret_type}\" with {}provider \"{provider}\"",
+        if was_default { "default " } else { "" }
+    ))
+}
+
 /// `SecretManager::ThrowProviderNotFoundError`.
-fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
-    let key = format!("{}/{}", secret_type.to_lowercase(), provider.to_lowercase());
-    match EXTENSION_SECRET_PROVIDERS.iter().find(|(name, _)| *name == key) {
-        Some((_, extension)) => Error::invalid_input(install_hint(
+pub(crate) fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
+    let extension = find_extension(format!("{secret_type}/{provider}"), EXTENSION_SECRET_PROVIDERS);
+    let provider = roastedduck_ast::keyword::write_quoted(provider, '"');
+    let secret_type = roastedduck_ast::keyword::write_quoted(secret_type, '"');
+    match extension {
+        Some(extension) => Error::invalid_input(install_hint(
             &format!(
-                "{} '{provider}' for type '{secret_type}' does not exist, but it exists in the {extension} extension.",
+                "{} {provider} for type {secret_type} does not exist, but it exists in the {extension} extension.",
                 if was_default {
                     "Default secret provider"
                 } else {
@@ -1045,7 +809,7 @@ fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> E
             extension,
         )),
         None => Error::invalid_input(format!(
-            "Secret provider '{provider}' not found for type '{secret_type}'"
+            "Secret provider {provider} not found for type {secret_type}"
         )),
     }
 }
@@ -1068,7 +832,7 @@ impl SecretManager {
                 return Err(Error::new_bytes(
                     ErrorKind::InvalidInput,
                     byte_format!(
-                        "Invalid type past to secret option: '{lower}', found '{}', expected: 'BOOLEAN'",
+                        "Invalid type passed to secret option: '{lower}', found '{}', expected: 'BOOLEAN'",
                         value.logical_type().to_string()
                     ),
                 ));
@@ -1081,7 +845,7 @@ impl SecretManager {
     }
 
     pub fn register_aws_provider(&self) {
-        self.lock().aws_registered = true;
+        self.lock().aws_defaults.get_or_insert_default();
     }
 
     pub fn register_azure_type(&self) {
@@ -1091,6 +855,11 @@ impl SecretManager {
     pub fn register_postgres_type(&self) {
         self.lock().postgres_registered = true;
     }
+
+    pub fn register_quack_type(&self) {
+        self.lock().quack_registered = true;
+    }
+
     pub(crate) fn register_postgres_storage(
         &self,
         storage: Arc<crate::postgres::secret_storage::PostgresSecretStorage>,
@@ -1115,6 +884,13 @@ impl SecretManager {
                     extension: "postgres_scanner",
                 },
             ]);
+        }
+        if self.lock().quack_registered {
+            types.push(SecretType {
+                name: crate::quack::secret::TYPE,
+                default_provider: crate::quack::secret::PROVIDER,
+                extension: crate::quack::EXTENSION_NAME,
+            });
         }
         if self.lock().azure_registered {
             types.push(SecretType {
@@ -1158,10 +934,18 @@ impl SecretManager {
         let key = ByteString::from(name.to_ascii_lowercase());
         match storage {
             TEMPORARY_STORAGE => Ok(state.temporary.get(&key, Some(transaction))),
+            CONNECTION_STORAGE => {
+                Ok(connection_catalog().and_then(|catalog| catalog.get(&key, Some(transaction))))
+            }
             LOCAL_FILE_STORAGE => match state.local_file.as_mut() {
                 Some(local) => local.catalog_get(&key, Some(transaction)),
                 None => Ok(None),
             },
+            DefaultSecrets::STORAGE => Ok(state
+                .aws_defaults
+                .as_ref()
+                .and_then(|defaults| defaults.get(&key))
+                .map(|entry| entry.secret)),
             _ => Ok(None),
         }
     }
@@ -1176,6 +960,16 @@ impl SecretManager {
         Self::initialize(&mut state)?;
         let key = ByteString::from(name.to_ascii_lowercase());
         let mut result = Vec::new();
+        if storage.is_none_or(|s| s.eq_ignore_ascii_case(CONNECTION_STORAGE))
+            && let Some(catalog) = connection_catalog()
+            && let Some(secret) = catalog.get(&key, Some(transaction))
+        {
+            result.push(SecretEntry {
+                secret,
+                persistent: false,
+                storage: CONNECTION_STORAGE.into(),
+            });
+        }
         if storage.is_none_or(|s| s.eq_ignore_ascii_case(TEMPORARY_STORAGE))
             && let Some(secret) = state.temporary.get(&key, Some(transaction))
         {
@@ -1195,6 +989,11 @@ impl SecretManager {
                 storage: LOCAL_FILE_STORAGE.into(),
             });
         }
+        if storage.is_none_or(|s| s.eq_ignore_ascii_case(DefaultSecrets::STORAGE))
+            && let Some(defaults) = &state.aws_defaults
+        {
+            result.extend(defaults.get(&key));
+        }
         let remotes = state
             .remote
             .values()
@@ -1203,13 +1002,15 @@ impl SecretManager {
             .collect::<Vec<_>>();
         let known = storage.is_none_or(|s| {
             s.eq_ignore_ascii_case(TEMPORARY_STORAGE)
+                || s.eq_ignore_ascii_case(CONNECTION_STORAGE)
                 || s.eq_ignore_ascii_case(LOCAL_FILE_STORAGE) && state.local_file.is_some()
+                || s.eq_ignore_ascii_case(DefaultSecrets::STORAGE) && state.aws_defaults.is_some()
                 || state.remote.contains_key(&s.to_ascii_lowercase())
         });
         drop(state);
         if !known {
             return Err(Error::invalid_input(format!(
-                "Unknown secret storage found: '{}'",
+                "Unknown secret storage found: \"{}\"",
                 storage.unwrap_or_default()
             )));
         }
@@ -1227,6 +1028,19 @@ impl SecretManager {
             ));
         }
         Ok(result.pop())
+    }
+
+    /// The secret for what the default credential chain finds, unless the settings rule it out
+    /// (`AwsDefaultSecretStorage::GetDefaultAwsSecret`).
+    pub fn default_aws_secret(&self) -> Result<Option<KeyValueSecret>> {
+        let defaults = self.lock().aws_defaults.clone();
+        let entry = defaults.map_or(Ok(None), |defaults| defaults.lookup("aws"))?;
+        Ok(entry.map(|entry| entry.secret))
+    }
+
+    /// The directory persistent secrets are stored in (`SecretDirectorySetting::GetSetting`).
+    pub fn secret_directory(&self) -> String {
+        self.lock().config.secret_path.clone()
     }
 
     /// `SET secret_directory` / `allow_persistent_secrets` / `default_secret_storage`
@@ -1272,20 +1086,17 @@ impl SecretManager {
         if state.initialized {
             return Ok(());
         }
-        // Upstream registers memory storage before opening persistent storage.
-        // A failed persistent initialization retains that registration, so a
-        // subsequent attempt reports the duplicate instead of bypassing access.
-        if state.temporary_storage_registered {
-            return Err(Error::new(
-                ErrorKind::InvalidConfiguration,
-                "Secret Storage with name 'memory' already registered!",
-            ));
-        }
-        state.temporary_storage_registered = true;
+        // Publish initialized storage only after the directory check.
+        // A failed attempt must be retryable with the same permissions.
         if state.config.allow_persistent_secrets {
             let path = expand_home(&state.config.secret_path);
-            roastedduck_function::file_system::verify_can_access_directory(&path)?;
-            state.local_file = Some(LocalFileStorage::new(&path));
+            state.local_file = Some(match verify_can_access_directory(&path) {
+                Ok(()) => LocalFileStorage::new(&path),
+                Err(_) if verify_file_system_enabled(path.as_bytes()).is_err() => {
+                    LocalFileStorage::without_files(&path)
+                }
+                Err(error) => return Err(error),
+            });
         }
         state.initialized = true;
         Ok(())
@@ -1305,7 +1116,7 @@ impl SecretManager {
         }
         if state.postgres_registered
             && input.secret_type == "rds"
-            && (!state.aws_registered || !input.provider.is_empty() && input.provider != "credential_chain")
+            && (state.aws_defaults.is_none() || !input.provider.is_empty() && input.provider != "credential_chain")
         {
             return Err(provider_not_found(
                 "rds",
@@ -1317,30 +1128,37 @@ impl SecretManager {
                 input.provider.is_empty(),
             ));
         }
-        if state.aws_registered
-            && (input.provider == "credential_chain"
+        if state.aws_defaults.is_some()
+            && (matches!(input.provider.as_str(), "credential_chain" | "none")
                 || input.secret_type == "rds" && input.provider.is_empty())
             && matches!(input.secret_type.as_str(), "s3" | "aws" | "r2" | "gcs" | "rds")
         {
-            if input.secret_type == "rds" && !state.postgres_registered
-                || input.secret_type != "rds" && !state.httpfs_registered
-            {
+            // The type only has to be known for its default provider.
+            if was_default && !state.postgres_registered {
                 return Err(type_not_found(&input.secret_type));
             }
             // Credential providers perform file/process/network I/O. Unrelated
             // secret readers must not wait on the catalog lock during that I/O.
             drop(state);
             let secret = crate::aws::create_secret(input)?;
+            // The type of the secret belongs to another extension than its provider.
+            if !self.secret_types().iter().any(|known| known.name == secret.secret_type) {
+                return Err(type_not_found(&secret.secret_type));
+            }
             return Self::register_created(self.lock(), secret, input, transaction);
         }
         if state.azure_registered && input.secret_type == "azure" {
             return Self::register_created(state, azure::create(input)?, input, transaction);
         }
+        if state.quack_registered && input.secret_type == crate::quack::secret::TYPE {
+            let secret = crate::quack::secret::create(input)?;
+            return Self::register_created(state, secret, input, transaction);
+        }
         if state.httpfs_registered && input.secret_type == "huggingface" {
-            return Self::register_created(state, create_huggingface_secret(input)?, input, transaction);
+            return Self::register_created(state, huggingface::create(input)?, input, transaction);
         }
         if state.httpfs_registered && matches!(input.secret_type.as_str(), "s3" | "aws" | "r2" | "gcs") {
-            let secret = create_s3_secret(input)?;
+            let secret = s3::create(input)?;
             return Self::register_created(state, secret, input, transaction);
         }
         let known_type = SECRET_TYPES
@@ -1357,32 +1175,19 @@ impl SecretManager {
         if !known_type || (provider != "config" && provider != "env") {
             return Err(provider_not_found(&input.secret_type, &provider, was_default));
         }
-        let default_string = if was_default { "default " } else { "" };
+        let parameters = Parameters::new("http", &provider);
         let mut options = BTreeMap::new();
         for (name, value) in &input.options {
             let native = name.to_ascii_lowercase();
-            let Some(lower) = [
-                "verify_ssl",
-                "http_proxy",
-                "http_proxy_password",
-                "http_proxy_username",
-                "bearer_token",
-                "extra_http_headers",
-            ]
-            .into_iter()
-            .find(|option| option.as_bytes() == native.as_bytes()) else {
-                return Err(Error::binder(byte_format!(
-                    "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
-                    input.secret_type
-                )));
+            let lower = std::str::from_utf8(&native).unwrap_or("");
+            let Some(ty) = parameters.get(lower) else {
+                return Err(unknown_parameter(name, &input.secret_type, &provider, was_default));
             };
-            let ty = http_parameter_type(lower)
-                .ok_or_else(|| Error::internal("known HTTP parameter missing type"))?;
-            let cast = value.default_cast_as(&ty).map_err(|error| {
+            let cast = value.default_cast_as(ty).map_err(|error| {
                 let message = error.raw_message();
                 let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
                 Error::binder(format!(
-                    "Failed to cast option '{lower}' to type '{ty}': '{message}'"
+                    "Failed to cast option \"{lower}\" to type '{ty}': '{message}'"
                 ))
             })?;
             options.insert(lower.to_owned(), cast);
@@ -1404,7 +1209,7 @@ impl SecretManager {
             provider,
             scope: input.scope.clone(),
             map,
-            redact_keys: ["http_proxy_password", "bearer_token"]
+            redact_keys: ["http_proxy_password", "bearer_token", "extra_http_headers"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -1443,6 +1248,16 @@ impl SecretManager {
             drop(state);
             return remote.store(&secret, input.on_conflict, transaction);
         }
+        if let Some(defaults) = &state.aws_defaults
+            && storage.eq_ignore_ascii_case(DefaultSecrets::STORAGE)
+        {
+            if input.persist_type == SecretPersistType::Persistent {
+                return Err(Error::invalid_input(
+                    "Cannot create persistent secrets in a temporary secret storage!",
+                ));
+            }
+            return defaults.store(secret, input.on_conflict);
+        }
         Self::register(&mut state, secret, input, transaction)
     }
 
@@ -1455,7 +1270,10 @@ impl SecretManager {
     ) -> Result<()> {
         let mut persist_type = input.persist_type;
         if persist_type == SecretPersistType::Default {
-            persist_type = if input.storage.is_empty() || input.storage == TEMPORARY_STORAGE {
+            persist_type = if input.storage.is_empty()
+                || input.storage == TEMPORARY_STORAGE
+                || input.storage == CONNECTION_STORAGE
+            {
                 SecretPersistType::Temporary
             } else {
                 SecretPersistType::Persistent
@@ -1471,7 +1289,7 @@ impl SecretManager {
             input.storage.clone()
         };
         let persistent_storage = match storage.as_bytes() {
-            b"memory" => false,
+            b"memory" | b"connection" => false,
             b"local_file" if state.local_file.is_some() => true,
             _ => {
                 if !state.config.allow_persistent_secrets
@@ -1505,6 +1323,12 @@ impl SecretManager {
                 .ok_or_else(|| Error::internal("Missing validated persistent secret storage"))?;
             local.catalog_get(&key, Some(transaction))?;
             Arc::clone(&local.catalog)
+        } else if storage == CONNECTION_STORAGE {
+            connection_catalog().ok_or_else(|| {
+                Error::invalid_input(
+                    "Cannot create a connection-scoped secret without an active client context",
+                )
+            })?
         } else {
             Arc::clone(&state.temporary)
         };
@@ -1515,6 +1339,12 @@ impl SecretManager {
                 OnCreateConflict::ReplaceOnConflict => {
                     catalog.change(key.clone(), None, transaction, "alter")?;
                 }
+                _ if storage == CONNECTION_STORAGE => {
+                    return Err(Error::invalid_input(byte_format!(
+                        "Connection secret with name '{}' already exists",
+                        secret.name
+                    )));
+                }
                 _ => {
                     let (kind, storage_string) = if persistent_storage {
                         ("Persistent", byte_format!(" in secret storage '{storage}'"))
@@ -1522,8 +1352,8 @@ impl SecretManager {
                         ("Temporary", ByteString::new())
                     };
                     return Err(Error::invalid_input(byte_format!(
-                        "{kind} secret with name '{}' already exists{storage_string}!",
-                        secret.name
+                        "{kind} secret with name {} already exists{storage_string}!",
+                        roastedduck_types::identifier::write_quoted_bytes(&secret.name, b'"')
                     )));
                 }
             }
@@ -1571,6 +1401,11 @@ impl SecretManager {
         }
         let key = ByteString::from(name.to_ascii_lowercase());
         let mut matches = Vec::new();
+        if persist_type != SecretPersistType::Persistent
+            && state.temporary.get(&key, Some(transaction)).is_some()
+        {
+            matches.push(TEMPORARY_STORAGE.to_owned());
+        }
         if persist_type != SecretPersistType::Temporary
             && let Some(local) = state.local_file.as_mut()
             && local.catalog_get(&key, Some(transaction))?.is_some()
@@ -1578,9 +1413,15 @@ impl SecretManager {
             matches.push(LOCAL_FILE_STORAGE.to_owned());
         }
         if persist_type != SecretPersistType::Persistent
-            && state.temporary.get(&key, Some(transaction)).is_some()
+            && connection_catalog().is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some())
         {
-            matches.push(TEMPORARY_STORAGE.to_owned());
+            matches.push(CONNECTION_STORAGE.to_owned());
+        }
+        if persist_type != SecretPersistType::Persistent
+            && let Some(defaults) = &state.aws_defaults
+            && defaults.get(&key).is_some()
+        {
+            matches.push(DefaultSecrets::STORAGE.to_owned());
         }
         drop(state);
         if persist_type != SecretPersistType::Temporary {
@@ -1598,9 +1439,8 @@ impl SecretManager {
             }
         }
         if matches.len() > 1 {
-            matches.sort();
             return Err(Error::invalid_input(byte_format!(
-                "Ambiguity found for secret name '{name}', secret occurs in multiple storages: [{}] Please specify which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
+                "Ambiguity found for secret name \"{name}\", secret occurs in multiple storages: [{}] Please specify which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
                 matches.join(",")
             )));
         }
@@ -1641,13 +1481,27 @@ impl SecretManager {
             None => false,
         };
         let in_memory = state.temporary.get(&key, Some(transaction)).is_some();
+        let connection = connection_catalog();
+        let in_connection = connection
+            .as_ref()
+            .is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some());
+        let aws_defaults = state.aws_defaults.clone();
+        let in_aws_defaults = aws_defaults
+            .as_ref()
+            .is_some_and(|defaults| defaults.get(&key).is_some());
         let mut matches = Vec::new();
         if storage.is_empty() {
+            if in_memory && persist_type != SecretPersistType::Persistent {
+                matches.push(TEMPORARY_STORAGE);
+            }
             if in_local && persist_type != SecretPersistType::Temporary {
                 matches.push(LOCAL_FILE_STORAGE);
             }
-            if in_memory && persist_type != SecretPersistType::Persistent {
-                matches.push(TEMPORARY_STORAGE);
+            if in_connection && persist_type != SecretPersistType::Persistent {
+                matches.push(CONNECTION_STORAGE);
+            }
+            if in_aws_defaults && persist_type != SecretPersistType::Persistent {
+                matches.push(DefaultSecrets::STORAGE);
             }
         } else {
             match storage.to_ascii_lowercase().as_slice() {
@@ -1656,8 +1510,17 @@ impl SecretManager {
                         matches.push(LOCAL_FILE_STORAGE);
                     } else if if_not_found == OnEntryNotFound::ThrowException {
                         return Err(Error::invalid_input(byte_format!(
-                            "Failed to remove non-existent persistent secret '{name}' in secret storage \
+                            "Failed to remove non-existent persistent secret \"{name}\" in secret storage \
                              '{LOCAL_FILE_STORAGE}'"
+                        )));
+                    }
+                }
+                b"connection" => {
+                    if in_connection {
+                        matches.push(CONNECTION_STORAGE);
+                    } else if if_not_found == OnEntryNotFound::ThrowException {
+                        return Err(Error::invalid_input(byte_format!(
+                            "Connection secret with name '{name}' not found"
                         )));
                     }
                 }
@@ -1666,20 +1529,29 @@ impl SecretManager {
                         matches.push(TEMPORARY_STORAGE);
                     } else if if_not_found == OnEntryNotFound::ThrowException {
                         return Err(Error::invalid_input(byte_format!(
-                            "Failed to remove non-existent temporary secret '{name}'"
+                            "Failed to remove non-existent temporary secret \"{name}\""
+                        )));
+                    }
+                }
+                b"aws_default" if aws_defaults.is_some() => {
+                    if in_aws_defaults {
+                        matches.push(DefaultSecrets::STORAGE);
+                    } else if if_not_found == OnEntryNotFound::ThrowException {
+                        return Err(Error::invalid_input(byte_format!(
+                            "Failed to remove non-existent secret with name \"{name}\""
                         )));
                     }
                 }
                 _ => {
                     return Err(Error::invalid_input(byte_format!(
-                        "Unknown storage type found for drop secret: '{storage}'"
+                        "Unknown storage type found for drop secret: \"{storage}\""
                     )));
                 }
             }
         }
         if matches.len() > 1 {
             return Err(Error::invalid_input(byte_format!(
-                "Ambiguity found for secret name '{name}', secret occurs in multiple storages: [{}] Please specify \
+                "Ambiguity found for secret name \"{name}\", secret occurs in multiple storages: [{}] Please specify \
                  which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
                 matches.join(",")
             )));
@@ -1687,10 +1559,19 @@ impl SecretManager {
         match matches.first() {
             None if storage.is_empty() && if_not_found == OnEntryNotFound::ThrowException => {
                 Err(Error::invalid_input(byte_format!(
-                    "Failed to remove non-existent secret with name '{name}'"
+                    "Failed to remove non-existent secret with name \"{name}\""
                 )))
             }
             None => Ok(()),
+            Some(&CONNECTION_STORAGE) => connection
+                .ok_or_else(|| Error::internal("Missing connection secret catalog"))?
+                .change(key, None, transaction, "alter"),
+            Some(&DefaultSecrets::STORAGE) => {
+                if let Some(defaults) = aws_defaults {
+                    defaults.drop_all();
+                }
+                Ok(())
+            }
             Some(&TEMPORARY_STORAGE) => state.temporary.change(key, None, transaction, "alter"),
             Some(_) => match state.local_file.as_mut() {
                 Some(local) => {
@@ -1705,7 +1586,14 @@ impl SecretManager {
     /// `SecretManager::AllSecrets`: local catalogs followed by registered storages.
     pub fn all_secrets_in(&self, transaction: Option<&Transaction>) -> Result<Vec<SecretEntry>> {
         let mut result = self.local_secrets_in(transaction)?;
-        let remotes = self.lock().remote.values().cloned().collect::<Vec<_>>();
+        let (defaults, remotes) = {
+            let state = self.lock();
+            let remotes = state.remote.values().cloned().collect::<Vec<_>>();
+            (state.aws_defaults.clone(), remotes)
+        };
+        if let Some(defaults) = defaults {
+            result.extend(defaults.all());
+        }
         for remote in remotes {
             result.extend(remote.all(transaction)?);
         }
@@ -1740,6 +1628,15 @@ impl SecretManager {
             persistent: false,
             storage: TEMPORARY_STORAGE.to_owned(),
         }));
+        if let Some(connection) = connection_catalog() {
+            let mut secrets = connection.all(transaction);
+            by_name(&mut secrets);
+            result.extend(secrets.into_iter().map(|secret| SecretEntry {
+                secret,
+                persistent: false,
+                storage: CONNECTION_STORAGE.to_owned(),
+            }));
+        }
         Ok(result)
     }
 
@@ -1766,7 +1663,16 @@ impl SecretManager {
                 .lock()
                 .remote
                 .get(&entry.storage.to_ascii_lowercase())
-                .map_or(if entry.persistent { 20 } else { 10 }, |r| r.offset);
+                .map_or(
+                    if entry.storage == CONNECTION_STORAGE {
+                        5
+                    } else if entry.persistent {
+                        20
+                    } else {
+                        10
+                    },
+                    |r| r.offset,
+                );
             let score = 100 * score - offset;
             let better = match &best {
                 None => true,
@@ -1777,6 +1683,14 @@ impl SecretManager {
             };
             if better {
                 best = Some((score, entry));
+            }
+        }
+        if best.is_none() {
+            // DuckDB asks the credential chain here even when another secret wins.
+            let defaults = self.lock().aws_defaults.clone();
+            if let Some(defaults) = defaults {
+                let entry = defaults.lookup(&secret_type.to_ascii_lowercase())?;
+                return Ok(entry.filter(|entry| entry.secret.match_score(path).is_some()));
             }
         }
         Ok(best.map(|(_, entry)| entry))
@@ -1809,6 +1723,52 @@ mod tests {
             .collect(),
             redact_keys: ["bearer_token".to_owned()].into_iter().collect(),
         }
+    }
+
+    #[test]
+    fn filenames_round_trip_arbitrary_bytes_without_separators() {
+        let bytes: Vec<_> = (0_u8..=255).collect();
+        let stem = secret_file_stem(&bytes);
+        assert!(!stem.iter().any(|c| matches!(c, b'/' | b'\\' | 0 | b':')));
+        assert_eq!(secret_name_from_stem(&stem).as_bytes(), bytes);
+        assert_eq!(secret_file_stem(b"..\\a/b.c:%2F"), "%2E.%5Ca%2Fb.c%3A%252F");
+    }
+
+    #[test]
+    fn legacy_filename_collision_and_failed_replacement_preserve_previous_file() {
+        use std::io::Write as _;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("secret-files-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("lit%2Fname.duckdb_secret");
+        let temp = directory.join("staging");
+        let mut legacy = secret(&[]);
+        legacy.name = "lit%2Fname".into();
+        let bytes = BinarySerializer::serialize(&legacy, SerializationOptions::default()).unwrap();
+        replace_private_file(&temp, &path, |file| file.write_all(&bytes)).unwrap();
+
+        let mut storage = LocalFileStorage::new(directory.to_str().unwrap());
+        let mut collision = secret(&[]);
+        collision.name = "lit/name".into();
+        assert_eq!(storage.write(&collision).unwrap_err().kind(), ErrorKind::Io);
+        assert!(storage.get(b"lit/name").unwrap().is_none());
+        assert_eq!(storage.get(b"LIT%2FNAME").unwrap().unwrap().name, legacy.name);
+        let failed = replace_private_file(&temp, &path, |file| {
+            file.write_all(b"incomplete")?;
+            Err(std::io::Error::other("injected write error"))
+        });
+        assert!(failed.is_err());
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        legacy.scope = vec!["https://example.invalid".to_owned()];
+        storage.write(&legacy).unwrap();
+        let mut reopened = LocalFileStorage::new(directory.to_str().unwrap());
+        assert_eq!(reopened.get(b"lit%2Fname").unwrap().unwrap().scope, legacy.scope);
+        reopened.remove(b"LIT%2FNAME").unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]

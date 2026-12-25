@@ -63,18 +63,28 @@ impl Uuid {
         (count == 32).then_some(Self::from_u128(bits))
     }
 
-    /// Appends the canonical lowercase 36-byte text form (DuckDB's `BaseUUID::ToString`).
-    pub fn write_to(self, out: &mut Vec<u8>) {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let bits = self.to_u128();
-        out.reserve(Self::STRING_SIZE);
-        for nibble in 0..32 {
-            if matches!(nibble, 8 | 12 | 16 | 20) {
-                out.push(b'-');
-            }
-            let digit = (bits >> (124 - 4 * nibble)) & 0xF;
-            out.push(HEX[digit as usize]);
+    /// The canonical lowercase text form (DuckDB's `BaseUUID::ToString`).
+    pub fn to_text(self) -> [u8; Self::STRING_SIZE] {
+        // Digits by arithmetic instead of from a table: the compiler makes them all at once.
+        let mut digits = [0; 32];
+        for (pair, byte) in digits.as_chunks_mut::<2>().0.iter_mut().zip(self.to_blob()) {
+            *pair = [byte >> 4, byte & 0xF];
         }
+        for digit in &mut digits {
+            *digit += if *digit < 10 { b'0' } else { b'a' - 10 };
+        }
+        let mut text = [b'-'; Self::STRING_SIZE];
+        text[..8].copy_from_slice(&digits[..8]);
+        text[9..13].copy_from_slice(&digits[8..12]);
+        text[14..18].copy_from_slice(&digits[12..16]);
+        text[19..23].copy_from_slice(&digits[16..20]);
+        text[24..].copy_from_slice(&digits[20..]);
+        text
+    }
+
+    /// Appends the text form.
+    pub fn write_to(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_text());
     }
 
     /// The 16 bytes of the UUID in text order, as produced by `CAST(uuid AS BLOB)`

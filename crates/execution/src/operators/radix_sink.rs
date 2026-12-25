@@ -10,7 +10,7 @@
 //! finalizing them can be split further.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use roastedduck_common::Result;
 use roastedduck_row::RadixPartitioning;
@@ -18,6 +18,7 @@ use roastedduck_types::STANDARD_VECTOR_SIZE;
 
 use crate::ExecutionContext;
 use crate::aggregate_hashtable::{GroupedAggregateHashTable, capacity_for_count, resize_threshold};
+use crate::operators::hash_aggregate::external_radix_bits;
 
 /// Up to this many threads, the threads' tables grow; beyond it they keep a small,
 /// cache-resident pointer table and start over when it is full
@@ -30,6 +31,14 @@ const ADAPTIVITY_THRESHOLD: usize = 1 << 20;
 const BLOCK_FILL_FACTOR: f64 = 0.5;
 /// Radix bits added per repartition (`REPARTITION_RADIX_BITS`).
 const REPARTITION_RADIX_BITS: usize = 2;
+/// The blocks a partition takes while a thread fills its table, pessimistically: the rows
+/// stay pinned until the table is over its share of the memory.
+const SINK_PARTITION_BLOCKS: u64 = 4;
+/// The blocks a partition of the rows set aside takes at the least: a row and a heap block, as
+/// they are unpinned after each table.
+const SPILL_PARTITION_BLOCKS: u64 = 2;
+/// The most radix bits threads start with (`MAXIMUM_INITIAL_SINK_RADIX_BITS`).
+const MAXIMUM_INITIAL_SINK_RADIX_BITS: usize = 4;
 /// The most radix bits of the sink (`MAXIMUM_FINAL_SINK_RADIX_BITS`).
 const MAXIMUM_FINAL_SINK_RADIX_BITS: usize = 8;
 
@@ -43,13 +52,15 @@ pub(crate) struct RadixSinkConfig {
     pub sink_capacity: usize,
     /// The most radix bits the sink grows to while in memory (`maximum_sink_radix_bits`).
     pub maximum_sink_radix_bits: usize,
-    /// The radix bits of an out-of-core aggregation.
-    pub external_radix_bits: usize,
+    /// The most radix bits of the rows set aside by an out-of-core aggregation. They are
+    /// appended one table at a time.
+    maximum_external_radix_bits: usize,
+    /// The radix bits of the rows set aside, once a thread ran out of its memory share.
+    external_radix_bits: OnceLock<usize>,
     /// Size of a block, which partitions should fill before more are added.
     pub block_alloc_size: usize,
     /// The radix bits every thread's data ends up with; raised as partitions fill or to
-    /// `external_radix_bits` once a thread runs out of its memory share
-    /// (`SetRadixBitsToExternal`).
+    /// `external_radix_bits` once a thread runs out of its memory share.
     pub radix_bits: AtomicUsize,
     /// Whether the aggregation went out of core (`external`).
     pub external: AtomicBool,
@@ -61,26 +72,56 @@ pub(crate) struct RadixSinkConfig {
 /// thread (`RadixHTConfig::InitialSinkRadixBits`); a single thread keeps one partition, so
 /// its groups come out in the order they arrived.
 pub(crate) fn initial_radix_bits(ctx: &ExecutionContext) -> usize {
-    RadixPartitioning::radix_bits_of_power_of_two(ctx.env.threads().next_power_of_two()).min(4)
+    RadixPartitioning::radix_bits_of_power_of_two(ctx.env.threads().next_power_of_two())
+        .min(MAXIMUM_INITIAL_SINK_RADIX_BITS)
 }
 
 impl RadixSinkConfig {
-    /// The configuration of a table whose rows are `row_width` bytes wide
-    /// (`RadixHTConfig` construction); `external_radix_bits` is the out-of-core bits.
-    pub fn new(ctx: &ExecutionContext, row_width: usize, external_radix_bits: usize) -> Self {
+    /// The configuration of a table whose rows are `row_width` bytes wide, one of `tables`
+    /// every thread fills at the same time (`RadixHTConfig` construction).
+    ///
+    /// A table pins the blocks its partitions are appended to, so the tables together have as
+    /// many partitions as fit in memory. DuckDB lets each of them have that many.
+    pub fn new(ctx: &ExecutionContext, row_width: usize, tables: usize) -> Self {
         let threads = ctx.env.threads().max(1);
         let initial_bits = initial_radix_bits(ctx);
         Self {
             threads,
             sink_capacity: sink_capacity(threads),
-            maximum_sink_radix_bits: maximum_sink_radix_bits(threads, row_width, initial_bits)
-                .min(external_radix_bits),
-            external_radix_bits,
+            maximum_sink_radix_bits: maximum_sink_radix_bits(threads, row_width, initial_bits).min(
+                external_radix_bits(ctx, initial_bits, tables, SINK_PARTITION_BLOCKS),
+            ),
+            maximum_external_radix_bits: external_radix_bits(ctx, initial_bits, 1, SPILL_PARTITION_BLOCKS),
+            external_radix_bits: OnceLock::new(),
             block_alloc_size: ctx.env.buffer_manager.block_alloc_size(),
             radix_bits: AtomicUsize::new(initial_bits),
             external: AtomicBool::new(false),
             any_combined: AtomicBool::new(false),
         }
+    }
+
+    /// Goes out of core, into as many partitions as `memory` has room for: a thread ran out of
+    /// its memory share (`SetRadixBitsToExternal`). Returns the radix bits of the rows it sets
+    /// aside.
+    pub fn set_external(&self, memory: Option<&RadixMemory>) -> usize {
+        let bits = *self.external_radix_bits.get_or_init(|| {
+            let current_bits = self.radix_bits.load(Ordering::Acquire);
+            let bits = memory
+                .map_or(self.maximum_external_radix_bits, |memory| {
+                    // As many as the threads' tables may have: those rows then only change hands.
+                    self.maximum_external_radix_bits
+                        .min(memory.radix_bits(1, SINK_PARTITION_BLOCKS))
+                })
+                .max(current_bits);
+            if let Some(memory) = memory {
+                // Every thread fills that many more partitions now.
+                memory.scale_minimum_reservation(1u64 << (bits - current_bits));
+            }
+            bits
+        });
+        self.external.store(true, Ordering::Release);
+        self.radix_bits.fetch_max(bits, Ordering::AcqRel);
+        bits
     }
 
     /// Whether the threads' tables grow instead of starting over.
@@ -143,8 +184,8 @@ impl RadixSinkTable {
     /// The strategy after each chunk (the rest of DuckDB's `RadixPartitionedHashTable::Sink`):
     /// adapt once enough rows were seen, and when the pointer table is full either let it
     /// grow (few threads) or start a new one, raising the radix bits as the partitions
-    /// fill (`MaybeRepartition`).
-    pub fn after_add_chunk(&mut self, config: &RadixSinkConfig) -> Result<()> {
+    /// fill (`MaybeRepartition`) and the reservation has room for more of them.
+    pub fn after_add_chunk(&mut self, config: &RadixSinkConfig, memory: Option<&RadixMemory>) -> Result<()> {
         let table = &mut self.table;
         let external = config.external.load(Ordering::Acquire);
         if !self.adapted && table.sink_count() >= ADAPTIVITY_THRESHOLD {
@@ -173,9 +214,13 @@ impl RadixSinkTable {
             && !config.any_combined.load(Ordering::Acquire)
         {
             let bits = (current_bits + REPARTITION_RADIX_BITS).min(config.maximum_sink_radix_bits);
+            let bits = memory.map_or(bits, |memory| memory.reserve_radix_bits(bits));
             config.radix_bits.fetch_max(bits, Ordering::AcqRel);
         }
-        let global_bits = config.radix_bits.load(Ordering::Acquire);
+        let global_bits = config
+            .radix_bits
+            .load(Ordering::Acquire)
+            .min(config.maximum_sink_radix_bits);
         if current_bits < global_bits {
             table.repartition(global_bits)?;
             if external {
@@ -227,7 +272,10 @@ pub(crate) struct RadixMemory {
     /// What the threads' tables need at the least: a sink-capacity table per thread with
     /// its partitions' blocks, and more partitions once out of core.
     minimum_reservation: AtomicU64,
+    block_alloc_size: u64,
     threads: u64,
+    /// The tables that share the claim.
+    tables: u64,
     /// Serializes the reservation updates (`gstate.Lock()`).
     lock: Mutex<()>,
     /// The bytes of the largest partition and the table that combines it, once finalized
@@ -245,38 +293,41 @@ fn pointer_table_size(count: usize) -> u64 {
 }
 
 impl RadixMemory {
-    /// Registers a table whose threads fill tables under `config` with rows of
-    /// `row_width` bytes (`RadixHTGlobalSinkState` construction): it reserves a table of
-    /// the sink capacity per thread, with a block or two per partition.
-    pub fn new(
+    /// Registers the tables every thread fills under a configuration each, with their rows'
+    /// `(width, all_constant)` (`RadixHTGlobalSinkState` construction): for each it reserves a
+    /// table of the sink capacity per thread, with a block or two per partition.
+    pub fn new<'a>(
         ctx: &ExecutionContext,
-        config: &RadixSinkConfig,
-        row_width: usize,
-        all_constant: bool,
+        tables: impl IntoIterator<Item = (&'a RadixSinkConfig, (usize, bool))>,
     ) -> Self {
         let buffer_manager = &ctx.env.buffer_manager;
         let threads = ctx.env.threads().max(1) as u64;
         let context = buffer_manager.temporary_memory_context(threads, 1, ctx.force_external());
         let state = buffer_manager.temporary_memory_manager().register(&context);
         let block_alloc_size = buffer_manager.block_alloc_size() as u64;
-        let tuples_per_block = (block_alloc_size / row_width.max(1) as u64).max(1);
-        let ht_count = resize_threshold(config.sink_capacity) as u64;
-        let partitions = 1u64 << config.maximum_sink_radix_bits;
-        let count_per_partition = ht_count / partitions;
-        let mut blocks_per_partition = (count_per_partition + tuples_per_block) / tuples_per_block;
-        if !all_constant {
-            blocks_per_partition += 1;
-        }
-        let ht_size = partitions * blocks_per_partition * block_alloc_size
-            + (config.sink_capacity * size_of::<u64>()) as u64;
-        let minimum_reservation = threads * ht_size;
+        let table_size = |(config, (row_width, all_constant)): (&RadixSinkConfig, (usize, bool))| {
+            let tuples_per_block = (block_alloc_size / row_width.max(1) as u64).max(1);
+            let ht_count = resize_threshold(config.sink_capacity) as u64;
+            let partitions = 1u64 << config.maximum_sink_radix_bits;
+            let count_per_partition = ht_count / partitions;
+            let mut blocks_per_partition = (count_per_partition + tuples_per_block) / tuples_per_block;
+            if !all_constant {
+                blocks_per_partition += 1;
+            }
+            partitions * blocks_per_partition * block_alloc_size
+                + (config.sink_capacity * size_of::<u64>()) as u64
+        };
+        let sizes: Vec<u64> = tables.into_iter().map(table_size).collect();
+        let minimum_reservation = threads * sizes.iter().sum::<u64>();
         state.set_minimum_reservation(minimum_reservation);
         state.set_remaining_size_and_update_reservation(&context, minimum_reservation);
         Self {
             state,
             context,
             minimum_reservation: AtomicU64::new(minimum_reservation),
+            block_alloc_size,
             threads,
+            tables: sizes.len() as u64,
             lock: Mutex::default(),
             max_partition_size: AtomicU64::new(0),
             partition_count: AtomicUsize::new(0),
@@ -294,7 +345,9 @@ impl RadixMemory {
             state: buffer_manager.temporary_memory_manager().register(&context),
             context,
             minimum_reservation: AtomicU64::new(0),
+            block_alloc_size: buffer_manager.block_alloc_size() as u64,
             threads,
+            tables: 1,
             lock: Mutex::default(),
             max_partition_size: AtomicU64::new(0),
             partition_count: AtomicUsize::new(0),
@@ -311,9 +364,36 @@ impl RadixMemory {
         usize::try_from(self.state.reservation() / self.threads / 10 * 8).unwrap_or(usize::MAX)
     }
 
+    /// The most radix bits every thread can fill `tables` with inside the reservation when a
+    /// partition takes `partition_blocks` (`ExternalRadixBits(true)`): with many aggregations
+    /// at the same time each gets a small share of the memory.
+    fn radix_bits(&self, tables: u64, partition_blocks: u64) -> usize {
+        let blocks = self.state.reservation() / self.threads / tables.max(1) / self.block_alloc_size;
+        let minimum =
+            RadixPartitioning::radix_bits_of_power_of_two(self.threads.next_power_of_two() as usize)
+                .min(MAXIMUM_INITIAL_SINK_RADIX_BITS);
+        ((blocks / partition_blocks).max(1).ilog2() as usize).max(minimum)
+    }
+
+    /// Asks for the memory to fill all tables with `bits` radix bits. Returns the radix bits the
+    /// reservation has room for, at most `bits`. DuckDB takes the reservation as it is, and
+    /// repartitions once more when it has grown.
+    fn reserve_radix_bits(&self, bits: usize) -> usize {
+        if self.radix_bits(self.tables, SINK_PARTITION_BLOCKS) < bits {
+            let partitions = (self.threads * self.tables) << bits;
+            let size = partitions * SINK_PARTITION_BLOCKS * self.block_alloc_size;
+            let _guard = self.guard();
+            self.state.set_remaining_size_and_update_reservation(
+                &self.context,
+                size.max(self.state.remaining_size()),
+            );
+        }
+        self.radix_bits(self.tables, SINK_PARTITION_BLOCKS).min(bits)
+    }
+
     /// Whether a thread whose tables hold `size` bytes must go out of core: it is over its
     /// share of the reservation even after asking for twice what the threads need
-    /// (`MaybeRepartition`).
+    /// (`UpdateSinkReservation`, `MaybeRepartition`).
     pub fn over_thread_limit(&self, external: bool, size: usize) -> bool {
         if size <= self.thread_limit() {
             return false;
@@ -321,11 +401,15 @@ impl RadixMemory {
         if !external {
             let _guard = self.guard();
             if size > self.thread_limit() {
+                // With the blocks that are not in `size` and what `thread_limit` keeps free.
+                let minimum_reservation = self.minimum_reservation.load(Ordering::Acquire);
+                self.state.set_minimum_reservation(
+                    (minimum_reservation + self.threads * self.block_alloc_size) / 8 * 10,
+                );
+                // Grow from what is needed now, not from what was asked for but not given.
+                let remaining = (2 * self.threads * size as u64).max(self.state.remaining_size());
                 self.state
-                    .set_minimum_reservation(self.minimum_reservation.load(Ordering::Acquire));
-                let remaining = (self.threads * size as u64).max(self.state.remaining_size());
-                self.state
-                    .set_remaining_size_and_update_reservation(&self.context, 2 * remaining);
+                    .set_remaining_size_and_update_reservation(&self.context, remaining);
             }
         }
         size > self.thread_limit()

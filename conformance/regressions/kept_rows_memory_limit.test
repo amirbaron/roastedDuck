@@ -1,0 +1,79 @@
+# name: conformance/regressions/kept_rows_memory_limit.test
+# description: Rows that an operator keeps do not keep the blocks of the table they come from in memory.
+# group: [regressions]
+
+statement ok
+SET threads = 2
+
+statement ok
+SET memory_limit = '100MB'
+
+statement ok
+SET temp_directory = '__TEST_DIR__/kept_rows_memory_limit'
+
+# 160 MB of integers.
+statement ok
+CREATE TABLE ints AS SELECT hash(i) a, hash(i + 1) b FROM range(10000000) r(i)
+
+query III
+SELECT count(*), sum(a % 7), sum(b % 7) FROM (SELECT a FROM ints) POSITIONAL JOIN (SELECT b FROM ints)
+----
+10000000	29995485	29995488
+
+statement ok
+CREATE TABLE part AS SELECT * FROM ints LIMIT 95%
+
+query II
+SELECT count(*), sum(a % 7) FROM part
+----
+9500000	28498727
+
+# The right side alone is larger than the limit.
+query III
+SELECT count(*), count(l.a), sum(r.b % 7)
+FROM (SELECT a FROM ints LIMIT 1000) l POSITIONAL JOIN (SELECT a, b FROM ints) r
+----
+10000000	1000	29995488
+
+statement ok
+DROP TABLE part
+
+statement ok
+CREATE TABLE copy(a UBIGINT, b UBIGINT)
+
+query I
+WITH added AS (INSERT INTO copy SELECT * FROM ints RETURNING a, b) SELECT sum(b % 7) FROM added
+----
+29995488
+
+statement ok
+DROP TABLE copy
+
+statement ok
+DROP TABLE ints
+
+# Strings and nested values.
+statement ok
+CREATE TABLE mixed AS
+	SELECT hash(i) || '-' || hash(i + 1) s, {'x': hash(i), 'y': i} p, [hash(i), i] l FROM range(2000000) r(i)
+
+query IIII
+SELECT count(*), max(s), max(p.y), sum(l[2])
+FROM (SELECT p, l FROM mixed) POSITIONAL JOIN (SELECT s FROM mixed)
+----
+2000000	9999996953040128728-12069526440456499963	1999999	1999999000000
+
+statement ok
+CREATE TABLE part AS SELECT * FROM mixed LIMIT 95%
+
+query IIII
+SELECT count(*), max(length(s)), max(p.y), sum(l[2]) FROM part
+----
+1900000	41	1899999	1804999050000
+
+# A right side whose chunks are not aligned with the left side's.
+query IIIII
+SELECT count(*), count(x), count(y), sum(x), sum(CASE WHEN x IS NOT DISTINCT FROM y THEN 1 ELSE 0 END)
+FROM (SELECT p.y x FROM mixed WHERE p.y % 3 = 0) POSITIONAL JOIN (SELECT l[2] y FROM mixed WHERE l[2] % 5 = 0)
+----
+666667	666667	400000	666666333333	1

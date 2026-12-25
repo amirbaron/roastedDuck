@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import zipfile
 
+from wheel_matrix import WHEEL_COUNT
+
 ap = argparse.ArgumentParser()
 ap.add_argument("directory", type=Path)
 args = ap.parse_args()
@@ -31,4 +33,4 @@ for record in provenance["wheels"]:
         for native in record["native_entries_unchanged"]:
             assert hashlib.sha256(wheel.read(native["path"])).hexdigest() == native["sha256"]
     print(record["public"], "verified")
-assert len(provenance["wheels"]) == 15
+assert len(provenance["wheels"]) == WHEEL_COUNT

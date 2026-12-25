@@ -155,13 +155,13 @@ def main():
                 shutil.copy2(active / report_name, case / (engine + "-" + mode + ".json"))
             swift = next(report for report in reports if "engine_images" in report)
             assert Path(swift["function_image"]).is_relative_to(consumer.parent)
-            assert swift["version"] == "v1.5.6"
+            assert swift["version"] == "v2.0.1"
             cases.append({"writer": writer, "reader": reader, "kind": kind,
                           "writer_exit_code": process.returncode, "snapshots": files, "reports": reports})
     for binary, expected in hashes.items():
         assert digest(Path(binary)) == expected
     summary = {"cases": cases, "binary_hashes": hashes, "all_four_passed": True,
-               "scope": "Two-column client handoff on frozen1.5.6 macOSarm64; broader storage/WAL gates open"}
+               "scope": "Two-column client handoff on frozen2.0.1 macOSarm64; broader storage/WAL gates open"}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps({"cases": len(cases), "all_four_passed": True, "out": str(out)}))
 

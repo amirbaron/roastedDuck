@@ -42,23 +42,11 @@ impl Address {
 
 /// `city_hash`: a 4 digit hash of a name.
 pub(crate) fn city_hash(name: &str) -> i32 {
-    let mut hash_value: i64 = 0;
-    let mut res: i64 = 0;
+    let mut hash_value = 0i32;
+    let mut res = 0i32;
     for &byte in name.as_bytes() {
-        hash_value *= 26;
-        // Simulate the overflow as if it were an int.
-        if hash_value > super::genrand::MAXINT {
-            hash_value %= super::genrand::MAXINT;
-            hash_value -= super::genrand::MAXINT;
-            hash_value -= 2;
-        } else if hash_value < -super::genrand::MAXINT {
-            hash_value %= super::genrand::MAXINT;
-            hash_value += super::genrand::MAXINT;
-            hash_value += 2;
-        }
-        hash_value -= i64::from(b'A');
-        // `char` is signed.
-        hash_value += i64::from(byte as i8);
+        // 2.0.1 wraps the entire multiply-add to signed 32 bits.
+        hash_value = hash_value.wrapping_mul(26).wrapping_add(i32::from(byte as i8) - i32::from(b'A'));
         if hash_value > 1_000_000 {
             hash_value %= 10000;
             res += hash_value;
@@ -68,8 +56,7 @@ pub(crate) fn city_hash(name: &str) -> i32 {
     hash_value %= 1000;
     res += hash_value;
     // A 4 digit result.
-    res %= 10000;
-    res as i32
+    res % 10000
 }
 
 impl Context {

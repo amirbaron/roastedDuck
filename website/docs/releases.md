@@ -4,6 +4,55 @@ Install Python from [PyPI](https://pypi.org/project/roastedduck/) with
 `python -m pip install roastedduck`. Native SDKs, Swift packages, exact Python
 files and verification receipts are on [GitHub Releases](https://github.com/amirbaron/roastedDuck/releases).
 
+## 2.0.1
+
+roastedDuck 2.0.1 follows DuckDB 2.0.1 "Cyanoptera", from the 1.5 line before. It has the
+new SQL, the new storage format, the new shell and the new versions of the extensions.
+[DuckDB's announcement](https://duckdb.org/2026/10/21/announcing-duckdb-200.html) describes what
+2.0 brings.
+
+- **Databases.** Files of 1.5 and older versions open as before. New files use the storage
+  format of DuckDB 2.0, which 1.5 cannot read. `ATTACH 'x.duckdb' (STORAGE_VERSION 'v1.5.6')`
+  creates one that it can. roastedDuck and DuckDB 2.0.1 open and change each other's files.
+- **SQL.** Triggers, the new parser with better error messages, and the changed functions and
+  defaults of DuckDB 2.0. `SET enable_legacy_parser = true` brings the parser of 1.5 back.
+- **Quack.** `quack_serve` lets other processes and machines work with a database, and
+  `ATTACH 'quack:...'` and `CONNECT` use one. DuckDB can be on either side.
+- **Extensions.** `COPY ... TO` adds sheets to Excel workbooks. Full-text indexes keep themselves
+  up to date and find similar words and phrases. HNSW indexes serve joins and filtered searches.
+  Queries on PostgreSQL tables run at the server as a whole where possible. The AWS extension
+  attaches RDS and Redshift. See the [extension guide](extensions.md).
+- **Collations, time zones and calendars** no longer use the ICU library. Like DuckDB 2.0,
+  roastedDuck has its own code and data for them.
+
+These were removed in DuckDB 2.0 and are gone here, too: `postgres_scan`, `postgres_attach` and
+`pg_clear_cache`; use `ATTACH` and `postgres_clear_cache`.
+
+On Linux x86_64, roastedDuck now needs a processor with AVX2 and FMA (x86-64-v3), like DuckDB 2.0.
+
+### Errors of 1.5.6.post6 that are fixed
+
+**Two processes could write to the same database file.** roastedDuck 1.5.6.post6 does not lock its files, so
+a second process could open a database that was in use, and the rows that one of them wrote were lost. In
+2.0.1, the second process gets the same error as with DuckDB, whichever of the two engines has the file open.
+With 1.5.6.post6, open a file for writing in one process at a time.
+
+Also fixed:
+
+- A query could miss rows that were committed just before a checkpoint it ran beside.
+- Wrong rows could come from `STRUCT` columns after an `UPDATE`, or from `ORDER BY ... LIMIT` beside inserts
+  or after deletes.
+- Reading `GEOMETRY` columns with `NULL`s from Parquet files returned too many `NULL`s.
+
+The [compatibility guide](compatibility.md) lists what differs from DuckDB.
+
+- [Build and qualification of all packages](https://github.com/amirbaron/roastedDuck/actions/runs/51688214891).
+- [Source checks on Linux x86_64 and arm64](https://github.com/amirbaron/roastedDuck/actions/runs/51541075810),
+  with the same engine source.
+
+The signed Apple archive passed 133 Swift tests on macOS and 133 on the iOS Simulator. The library for iOS
+devices was compiled and signed, but not run on a device, and is not notarized.
+
 ## 1.5.6.post6
 
 This release adds offline installation and loading for the bundled Avro and Excel

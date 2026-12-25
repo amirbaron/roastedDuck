@@ -16,7 +16,7 @@ use roastedduck_types::{DataChunk, LogicalType, Vector};
 #[derive(Debug)]
 struct SequenceBindData {
     name: roastedduck_common::ByteString,
-    schema: roastedduck_common::ByteString,
+    schema: roastedduck_ast::SchemaKey,
     sequence: SequenceEntry,
     /// The catalog of the sequence; taking a value writes to its database.
     catalog: Option<Arc<roastedduck_catalog::Catalog>>,
@@ -28,11 +28,19 @@ struct SequenceBindData {
     /// The sequence's definition when the call was bound (`create_info`), which a
     /// serialized plan holds.
     create_info: roastedduck_ast::CreateInfo,
+    /// Whether an exhausted sequence may park its counter outside its range
+    /// (`SequenceCatalogEntry::GetExhaustedCounter`): temporary sequences and those of a
+    /// database stored with v2.0.0 or later.
+    exhausted_counter: bool,
 }
 
 impl FunctionData for SequenceBindData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn reads_database(&self) -> bool {
+        true
     }
 
     fn modified_database(&self) -> Option<roastedduck_common::ByteString> {
@@ -43,69 +51,43 @@ impl FunctionData for SequenceBindData {
     }
 }
 
-/// `QualifiedName::ParseComponents`: dot-separated parts, double quotes protect dots.
-fn parse_components(input: &str) -> Result<Vec<String>> {
-    let mut result = Vec::new();
-    let mut entry = String::new();
-    let mut chars = input.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => loop {
-                match chars.next() {
-                    Some('"') => break,
-                    Some(c) => entry.push(c),
-                    None => {
-                        return Err(Error::parser(format!(
-                            "Unterminated quote in qualified name! (input: {input})"
-                        )));
-                    }
-                }
-            },
-            '.' => result.push(std::mem::take(&mut entry)),
-            c => entry.push(c),
-        }
-    }
-    if !entry.is_empty() {
-        result.push(entry);
-    }
-    Ok(result)
+/// A name a string argument gives: the catalog, the schema and the entry name.
+pub(crate) type ParsedName = (
+    roastedduck_common::ByteString,
+    roastedduck_ast::SchemaKey,
+    roastedduck_common::ByteString,
+);
+
+/// `QualifiedName::Parse`: the dot-separated parts of `input` (`ParseComponents`: only whole
+/// parts can be double-quoted), as the catalog, the schema and the name
+/// (`QualifiedName::FromPath`: a deeper path names a nested schema). Each part is one name,
+/// whatever bytes it holds.
+pub(crate) fn parse_qualified_name(input: &str) -> Result<ParsedName> {
+    let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
+    Ok(qualified_parts(roastedduck_ast::QualifiedName::from_path(components)))
 }
 
-/// `QualifiedName::Parse`: (catalog, schema, name).
-pub(crate) fn parse_qualified_name(input: &str) -> Result<(String, String, String)> {
-    let mut parts = parse_components(input)?;
-    Ok(match parts.len() {
-        0 => (String::new(), String::new(), String::new()),
-        1 => (String::new(), String::new(), parts.remove(0)),
-        2 => {
-            let name = parts.remove(1);
-            (String::new(), parts.remove(0), name)
-        }
-        3 => {
-            let name = parts.remove(2);
-            let schema = parts.remove(1);
-            (parts.remove(0), schema, name)
-        }
-        _ => {
-            return Err(Error::parser(format!(
-                "Expected catalog.entry, schema.entry or entry: too many entries found (input: {input})"
-            )));
-        }
-    })
+/// `QualifiedName::TryParse`: [`parse_qualified_name`], refusing empty parts.
+pub(crate) fn try_parse_qualified_name(input: &str) -> Result<ParsedName> {
+    let name = roastedduck_ast::QualifiedName::try_parse(input.as_bytes()).map_err(Error::parser)?;
+    Ok(qualified_parts(name))
 }
 
-/// `NextValBind`: the sequence named by the constant argument.
-fn bind_sequence(input: &BindInput<'_>, modifies: bool) -> Result<Option<Arc<dyn FunctionData>>> {
-    let Some(Some(name)) = input.constants.first() else {
-        if input.argument_types.first().map(LogicalType::id)
-            == Some(roastedduck_types::LogicalTypeId::Unknown)
-        {
-            return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-        }
-        return Err(Error::not_implemented(
-            "currval/nextval requires a constant sequence - non-constant sequences are no longer supported",
-        ));
-    };
+fn qualified_parts(name: roastedduck_ast::QualifiedName) -> ParsedName {
+    name.into_parts_or(
+        roastedduck_common::ByteString::new(),
+        roastedduck_ast::SchemaKey::default(),
+        roastedduck_common::ByteString::new(),
+    )
+}
+
+/// `NextValBind`: the sequence named by the constant argument (`input.GetConstant(0)`).
+fn bind_sequence(
+    function: &str,
+    input: &BindInput<'_>,
+    modifies: bool,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let name = input.required_constant(function, 0, "sequence_name")?;
     if name.is_null() {
         return Ok(None);
     }
@@ -113,7 +95,8 @@ fn bind_sequence(input: &BindInput<'_>, modifies: bool) -> Result<Option<Arc<dyn
         .binder
         .and_then(|client| client.downcast_ref::<ClientContext>())
         .ok_or_else(|| Error::internal("nextval bound without a client context"))?;
-    let (catalog, schema, name) = parse_qualified_name(&name.to_varchar()?)?;
+    // `BindSequence`: `QualifiedName::TryParse`, then `BindTableName`.
+    let (catalog, schema, name) = try_parse_qualified_name(&name.to_varchar()?)?;
     let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
     let found = context
         .get_entry(&catalog, &schema, CatalogType::Sequence, &name, false)?
@@ -127,14 +110,21 @@ fn bind_sequence(input: &BindInput<'_>, modifies: bool) -> Result<Option<Arc<dyn
         &found.entry,
         sequence,
     );
+    let catalog = context.catalog(&found.catalog).cloned();
+    let exhausted_counter = found.entry.temporary
+        || catalog
+            .as_ref()
+            .and_then(|catalog| catalog.storage_version())
+            .is_none_or(|version| version >= roastedduck_serde::StorageVersion::V2_0_0);
     Ok(Some(Arc::new(SequenceBindData {
         name: found.entry.name().to_owned(),
         schema: found.schema,
         sequence: sequence.clone(),
-        catalog: context.catalog(&found.catalog).cloned(),
+        catalog,
         modifies,
         transaction: Arc::downgrade(&context.transaction),
         create_info,
+        exhausted_counter,
     })))
 }
 
@@ -150,14 +140,18 @@ fn serialize_sequence(
     serializer.write_property_with_default(100, "sequence_create_info", &create_info)
 }
 
+/// The value of one row: `None` for a NULL argument (`setval`).
+type SequenceOperation = fn(&SequenceBindData, &DataChunk, usize) -> Result<Option<i64>>;
+
 /// `NextValFunction`: one sequence value per row.
 fn sequence_kernel(
+    args: &DataChunk,
     state: &FunctionState,
-    count: usize,
     result: &mut Vector,
-    next: fn(&SequenceBindData) -> Result<i64>,
+    next: SequenceOperation,
     logged: bool,
 ) -> Result<()> {
+    let count = args.len();
     let Some(data) = state
         .bind_data
         .as_ref()
@@ -167,10 +161,10 @@ fn sequence_kernel(
         return Ok(());
     };
     let mut values = Vector::flat(LogicalType::BIGINT, count.max(1));
-    {
-        let slots = values.values_mut::<i64>();
-        for slot in slots.iter_mut().take(count) {
-            *slot = next(data)?;
+    for row in 0..count {
+        match next(data, args, row)? {
+            Some(value) => values.values_mut::<i64>()[row] = value,
+            None => values.set_null(row),
         }
     }
     if logged
@@ -188,34 +182,89 @@ fn sequence_kernel(
             &data.name,
             state.usage_count,
             state.counter,
+            state.last_value,
         );
     }
     *result = values;
     Ok(())
 }
 
-/// `nextval` and `currval`.
+/// `setval`'s row: `SetValValueOperator` with the value and `is_called` (default true) of
+/// the row; NULL if either is NULL.
+fn set_value(data: &SequenceBindData, args: &DataChunk, row: usize) -> Result<Option<i64>> {
+    let Some(value) = args.column(1).unified::<i64>().get(row) else {
+        return Ok(None);
+    };
+    let is_called = if args.column_count() == 3 {
+        match args.column(2).unified::<bool>().get(row) {
+            Some(is_called) => is_called,
+            None => return Ok(None),
+        }
+    } else {
+        true
+    };
+    data.sequence
+        .set_value(&data.name, value, is_called, data.exhausted_counter)
+        .map(Some)
+}
+
+/// `nextval`, `currval` and `setval` (`NextvalFun`, `CurrvalFun`, `SetvalFun`).
 pub(crate) fn sequence_functions() -> Vec<ScalarFunctionSet> {
-    let make = |name: &'static str, next: fn(&SequenceBindData) -> Result<i64>, logged: bool| {
+    let make = |name: &'static str, arguments: Vec<LogicalType>, next: SequenceOperation, logged: bool| {
         let mut function = ScalarFunction::new(
             name,
-            vec![LogicalType::VARCHAR],
+            arguments,
             LogicalType::BIGINT,
             move |args: &DataChunk, state: &mut FunctionState, result: &mut Vector| {
-                sequence_kernel(state, args.len(), result, next, logged)
+                sequence_kernel(args, state, result, next, logged)
             },
         )
-        .with_bind(move |_, input| bind_sequence(input, logged));
+        .with_bind(move |_, input| bind_sequence(name, input, logged));
         function.stability = Stability::Volatile;
         function.null_handling = roastedduck_function::NullHandling::Special;
         function.serialize = Some(Arc::new(serialize_sequence));
+        // A sequence can run out of values (`SetFallible`).
+        function.set_fallible();
+        function
+    };
+    let single = |name: &'static str, function: ScalarFunction| {
         let mut set = ScalarFunctionSet::new(name);
         set.add(function);
         set
     };
+    let mut setval = ScalarFunctionSet::new("setval");
+    setval.add(make(
+        "setval",
+        vec![LogicalType::VARCHAR, LogicalType::BIGINT],
+        set_value,
+        true,
+    ));
+    setval.add(make(
+        "setval",
+        vec![LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BOOLEAN],
+        set_value,
+        true,
+    ));
     vec![
-        make("nextval", |data| data.sequence.next_value(&data.name), true),
-        make("currval", |data| data.sequence.current_value(), false),
+        single(
+            "nextval",
+            make(
+                "nextval",
+                vec![LogicalType::VARCHAR],
+                |data, _, _| data.sequence.next_value(&data.name, data.exhausted_counter).map(Some),
+                true,
+            ),
+        ),
+        single(
+            "currval",
+            make(
+                "currval",
+                vec![LogicalType::VARCHAR],
+                |data, _, _| data.sequence.current_value().map(Some),
+                false,
+            ),
+        ),
+        setval,
     ]
 }
 
@@ -225,14 +274,24 @@ mod tests {
 
     #[test]
     fn qualified_names_split_on_unquoted_dots() {
+        let name = |catalog: &str, schema: &[&str], name: &str| {
+            (
+                roastedduck_common::ByteString::from(catalog),
+                roastedduck_ast::SchemaKey::from_path(schema),
+                roastedduck_common::ByteString::from(name),
+            )
+        };
         assert_eq!(
             parse_qualified_name("a.\"b.c\".d").unwrap(),
-            ("a".to_owned(), "b.c".to_owned(), "d".to_owned())
+            name("a", &["b.c"], "d")
         );
+        assert_eq!(parse_qualified_name("s.seq").unwrap(), name("", &["s"], "seq"));
         assert_eq!(
-            parse_qualified_name("s.seq").unwrap(),
-            (String::new(), "s".to_owned(), "seq".to_owned())
+            parse_qualified_name("a.b.c.d").unwrap(),
+            name("a", &["b", "c"], "d")
         );
-        assert!(parse_qualified_name("a.b.c.d").is_err());
+        // A NUL is part of a name: it never separates schemas.
+        assert_eq!(parse_qualified_name("a\0b.t").unwrap(), name("", &["a\0b"], "t"));
+        assert!(try_parse_qualified_name("a..d").is_err());
     }
 }

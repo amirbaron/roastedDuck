@@ -1,9 +1,8 @@
 //! Aggregates used as window functions (DuckDB's `window_aggregate_function.cpp`):
 //! simplification, the choice of evaluation strategy and the FILTER clause.
 
-use roastedduck_ast::WindowBoundary;
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{DistinctDependence, FrameDelta, OrderDependence};
+use roastedduck_function::aggregate::{DistinctDependence, OrderDependence};
 use roastedduck_types::{DataChunk, Vector};
 
 use super::WindowExpression;
@@ -45,8 +44,6 @@ pub(crate) struct AggregateExecutor {
     arg_order_idx: Vec<usize>,
     /// The `ORDER BY` arguments.
     arg_orders: Vec<roastedduck_planner::expression::BoundOrderByNode>,
-    start: WindowBoundary,
-    end: WindowBoundary,
 }
 
 /// The strategy's data for one hash group.
@@ -95,42 +92,6 @@ fn filter_rows(sink_chunk: &DataChunk, filter_idx: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Narrows a frame delta by what the boundary type implies (DuckDB's `ApplyWindowStats`
-/// without expression statistics).
-fn apply_window_stats(boundary: WindowBoundary, delta: &mut FrameDelta, is_start: bool) -> Result<()> {
-    match boundary {
-        WindowBoundary::UnboundedPreceding if is_start => delta.end = 0,
-        WindowBoundary::UnboundedFollowing if !is_start => delta.begin = 0,
-        WindowBoundary::CurrentRowRows => {
-            delta.begin = 0;
-            delta.end = 0;
-        }
-        WindowBoundary::ExprPrecedingRows
-        | WindowBoundary::ExprFollowingRows
-        | WindowBoundary::CurrentRowRange
-        | WindowBoundary::ExprPrecedingRange
-        | WindowBoundary::ExprFollowingRange
-        | WindowBoundary::CurrentRowGroups
-        | WindowBoundary::ExprPrecedingGroups
-        | WindowBoundary::ExprFollowingGroups => {}
-        WindowBoundary::Invalid => {
-            return Err(Error::internal(if is_start {
-                "Unknown window start boundary"
-            } else {
-                "Unknown window end boundary"
-            }));
-        }
-        _ => {
-            return Err(Error::internal(if is_start {
-                "Unsupported window start boundary"
-            } else {
-                "Unsupported window end boundary"
-            }));
-        }
-    }
-    Ok(())
-}
-
 impl AggregateExecutor {
     /// Drops modifiers that cannot change the result (DuckDB's
     /// `SimplifyWindowedAggregate`; the optimizer is always enabled).
@@ -142,8 +103,10 @@ impl AggregateExecutor {
             wexpr.window.distinct = false;
         }
         if aggregate.order_dependence != OrderDependence::OrderDependent
-            // An argument order that is a prefix of the partition order is implied.
-            || shared_orders(&wexpr.window.orders, &wexpr.window.arg_orders) == wexpr.window.arg_orders.len()
+            // DISTINCT can change the order of the aggregate inputs, even
+            // when the partition was sorted by exactly the same keys.
+            || (!wexpr.window.distinct
+                && shared_orders(&wexpr.window.orders, &wexpr.window.arg_orders) == wexpr.window.arg_orders.len())
         {
             wexpr.window.arg_orders.clear();
         }
@@ -202,8 +165,6 @@ impl AggregateExecutor {
             filter_idx,
             arg_order_idx,
             arg_orders: wexpr.window.arg_orders.clone(),
-            start: wexpr.window.start,
-            end: wexpr.window.end,
         })
     }
 
@@ -274,19 +235,6 @@ impl AggregateExecutor {
         }
     }
 
-    /// The frame statistics (DuckDB's `FrameStats`; without expression statistics the
-    /// frame defaults to the whole partition).
-    fn frame_stats(&self, count: usize) -> Result<[FrameDelta; 2]> {
-        let count = count as i64;
-        let mut stats = [FrameDelta {
-            begin: -count,
-            end: count,
-        }; 2];
-        apply_window_stats(self.start, &mut stats[0], true)?;
-        apply_window_stats(self.end, &mut stats[1], false)?;
-        Ok(stats)
-    }
-
     pub(crate) fn finalize(
         &self,
         global: &mut AggregateGlobalState,
@@ -307,7 +255,6 @@ impl AggregateExecutor {
             .iter()
             .map(|&column| collection.column(column).clone())
             .collect();
-        let stats = self.frame_stats(group.count)?;
         match (&mut global.strategy, local) {
             (StrategyGlobal::Constant(state), _) => state.finalize(&self.aggregator),
             (StrategyGlobal::Custom(state), AggregateLocalState::Custom(local)) => {
@@ -315,7 +262,6 @@ impl AggregateExecutor {
                     &self.aggregator,
                     collection,
                     &global.filter_mask,
-                    stats,
                 )?);
                 *local = Some(CustomLocalState::new(&self.aggregator)?);
                 Ok(())
@@ -325,6 +271,7 @@ impl AggregateExecutor {
                     &self.aggregator,
                     &global.inputs,
                     &global.filter_mask,
+                    group.partition_mask,
                     group.count,
                 )?);
                 Ok(())

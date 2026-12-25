@@ -1,11 +1,39 @@
 # ADBC driver port
 
-The target is DuckDB 1.5.6's frozen `src/common/adbc/adbc.cpp` and its vendored
-ADBC 1.0/1.1 header, not the latest Arrow driver API. The Rust implementation is
-**in progress**. The initializer is now exported and all 54 callbacks assigned by the
-frozen C++ initializer are wired. Real driver-manager loading and scoped client journeys
-pass. The complete frozen 64-case upstream suite now passes on both engines. Broader
-coverage, packaging and the separate DuckDB Python API/package goal remain open. The oracle scripts and Apache ADBC client are not that Python package.
+The target is DuckDB 2.0.1's `src/common/adbc/adbc.cpp` and its vendored ADBC 1.0/1.1
+header, not the latest Arrow driver API. All 54 callbacks assigned by the C++ initializer
+are wired, and all 105 upstream cases pass on both engines (see
+[the 2.0.1 checkpoint](#duckdb-201-checkpoint-2026-12-22)). Packaging and the separate
+Python package are tracked in the release plan. The later sections record the 1.5.6 port;
+where they disagree with the 2.0.1 checkpoint, the checkpoint holds.
+
+## DuckDB 2.0.1 checkpoint, 2026-12-22
+
+The upstream suite grew from 64 to 105 cases. The first run of all of them passed 79 of
+105 on roastedDuck and 105 on C++. The gaps, all closed:
+
+- **Lost writes.** A statement run without an output stream, or over several bound rows,
+  streamed its result; closing the unread stream rolled back what a data-modifying CTE wrote.
+  Such statements now stream only if they write nothing (`StreamsByDefault`). An ingestion
+  whose last buffered rows fail now fails, as the appender is closed before reporting.
+- **Cancellation.** The driver compared the error text, so no cancellation was reported as
+  `CANCELLED`. It now checks the kind of error and that the client asked for it: an exceeded
+  `max_execution_time` stays an ordinary error.
+- **Transactions.** Committing, or enabling autocommit, reports a transaction that an
+  earlier error rolled back, with the reason, and a rollback closes the open streams.
+- **Progress.** `adbc.statement.exec.progress` and `max_progress` follow the numbered
+  executions of a connection, readable from any thread (`adbc/progress.rs`).
+- **Streams start lazily.** `duckdb_execute_prepared_streaming` and ADBC hand out a stream
+  before its query runs, so an error in the first rows is reported by the first fetch.
+- `ExecuteSchema` refuses statements whose columns are only known once they run; a bound
+  stream without rows is refused; metadata errors keep `duckdb:error_type`; `rows_affected`
+  is 0 rather than unknown for a statement that changed nothing.
+
+`crates/capi/tests/adbc_statements.cpp` prints what 291 statement, parameter and
+transaction cases report (status, affected rows, errors with details, streamed schema and
+rows, what was kept) and is compared between the engines. It found three more differences,
+two of them outside ADBC: `CREATE TABLE AS` returns changed rows in 2.0.1, and preparing
+`INSERT ... VALUES ('x')` into a numeric column already fails, as planning evaluates constant rows.
 
 ## Implementation inventory
 
@@ -47,7 +75,7 @@ regressions and one is the existing Arrow test. They exercise real engine execut
   positional parameter schema match the frozen behavior in the tested scenarios.
 - Schema inspection without execution and invalid SQL errors are checked. Ordinary
   errors containing `interrupt` remain INVALID_ARGUMENT; only the exact frozen
-  `Interrupted!` message is classified as cancellation.
+  `Interrupted!` message was classified as cancellation (2.0.1 checks the error kind).
 - Single-batch parameter binding produces 42, clears transferred input releases,
   preserves independently owned schema output, and rejects a two-row batch with
   C++'s NOT_IMPLEMENTED message. Bound-stream release ownership is transferred.

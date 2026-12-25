@@ -6,7 +6,7 @@ use roastedduck_planner::{BoundLimitNode, LogicalKind, LogicalOperator, LogicalO
 /// Whether `op` is a LIMIT below 8192 rows over a projection that can run after it
 /// (DuckDB's `LimitPushdown::CanOptimize`).
 fn can_optimize(op: &LogicalOperator) -> bool {
-    let LogicalKind::Limit { limit, offset } = &op.kind else {
+    let LogicalKind::Limit { limit, offset, .. } = &op.kind else {
         return false;
     };
     let Some(projection) = op.children.first() else {

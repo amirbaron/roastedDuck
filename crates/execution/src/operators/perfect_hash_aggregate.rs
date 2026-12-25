@@ -5,25 +5,26 @@
 //! groups are reconstructed from the slot index, and come out in slot order.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use roastedduck_buffer::BufferManager;
 use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::StateMemory;
 use roastedduck_planner::Expression;
 use roastedduck_planner::expression::BoundAggregateExpression;
 use roastedduck_row::{
     GroupedUpdate, RowAggregate, RowOperationsState, RowPtr, TupleDataLayout, combine_states, destroy_states,
-    finalize_states, initialize_states, supports_update_selection, update_states,
+    finalize_states, initialize_states,
 };
-use roastedduck_types::{
-    DataChunk, LogicalType, PhysicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector,
-};
+use roastedduck_types::{DataChunk, Gather, LogicalType, PhysicalType, STANDARD_VECTOR_SIZE, Value, Vector};
 
 use crate::aggregate_hashtable::AggregateObject;
 use crate::operator::{
     ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState,
-    aggregate_names,
+    aggregate_names, set_estimated_cardinality,
 };
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
@@ -37,10 +38,7 @@ struct PerfectAggregateTable {
     /// Whether a row fell into each slot (`group_is_set`).
     group_is_set: Vec<bool>,
     row_state: RowOperationsState,
-    /// Whether every aggregate can add a selection of rows to one state, so a chunk with
-    /// few groups can be added one group at a time.
-    selection_update: bool,
-    grouped_update: GroupedUpdate,
+    grouped_update: GroupedUpdate<u64>,
 }
 
 // SAFETY: the state array is uniquely owned and only accessed through `&mut self` (or
@@ -60,7 +58,7 @@ impl std::fmt::Debug for PerfectAggregateTable {
 
 impl PerfectAggregateTable {
     /// A table with `2^total_bits` slots of initialised states of `aggregates`.
-    fn new(aggregates: &[AggregateObject], total_bits: usize) -> Result<Self> {
+    fn new(aggregates: &[AggregateObject], total_bits: usize, manager: &BufferManager) -> Result<Self> {
         let row_aggregates: Vec<RowAggregate> = aggregates
             .iter()
             .map(|aggregate| {
@@ -91,18 +89,18 @@ impl PerfectAggregateTable {
         // SAFETY: the size is non-zero (at least one slot of at least one byte).
         let memory = NonNull::new(unsafe { alloc_zeroed(allocation) })
             .unwrap_or_else(|| handle_alloc_error(allocation));
-        let mut table = Self {
+        let table = Self {
             layout,
             tuple_size,
             total_groups,
             memory,
             allocation,
             group_is_set: vec![false; total_groups],
-            row_state: RowOperationsState::default(),
-            selection_update: false,
+            // A repeated combine can grow a state arbitrarily inside one update.
+            // Use the same lifetime and charge policy as a grouped hash table.
+            row_state: RowOperationsState::with_memory(Some(Arc::new(StateMemory::new(manager.clone())))),
             grouped_update: GroupedUpdate::default(),
         };
-        table.selection_update = supports_update_selection(&table.layout);
         let mut start = 0;
         while start < total_groups {
             let end = (start + STANDARD_VECTOR_SIZE).min(total_groups);
@@ -111,7 +109,6 @@ impl PerfectAggregateTable {
             unsafe { initialize_states(&table.layout, &rows, None, rows.len())? };
             start = end;
         }
-        table.row_state = RowOperationsState::default();
         Ok(table)
     }
 
@@ -138,51 +135,41 @@ impl PerfectAggregateTable {
             shift -= bits;
             compute_group_location(group, min, &mut slots, shift, count)?;
         }
-        for &slot in &slots {
-            let slot = usize::try_from(slot).unwrap_or(usize::MAX);
-            if slot >= self.total_groups {
-                return Err(Error::invalid_input(format!(
-                    "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}. This likely means that the statistics in your data source are corrupt.\n* PRAGMA disable_optimizer to disable optimizations that rely on correct statistics",
+        if slots.iter().copied().max() >= Some(self.total_groups as u64) {
+            // `CheckGroupInRange` (2.0.1): statistics that do not cover the data.
+            let slot = slots
+                .iter()
+                .find(|&&slot| slot >= self.total_groups as u64)
+                .copied()
+                .unwrap_or_default();
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}.",
                     self.total_groups
-                )));
-            }
-            self.group_is_set[slot] = true;
+                ),
+            ));
         }
-        let rows: Vec<RowPtr> = slots.iter().map(|&slot| self.row(slot as usize)).collect();
-        if self.selection_update && selections.iter().all(Option::is_none) {
-            // SAFETY: the rows are initialised state rows of this table.
-            if unsafe { self.grouped_update.update(&self.layout, &rows, inputs)? } {
-                return Ok(());
-            }
+        let (memory, tuple_size) = (self.memory, self.tuple_size);
+        let group_is_set = Cell::from_mut(self.group_is_set.as_mut_slice()).as_slice_of_cells();
+        let row = |slot: u64| {
+            let slot = slot as usize;
+            group_is_set[slot].set(true);
+            // SAFETY: every slot was checked above to lie in the table's allocation.
+            RowPtr::from_ptr(unsafe { memory.as_ptr().add(slot * tuple_size) })
+        };
+        // SAFETY: the rows are initialised state rows of this table.
+        unsafe {
+            self.grouped_update.update(
+                &mut self.row_state,
+                &self.layout,
+                &slots,
+                row,
+                || slots.iter().copied().map(row).collect(),
+                inputs,
+                selections,
+            )
         }
-        for (index, columns) in inputs.iter().enumerate() {
-            match selections.get(index).and_then(Option::as_ref) {
-                None => {
-                    // SAFETY: the rows are initialised slots of this table.
-                    unsafe {
-                        update_states(&mut self.row_state, &self.layout, index, &rows, columns, count)?;
-                    };
-                }
-                Some(selection) if !selection.is_empty() => {
-                    let selected: Vec<RowPtr> = selection.iter().map(|&row| rows[row as usize]).collect();
-                    let sel = SelectionVector::new(selection.clone());
-                    let sliced: Vec<Vector> = columns.iter().map(|column| column.slice(&sel)).collect();
-                    // SAFETY: as above.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &selected,
-                            &sliced,
-                            selected.len(),
-                        )?;
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        Ok(())
     }
 
     /// Merges the states of `other` into this table (DuckDB's `Combine`).
@@ -290,6 +277,13 @@ fn compute_group_location(
     let min = min
         .as_i128()
         .ok_or_else(|| Error::internal("perfect hash aggregate group without a minimum"))?;
+    // The offsets fit into 64 bits, and so does all of their arithmetic modulo 2^64.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "UnsafeNumericCast"
+    )]
+    let base = (min - 1) as u64;
     macro_rules! location {
         ($native:ty) => {{
             let values = group.unified::<$native>();
@@ -298,7 +292,7 @@ fn compute_group_location(
                 clippy::cast_sign_loss,
                 reason = "UnsafeNumericCast"
             )]
-            let location = |value: $native| ((i128::from(value) - min + 1) as u64) << shift;
+            let location = |value: $native| (i128::from(value) as u64).wrapping_sub(base) << shift;
             if values.validity.is_all_valid() {
                 // Without NULLs: the selection resolved outside the loop.
                 match values.sel {
@@ -308,8 +302,9 @@ fn compute_group_location(
                         }
                     }
                     roastedduck_types::Sel::Indices(indices) => {
-                        for (slot, &index) in slots[..count].iter_mut().zip(&indices[..count]) {
-                            *slot += location(values.values[index as usize]);
+                        let values = Gather::new(values.values, &indices[..count]);
+                        for (slot, value) in slots[..count].iter_mut().zip(values.iter()) {
+                            *slot += location(value);
                         }
                     }
                     roastedduck_types::Sel::Constant => {
@@ -339,13 +334,7 @@ fn compute_group_location(
             }
             for (row, slot) in slots.iter_mut().enumerate().take(count) {
                 if let Some(value) = values.get(row) {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "UnsafeNumericCast"
-                    )]
-                    let adjusted = (i128::from(value) - min + 1) as u64;
-                    *slot += adjusted << shift;
+                    *slot += location(value);
                 }
             }
         }};
@@ -459,6 +448,27 @@ impl PhysicalPerfectHashAggregate {
         }
     }
 
+    /// A small perfect table that cannot reach the limit is cheaper to keep.
+    pub(crate) fn limited(&self, limit: usize) -> Option<super::PhysicalHashAggregate> {
+        if self.groups.is_empty() || !self.aggregates.is_empty() {
+            return None;
+        }
+        let bits = self.required_bits.iter().sum::<usize>();
+        if bits < usize::BITS as usize && (1usize << bits) <= limit {
+            return None;
+        }
+        super::PhysicalHashAggregate::new(
+            self.types.clone(),
+            self.groups.clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Arc::clone(&self.children[0]),
+        )
+        .ok()?
+        .limited(limit)
+    }
+
     fn aggregate_objects(&self) -> Vec<AggregateObject> {
         self.aggregates
             .iter()
@@ -470,12 +480,19 @@ impl PhysicalPerfectHashAggregate {
             .collect()
     }
 
-    fn new_table(&self) -> Result<PerfectAggregateTable> {
-        PerfectAggregateTable::new(&self.aggregate_objects(), self.required_bits.iter().sum())
+    fn new_table(&self, ctx: &ExecutionContext) -> Result<PerfectAggregateTable> {
+        PerfectAggregateTable::new(
+            &self.aggregate_objects(),
+            self.required_bits.iter().sum(),
+            &ctx.env.buffer_manager,
+        )
     }
 }
 
 impl PhysicalOperator for PhysicalPerfectHashAggregate {
+    fn supports_external_input(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str {
         "PERFECT_HASH_GROUP_BY"
     }
@@ -502,7 +519,7 @@ impl PhysicalOperator for PhysicalPerfectHashAggregate {
     }
 
     /// DuckDB's `PhysicalPerfectHashAggregate::ParamsToString` (no cardinality).
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let groups: Vec<roastedduck_common::ByteString> = self.groups.iter().map(Expression::name).collect();
         result.insert(
@@ -510,6 +527,7 @@ impl PhysicalOperator for PhysicalPerfectHashAggregate {
             roastedduck_common::ByteString::join(&groups, b"\n"),
         );
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -534,26 +552,26 @@ impl Sink for PhysicalPerfectHashAggregate {
     type Global = PerfectHashAggregateGlobal;
     type Local = PerfectHashAggregateLocal;
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<PerfectHashAggregateGlobal> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<PerfectHashAggregateGlobal> {
         Ok(PerfectHashAggregateGlobal {
-            table: Mutex::new(Some(self.new_table()?)),
+            table: Mutex::new(Some(self.new_table(ctx)?)),
             results: Vec::new(),
         })
     }
 
     fn local_sink_state(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         _: &PerfectHashAggregateGlobal,
     ) -> Result<PerfectHashAggregateLocal> {
         Ok(PerfectHashAggregateLocal {
-            table: self.new_table()?,
-            groups: ExpressionExecutor::new(self.groups.clone()),
+            table: self.new_table(ctx)?,
+            groups: ExpressionExecutor::try_new(self.groups.clone())?,
             arguments: self
                 .aggregates
                 .iter()
-                .map(|aggregate| ExpressionExecutor::new(aggregate.children.clone()))
-                .collect(),
+                .map(|aggregate| ExpressionExecutor::try_new(aggregate.children.clone()))
+                .collect::<Result<_>>()?,
             filters: self
                 .aggregates
                 .iter()
@@ -561,9 +579,10 @@ impl Sink for PhysicalPerfectHashAggregate {
                     aggregate
                         .filter
                         .as_ref()
-                        .map(|filter| ExpressionExecutor::new(vec![filter.clone()]))
+                        .map(|filter| ExpressionExecutor::try_new(vec![filter.clone()]))
+                        .transpose()
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -650,6 +669,14 @@ impl Source for PhysicalPerfectHashAggregate {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
         Ok(())
+    }
+
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        let state = sink.downcast_ref::<PerfectHashAggregateGlobal>()?;
+        Some(crate::operator::progress_fraction(
+            next.load(std::sync::atomic::Ordering::Relaxed),
+            state.results.len(),
+        ))
     }
 
     fn get_data(

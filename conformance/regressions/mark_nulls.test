@@ -1,0 +1,89 @@
+# name: conformance/regressions/mark_nulls.test
+# description: Distinguish absent, unknown and matching MARK keys in normal and external execution.
+# group: [regressions]
+
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE rhs AS SELECT i::INT a, (i+1)::INT b FROM range(5000) r(i);
+
+statement ok
+INSERT INTO rhs VALUES (5001,NULL),(5002,23);
+
+statement ok
+CREATE TABLE probes AS SELECT * FROM (VALUES (1,1,22),(2,5001,22),(3,5002,23),(4,NULL,22),(5,NULL,99999)) r(id,a,b);
+
+foreach spill false true
+
+statement ok
+SET debug_force_external={spill};
+
+query III
+SELECT id, (a,b) IN (SELECT a,b FROM rhs), (a,b) NOT IN (SELECT a,b FROM rhs)
+FROM probes ORDER BY id;
+----
+1	false	true
+2	NULL	NULL
+3	true	false
+4	NULL	NULL
+5	NULL	NULL
+
+# All build rows have a NULL key and were filtered out of the lookup table.
+query II
+SELECT id, (a,b) IN (SELECT a,b FROM rhs WHERE b IS NULL) FROM probes ORDER BY id;
+----
+1	false
+2	NULL
+3	false
+4	NULL
+5	NULL
+
+query II
+SELECT id, (a,b) IN (SELECT a,b FROM rhs WHERE b IS NOT NULL) FROM probes ORDER BY id;
+----
+1	false
+2	false
+3	true
+4	NULL
+5	false
+
+query II
+SELECT id, (a,b) IN (SELECT a,b FROM rhs WHERE false) FROM probes ORDER BY id;
+----
+1	false
+2	false
+3	false
+4	false
+5	false
+
+endloop
+
+statement ok
+SET debug_force_external=false;
+
+# Only the selected UNION member contributes to an ordinary comparison.
+statement ok
+CREATE TABLE tags(u UNION(i INT,s VARCHAR));
+
+statement ok
+INSERT INTO tags VALUES (union_value(i:=1)),(union_value(i:=NULL)),(union_value(s:=NULL)),(NULL);
+
+query IIII
+SELECT rowid,u=u,u IS NOT DISTINCT FROM u,(u,0) IN (SELECT u,0 FROM tags WHERE rowid=1)
+FROM tags ORDER BY rowid;
+----
+0	true	true	NULL
+1	NULL	true	NULL
+2	NULL	true	false
+3	NULL	true	NULL
+
+query I
+SELECT count(*) FROM tags l JOIN tags r ON l.u=r.u;
+----
+1
+
+query I
+SELECT count(*) FROM tags l JOIN tags r ON l.u IS NOT DISTINCT FROM r.u;
+----
+4

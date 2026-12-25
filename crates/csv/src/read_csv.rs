@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
     FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
@@ -21,9 +21,9 @@ use crate::error::CsvError;
 use crate::file_scan::{CsvFileScan, ValidatorLine};
 use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    create_file_list, hive_parse, multi_file_parameters, parse_paths,
+    dynamic_to_string, hive_parse, multi_file_parameters,
 };
-use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
+use crate::options::{CsvReaderOptions, MultiFileOptionsView};
 use crate::scanner::boundary::CsvIterator;
 use crate::scanner::string_value::{CsvBufferUsage, StringValueScanner};
 use crate::schema::CsvSchema;
@@ -114,7 +114,7 @@ pub fn transform_bytes_to_logical_type(context: &ClientContext, text: &[u8]) -> 
     bind_logical_type(context, &column.logical_type)
 }
 
-/// The cached schema of one file of a `union_by_name` read (DuckDB's `CSVUnionData`).
+/// The cached physical schema of one file in a union or an explicit mapping (DuckDB's `CSVUnionData`).
 #[derive(Clone, Debug)]
 pub struct CsvUnionData {
     pub file: roastedduck_common::ByteString,
@@ -134,7 +134,12 @@ pub struct ReadCsvData {
     pub types: Vec<LogicalType>,
     pub reader_bind: MultiFileBindData,
     pub csv_schema: CsvSchema,
+    /// The options of a `COPY` before any file was sniffed. The table has the columns, and each file
+    /// its own dialect.
+    copy_options: Option<CsvReaderOptions>,
     pub union_readers: Vec<CsvUnionData>,
+    /// Retain the first reader's estimate across pruning and scan initialization.
+    rows_per_file: u64,
     /// The buffers of the first file, read while sniffing.
     buffer_manager: Mutex<Option<Arc<CsvBufferManager>>>,
     pub casts: Arc<CastFunctionSet>,
@@ -147,6 +152,10 @@ pub struct ReadCsvData {
 impl FunctionData for ReadCsvData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -177,7 +186,9 @@ impl ReadCsvData {
             types,
             reader_bind: self.reader_bind.clone(),
             csv_schema: self.csv_schema.clone(),
+            copy_options: self.copy_options.clone(),
             union_readers: self.union_readers.clone(),
+            rows_per_file: self.rows_per_file,
             buffer_manager: Mutex::new(
                 self.buffer_manager
                     .lock()
@@ -220,11 +231,11 @@ fn read_csv_file_filter_pushdown() -> roastedduck_function::FileFilterPushdown {
             (data.file_options.hive_partitioning || data.file_options.filename)
                 .then(|| data.files.files.clone())
         }),
-        known_value: Arc::new(|bind_data, path, name, ty| {
+        known_value: Arc::new(|bind_data, path, index, ty| {
             let Some(data) = bind_data.as_any().downcast_ref::<ReadCsvData>() else {
                 return Ok(None);
             };
-            crate::multi_file::known_column_value(&data.file_options, &data.casts, path, name, ty)
+            crate::multi_file::known_column_value(&data.reader_bind, &data.casts, path, index, ty)
         }),
         with_files: Arc::new(|bind_data, keep| {
             let data = bind_data
@@ -236,22 +247,31 @@ fn read_csv_file_filter_pushdown() -> roastedduck_function::FileFilterPushdown {
     }
 }
 
-/// `MultiFileFunction::PushdownType`: reads columns as other types.
-fn read_csv_type_pushdown(
+/// CSV converts the physical field directly. Path-derived columns are
+/// produced separately and cannot be retyped by the scanner.
+fn project_cast(
     bind_data: &dyn FunctionData,
-    new_types: &[(usize, LogicalType)],
-) -> Result<Arc<dyn FunctionData>> {
-    let data = bind_data
-        .as_any()
-        .downcast_ref::<ReadCsvData>()
-        .ok_or_else(|| Error::internal("read_csv type pushdown without bind data"))?;
-    let mut types = data.types.clone();
-    for (column, ty) in new_types {
-        if let Some(slot) = types.get_mut(*column) {
-            slot.clone_from(ty);
-        }
+    index: usize,
+    expression: roastedduck_function::ProjectionExpression<'_>,
+    ty: &LogicalType,
+) -> Option<Arc<dyn FunctionData>> {
+    let roastedduck_function::ProjectionExpression::Cast { .. } = expression else {
+        return None;
+    };
+    let data = bind_data.as_any().downcast_ref::<ReadCsvData>()?;
+    if !data.file_options.schema.is_empty()
+        || data.reader_bind.filename_idx == Some(index)
+        || data
+            .reader_bind
+            .hive_partitioning_indexes
+            .iter()
+            .any(|(_, i)| *i == index)
+    {
+        return None;
     }
-    Ok(Arc::new(data.with_types(types)))
+    let mut types = data.types.clone();
+    *types.get_mut(index)? = ty.clone();
+    Some(Arc::new(data.with_types(types)))
 }
 
 fn options_view(file_options: &MultiFileOptions) -> MultiFileOptionsView {
@@ -262,127 +282,155 @@ fn options_view(file_options: &MultiFileOptions) -> MultiFileOptionsView {
     }
 }
 
-/// `CSVSchemaDiscovery::SchemaDiscovery`: sniffs the first file(s) for the schema.
+/// Runs `work` with the index of every file, on the threads of the database if there is one.
+fn for_each_file<T: Send + 'static>(
+    count: usize,
+    work: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+) -> Result<Vec<T>> {
+    match roastedduck_function::file_system::opener() {
+        Some(client) => client.map_in_parallel(count, work),
+        None => (0..count).map(work).collect(),
+    }
+}
+
+/// What sniffing found out about one file (`ReadSingleCSVFileData` after its bind).
+struct SniffedFile {
+    schema: CsvSchema,
+    /// The options with the dialect of the file.
+    options: CsvReaderOptions,
+    buffer_manager: Arc<CsvBufferManager>,
+}
+
+/// `CSVSchemaDiscovery::SchemaDiscovery` of a single file. The type of a column without values
+/// stays NULL, so that other files can still determine it.
+fn sniff_file(
+    casts: &Arc<CastFunctionSet>,
+    mut options: CsvReaderOptions,
+    file_options: &MultiFileOptionsView,
+    path: &ByteString,
+) -> Result<SniffedFile> {
+    options.file_path.clone_from(path);
+    let buffer_manager = Arc::new(CsvBufferManager::new(&options, path)?);
+    let mut sniffer = CsvSniffer::new(
+        &mut options,
+        file_options,
+        Arc::clone(&buffer_manager),
+        Arc::clone(casts),
+        true,
+    );
+    let result = sniffer.sniff_csv(false)?;
+    let lines_sniffed = sniffer.lines_sniffed();
+    drop(sniffer);
+    if result.names.is_empty() && result.return_types.is_empty() {
+        return Err(no_columns_error());
+    }
+    let dialect = &options.dialect_options;
+    let rows_read =
+        lines_sniffed.wrapping_sub(dialect.skip_rows.value() + u64::from(dialect.header.value()));
+    let empty = buffer_manager
+        .get_buffer(0)?
+        .is_none_or(|buffer| buffer.actual_size() == 0);
+    Ok(SniffedFile {
+        schema: CsvSchema::new(&result.names, &result.return_types, path, rows_read, empty),
+        options,
+        buffer_manager,
+    })
+}
+
+/// Finds the dialect of a file whose columns are known (`SniffCSVFile` without a schema).
+fn sniff_dialect(
+    casts: &Arc<CastFunctionSet>,
+    mut options: CsvReaderOptions,
+    file_options: &MultiFileOptionsView,
+    path: &ByteString,
+) -> Result<(CsvReaderOptions, Arc<CsvBufferManager>)> {
+    options.file_path.clone_from(path);
+    let buffer_manager = Arc::new(CsvBufferManager::new(&options, path)?);
+    CsvSniffer::new(
+        &mut options,
+        file_options,
+        Arc::clone(&buffer_manager),
+        Arc::clone(casts),
+        true,
+    )
+    .sniff_csv(false)?;
+    options.dialect_options.num_cols = options.name_list.len() as u64;
+    Ok((options, buffer_manager))
+}
+
+fn no_columns_error() -> Error {
+    Error::invalid_input(
+        "No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.",
+    )
+}
+
+/// Sniffs the first `count` files, each on its own, and combines their schemas
+/// (`MultiFileReader::BindSampledReader` with `ReadSingleCSVFileCombineSchema`). The options
+/// found for the first file are the starting point for reading all of them.
 fn schema_discovery(
     casts: &Arc<CastFunctionSet>,
     options: &mut CsvReaderOptions,
     file_options: &MultiFileOptionsView,
-    return_types: &mut Vec<LogicalType>,
-    names: &mut Vec<roastedduck_common::ByteString>,
     files: &FileList,
+    count: usize,
 ) -> Result<(CsvSchema, Arc<CsvBufferManager>)> {
-    let mut schemas = Vec::new();
-    let option_og = options.clone();
-    let required_number_of_lines = SNIFF_SIZE.wrapping_mul(options.sample_size_chunks);
-    let mut total_number_of_rows: u64 = 0;
-    let mut current_file = 0;
-    let first = files.files[0].clone();
-    options.file_path.clone_from(&first);
-    let buffer_manager = Arc::new(CsvBufferManager::new(options, &first)?);
-    let mut only_header_or_empty_files = 0;
-    {
-        let mut sniffer = CsvSniffer::new(
-            options,
-            file_options,
-            Arc::clone(&buffer_manager),
-            Arc::clone(casts),
-            true,
-        );
-        let result = sniffer.sniff_csv(false)?;
-        let lines_sniffed = sniffer.lines_sniffed();
-        let empty_or_only_header = sniffer.empty_or_only_header();
-        drop(sniffer);
-        let rows_read = lines_sniffed.wrapping_sub(
-            options.dialect_options.skip_rows.value() + u64::from(options.dialect_options.header.value()),
-        );
-        let empty = buffer_manager
-            .get_buffer(0)?
-            .is_none_or(|buffer| buffer.actual_size() == 0);
-        schemas.push(CsvSchema::new(
-            &result.names,
-            &result.return_types,
-            &first,
-            rows_read,
-            empty,
-        ));
-        total_number_of_rows += lines_sniffed;
-        current_file += 1;
-        if empty_or_only_header {
-            only_header_or_empty_files += 1;
-        }
-    }
-    let max_files_to_sniff = if options.files_to_sniff == -1 {
-        usize::MAX
-    } else {
-        usize::try_from(options.files_to_sniff).unwrap_or(0)
+    let first = sniff_file(casts, options.clone(), file_options, &files.files[0])?;
+    let others = {
+        let (casts, options, file_options) = (Arc::clone(casts), options.clone(), file_options.clone());
+        let others = files.files[1..count.max(1)].to_vec();
+        for_each_file(others.len(), move |index| {
+            sniff_file(&casts, options.clone(), &file_options, &others[index]).map(|file| file.schema)
+        })?
     };
-    let files_to_sniff = files.files.len().min(max_files_to_sniff);
-    while total_number_of_rows < required_number_of_lines && current_file < files_to_sniff {
-        let mut option_copy = option_og.clone();
-        option_copy.file_path.clone_from(&files.files[current_file]);
-        let file_buffer_manager = Arc::new(CsvBufferManager::new(&option_copy, &files.files[current_file])?);
-        let path = option_copy.file_path.clone();
-        let mut sniffer = CsvSniffer::new(
-            &mut option_copy,
-            file_options,
-            Arc::clone(&file_buffer_manager),
-            Arc::clone(casts),
-            true,
-        );
-        let result = sniffer.sniff_csv(false)?;
-        let lines_sniffed = sniffer.lines_sniffed();
-        let empty_or_only_header = sniffer.empty_or_only_header();
-        drop(sniffer);
-        let rows_read = lines_sniffed.wrapping_sub(
-            option_copy.dialect_options.skip_rows.value()
-                + u64::from(option_copy.dialect_options.header.value()),
-        );
-        if file_buffer_manager
-            .get_buffer(0)?
-            .is_none_or(|buffer| buffer.actual_size() == 0)
-        {
-            schemas.push(CsvSchema::new(&[], &[], b"", 0, true));
-        } else {
-            schemas.push(CsvSchema::new(
-                &result.names,
-                &result.return_types,
-                &path,
-                rows_read,
-                false,
-            ));
-        }
-        total_number_of_rows += lines_sniffed;
-        if empty_or_only_header {
-            only_header_or_empty_files += 1;
-        }
-        current_file += 1;
-    }
-    let mut best_schema = CsvSchema::default();
-    for schema in &schemas {
-        if best_schema.is_empty() || best_schema.rows_read() == 0 {
-            best_schema = schema.clone();
-        } else if schema.rows_read() != 0 {
-            best_schema.merge_schemas(schema, options.null_padding);
+    *options = first.options;
+    let mut schema = first.schema;
+    for other in others {
+        // A file without any data adds no columns.
+        let other = if other.is_empty_file() { CsvSchema::empty_file() } else { other };
+        if schema.is_empty() || schema.rows_read() == 0 {
+            schema = other;
+        } else if other.rows_read() != 0 {
+            schema.merge_schemas(&other, options.null_padding);
         }
     }
-    best_schema.replace_null_with_varchar();
-    if names.is_empty() {
-        *names = best_schema.names();
-        *return_types = best_schema.types();
+    if schema.is_empty() {
+        return Err(no_columns_error());
     }
-    if only_header_or_empty_files == current_file && !options.columns_set {
-        for i in 0..return_types.len() {
-            if options.sql_types_per_column.is_empty() {
-                if i < options.sql_type_list.len() {
-                    continue;
-                }
-            } else if options.sql_types_per_column.contains_key(&names[i]) {
-                continue;
-            }
-            return_types[i] = LogicalType::VARCHAR;
-        }
+    schema.replace_null_with_varchar();
+    Ok((schema, first.buffer_manager))
+}
+
+/// The columns of one file of a scan that maps every file on its own, and the size of the file
+/// if it was `sniff`ed.
+fn bind_union_file(
+    casts: &Arc<CastFunctionSet>,
+    path: &ByteString,
+    index: usize,
+    options: &CsvReaderOptions,
+    view: &MultiFileOptionsView,
+    sniff: bool,
+) -> Result<(CsvUnionData, u64)> {
+    if !sniff {
+        let mut options = options.clone();
+        options.dialect_options.num_cols = options.name_list.len() as u64;
+        let file = CsvUnionData {
+            file: path.clone(),
+            names: options.name_list.clone(),
+            types: options.sql_type_list.clone(),
+            options,
+        };
+        return Ok((file, 0));
     }
-    Ok((best_schema, buffer_manager))
+    let scan = CsvFileScan::sniffed(Arc::clone(casts), path, index as u64, options.clone(), view)?;
+    let mut options = scan.options.clone();
+    options.auto_detect = false;
+    let file = CsvUnionData {
+        file: path.clone(),
+        names: scan.names.clone(),
+        types: scan.types.clone(),
+        options,
+    };
+    Ok((file, scan.buffer_manager.estimated_file_size()))
 }
 
 /// `MultiFileBindInternal` with `CSVMultiFileInfo`: binds a read of `files`; for
@@ -399,6 +447,12 @@ pub fn bind_csv_files(
         options.multi_file_reader = true;
     }
     options.verify(&options_view(&file_options))?;
+    file_options.check_mapping()?;
+    if !file_options.union_by_name && !options.auto_detect && !options.columns_set {
+        return Err(Error::binder(
+            "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.",
+        ));
+    }
     file_options.auto_detect_hive_partitioning(&files, casts)?;
     let view = options_view(&file_options);
     let mut names = Vec::new();
@@ -406,30 +460,41 @@ pub fn bind_csv_files(
     let mut csv_schema = CsvSchema::default();
     let mut union_readers = Vec::new();
     let mut first_buffer_manager = None;
+    let mut copy_options = None;
+    let mut rows_per_file = 42; // ReadSingleCSVFileCardinality without a sniffer
     let reader_bind;
-    if file_options.union_by_name {
+    if file_options.union_by_name || !file_options.schema.is_empty() {
+        // A schema, like union_by_name, can read files with different physical layouts.
+        for field in &file_options.schema {
+            names.push(field.name.clone());
+            types.push(field.logical_type.clone());
+        }
+        let sniff = file_options.union_by_name || options.auto_detect;
+        let bound = {
+            let (casts, view, options) = (Arc::clone(casts), view.clone(), options.clone());
+            let paths = files.files.clone();
+            for_each_file(paths.len(), move |index| {
+                bind_union_file(&casts, &paths[index], index, &options, &view, sniff)
+            })?
+        };
         let mut union_names_map = HashMap::new();
-        for (file_idx, file) in files.files.iter().enumerate() {
-            let scan =
-                CsvFileScan::sniffed(Arc::clone(casts), file, file_idx as u64, options.clone(), &view)?;
-            combine_union_types(
-                &scan.names,
-                &scan.types,
-                &mut types,
-                &mut names,
-                &mut union_names_map,
-            );
-            let mut reader_options = scan.options.clone();
-            reader_options.auto_detect = false;
-            union_readers.push(CsvUnionData {
-                file: file.clone(),
-                names: scan.names.clone(),
-                types: scan.types.clone(),
-                options: reader_options,
-            });
+        for (index, (file, size)) in bound.into_iter().enumerate() {
+            if sniff && index == 0 && !file.types.is_empty() {
+                rows_per_file = size / (5 * file.types.len() as u64);
+            }
+            if file_options.union_by_name {
+                combine_union_types(
+                    &file.names,
+                    &file.types,
+                    &mut types,
+                    &mut names,
+                    &mut union_names_map,
+                );
+            }
+            union_readers.push(file);
         }
         reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
-        if !options.sql_types_per_column.is_empty() {
+        if file_options.union_by_name && !options.sql_types_per_column.is_empty() {
             let names_in_types: Vec<roastedduck_common::ByteString> = options
                 .sql_types_per_column
                 .iter()
@@ -446,17 +511,32 @@ pub fn bind_csv_files(
             }
         }
     } else {
-        if options.auto_detect {
-            let (schema, buffer_manager) =
-                schema_discovery(casts, &mut options, &view, &mut types, &mut names, &files)?;
+        if let Some((expected_names, expected_types)) = expected {
+            names = expected_names.to_vec();
+            types = expected_types.to_vec();
+            if options.auto_detect {
+                // The other files are sniffed when they are opened.
+                let (sniffed, buffer_manager) = sniff_dialect(casts, options.clone(), &view, &files.files[0])?;
+                if !types.is_empty() {
+                    rows_per_file = buffer_manager.estimated_file_size() / (5 * types.len() as u64);
+                }
+                first_buffer_manager = Some(buffer_manager);
+                copy_options = Some(std::mem::replace(&mut options, sniffed));
+            }
+        } else if options.auto_detect {
+            let sampled = match options.files_to_sniff {
+                -1 => files.files.len(),
+                limit => usize::try_from(limit).unwrap_or(1).min(files.files.len()),
+            };
+            let (schema, buffer_manager) = schema_discovery(casts, &mut options, &view, &files, sampled)?;
+            names = schema.names();
+            types = schema.types();
             csv_schema = schema;
+            if !types.is_empty() {
+                rows_per_file = buffer_manager.estimated_file_size() / (5 * types.len() as u64);
+            }
             first_buffer_manager = Some(buffer_manager);
         } else {
-            if !options.columns_set {
-                return Err(Error::binder(
-                    "read_csv requires columns to be specified through the 'columns' option. Use read_csv_auto or set read_csv(..., AUTO_DETECT=TRUE) to automatically guess columns.",
-                ));
-            }
             names.clone_from(&options.name_list);
             types.clone_from(&options.sql_type_list);
         }
@@ -466,16 +546,29 @@ pub fn bind_csv_files(
     // FinalizeBindData
     if !options.force_not_null_names.is_empty() {
         for force_name in &options.force_not_null_names {
-            if !names.contains(force_name) {
+            if !names.iter().any(|name| name.eq_ignore_ascii_case(force_name)) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "\"force_not_null\" expected to find {force_name}, but it was not found in the table"
                 )));
             }
         }
-        options.force_not_null = names
-            .iter()
-            .map(|name| options.force_not_null_names.contains(name))
-            .collect();
+        // Resolve names against the union first, then map each file to
+        // the positions it actually contains. Absent fields stay NULL.
+        let flags = |columns: &[roastedduck_common::ByteString]| {
+            columns
+                .iter()
+                .map(|name| {
+                    options
+                        .force_not_null_names
+                        .iter()
+                        .any(|force| force.eq_ignore_ascii_case(name))
+                })
+                .collect()
+        };
+        options.force_not_null = flags(&names);
+        for reader in &mut union_readers {
+            reader.options.force_not_null = flags(&reader.names);
+        }
     }
     for ty in &mut types {
         if ty.id() == LogicalTypeId::SqlNull {
@@ -483,18 +576,7 @@ pub fn bind_csv_files(
         }
     }
     options.finalize()?;
-    if let Some((expected_names, expected_types)) = expected {
-        if expected_types.len() != types.len() {
-            return Err(Error::conversion(roastedduck_common::byte_format!(
-                "Failed to read file(s) \"{}\" - column count mismatch: expected {} columns but found {}",
-                files.first_file().unwrap_or_default(),
-                expected_types.len(),
-                types.len()
-            )));
-        }
-        types = expected_types.to_vec();
-        let _ = expected_names;
-    }
+    file_options.verify_column_statistics(&names, &types, casts)?;
     Ok(ReadCsvData {
         files,
         options,
@@ -503,7 +585,9 @@ pub fn bind_csv_files(
         types,
         reader_bind,
         csv_schema,
+        copy_options,
         union_readers,
+        rows_per_file,
         buffer_manager: Mutex::new(first_buffer_manager),
         casts: Arc::clone(casts),
         threads: std::thread::available_parallelism().map_or(1, |threads| threads.get() as u64),
@@ -519,15 +603,59 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_csv without a file argument"))?;
-    let paths = parse_paths(function_name, first)?;
-    let files = create_file_list(function_name, &paths, "csv")?;
+    let single = function_name == "read_single_csv_file";
+    // `allow_empty` decides how the file list is expanded, so it is parsed first.
     let mut file_options = MultiFileOptions::default();
+    if let Some((key, value)) = input
+        .named_parameters
+        .iter()
+        .find(|(key, _)| key.as_bytes().eq_ignore_ascii_case(b"allow_empty"))
+    {
+        file_options.parse_option(key, value, &parse_type)?;
+    }
+    let files = if single {
+        file_options.auto_detect_hive_partitioning = false;
+        let entry = crate::multi_file::FileEntry::single(function_name, first)?;
+        if entry.path.is_empty() {
+            return Err(Error::binder(format!("{function_name} requires a non-empty file name")));
+        }
+        FileList { files: vec![entry.path] }
+    } else {
+        crate::multi_file::expand_input(function_name, first, Some("csv"), file_options.allow_empty)?
+    };
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
+        if file_options.parse_mapping(key, value, context)? {
+            continue;
+        }
         if file_options.parse_option(key, value, &parse_type)? {
             continue;
         }
         options.parse_option(key, value, &parse_type)?;
+    }
+    if file_options.allow_empty && files.files.is_empty() {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        let data = ReadCsvData {
+            files,
+            options,
+            file_options,
+            names: vec!["empty".into()],
+            types: vec![LogicalType::BOOLEAN],
+            reader_bind: MultiFileBindData::default(),
+            csv_schema: CsvSchema::default(),
+            copy_options: None,
+            union_readers: Vec::new(),
+            rows_per_file: 0,
+            buffer_manager: Mutex::new(None),
+            casts: Arc::clone(&context.casts),
+            threads: 1,
+            client: None,
+        };
+        return Ok(TableFunctionBindOutput {
+            return_types: data.types.clone(),
+            names: data.names.clone(),
+            bind_data: Some(Arc::new(data)),
+        });
     }
     let data = bind_csv_files(&context.casts, files, file_options, options, None)?;
     Ok(TableFunctionBindOutput {
@@ -537,110 +665,8 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
     })
 }
 
-/// The frozen file relation exposes physical CSV columns as metadata; virtual
-/// filename/hive columns remain available to the executing table function.
-#[derive(Debug)]
-pub struct CsvRelationOptions {
-    pub names: Vec<roastedduck_common::ByteString>,
-    pub types: Vec<LogicalType>,
-    pub parameters: Vec<(roastedduck_common::ByteString, Value)>,
-}
-
-/// Captures a relation's sniffed dialect and schema before it is executed
-/// (`ReadCSVRelationBind` followed by `CSVReaderOptions::ToNamedParameters`).
-pub fn relation_options(
-    context: &ClientContext,
-    paths: &[roastedduck_common::ByteString],
-    parameters: &[(roastedduck_common::ByteString, Value)],
-) -> Result<CsvRelationOptions> {
-    let inputs = [Value::list(
-        LogicalType::VARCHAR,
-        paths
-            .iter()
-            .map(|p| Value::try_varchar(p))
-            .collect::<Result<Vec<_>>>()?,
-    )];
-    let input = TableFunctionBindInput {
-        inputs: &inputs,
-        named_parameters: parameters,
-        input_table_types: &[],
-        input_table_names: &[],
-        binder: Some(context),
-    };
-    let bound = read_csv_bind("ReadCSVRelation", &input)?;
-    let data = bound
-        .bind_data
-        .as_ref()
-        .and_then(|d| d.as_any().downcast_ref::<ReadCsvData>())
-        .ok_or_else(|| Error::internal("Missing CSV relation bind data"))?;
-    let (names, types) = if data.file_options.union_by_name {
-        (data.names.clone(), data.types.clone())
-    } else if data.csv_schema.columns.is_empty() {
-        (data.options.name_list.clone(), data.options.sql_type_list.clone())
-    } else {
-        (
-            data.csv_schema.columns.iter().map(|c| c.name.clone()).collect(),
-            data.csv_schema.columns.iter().map(|c| c.ty.clone()).collect(),
-        )
-    };
-    let mut options = data.options.clone();
-    if !data.file_options.union_by_name {
-        let state = &mut options.dialect_options.state_machine_options;
-        state.escape.change_set_by_user_true();
-        state.delimiter.change_set_by_user_true();
-        state.quote.change_set_by_user_true();
-        state.comment.change_set_by_user_true();
-        options.dialect_options.header.change_set_by_user_true();
-        options.dialect_options.skip_rows.change_set_by_user_true();
-    }
-    let mut result =
-        roastedduck_common::CaseInsensitiveMap::<Value, roastedduck_common::ByteString>::default();
-    for (key, value) in parameters {
-        result.insert(key, value.clone());
-    }
-    for (key, value) in options.to_named_parameters()? {
-        result.insert(key, value);
-    }
-    result.insert("auto_detect", Value::boolean(false));
-    if !data.file_options.union_by_name {
-        let columns = if data.csv_schema.columns.is_empty() {
-            options
-                .name_list
-                .iter()
-                .zip(&options.sql_type_list)
-                .map(|(n, t)| Value::try_varchar(&t.to_bytes()).map(|value| (n.clone(), value)))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            data.csv_schema
-                .columns
-                .iter()
-                .map(|c| Value::try_varchar(&c.ty.to_bytes()).map(|value| (c.name.clone(), value)))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let fields = columns
-            .iter()
-            .map(|(name, _)| (name.clone(), LogicalType::VARCHAR))
-            .collect();
-        result.insert(
-            "columns",
-            Value::from_children(
-                LogicalType::struct_type(fields),
-                columns.into_iter().map(|(_, v)| v).collect(),
-            ),
-        );
-    }
-    for key in ["names", "column_names", "types", "dtypes"] {
-        result.remove(key);
-    }
-    Ok(CsvRelationOptions {
-        names,
-        types,
-        parameters: result.into_iter().collect(),
-    })
-}
-
 /// Where a projected output column comes from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ColumnSource {
     /// The reader's output column at this index.
     Reader(usize),
@@ -687,8 +713,7 @@ fn column_not_found(data: &ReadCsvData, file: &CsvFileScan, name: &[u8]) -> Erro
 fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<FileState> {
     let file = &data.files.files[file_idx];
     let view = data.view();
-    let mut file_scan = if data.file_options.union_by_name {
-        let union_data = &data.union_readers[file_idx];
+    let mut file_scan = if let Some(union_data) = data.union_readers.get(file_idx) {
         CsvFileScan::new(
             Arc::clone(&data.casts),
             &union_data.file,
@@ -699,13 +724,9 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             &union_data.types,
             &data.csv_schema,
             None,
-            false,
         )?
     } else {
         let mut options = data.options.clone();
-        if data.files.expand_result() == FileExpandResult::SingleFile {
-            options.auto_detect = false;
-        }
         let mut buffer_manager = None;
         if file_idx == 0 {
             buffer_manager = data
@@ -714,6 +735,14 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .filter(|manager| manager.file_path() == file.as_bytes());
+        } else if let Some(copy_options) = &data.copy_options {
+            let (sniffed, manager) = sniff_dialect(&data.casts, copy_options.clone(), &view, file)?;
+            sniffed.finalize()?;
+            options = sniffed;
+            buffer_manager = Some(manager);
+        }
+        if data.copy_options.is_some() || data.files.expand_result() == FileExpandResult::SingleFile {
+            options.auto_detect = false;
         }
         let csv_count = usize::try_from(data.options.dialect_options.num_cols).unwrap_or(usize::MAX);
         CsvFileScan::new(
@@ -726,7 +755,6 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             &data.types[..csv_count.min(data.types.len())],
             &data.csv_schema,
             buffer_manager,
-            false,
         )?
     };
     // CreateMapping: by name, the reader converting types itself (`UseCastMap`).
@@ -770,7 +798,15 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             sources.push(ColumnSource::Constant(constant));
             continue;
         }
-        let name = &data.names[global];
+        let name = if let Some(field) = data.file_options.schema.get(global) {
+            let Some(source) = field.source_name(&file_scan.names) else {
+                sources.push(ColumnSource::Constant(field.default_value.clone()));
+                continue;
+            };
+            source
+        } else {
+            &data.names[global]
+        };
         let global_type = &data.types[global];
         let Some(local) = file_scan
             .names
@@ -1000,16 +1036,349 @@ fn read_csv_scan(
     }
 }
 
+/// The output columns of a file, shared by the threads scanning its boundaries.
+#[derive(Debug)]
+struct FileOutput {
+    sources: Vec<ColumnSource>,
+    reader_types: Vec<LogicalType>,
+    buffer_manager: Arc<CsvBufferManager>,
+}
+
+/// A file whose boundaries are handed out or still scanned (`CSVFileScan` with its
+/// `started_tasks` / `finished_tasks`).
+struct ActiveFile {
+    file: FileState,
+    output: Arc<FileOutput>,
+    /// The scanners handed out and not finished yet.
+    active_scanners: usize,
+    /// Whether every boundary was handed out (`FinishLaunchingTasks`).
+    exhausted: bool,
+}
+
+/// The shared state of a parallel `read_csv` scan (`CSVGlobalState`).
+struct ParallelCsvInner {
+    scan: CsvScanState,
+    /// The files with boundaries left or scanners running, by file index.
+    files: std::collections::BTreeMap<usize, ActiveFile>,
+    /// The file handing out boundaries.
+    current: Option<usize>,
+    failed: bool,
+}
+
+struct ParallelCsvGlobal {
+    column_ids: Vec<u64>,
+    inner: Mutex<ParallelCsvInner>,
+    max_threads: usize,
+}
+
+/// The state of one thread: the scanner of the boundary it reads.
+#[derive(Default)]
+struct ParallelCsvLocal {
+    scanner: Option<StringValueScanner>,
+    output: Option<Arc<FileOutput>>,
+    file_idx: usize,
+    batch_index: u64,
+    rows_scanned: u64,
+    /// The bytes of the stored files this thread counted (`CountBytesScanned`).
+    bytes_scanned: u64,
+}
+
+/// `CSVMultiFileInfo::InitializeGlobalState` + `MaxThreads`.
+fn csv_init_global(
+    bind_data: Option<&dyn FunctionData>,
+    column_ids: &[u64],
+    _: &[roastedduck_types::ColumnIndex],
+    _: Option<&roastedduck_function::logging::OperatorLogger>,
+) -> Result<roastedduck_function::ParallelScanGlobal> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+        .ok_or_else(|| Error::internal("read_csv scan without bind data"))?;
+    let file_count = data.files.files.len() as u64;
+    let many_csv_files = file_count > 1 && file_count > data.threads * 2;
+    let single_threaded = many_csv_files || !data.options.parallel;
+    let rejects = match (&data.client, data.options.store_rejects.value()) {
+        (Some(client), true) => {
+            let rejects = crate::rejects::CsvRejectsTable::get_or_create(
+                client,
+                data.options.rejects_scan_name.get(),
+                data.options.rejects_table_name.get(),
+            )?;
+            rejects.initialize_table(client)?;
+            Some(rejects)
+        }
+        _ => None,
+    };
+    // `MaxThreads`: one file is split in boundaries of `BytesPerThread`; several files use
+    // every thread.
+    let max_threads = if single_threaded {
+        1
+    } else if data.files.expand_result() == FileExpandResult::MultipleFiles {
+        usize::try_from(data.threads).unwrap_or(1).max(1)
+    } else {
+        let file_size = data
+            .buffer_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|manager| manager.file_size());
+        match file_size {
+            Some(size) => {
+                let bytes_per_thread = CsvIterator::bytes_per_thread(&data.options).max(1);
+                usize::try_from(size / bytes_per_thread + 1).unwrap_or(usize::MAX)
+            }
+            None => usize::try_from(data.threads).unwrap_or(1).max(1),
+        }
+    };
+    Ok(Arc::new(ParallelCsvGlobal {
+        column_ids: column_ids.to_vec(),
+        inner: Mutex::new(ParallelCsvInner {
+            scan: CsvScanState {
+                file_idx: 0,
+                current: None,
+                scanner_idx: 0,
+                single_threaded,
+                rejects,
+                rejects_file_indexes: Vec::new(),
+            },
+            files: std::collections::BTreeMap::new(),
+            current: None,
+            failed: false,
+        }),
+        max_threads,
+    }))
+}
+
+/// `CSVGlobalState::Next` for one thread: the scanner of the next boundary, opening the
+/// next file when the current one has handed out all of its boundaries; `false` when the
+/// scan is done. Files whose last scanner finished are finished here.
+fn claim_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut ParallelCsvLocal) -> Result<bool> {
+    let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let ParallelCsvInner {
+        scan,
+        files,
+        current,
+        failed,
+    } = &mut *inner;
+    if *failed {
+        return Ok(false);
+    }
+    loop {
+        let file_idx = if let Some(file_idx) = *current {
+            file_idx
+        } else {
+            if scan.file_idx >= data.files.files.len() {
+                return Ok(false);
+            }
+            let file_idx = scan.file_idx;
+            scan.file_idx += 1;
+            let file = open_file(data, file_idx, &global.column_ids)?;
+            let output = Arc::new(FileOutput {
+                sources: file.sources.clone(),
+                reader_types: file.reader_types.clone(),
+                buffer_manager: Arc::clone(&file.file_scan.buffer_manager),
+            });
+            files.insert(
+                file_idx,
+                ActiveFile {
+                    file,
+                    output,
+                    active_scanners: 0,
+                    exhausted: false,
+                },
+            );
+            *current = Some(file_idx);
+            file_idx
+        };
+        let Some(active) = files.get_mut(&file_idx) else {
+            return Err(Error::internal("read_csv: the current file is not active"));
+        };
+        if let Some(scanner) = next_scanner(scan, &mut active.file)? {
+            active.active_scanners += 1;
+            local.scanner = Some(scanner);
+            local.output = Some(Arc::clone(&active.output));
+            local.file_idx = file_idx;
+            return Ok(true);
+        }
+        // `FinishLaunchingTasks`.
+        active.exhausted = true;
+        local.bytes_scanned += active.output.buffer_manager.take_stored_bytes();
+        active.file.buffer_in_use = None;
+        *current = None;
+        if active.active_scanners == 0
+            && let Some(finished) = files.remove(&file_idx)
+        {
+            finish_file(data, scan, &finished.file)?;
+        }
+    }
+}
+
+/// `CSVGlobalState::FinishScan` + `FinishTask`: the file is finished with its last scanner.
+fn release_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut ParallelCsvLocal) -> Result<()> {
+    let Some(scanner) = local.scanner.take() else {
+        return Ok(());
+    };
+    finish_scan(scanner);
+    if let Some(output) = local.output.take() {
+        local.bytes_scanned += output.buffer_manager.take_stored_bytes();
+    }
+    let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let ParallelCsvInner { scan, files, .. } = &mut *inner;
+    let Some(active) = files.get_mut(&local.file_idx) else {
+        return Err(Error::internal("read_csv: a scanner finished on an inactive file"));
+    };
+    active.active_scanners -= 1;
+    if active.exhausted
+        && active.active_scanners == 0
+        && let Some(finished) = files.remove(&local.file_idx)
+    {
+        finish_file(data, scan, &finished.file)?;
+    }
+    Ok(())
+}
+
+/// The next chunk of one thread of a parallel `read_csv` scan.
+fn csv_scan_next(
+    data: &ReadCsvData,
+    global: &ParallelCsvGlobal,
+    local: &mut ParallelCsvLocal,
+    chunk: &mut DataChunk,
+) -> Result<bool> {
+    loop {
+        if let (Some(scanner), Some(output)) = (local.scanner.as_mut(), local.output.as_ref()) {
+            if !scanner.finished_iterator() {
+                let result = scanner.flush(&output.reader_types)?;
+                local.bytes_scanned += output.buffer_manager.take_stored_bytes();
+                if let Some(reader_chunk) = result.filter(|chunk| !chunk.is_empty()) {
+                    let rows = reader_chunk.len();
+                    local.rows_scanned += rows as u64;
+                    let reader_columns = reader_chunk.into_columns();
+                    let columns = output
+                        .sources
+                        .iter()
+                        .map(|source| match source {
+                            ColumnSource::Reader(index) => Ok(reader_columns[*index].clone()),
+                            ColumnSource::Constant(value) => Vector::constant(value),
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    *chunk = DataChunk::new(columns, rows);
+                    local.batch_index = scanner.scanner_idx;
+                    return Ok(true);
+                }
+            }
+            release_scanner(data, global, local)?;
+            continue;
+        }
+        if !claim_scanner(data, global, local)? {
+            return Ok(false);
+        }
+    }
+}
+
+fn csv_parallel_scan_chunk(
+    bind_data: Option<&dyn FunctionData>,
+    column_ids: &[u64],
+    global: &roastedduck_function::ParallelScanGlobal,
+    local: &mut roastedduck_function::ParallelScanLocal,
+    chunk: &mut DataChunk,
+) -> Result<bool> {
+    let data = bind_data
+        .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+        .ok_or_else(|| Error::internal("read_csv scan without bind data"))?;
+    let global = global
+        .downcast_ref::<ParallelCsvGlobal>()
+        .ok_or_else(|| Error::internal("read_csv scan global state"))?;
+    let local = local
+        .downcast_mut::<ParallelCsvLocal>()
+        .ok_or_else(|| Error::internal("read_csv scan local state"))?;
+    let result = csv_scan_next(data, global, local, chunk);
+    if result.is_err() {
+        global.inner.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
+    } else if matches!(result, Ok(false)) {
+        *chunk = DataChunk::new(
+            column_ids
+                .iter()
+                .map(|&id| Vector::constant_null(data.column_type(id)))
+                .collect(),
+            0,
+        );
+    }
+    result
+}
+
+/// `MultiFileGetMetrics`: the number of files opened and the first file names.
+fn csv_dynamic_to_string(
+    bind_data: Option<&dyn FunctionData>,
+    global: &roastedduck_function::ParallelScanGlobal,
+) -> Vec<(ByteString, ByteString)> {
+    let (Some(data), Some(global)) = (
+        bind_data.and_then(|data| data.as_any().downcast_ref::<ReadCsvData>()),
+        global.downcast_ref::<ParallelCsvGlobal>(),
+    ) else {
+        return Vec::new();
+    };
+    let files_loaded = global
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .scan
+        .file_idx;
+    dynamic_to_string(files_loaded, &data.files.files)
+}
+
+/// The parallel scan of `read_csv`: the threads take the boundaries of the files in order
+/// (`CSVGlobalState`), and a chunk's batch index is its scanner's index.
+fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
+    roastedduck_function::ParallelTableScan {
+        init_global: Arc::new(csv_init_global),
+        init_local: Arc::new(|_| Ok(Box::new(ParallelCsvLocal::default()) as roastedduck_function::ParallelScanLocal)),
+        scan: Arc::new(csv_parallel_scan_chunk),
+        max_threads: Arc::new(|global| {
+            global
+                .downcast_ref::<ParallelCsvGlobal>()
+                .map_or(1, |global| global.max_threads)
+        }),
+        batch_index: Arc::new(|_, local| {
+            local
+                .downcast_ref::<ParallelCsvLocal>()
+                .map_or(0, |local| local.batch_index)
+        }),
+        partition_data: None,
+        dynamic_to_string: Some(Arc::new(csv_dynamic_to_string)),
+        metrics: Some(Arc::new(|_, local| {
+            let (rows_scanned, bytes_scanned) = local
+                .downcast_ref::<ParallelCsvLocal>()
+                .map_or((0, 0), |local| (local.rows_scanned, local.bytes_scanned));
+            roastedduck_function::ScanMetrics {
+                rows_scanned,
+                bytes_scanned: Some(bytes_scanned),
+                ..Default::default()
+            }
+        })),
+    }
+}
+
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters`).
 pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
+    let mut parameters = multi_file_parameters();
+    parameters.extend(single_csv_parameters());
+    parameters
+}
+
+/// The options of the CSV reader itself.
+pub(crate) fn single_csv_parameters() -> Vec<(String, LogicalType)> {
     let varchar = LogicalType::VARCHAR;
     let any = LogicalType::ANY;
     let boolean = LogicalType::BOOLEAN;
     let bigint = LogicalType::BIGINT;
     let varchar_list = LogicalType::list(LogicalType::VARCHAR);
-    let mut parameters: Vec<(String, LogicalType)> = [
+    [
         ("sep", varchar.clone()),
         ("delim", varchar.clone()),
+        ("separator", varchar.clone()),
+        ("delimiter", varchar.clone()),
+        ("null", any.clone()),
+        ("date_format", varchar.clone()),
+        ("timestamp_format", varchar.clone()),
         ("quote", varchar.clone()),
         ("new_line", varchar.clone()),
         ("escape", varchar.clone()),
@@ -1025,15 +1394,16 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
         ("normalize_names", boolean.clone()),
         ("compression", varchar.clone()),
         ("skip", bigint.clone()),
-        ("max_line_size", varchar.clone()),
-        ("maximum_line_size", varchar.clone()),
+        ("max_line_size", bigint.clone()),
+        ("maximum_line_size", bigint.clone()),
         ("ignore_errors", boolean.clone()),
         ("store_rejects", boolean.clone()),
         ("rejects_table", varchar.clone()),
         ("rejects_scan", varchar.clone()),
         ("rejects_limit", bigint.clone()),
+        ("rejects_line_size_limit", bigint.clone()),
         ("force_not_null", varchar_list.clone()),
-        ("buffer_size", LogicalType::UBIGINT),
+        ("buffer_size", bigint.clone()),
         ("decimal_separator", varchar.clone()),
         ("parallel", boolean.clone()),
         ("null_padding", boolean.clone()),
@@ -1051,9 +1421,7 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
     ]
     .into_iter()
     .map(|(name, ty)| (name.to_owned(), ty))
-    .collect();
-    parameters.extend(multi_file_parameters());
-    parameters
+    .collect()
 }
 
 /// One overload of `read_csv` / `read_csv_auto` (`MultiFileReader::CreateFunctionSet`
@@ -1061,26 +1429,36 @@ pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
 fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction {
     let mut function = TableFunction::new(name, vec![argument])
         .with_bind(move |input| read_csv_bind(name, input))
+        .with_cardinality(|data| {
+            let data = data?.as_any().downcast_ref::<ReadCsvData>()?;
+            let estimate = (!data.file_options.schema.is_empty())
+                .then(|| data.files.estimate_rows())
+                .flatten();
+            Some(estimate.unwrap_or_else(|| {
+                data.rows_per_file.saturating_mul(data.files.files.len() as u64)
+            }))
+        })
         .with_scan(read_csv_scan);
-    // `MultiFileFunction` adds the multi-file parameters before `ReadCSVAddNamedParameters`
-    // adds the others (and the multi-file ones again).
-    function.named_parameters = multi_file_parameters();
-    for parameter in read_csv_parameters() {
-        if !function.named_parameters.contains(&parameter) {
-            function.named_parameters.push(parameter);
-        }
+    function.parallel_scan = Some(csv_parallel_scan());
+    let single = name == "read_single_csv_file";
+    if single {
+        function.named_parameters = single_csv_parameters();
+    } else {
+        function.named_parameters = read_csv_parameters();
     }
     function.projection_pushdown = true;
     function.projected_output = true;
     function.empty_column = true;
-    function.get_virtual_columns = Some(Arc::new(|bind_data: Option<&dyn FunctionData>| {
-        let filename_option = bind_data
-            .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
-            .is_some_and(|data| data.reader_bind.filename_idx.is_some());
-        crate::multi_file::multi_file_virtual_columns(filename_option)
-    }));
-    function.type_pushdown = Some(Arc::new(read_csv_type_pushdown));
-    function.file_filter_pushdown = Some(read_csv_file_filter_pushdown());
+    if !single {
+        function.get_virtual_columns = Some(Arc::new(|bind_data: Option<&dyn FunctionData>| {
+            let filename_option = bind_data
+                .and_then(|data| data.as_any().downcast_ref::<ReadCsvData>())
+                .is_some_and(|data| data.reader_bind.filename_idx.is_some());
+            crate::multi_file::multi_file_virtual_columns(filename_option)
+        }));
+        function.projection_expression_pushdown = Some(Arc::new(project_cast));
+        function.file_filter_pushdown = Some(read_csv_file_filter_pushdown());
+    }
     // `CSVReaderSerialize`: DuckDB cannot serialize CSV scans.
     function.serialize = Some(Arc::new(|_, _, _| {
         Err(roastedduck_common::Error::not_implemented(
@@ -1090,15 +1468,18 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
     function
 }
 
-/// `read_csv` and `read_csv_auto`.
+/// The multi-file functions and the underlying single-file reader.
 pub fn read_csv_functions() -> Vec<TableFunctionSet> {
-    ["read_csv", "read_csv_auto"]
-        .into_iter()
-        .map(|name| {
-            let mut set = TableFunctionSet::new(name);
-            set.add(read_csv_function(name, LogicalType::VARCHAR));
-            set.add(read_csv_function(name, LogicalType::list(LogicalType::VARCHAR)));
-            set
-        })
-        .collect()
+    let mut sets = Vec::new();
+    for name in ["read_csv", "read_csv_auto"] {
+        let mut set = TableFunctionSet::new(name);
+        set.add(read_csv_function(name, LogicalType::VARCHAR));
+        set.add(read_csv_function(name, LogicalType::list(LogicalType::ANY)));
+        set.add(read_csv_function(name, LogicalType::variant()));
+        sets.push(set);
+    }
+    let mut single = TableFunctionSet::new("read_single_csv_file");
+    single.add(read_csv_function("read_single_csv_file", LogicalType::ANY));
+    sets.push(single);
+    sets
 }

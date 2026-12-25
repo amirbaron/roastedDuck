@@ -47,7 +47,7 @@ fn render(op: &LogicalOperator, depth: usize, out: &mut ByteString) {
                 ByteString::join(&conditions, b", ")
             )
         }
-        LogicalKind::AnyJoin { join_type, condition } => {
+        LogicalKind::AnyJoin { join_type, condition, .. } => {
             byte_format!(" {} [{}]", join_type.name(), condition.to_bytes())
         }
         LogicalKind::ExpressionGet { expressions, .. } => {

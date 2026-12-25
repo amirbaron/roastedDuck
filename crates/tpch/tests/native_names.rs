@@ -21,7 +21,8 @@ fn native_generator_names_survive_real_table_creation() -> Result<()> {
         let manager = TransactionManager::default();
         let transaction = Arc::new(manager.begin());
         let catalog = Arc::new(Catalog::new(catalog_name.clone())?);
-        catalog.create_schema_committed(&schema)?;
+        let schema_key = roastedduck_ast::SchemaKey::new(&schema);
+        catalog.create_schema_committed(&schema_key)?;
         let buffer = BufferManager::new(BufferManagerConfig::default())?;
         catalog.set_io(Arc::new(TableIoManager::new(
             buffer,
@@ -29,7 +30,7 @@ fn native_generator_names_survive_real_table_creation() -> Result<()> {
         )))?;
         let context = ClientContext {
             catalogs: vec![Arc::clone(&catalog)],
-            search_path: vec![(catalog_name.clone(), schema.clone())],
+            search_path: vec![(catalog_name.clone(), schema_key.clone())],
             raw_search_path: Vec::new(),
             has_default_database: true,
             view_search_path: Vec::new(),
@@ -68,6 +69,7 @@ fn native_generator_names_survive_real_table_creation() -> Result<()> {
             input_table_types: &[],
             input_table_names: &[],
             binder: Some(&context),
+            bind_info: None,
         })?;
         assert_eq!(
             bound.bind_data.as_ref().unwrap().modified_database(),
@@ -79,7 +81,7 @@ fn native_generator_names_survive_real_table_creation() -> Result<()> {
         let mut table_name = ByteString::from("region");
         table_name.push_bytes(&suffix);
         let entry = catalog
-            .get_entry(&transaction, CatalogType::Table, &schema, &table_name)
+            .get_entry(&transaction, CatalogType::Table, &schema_key, &table_name)
             .unwrap();
         assert_eq!(entry.name(), &table_name);
     }

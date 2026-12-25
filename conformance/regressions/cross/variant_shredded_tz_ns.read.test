@@ -1,0 +1,116 @@
+# name: conformance/regressions/cross/variant_shredded_tz_ns.read.test
+# description: Opens the files variant_shredded_tz_ns.write.test wrote (with either engine): the
+#              shredded TIMESTAMPTZ_NS VARIANT columns read alike, and the rows of the crashed
+#              file replay from its WAL and checkpoint shredded (review M4 part 2, B1).
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require icu
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET TimeZone = 'UTC';
+
+# checkpointed
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/variant_tz_ns.db' AS db;
+
+statement ok
+USE db;
+
+query TTTTT
+SELECT count(*), count(var), variant_typeof(any_value(var)), min(var::TIMESTAMPTZ_NS), max(var::TIMESTAMPTZ_NS) FROM pq;
+----
+40000	40000	TIMESTAMP_NANOS_TZ	2024-11-07 12:33:54.123456789+00	2024-11-07 12:33:54.123456789+00
+
+query T
+SELECT stats(var) FROM pq LIMIT 1;
+----
+{'fully_shredded': {'stats': {'has_no_null': true, 'has_null': false, 'max': '2024-11-07 12:33:54.123456789+00', 'min': '2024-11-07 12:33:54.123456789+00'}, 'type': TIMESTAMPTZ_NS}, 'has_no_null': true, 'has_null': false, 'shredding_state': SHREDDED}
+
+query TTTT
+SELECT count(v), min(v::TIMESTAMPTZ_NS), max(v::TIMESTAMPTZ_NS), sum(epoch_ns(v::TIMESTAMPTZ_NS)::HUGEINT) FROM ns;
+----
+40000	2020-01-01 00:00:00.000000001+00	2020-01-01 00:00:00.039999001+00	63113472000799980040000
+
+query T
+SELECT stats(v) FROM ns LIMIT 1;
+----
+{'fully_shredded': {'stats': {'has_no_null': true, 'has_null': false, 'max': '2020-01-01 00:00:00.039999001+00', 'min': '2020-01-01 00:00:00.000000001+00'}, 'type': TIMESTAMPTZ_NS}, 'has_no_null': true, 'has_null': false, 'shredding_state': SHREDDED}
+
+query TT
+SELECT i, v::VARCHAR FROM ns WHERE i < 2 OR i = 39999 ORDER BY i;
+----
+0	2020-01-01 00:00:00.000000001+00
+1	2020-01-01 00:00:00.000001001+00
+39999	2020-01-01 00:00:00.039999001+00
+
+query TTTTT
+SELECT count(v), count(v.t), count(v.n), sum(epoch_ns(TRY_CAST(v.t AS TIMESTAMPTZ_NS))::HUGEINT), max(v.t::VARCHAR) FROM obj;
+----
+40500	40500	36000	807516162252000	text
+
+query TT
+SELECT variant_typeof(v.t) AS t, count(*) FROM obj GROUP BY t ORDER BY t NULLS FIRST;
+----
+TIMESTAMP_NANOS_TZ	36000
+VARCHAR	4500
+VARIANT_NULL	4500
+
+query T
+SELECT stats(v) FROM obj LIMIT 1;
+----
+{'fully_shredded': {'n': {'stats': {'has_no_null': true, 'has_null': true, 'max': 44997, 'min': 0}, 'type': BIGINT}}, 'has_no_null': true, 'has_null': true, 'shredding_state': SHREDDED}
+
+query TT
+SELECT i, v::VARCHAR FROM obj WHERE i < 2 OR i IN (8, 9) ORDER BY i;
+----
+0	{'n': 0, 't': '1970-01-01 00:00:00.000000007+00'}
+1	{'n': 1, 't': '1970-01-01 00:00:00.000997007+00'}
+8	{'t': text}
+9	NULL
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+# crashed before the checkpoint: the rows replay from the WAL
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/variant_tz_ns_wal.db' AS wal;
+
+query TTTT
+SELECT count(v), min(v::TIMESTAMPTZ_NS), max(v::TIMESTAMPTZ_NS), sum(epoch_ns(v::TIMESTAMPTZ_NS)::HUGEINT) FROM wal.ns;
+----
+40000	2020-01-01 00:00:00.000000001+00	2020-01-01 00:00:00.039999001+00	63113472000799980040000
+
+query TTT
+SELECT count(*), count(var), variant_typeof(any_value(var)) FROM wal.pq;
+----
+35000	35000	TIMESTAMP_NANOS_TZ
+
+# the replayed rows checkpoint shredded
+statement ok
+CHECKPOINT wal;
+
+query T
+SELECT stats(v) FROM wal.ns LIMIT 1;
+----
+{'fully_shredded': {'stats': {'has_no_null': true, 'has_null': false, 'max': '2020-01-01 00:00:00.039999001+00', 'min': '2020-01-01 00:00:00.000000001+00'}, 'type': TIMESTAMPTZ_NS}, 'has_no_null': true, 'has_null': false, 'shredding_state': SHREDDED}
+
+query T
+SELECT stats(var) FROM wal.pq LIMIT 1;
+----
+{'fully_shredded': {'stats': {'has_no_null': true, 'has_null': false, 'max': '2024-11-07 12:33:54.123456789+00', 'min': '2024-11-07 12:33:54.123456789+00'}, 'type': TIMESTAMPTZ_NS}, 'has_no_null': true, 'has_null': false, 'shredding_state': SHREDDED}
+
+query TTTT
+SELECT count(v), min(v::TIMESTAMPTZ_NS), max(v::TIMESTAMPTZ_NS), sum(epoch_ns(v::TIMESTAMPTZ_NS)::HUGEINT) FROM wal.ns;
+----
+40000	2020-01-01 00:00:00.000000001+00	2020-01-01 00:00:00.039999001+00	63113472000799980040000
+
+statement ok
+DETACH wal;

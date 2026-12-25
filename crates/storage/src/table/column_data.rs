@@ -6,17 +6,19 @@
 //! child; LIST columns store cumulative `u64` end offsets plus a child column; STRUCT
 //! columns store one child per field; ARRAY columns store a child with `size` rows per row.
 
+mod array;
+
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{
-    GeometryStorageType, ListEntry, LogicalType, LogicalTypeId, PhysicalType, SelectionVector, Value, Vector,
+    GeometryStorageType, ListEntry, LogicalType, LogicalTypeId, PhysicalType, SelectionVector, Vector,
     VectorKind, geometry,
 };
 
 use super::chunk_info::UpdateScanType;
-use super::column_segment::{ColumnSegment, SegmentAppendState, SegmentScanState};
+use super::column_segment::{ColumnSegment, SegmentAppendState, SegmentScanState, SharedSuballocation};
 use super::scan_state::StorageIndex;
 use super::segment_tree::{Segment, SegmentNode, SegmentTree};
 use super::update_segment::{UpdateSegment, UpdateVersion};
@@ -28,6 +30,7 @@ use crate::table_filter::TableFilter;
 use crate::transaction::TransactionData;
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters};
 use roastedduck_types::ColumnIndex;
+use roastedduck_types::vector_ops::copy_rows;
 
 impl Segment for ColumnSegment {
     fn row_count(&self) -> u64 {
@@ -158,9 +161,7 @@ impl PushedDownCast {
         if result_offset == 0 {
             *result = casted;
         } else {
-            for row in 0..scanned {
-                result.set_value(result_offset + row, &casted.get_value(row))?;
-            }
+            copy_rows(&casted, 0, scanned, result, result_offset)?;
         }
         Ok(scanned)
     }
@@ -190,7 +191,14 @@ pub struct ColumnScanState {
     pushed_down_cast: Option<Box<PushedDownCast>>,
     /// The client's casts, for casts pushed into the scan.
     casts: Option<ScanCasts>,
+    /// `TableScanOptions::force_fetch_row` (DuckDB's `scan_options`): every row is read
+    /// through its segment's `FetchRow` instead of a scan.
+    pub force_fetch_row: bool,
 }
+
+/// The rows of a vector from which on a fetch goes through a scan of the vector rather than
+/// looking up every row on its own.
+const SCANNED_ROWS: usize = STANDARD_VECTOR_SIZE / 32;
 
 impl ColumnScanState {
     /// A scan state shaped for a column of type `ty` (`ColumnScanState::Initialize`).
@@ -323,6 +331,24 @@ impl ColumnScanState {
         Ok(())
     }
 
+    /// Sets `force_fetch_row` on this state and its children (the `scan_options` pointer
+    /// DuckDB hands down to every child state).
+    pub fn set_force_fetch_row(&mut self, force_fetch_row: bool) {
+        self.force_fetch_row = force_fetch_row;
+        for child in &mut self.child_states {
+            child.set_force_fetch_row(force_fetch_row);
+        }
+    }
+
+    /// [`Self::set_force_fetch_row`] on each of `states`.
+    pub fn set_force_fetch_row_all(states: &mut [Self], force_fetch_row: bool) {
+        if force_fetch_row {
+            for state in states {
+                state.set_force_fetch_row(true);
+            }
+        }
+    }
+
     /// Moves the scan forward by `count` rows without reading (`Next`).
     pub fn next(&mut self, count: u64) {
         self.offset_in_column += count;
@@ -333,21 +359,17 @@ impl ColumnScanState {
 }
 
 /// Follows the field path `path` through the shredded column `shredded`, adding the
-/// child indexes of the shredded data it reads to `out` (DuckDB's
-/// `FindShreddedColumnInternal`); `stats` and `path` end at the leaf.
-///
-/// Like DuckDB's, the field named by the last path element is not looked up: the column
-/// reached through the elements before it is the result.
-fn find_shredded_column<'a>(
+/// child indexes of the shredded data it reads to `out` (2.0.1 `FindShreddedColumnInternal`);
+/// `stats` ends at the leaf, `root_type` is the type the last path element casts to.
+fn find_shredded_column(
     shredded: &ColumnData,
-    stats: &mut &'a BaseStatistics,
-    path: &mut &'a StorageIndex,
+    stats: &mut &BaseStatistics,
+    path: Option<&StorageIndex>,
     out: &mut ColumnIndex,
+    root_type: &mut Option<LogicalType>,
 ) -> bool {
-    let current = *path;
-    let field_name = current.field_name();
-    let Some(next) = current.children.first() else {
-        // The end of the path.
+    let Some(path) = path else {
+        // The end of the path: the field the path names.
         if !is_fully_shredded(stats) {
             return false;
         }
@@ -364,6 +386,7 @@ fn find_shredded_column<'a>(
         }
         return true;
     };
+    let field_name = path.field_name();
     let ColumnKind::Struct { fields, .. } = &shredded.kind else {
         // A sub-field of a primitive.
         return false;
@@ -386,10 +409,11 @@ fn find_shredded_column<'a>(
     if !is_fully_shredded(parent_stats) {
         return false;
     }
+    // Field names match exactly (`field_name == GetIdentifierName()`).
     let Some(index) = typed_value.ty.struct_children().and_then(|children| {
         children
             .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case(field_name))
+            .position(|(name, _)| name.as_bytes() == field_name)
     }) else {
         // The OBJECT has no such field.
         return false;
@@ -414,9 +438,23 @@ fn find_shredded_column<'a>(
         .child_indexes
         .push(ColumnIndex::new(index as u64));
     out.child_indexes.push(typed_value_index);
-    *path = next;
+    let next = path.children.first();
     let child_column = &mut out.child_indexes[0].child_indexes[0];
-    find_shredded_column(object_field, stats, path, child_column)
+    if !find_shredded_column(object_field, stats, next, child_column, root_type) {
+        return false;
+    }
+    if next.is_none() && path.has_type() {
+        *root_type = Some(path.ty.clone());
+    }
+    true
+}
+
+/// 2.0.1 `VariantUtils::ShreddedCastMatchesVariantCast`: whether casting the shredded values
+/// gives what casting the VARIANT would.
+fn shredded_cast_matches_variant_cast(shredded_type: &LogicalType, target: &LogicalType) -> bool {
+    target.id() == LogicalTypeId::Variant
+        || shredded_type == target
+        || roastedduck_types::variant::supports_typed_value(target)
 }
 
 /// A field a scan of a STRUCT column reads (DuckDB's `StructColumnDataChild`).
@@ -460,6 +498,44 @@ pub struct ColumnAppendState {
     current: Option<SegmentNode<ColumnSegment>>,
     segment_state: Option<SegmentAppendState>,
     child_appends: Vec<ColumnAppendState>,
+    /// The row group's block for small transient segments (`transient`), if the append is
+    /// to a row group.
+    transient: Option<SharedSuballocation>,
+}
+
+/// `ValidateListOffset`: a list offset past the child column's rows is corrupt.
+fn validate_list_offset(offset: u64, child_count: u64) -> Result<()> {
+    if offset > child_count {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            "Corrupted LIST column: offset exceeds the child column count",
+        ));
+    }
+    Ok(())
+}
+
+/// `GetListLength`: the length of the list between two stored offsets, which must not
+/// decrease nor pass the child column's rows.
+fn list_length(start_offset: u64, end_offset: u64, child_count: u64) -> Result<u64> {
+    if end_offset < start_offset {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            "Corrupted LIST column: later offset is smaller than the preceding offset",
+        ));
+    }
+    validate_list_offset(end_offset, child_count)?;
+    Ok(end_offset - start_offset)
+}
+
+/// How `pragma_storage_info` gathers segment information (DuckDB's
+/// `ColumnSegmentInfoScanOptions`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColumnSegmentInfoScanOptions {
+    /// Fill in `segment_info` with the codec's details (`get_segment_info`), which reads
+    /// the segments.
+    pub include_segment_info: bool,
+    /// Skip the columns whose data was not loaded yet.
+    pub loaded_segments_only: bool,
 }
 
 /// One segment of a column as `pragma_storage_info` shows it (DuckDB's
@@ -477,7 +553,8 @@ pub struct ColumnSegmentInfo {
     pub segment_start: u64,
     pub segment_count: u64,
     pub compression_type: String,
-    pub segment_stats: String,
+    /// The segment's statistics as a STRUCT (2.0.1: `segment.GetStats().ToStruct()`).
+    pub segment_stats: roastedduck_types::Value,
     pub has_updates: bool,
     pub persistent: bool,
     pub block_id: i64,
@@ -800,7 +877,8 @@ impl ColumnData {
         row_group_index: u64,
         col_path: &mut Vec<u64>,
         out: &mut Vec<ColumnSegmentInfo>,
-    ) {
+        options: ColumnSegmentInfoScanOptions,
+    ) -> Result<()> {
         if !matches!(
             self.kind,
             ColumnKind::Struct { .. }
@@ -808,34 +886,36 @@ impl ColumnData {
                 | ColumnKind::Geometry { .. }
                 | ColumnKind::Variant { .. }
         ) {
-            self.own_segment_info(row_group_index, col_path, out);
+            self.own_segment_info(row_group_index, col_path, out, options)?;
         }
         match &self.kind {
             ColumnKind::Validity => {}
             // `GeoColumnData::GetColumnSegmentInfo`: the base column's, at the same path.
-            ColumnKind::Geometry { base, .. } => base.column_segment_info(row_group_index, col_path, out),
+            ColumnKind::Geometry { base, .. } => {
+                base.column_segment_info(row_group_index, col_path, out, options)?;
+            }
             ColumnKind::Standard { validity } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 col_path.pop();
             }
             ColumnKind::List { validity, child } | ColumnKind::Array { validity, child } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 if let Some(last) = col_path.last_mut() {
                     *last = 1;
                 }
-                child.column_segment_info(row_group_index, col_path, out);
+                child.column_segment_info(row_group_index, col_path, out, options)?;
                 col_path.pop();
             }
             ColumnKind::Struct { validity, fields } => {
                 col_path.push(0);
-                validity.column_segment_info(row_group_index, col_path, out);
+                validity.column_segment_info(row_group_index, col_path, out, options)?;
                 for (index, field) in fields.iter().enumerate() {
                     if let Some(last) = col_path.last_mut() {
                         *last = index as u64 + 1;
                     }
-                    field.column_segment_info(row_group_index, col_path, out);
+                    field.column_segment_info(row_group_index, col_path, out, options)?;
                 }
                 col_path.pop();
             }
@@ -843,18 +923,29 @@ impl ColumnData {
                 // `VariantColumnData::GetColumnSegmentInfo`: validity at 0, then the
                 // unshredded and shredded sub-columns.
                 let mut index = 0;
+                let mut result = Ok(());
                 self.for_each_child(|child| {
                     col_path.push(index);
-                    child.column_segment_info(row_group_index, col_path, out);
+                    if result.is_ok() {
+                        result = child.column_segment_info(row_group_index, col_path, out, options);
+                    }
                     col_path.pop();
                     index += 1;
                 });
+                result?;
             }
         }
+        Ok(())
     }
 
     /// The segments of this column itself.
-    fn own_segment_info(&self, row_group_index: u64, col_path: &[u64], out: &mut Vec<ColumnSegmentInfo>) {
+    fn own_segment_info(
+        &self,
+        row_group_index: u64,
+        col_path: &[u64],
+        out: &mut Vec<ColumnSegmentInfo>,
+        options: ColumnSegmentInfoScanOptions,
+    ) -> Result<()> {
         let path = format!(
             "[{}]",
             col_path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")
@@ -879,7 +970,11 @@ impl ColumnData {
                     overflow.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
                 )
             };
-            if persistent && let Ok(Some(info)) = crate::compression::segment_info(segment) {
+            // `get_segment_info` reads the segment: only with `include_segment_info`.
+            if options.include_segment_info
+                && persistent
+                && let Some(info) = crate::compression::segment_info(segment)?
+            {
                 segment_info = info
                     .iter()
                     .map(|(key, value)| format!("{key}: {value}"))
@@ -895,7 +990,7 @@ impl ColumnData {
                 segment_start: node.row_start,
                 segment_count: segment.count(),
                 compression_type: segment.compression().name().to_owned(),
-                segment_stats: segment.statistics().to_string(),
+                segment_stats: segment.statistics().to_struct(),
                 has_updates,
                 persistent,
                 block_id: if persistent { segment.block_id() } else { -1 },
@@ -908,6 +1003,7 @@ impl ColumnData {
                 additional_blocks: overflow,
             });
         }
+        Ok(())
     }
 
     /// Whether this column (not its children) has updates.
@@ -996,6 +1092,7 @@ impl ColumnData {
                 compression: segment.compression(),
                 statistics: segment.statistics().clone(),
                 overflow_blocks: segment.overflow_blocks().to_vec(),
+                byte_size: segment.byte_size(),
             });
             current_row += segment.count();
         }
@@ -1068,6 +1165,13 @@ impl ColumnData {
         Ok(())
     }
 
+    /// Replaces the column statistics: a column built from a checkpoint's segments takes
+    /// the statistics DuckDB's column had after it.
+    pub(crate) fn replace_statistics(&self, statistics: BaseStatistics) -> Result<()> {
+        *self.stats_lock()? = statistics;
+        Ok(())
+    }
+
     /// Merges the column statistics into `other` (`MergeIntoStatistics`).
     pub fn merge_into_statistics(&self, other: &mut BaseStatistics) -> Result<()> {
         let stats = self.stats_lock()?;
@@ -1075,21 +1179,89 @@ impl ColumnData {
         Ok(())
     }
 
-    /// The statistics of every value written by updates of this column and its validity
-    /// (`GetUpdateStatistics`).
+    /// The statistics of every value written by updates of this column, its validity and its
+    /// fields (`GetUpdateStatistics`).
     pub fn update_statistics(&self) -> Option<BaseStatistics> {
-        let own = self.update_segment().map(|segment| segment.statistics());
-        let validity = self.validity_child().and_then(Self::update_statistics);
-        match (own, validity) {
-            (None, None) => None,
-            (own, validity) => {
-                let mut stats = own.unwrap_or_else(|| BaseStatistics::create_empty(self.ty.clone()));
-                if let Some(validity) = validity {
-                    stats.merge(&validity);
+        let empty = || BaseStatistics::create_empty(self.ty.clone());
+        let mut stats = self.update_segment().map(|segment| segment.statistics());
+        if let Some(validity) = self.validity_child().and_then(Self::update_statistics) {
+            stats.get_or_insert_with(empty).merge(&validity);
+        }
+        if let ColumnKind::Struct { fields, .. } = &self.kind {
+            for (index, field) in fields.iter().enumerate() {
+                if let Some(field) = field.update_statistics()
+                    && let Some(merged) = stats
+                        .get_or_insert_with(empty)
+                        .struct_children_mut()
+                        .and_then(|children| children.get_mut(index))
+                {
+                    merged.merge(&field);
                 }
-                Some(stats)
             }
         }
+        stats
+    }
+
+    /// Return the end of the actual segment that ruled out the match.
+    /// Validity segments and individual STRUCT fields have independent
+    /// boundaries. A nested parent may have no payload segments at all.
+    pub(super) fn excluded_segment_end(
+        &self,
+        state: &mut ColumnScanState,
+        filter: &TableFilter,
+    ) -> Option<u64> {
+        if state.pushed_down_cast.is_some() {
+            return None;
+        }
+        if let ColumnKind::Struct { fields, .. } = &self.kind {
+            // A NULL parent also makes the extracted value NULL. The
+            // child validity alone cannot rule out a NULL at an ancestor.
+            if state.storage_index.pushdown_extract {
+                if filter.checks_null() {
+                    return None;
+                }
+                let field = fields.get(state.storage_index.children.first()?.primary_index())?;
+                return field.excluded_segment_end(state.child_states.get_mut(1)?, filter);
+            }
+            if let TableFilter::StructExtract {
+                child_index,
+                child_filter,
+                ..
+            } = filter
+                && !child_filter.checks_null()
+            {
+                let field = fields.get(*child_index)?;
+                return field
+                    .excluded_segment_end(state.child_states.get_mut(child_index + 1)?, child_filter);
+            }
+        }
+        if state.storage_index.pushdown_extract {
+            // A value taken out of a VARIANT. The column's own validity says nothing about it.
+            return None;
+        }
+        if filter.direct_null_check() {
+            let validity = self.validity_child()?;
+            let child = state.child_states.first_mut()?;
+            if validity.has_updates() || child.segment_checked {
+                return None;
+            }
+            let (_, segment) = child.current.as_ref()?;
+            child.segment_checked = true;
+            let stats = segment.node.statistics();
+            if !stats.can_have_null() && !stats.can_have_no_null() {
+                return None;
+            }
+            return filter
+                .check_statistics(&stats)
+                .matches_nothing()
+                .then(|| segment.row_end());
+        }
+        if !matches!(self.kind, ColumnKind::Standard { .. })
+            || !self.check_zonemap(state, filter).matches_nothing()
+        {
+            return None;
+        }
+        Some(state.current.as_ref()?.1.row_end())
     }
 
     /// Whether `filter` can be true for the segment being scanned (`CheckZonemap`).
@@ -1101,7 +1273,14 @@ impl ColumnData {
             return FilterPropagateResult::NoPruningPossible;
         };
         state.segment_checked = !matches!(filter, TableFilter::Dynamic(_));
-        let result = filter.check_statistics(&current.node.statistics());
+        if filter.checks_null() {
+            return FilterPropagateResult::NoPruningPossible;
+        }
+        // Payload statistics alone cannot establish the absence of
+        // NULLs. Preserve candidates for predicates such as coalesce.
+        let mut stats = current.node.statistics();
+        stats.set_has_null_fast();
+        let result = filter.check_statistics(&stats);
         if result == FilterPropagateResult::NoPruningPossible {
             return result;
         }
@@ -1112,12 +1291,87 @@ impl ColumnData {
         }
     }
 
-    /// Whether `filter` can be true for any value of the column (row-group zone map).
-    pub fn check_zonemap_column(&self, filter: &TableFilter) -> FilterPropagateResult {
-        match self.stats_lock() {
-            Ok(stats) => filter.check_statistics(&stats),
-            Err(_) => FilterPropagateResult::NoPruningPossible,
+    /// Register just the persistent segments intersecting a surviving
+    /// range. A prefetch never needs to decode a list to discover its
+    /// child offsets, so estimate those using the child cardinality.
+    pub(super) fn prefetch_blocks(
+        &self,
+        state: &ColumnScanState,
+        ranges: &[std::ops::Range<u64>],
+        blocks: &mut Vec<Arc<roastedduck_buffer::BlockHandle>>,
+    ) {
+        for segment in self.segments().nodes() {
+            if ranges
+                .iter()
+                .any(|rows| segment.row_start < rows.end && rows.start < segment.row_end())
+                && let Some(block) = segment.node.block()
+                && block.block_manager().is_some()
+            {
+                blocks.push(block);
+            }
         }
+        if let (Some(validity), Some(child)) = (self.validity_child(), state.child_states.first()) {
+            validity.prefetch_blocks(child, ranges, blocks);
+        }
+        match &self.kind {
+            ColumnKind::Standard { .. } | ColumnKind::Validity => {}
+            ColumnKind::Struct { fields, .. } => {
+                for scan in struct_scan_children(state, fields.len()) {
+                    if scan.should_scan
+                        && let (Some(field), Some(child)) =
+                            (fields.get(scan.field), state.child_states.get(scan.state))
+                    {
+                        field.prefetch_blocks(child, ranges, blocks);
+                    }
+                }
+            }
+            ColumnKind::Array { child, .. } | ColumnKind::List { child, .. } => {
+                if let Some(column) = state.child_states.get(1) {
+                    let count = self.count().max(1);
+                    let child_count = child.count();
+                    let scaled: Vec<_> = ranges
+                        .iter()
+                        .map(|rows| {
+                            rows.start.saturating_mul(child_count) / count
+                                ..rows.end.saturating_mul(child_count).div_ceil(count)
+                        })
+                        .collect();
+                    child.prefetch_blocks(column, &scaled, blocks);
+                }
+            }
+            ColumnKind::Geometry { base, .. } => {
+                if let Some(child) = state.child_states.first() {
+                    base.prefetch_blocks(child, ranges, blocks);
+                }
+            }
+            ColumnKind::Variant {
+                unshredded, shredded, ..
+            } => {
+                if let Some(child) = state.child_states.get(1) {
+                    unshredded.prefetch_blocks(child, ranges, blocks);
+                }
+                if let (Some(data), Some(child)) = (shredded, state.child_states.get(2)) {
+                    data.prefetch_blocks(child, ranges, blocks);
+                }
+            }
+        }
+    }
+
+    /// Whether `filter` can be true for any value of the column (row-group zone map).
+    pub fn check_zonemap_column(&self, index: &StorageIndex, filter: &TableFilter) -> FilterPropagateResult {
+        let Ok(stats) = self.stats_lock() else {
+            return FilterPropagateResult::NoPruningPossible;
+        };
+        if !index.pushdown_extract {
+            return filter.check_statistics(&stats);
+        }
+        index
+            .children
+            .first()
+            .and_then(|field| stats.pushdown_extract(field))
+            .map_or(FilterPropagateResult::NoPruningPossible, |stats| {
+                filter.check_statistics(&stats)
+            })
     }
 
     // ----------------------------------------------------------------------------------
@@ -1131,6 +1385,7 @@ impl ColumnData {
             // `GeoColumnData::InitializeScan`: the child state is shaped for the base.
             state.offset_in_column = 0;
             state.child_states = vec![ColumnScanState::for_type(&base.ty)];
+            state.child_states[0].set_force_fetch_row(state.force_fetch_row);
             base.initialize_scan(&mut state.child_states[0]);
             return;
         }
@@ -1157,6 +1412,7 @@ impl ColumnData {
         if let ColumnKind::Geometry { base, .. } = &self.kind {
             state.offset_in_column = row;
             state.child_states = vec![ColumnScanState::for_type(&base.ty)];
+            state.child_states[0].set_force_fetch_row(state.force_fetch_row);
             return base.initialize_scan_with_offset(&mut state.child_states[0], row);
         }
         state.current = self.segments.find(row);
@@ -1198,12 +1454,13 @@ impl ColumnData {
             ColumnScanState::for_type(&unshredded.ty),
         ];
         let Some(shredded) = shredded else {
+            let force_fetch_row = state.force_fetch_row;
+            for child in &mut state.child_states {
+                child.set_force_fetch_row(force_fetch_row);
+            }
             return;
         };
-        let is_pushed_down_cast =
-            state.storage_index.has_type() && state.storage_index.scan_type().id() != LogicalTypeId::Variant;
         if state.storage_index.pushdown_extract
-            && is_pushed_down_cast
             && let Some(extract) = state.storage_index.children.first()
             && let Some(struct_extract) = self.pushdown_shredded_field_extract(shredded, extract)
             && let Ok(shredded_state) =
@@ -1212,9 +1469,13 @@ impl ColumnData {
             // The field exists and is fully shredded: a pushed-down `struct_extract` of the
             // shredded data reads it.
             state.child_states.push(shredded_state);
-            return;
+        } else {
+            state.child_states.push(ColumnScanState::for_type(&shredded.ty));
         }
-        state.child_states.push(ColumnScanState::for_type(&shredded.ty));
+        let force_fetch_row = state.force_fetch_row;
+        for child in &mut state.child_states {
+            child.set_force_fetch_row(force_fetch_row);
+        }
     }
 
     /// The `struct_extract` of the shredded data of this VARIANT column that reads the
@@ -1234,8 +1495,14 @@ impl ColumnData {
         // shredded.typed_value
         let mut column_index = ColumnIndex::new(0);
         let mut field_stats = variant_stats.shredded_stats()?;
-        let mut path = variant_extract;
-        if !find_shredded_column(shredded, &mut field_stats, &mut path, &mut column_index) {
+        let mut root_type = None;
+        if !find_shredded_column(
+            shredded,
+            &mut field_stats,
+            Some(variant_extract),
+            &mut column_index,
+            &mut root_type,
+        ) {
             return None;
         }
         if field_stats.logical_type().is_nested() {
@@ -1243,7 +1510,25 @@ impl ColumnData {
             // `untyped_value_index` fields.
             return None;
         }
-        column_index.set_pushdown_extract_type(&shredded.ty, Some(&path.ty));
+        match &root_type {
+            Some(root_type) if root_type.id() != LogicalTypeId::Variant => {
+                if !shredded_cast_matches_variant_cast(field_stats.logical_type(), root_type) {
+                    // The cast has to be applied to the VARIANT.
+                    return None;
+                }
+                column_index.set_pushdown_extract_type(&shredded.ty, Some(root_type));
+            }
+            _ => {
+                // The extract reads VARIANTs: the field is read as its shredded type and
+                // `scan_variant_extract` turns the values into VARIANTs the way unshredding
+                // does, instead of putting every value back together or casting each
+                // through a `Value`.
+                if !super::variant_column_data::reads_as_variant(field_stats.logical_type()) {
+                    return None;
+                }
+                column_index.set_pushdown_extract_type(&shredded.ty, None);
+            }
+        }
         Some(StorageIndex::from_column_index(&column_index, 0))
     }
 
@@ -1313,6 +1598,19 @@ impl ColumnData {
         count: usize,
         result_offset: usize,
     ) -> Result<usize> {
+        self.scan_selected_segments(state, result, count, result_offset, None)
+    }
+
+    /// Selected positions refer to the entire vector. Advance through
+    /// every segment in the scan range, including those with no matches.
+    fn scan_selected_segments(
+        &self,
+        state: &mut ColumnScanState,
+        result: &mut Vector,
+        count: usize,
+        result_offset: usize,
+        selection: Option<&[u32]>,
+    ) -> Result<usize> {
         let mut remaining = count;
         while remaining > 0 {
             let Some((index, node)) = state.current.clone() else {
@@ -1336,13 +1634,50 @@ impl ColumnData {
                 .segment_state
                 .as_mut()
                 .ok_or_else(|| Error::internal("segment scan state missing"))?;
-            node.node.scan(
-                segment_state,
-                state.offset_in_column - node.row_start,
-                scan_count,
-                result,
-                result_offset + count - remaining,
-            )?;
+            let segment_row = state.offset_in_column - node.row_start;
+            let target_offset = result_offset + count - remaining;
+            if state.force_fetch_row {
+                // `ScanVector` under `force_fetch_row`: every row through `FetchRow`.
+                for row in 0..scan_count {
+                    node.node
+                        .fetch_row(segment_row + row as u64, result, target_offset + row)?;
+                }
+            } else {
+                let selected = selection.map(|rows| {
+                    let begin = rows.partition_point(|&row| (row as usize) < target_offset);
+                    let end = rows.partition_point(|&row| (row as usize) < target_offset + scan_count);
+                    &rows[begin..end]
+                });
+                let done = match (selected, &mut *segment_state) {
+                    (Some(rows), SegmentScanState::Pinned(buffer)) => {
+                        crate::compression::uncompressed::select_strings(
+                            &node.node,
+                            buffer,
+                            segment_row as usize,
+                            result,
+                            target_offset,
+                            rows,
+                        )?;
+                        true
+                    }
+                    (Some(rows), SegmentScanState::Compressed(scan)) => {
+                        let rows: Vec<u32> = rows.iter().map(|&row| row - target_offset as u32).collect();
+                        scan.select_part(
+                            &node.node,
+                            segment_row as usize,
+                            scan_count,
+                            result,
+                            target_offset,
+                            &rows,
+                        )?
+                    }
+                    _ => false,
+                };
+                if !done {
+                    node.node
+                        .scan(segment_state, segment_row, scan_count, result, target_offset)?;
+                }
+            }
             state.offset_in_column += scan_count as u64;
             remaining -= scan_count;
         }
@@ -1403,7 +1738,7 @@ impl ColumnData {
         self.initialize_scan_with_offset(&mut state, offset)?;
         Self::prepare_result(result, count);
         let scanned = self.scan_into(None, &mut state, result, count, 0)?;
-        self.merge_committed_updates(offset, count, result);
+        self.merge_committed_updates(offset, count, result)?;
         Ok(scanned)
     }
 
@@ -1423,26 +1758,27 @@ impl ColumnData {
             return self.scan_segments(state, result, count, 0);
         }
         let scanned = self.scan_into(None, state, result, count, 0)?;
-        self.merge_committed_updates(offset, count, result);
+        self.merge_committed_updates(offset, count, result)?;
         Ok(scanned)
     }
 
-    fn merge_committed_updates(&self, offset: u64, count: usize, result: &mut Vector) {
+    fn merge_committed_updates(&self, offset: u64, count: usize, result: &mut Vector) -> Result<()> {
         if let Some(updates) = self.update_segment() {
-            updates.fetch_committed_range(offset, count as u64, result);
+            updates.fetch_committed_range(offset, count as u64, result)?;
         }
         match &self.kind {
-            ColumnKind::Standard { validity } => validity.merge_committed_updates(offset, count, result),
+            ColumnKind::Standard { validity } => validity.merge_committed_updates(offset, count, result)?,
             ColumnKind::Struct { validity, fields } => {
-                validity.merge_committed_updates(offset, count, result);
+                validity.merge_committed_updates(offset, count, result)?;
                 if let Some(children) = result.struct_children_mut() {
                     for (field, child) in fields.iter().zip(children.iter_mut()) {
-                        field.merge_committed_updates(offset, count, child);
+                        field.merge_committed_updates(offset, count, child)?;
                     }
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The shared scan routine. `updates` is the transaction and vector index whose
@@ -1617,18 +1953,12 @@ impl ColumnData {
         shredded.scan_into(None, shredded_state, &mut shredded_values, count, 0)?;
         let mut validity_values = Vector::flat(LogicalType::BOOLEAN, count.max(1));
         let scanned = validity.scan_into(updates, validity_state, &mut validity_values, count, 0)?;
-        let values = super::variant_column_data::unshred_rows(
-            &unshredded_values,
-            &shredded_values,
-            scanned,
-            &self.ty,
-        )?;
+        let values =
+            super::variant_column_data::from_shredded_columns(unshredded_values, shredded_values, scanned)?;
         if result_offset == 0 {
             *result = values;
         } else {
-            for row in 0..scanned {
-                result.set_value(result_offset + row, &values.get_value(row))?;
-            }
+            copy_rows(&values, 0, scanned, result, result_offset)?;
         }
         state.offset_in_column += count as u64;
         Ok(scanned)
@@ -1653,8 +1983,24 @@ impl ColumnData {
             && shredded_state.storage_index.pushdown_extract
         {
             // `CreateScanStates` found the field fully shredded in this row group: a
-            // pushed-down `struct_extract` of the shredded data reads it.
-            let scanned = shredded.scan_into(None, shredded_state, result, count, result_offset)?;
+            // pushed-down `struct_extract` of the shredded data reads it, cast if a cast was
+            // pushed down, else as its shredded type, which becomes VARIANTs.
+            let field_type = shredded_state.storage_index.scan_type().clone();
+            if result.logical_type().id() != LogicalTypeId::Variant
+                || field_type.id() == LogicalTypeId::Variant
+            {
+                let scanned = shredded.scan_into(None, shredded_state, result, count, result_offset)?;
+                state.offset_in_column += count as u64;
+                return Ok(scanned);
+            }
+            let mut values = Vector::flat(field_type, count.max(1));
+            let scanned = shredded.scan_into(None, shredded_state, &mut values, count, 0)?;
+            let variants = roastedduck_types::variant::encode_vector(&values, scanned)?;
+            if result_offset == 0 {
+                *result = variants;
+            } else {
+                copy_rows(&variants, 0, scanned, result, result_offset)?;
+            }
             state.offset_in_column += count as u64;
             return Ok(scanned);
         }
@@ -1677,9 +2023,7 @@ impl ColumnData {
             }
             None if result_offset == 0 => *result = extracted,
             None => {
-                for row in 0..scanned {
-                    result.set_value(result_offset + row, &extracted.get_value(row))?;
-                }
+                copy_rows(&extracted, 0, scanned, result, result_offset)?;
             }
         }
         Ok(scanned)
@@ -1704,20 +2048,23 @@ impl ColumnData {
         validity.scan_into(None, validity_state, result, scanned, 0)?;
         let ends = offsets.values::<u64>();
         let base = state.last_offset;
-        let last = ends.get(scanned.wrapping_sub(1)).copied().unwrap_or(base);
-        let child_count = (last - base) as usize;
+        let child_max = child.count();
+        let mut previous = base;
         let mut current = 0u64;
         {
             let entries = result.values_mut::<ListEntry>();
             for (entry, &end) in entries.iter_mut().zip(&ends[..scanned]) {
-                let length = end - current - base;
+                let length = list_length(previous, end, child_max)?;
                 *entry = ListEntry {
                     offset: current,
                     length,
                 };
                 current += length;
+                previous = end;
             }
         }
+        let last = previous;
+        let child_count = current as usize;
         let child_type = child.logical_type().clone();
         let mut child_vector = Vector::flat(child_type, child_count.max(1));
         if child_count > 0 {
@@ -1746,7 +2093,7 @@ impl ColumnData {
                 "Cannot create index with outstanding updates",
             ));
         }
-        updates.fetch_updates(transaction, vector_index, result);
+        updates.fetch_updates(transaction, vector_index, result)?;
         Ok(())
     }
 
@@ -1762,12 +2109,14 @@ impl ColumnData {
                 }
                 let mut offsets = Vector::flat(LogicalType::UBIGINT, count as usize);
                 let scanned = self.scan_segments(state, &mut offsets, count as usize, 0)?;
-                let last = offsets
-                    .values::<u64>()
-                    .get(scanned.wrapping_sub(1))
-                    .copied()
-                    .unwrap_or(state.last_offset);
-                let child_count = last - state.last_offset;
+                if scanned == 0 {
+                    return Ok(());
+                }
+                let last = offsets.values::<u64>()[scanned - 1];
+                let child_count = list_length(state.last_offset, last, child.count())?;
+                if child_count == 0 {
+                    return Ok(());
+                }
                 state.last_offset = last;
                 if let Some(child_state) = state.child_states.get_mut(1) {
                     child.skip(child_state, child_count)?;
@@ -1859,7 +2208,10 @@ impl ColumnData {
         sel: &SelectionVector,
     ) -> Result<()> {
         let count = self.vector_count(vector_index);
-        if sel.len() < count && self.codec_select(state, count, result, sel)? {
+        if sel.len() < count
+            && (self.select_arrays(state, count, result, sel)?
+                || self.codec_select(state, count, result, sel)?)
+        {
             return Ok(());
         }
         self.scan(transaction, vector_index, state, result, count)?;
@@ -1867,9 +2219,8 @@ impl ColumnData {
         Ok(())
     }
 
-    /// [`Self::select`] through the codec's `select` (DuckDB's `StandardColumnData::Select`
-    /// with a compression `select`), when the next `count` rows lie in one compressed
-    /// segment of a plain column without updates. Returns whether it applied.
+    /// Codec selection for a plain column without updates. A vector can
+    /// span multiple string segments, with a separate validity scan.
     fn codec_select(
         &self,
         state: &mut ColumnScanState,
@@ -1877,18 +2228,34 @@ impl ColumnData {
         result: &mut Vector,
         sel: &SelectionVector,
     ) -> Result<bool> {
-        let Some(node) = self.whole_vector_segment(state, count)? else {
-            return Ok(false);
-        };
-        let start = (state.offset_in_column - node.row_start) as usize;
-        let Some(SegmentScanState::Compressed(scan)) = &mut state.segment_state else {
-            return Ok(false);
-        };
-        Self::prepare_result(result, count);
-        if !scan.select(&node.node, start, count, result, sel.as_slice())? {
+        if let Some(node) = self.whole_vector_segment(state, count)? {
+            let start = (state.offset_in_column - node.row_start) as usize;
+            let Some(SegmentScanState::Compressed(scan)) = &mut state.segment_state else {
+                return Ok(false);
+            };
+            Self::prepare_result(result, count);
+            if !scan.select(&node.node, start, count, result, sel.as_slice())? {
+                return Ok(false);
+            }
+            state.offset_in_column += count as u64;
+        } else if self.ty.physical_type() == PhysicalType::Varchar
+            && let ColumnKind::Standard { validity } = &self.kind
+            && !state.force_fetch_row
+            && !self.has_updates()
+            && !validity.has_updates()
+            && sel.as_slice().is_sorted()
+        {
+            // Uncompressed strings need a separate overflow buffer for
+            // each large value. Only pin the strings selected by the filter.
+            Self::prepare_result(result, count);
+            // The sparse vector can reuse a previous scan's storage. Its
+            // unselected slots must not retain strings from released pins.
+            result.values_mut::<roastedduck_types::StringT>()[..count]
+                .fill(roastedduck_types::StringT::default());
+            self.scan_selected_segments(state, result, count, 0, Some(sel.as_slice()))?;
+        } else {
             return Ok(false);
         }
-        state.offset_in_column += count as u64;
         if let (ColumnKind::Standard { validity }, Some(validity_state)) =
             (&self.kind, state.child_states.first_mut())
         {
@@ -1928,6 +2295,10 @@ impl ColumnData {
                 return self.skip(state, count as u64);
             }
             Self::prepare_result(result, count);
+            let as_dictionary = needs_values
+                && count == STANDARD_VECTOR_SIZE
+                && scan.has_dictionary()
+                && self.validity_is_in_data(&state.child_states, count);
             if scan.filter(
                 &node.node,
                 start,
@@ -1936,9 +2307,22 @@ impl ColumnData {
                 sel,
                 all_rows,
                 filter,
-                needs_values,
+                needs_values && !as_dictionary,
             )? {
                 state.offset_in_column += count as u64;
+                if as_dictionary {
+                    if !sel.is_empty()
+                        && let Some(dictionary) = scan.scan_dictionary(&node.node, start, count)?
+                    {
+                        *result = dictionary;
+                    }
+                    if let (ColumnKind::Standard { validity }, Some(validity_state)) =
+                        (&self.kind, state.child_states.first_mut())
+                    {
+                        validity.skip(validity_state, count as u64)?;
+                    }
+                    return Ok(());
+                }
                 if let (ColumnKind::Standard { validity }, Some(validity_state)) =
                     (&self.kind, state.child_states.first_mut())
                 {
@@ -1985,7 +2369,9 @@ impl ColumnData {
         let ColumnKind::Standard { validity } = &self.kind else {
             return Ok(None);
         };
-        if self.has_updates() || validity.has_updates() {
+        // `force_fetch_row` reads every row through `FetchRow` (`StandardColumnData::Filter`
+        // and `Select` fall back to the generic paths, whose vector scans fetch row by row).
+        if state.force_fetch_row || self.has_updates() || validity.has_updates() {
             return Ok(None);
         }
         while let Some((index, node)) = &state.current {
@@ -2012,8 +2398,9 @@ impl ColumnData {
     }
 
     /// Scans the next `count` (a whole vector) rows as a dictionary vector over the
-    /// segment's dictionary when the codec has one and the rows have no NULLs (DuckDB's
-    /// `ScanToDictionaryVector`; DuckDB flattens it again when the validity has NULLs).
+    /// segment's dictionary when the codec has one that also tells which rows are NULL
+    /// (DuckDB's `ScanToDictionaryVector`; DuckDB flattens it again when the validity has
+    /// NULLs).
     fn scan_dictionary_vector(&self, state: &mut ColumnScanState, count: usize) -> Result<Option<Vector>> {
         if count != STANDARD_VECTOR_SIZE || self.ty.physical_type() != PhysicalType::Varchar {
             return Ok(None);
@@ -2024,10 +2411,7 @@ impl ColumnData {
         let Some(node) = self.whole_vector_segment(state, count)? else {
             return Ok(None);
         };
-        let Some(validity_state) = state.child_states.first_mut() else {
-            return Ok(None);
-        };
-        if !validity.range_has_no_nulls(validity_state, count) {
+        if !self.validity_is_in_data(&state.child_states, count) {
             return Ok(None);
         }
         let start = (state.offset_in_column - node.row_start) as usize;
@@ -2038,7 +2422,9 @@ impl ColumnData {
             return Ok(None);
         };
         state.offset_in_column += count as u64;
-        validity.skip(validity_state, count as u64)?;
+        if let Some(validity_state) = state.child_states.first_mut() {
+            validity.skip(validity_state, count as u64)?;
+        }
         Ok(Some(vector))
     }
 
@@ -2075,6 +2461,23 @@ impl ColumnData {
         Ok(Some(vector))
     }
 
+    /// Whether the data segments of a plain column alone tell which of the next `count` rows
+    /// are NULL: none is, or the codec stores the NULLs itself and the validity column is
+    /// empty (DuckDB's `CompressionValidity::NO_VALIDITY_REQUIRED`).
+    fn validity_is_in_data(&self, child_states: &[ColumnScanState], count: usize) -> bool {
+        let (ColumnKind::Standard { validity }, Some(state)) = (&self.kind, child_states.first()) else {
+            return false;
+        };
+        validity.range_has_no_nulls(state, count)
+            || validity
+                .segments
+                .find(state.offset_in_column)
+                .is_some_and(|(_, node)| {
+                    state.offset_in_column + count as u64 <= node.row_end()
+                        && node.node.compression() == crate::compression::CompressionType::Empty
+                })
+    }
+
     /// Whether the statistics of the (validity) segment holding the next `count` rows
     /// show that they have no NULLs.
     fn range_has_no_nulls(&self, state: &ColumnScanState, count: usize) -> bool {
@@ -2090,24 +2493,66 @@ impl ColumnData {
     // Appends
     // ----------------------------------------------------------------------------------
 
-    /// Adds a fresh transient segment starting at row `start_row` (`AppendTransientSegment`).
-    fn append_transient_segment(&self, start_row: u64) -> Result<SegmentNode<ColumnSegment>> {
+    /// Adds a fresh transient segment starting at row `start_row` after `previous`, the
+    /// column's last segment (`AppendTransientSegment`). The first transient segment of a
+    /// column (none before it, or a persistent one) has `initial_column_segment_size` bytes,
+    /// each next one twice its predecessor's, up to a block; sizes from 1 KiB on are a power
+    /// of two less the block header, so that segments group into temporary blocks.
+    fn append_transient_segment(
+        &self,
+        start_row: u64,
+        previous: Option<&ColumnSegment>,
+        transient: Option<&SharedSuballocation>,
+    ) -> Result<SegmentNode<ColumnSegment>> {
         let block_manager = self.io.block_manager();
         let block_size = block_manager.block_size();
         let type_size = match self.ty.physical_type() {
             PhysicalType::Bit | PhysicalType::Bool => 1,
             other => other.size(),
         };
-        let mut segment_size = block_size;
-        if self.data_type() == ColumnDataType::InitialTransactionLocal && start_row == 0 {
-            segment_size = (STANDARD_VECTOR_SIZE * type_size).min(block_size);
+        let initial_bytes =
+            usize::try_from(self.io.buffer_manager().initial_column_segment_size()).unwrap_or(usize::MAX);
+        let mut segment_size = match previous {
+            Some(previous) if previous.segment_type() != super::column_segment::SegmentType::Persistent => {
+                previous.segment_size().saturating_mul(2)
+            }
+            _ => type_size.max(initial_bytes),
+        };
+        // Validity segments hold whole vectors of rows.
+        if self.ty.physical_type() == PhysicalType::Bit {
+            segment_size = segment_size.max(STANDARD_VECTOR_SIZE / 8);
         }
-        let segment = ColumnSegment::create_transient(
-            self.io.buffer_manager(),
-            block_manager.as_ref(),
-            self.ty.clone(),
-            segment_size,
-        )?;
+        if segment_size >= 1024 {
+            segment_size = segment_size
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .saturating_sub(block_manager.block_header_size());
+        }
+        let segment_size = segment_size.min(block_size);
+        let first_transient = previous
+            .is_none_or(|previous| previous.segment_type() == super::column_segment::SegmentType::Persistent);
+        // A column's first segments stay apart (tiny tables allocate no shared block) until
+        // a column of the row group grew and created the shared block.
+        let shared = transient
+            .filter(|_| segment_size < block_size)
+            .and_then(|transient| {
+                let block = transient.lock().unwrap_or_else(PoisonError::into_inner);
+                (!first_transient || block.has_block()).then_some(block)
+            });
+        let segment = match shared {
+            Some(mut block) => block.create_transient_segment(
+                self.io.buffer_manager(),
+                block_manager.as_ref(),
+                self.ty.clone(),
+                segment_size,
+            )?,
+            None => ColumnSegment::create_transient(
+                self.io.buffer_manager(),
+                block_manager.as_ref(),
+                self.ty.clone(),
+                segment_size,
+            )?,
+        };
         self.allocation_size
             .fetch_add(segment_size as u64, Ordering::Relaxed);
         let node = Arc::new(segment);
@@ -2196,7 +2641,7 @@ impl ColumnData {
                 StoredBlocks::InMemory(blocks) if pointer.block_pointer.is_valid() => {
                     ColumnSegment::create_in_memory(
                         buffer_manager,
-                        Arc::clone(blocks.block(pointer.block_pointer.block_id)?),
+                        blocks.block(pointer.block_pointer.block_id)?,
                         pointer.block_pointer.offset as usize,
                         block_manager.block_size(),
                         self.ty.clone(),
@@ -2206,7 +2651,7 @@ impl ColumnData {
                         pointer
                             .overflow_blocks
                             .iter()
-                            .map(|&block| blocks.block(block).map(Arc::clone))
+                            .map(|&block| blocks.block(block))
                             .collect::<Result<_>>()?,
                     )?
                 }
@@ -2229,7 +2674,8 @@ impl ColumnData {
                                 pointer.compression,
                                 pointer.statistics.clone(),
                                 pointer.overflow_blocks.clone(),
-                            )?;
+                            )?
+                            .with_byte_size(pointer.byte_size);
                             pending = Some((handle.block_id(), offset));
                             segment
                         }
@@ -2243,7 +2689,8 @@ impl ColumnData {
                             pointer.compression,
                             pointer.statistics.clone(),
                             pointer.overflow_blocks.clone(),
-                        )?,
+                        )?
+                        .with_byte_size(pointer.byte_size),
                     }
                 }
                 _ => ColumnSegment::create_persistent(
@@ -2256,7 +2703,8 @@ impl ColumnData {
                     pointer.compression,
                     pointer.statistics.clone(),
                     pointer.overflow_blocks.clone(),
-                )?,
+                )?
+                .with_byte_size(pointer.byte_size),
             };
             if self.ty.id() == LogicalTypeId::Validity {
                 stats.merge_validity(&pointer.statistics);
@@ -2333,6 +2781,10 @@ impl ColumnData {
                         }
                         _ => variant.set_shredded_stats(layout_stats),
                     }
+                } else if validity.count() > 0 {
+                    // 2.0.1 leaves the state uninitialized, and merging these statistics
+                    // with those of shredded row groups then ignores this one's values.
+                    variant.mark_as_not_shredded();
                 }
             }
         }
@@ -2371,12 +2823,24 @@ impl ColumnData {
 
     /// Prepares appending to the column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<ColumnAppendState> {
+        self.initialize_append_in(None)
+    }
+
+    /// [`ColumnData::initialize_append`] for an append to a row group, whose small
+    /// transient segments come from `transient`.
+    pub(crate) fn initialize_append_in(
+        &self,
+        transient: Option<SharedSuballocation>,
+    ) -> Result<ColumnAppendState> {
         if matches!(self.kind, ColumnKind::Geometry { .. }) {
             // Row groups with shredded columns are never appended to
             // (`RowGroupCollection` starts a new row group).
             return Err(Error::internal("appending to a shredded GEOMETRY column"));
         }
-        let mut state = ColumnAppendState::default();
+        let mut state = ColumnAppendState {
+            transient,
+            ..ColumnAppendState::default()
+        };
         if !matches!(
             self.kind,
             ColumnKind::Struct { .. } | ColumnKind::Array { .. } | ColumnKind::Variant { .. }
@@ -2389,14 +2853,19 @@ impl ColumnData {
                 {
                     node
                 }
-                Some(node) => self.append_transient_segment(node.row_end())?,
-                None => self.append_transient_segment(0)?,
+                Some(node) => {
+                    self.append_transient_segment(node.row_end(), Some(&node.node), state.transient.as_ref())?
+                }
+                None => self.append_transient_segment(0, None, state.transient.as_ref())?,
             };
             state.segment_state = Some(current.node.init_append()?);
             state.current = Some(current);
         }
+        let transient = state.transient.clone();
         let mut push_child = |child: &Self| -> Result<()> {
-            state.child_appends.push(child.initialize_append()?);
+            state
+                .child_appends
+                .push(child.initialize_append_in(transient.clone())?);
             Ok(())
         };
         match &self.kind {
@@ -2425,13 +2894,26 @@ impl ColumnData {
         Ok(state)
     }
 
-    /// Appends `count` rows of `vector` to a top-level column, updating its statistics.
-    pub fn append(&self, state: &mut ColumnAppendState, vector: &Vector, count: usize) -> Result<()> {
+    /// Appends `count` rows of `vector` to a top-level column and merges their statistics
+    /// into the column's, returning them for the table's (`Append` with `FinalizeAppend`:
+    /// each append's statistics are merged once, so that sums such as
+    /// `total_string_length` count every row once).
+    pub fn append(
+        &self,
+        state: &mut ColumnAppendState,
+        vector: &Vector,
+        count: usize,
+    ) -> Result<BaseStatistics> {
         let stats = self.stats.as_ref().ok_or_else(|| {
             Error::internal("ColumnData::Append called on a column with a parent or without stats")
         })?;
-        let mut stats = stats.lock().unwrap_or_else(PoisonError::into_inner);
-        self.append_with_stats(&mut stats, state, vector, count)
+        let mut append_stats = BaseStatistics::create_empty(self.ty.clone());
+        self.append_with_stats(&mut append_stats, state, vector, count)?;
+        stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge(&append_stats);
+        Ok(append_stats)
     }
 
     /// Appends `count` rows of `vector`, merging into `stats` (the parent's statistics
@@ -2446,9 +2928,10 @@ impl ColumnData {
         if count == 0 {
             return Ok(());
         }
-        let flat;
+        let mut flat;
         let vector = if vector.kind() == VectorKind::Sequence || self.ty.is_nested() {
             flat = vector.flattened(count);
+            flat.propagate_nulls(count);
             &flat
         } else {
             vector
@@ -2549,13 +3032,22 @@ impl ColumnData {
                 .segment_state
                 .as_mut()
                 .ok_or_else(|| Error::internal("append without a segment append state"))?;
-            let copied = current.node.append(segment_state, vector, offset, remaining)?;
+            // The statistics of only these rows (`append_stats`): merging the segment's whole
+            // statistics again would count sums such as `total_string_length` twice.
+            let mut append_stats = BaseStatistics::create_empty(self.ty.clone());
+            let copied = current
+                .node
+                .append(segment_state, vector, offset, remaining, &mut append_stats)?;
             self.count.fetch_add(copied as u64, Ordering::AcqRel);
-            stats.merge(&current.node.statistics());
+            stats.merge(&append_stats);
             if copied == remaining {
                 return Ok(());
             }
-            let next = self.append_transient_segment(current.row_end())?;
+            let next = self.append_transient_segment(
+                current.row_end(),
+                Some(&current.node),
+                state.transient.as_ref(),
+            )?;
             state.segment_state = Some(next.node.init_append()?);
             state.current = Some(next);
             offset += copied;
@@ -2699,95 +3191,169 @@ impl ColumnData {
 
     /// The cumulative child end offset of list row `row` (`FetchListOffset`).
     fn fetch_list_offset(&self, row: u64) -> Result<u64> {
+        if row >= self.count() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                "Corrupted database: list offset row ID is out of range",
+            ));
+        }
         let (_, node) = self
             .segments
             .find(row)
             .ok_or_else(|| Error::internal("list offset out of range"))?;
         let mut result = Vector::flat(LogicalType::UBIGINT, 1);
         node.node.fetch_row(row - node.row_start, &mut result, 0)?;
-        Ok(result.values::<u64>()[0])
+        let offset = result.values::<u64>()[0];
+        if let ColumnKind::List { child, .. } = &self.kind {
+            validate_list_offset(offset, child.count())?;
+        }
+        Ok(offset)
     }
 
     // ----------------------------------------------------------------------------------
     // Fetches and updates
     // ----------------------------------------------------------------------------------
 
-    /// Reads row `row` (within the row group) with the updates visible to `transaction`
-    /// into `result[result_index]` (`FetchRow`).
-    pub fn fetch_row(
+    /// Reads the rows `rows` of a column without children besides its validity, with the
+    /// updates visible to `transaction`, into `result[result_index..]` (`FetchRow`).
+    fn fetch_single_rows(
         &self,
         transaction: TransactionData,
-        row: u64,
+        rows: &[u64],
         result: &mut Vector,
         result_index: usize,
     ) -> Result<()> {
-        if row > self.count() {
-            return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
+        let mut position = 0;
+        while let Some(&row) = rows.get(position) {
+            let Some((_, node)) = self.segments.find(row) else {
+                position += 1;
+                continue;
+            };
+            let end = node.row_start + node.node.count();
+            let same = rows[position..]
+                .iter()
+                .take_while(|&&row| row >= node.row_start && row < end);
+            let next = position + same.count().max(1);
+            node.node.fetch_rows(
+                node.row_start,
+                &rows[position..next],
+                result,
+                result_index + position,
+            )?;
+            position = next;
         }
-        match &self.kind {
-            ColumnKind::Validity | ColumnKind::Standard { .. } => {
-                if let Some((_, node)) = self.segments.find(row) {
-                    node.node.fetch_row(row - node.row_start, result, result_index)?;
-                }
-                if let Some(updates) = self.update_segment() {
-                    updates.fetch_row(transaction, row, result, result_index);
-                }
-                if let ColumnKind::Standard { validity } = &self.kind {
-                    validity.fetch_row(transaction, row, result, result_index)?;
-                }
-                Ok(())
-            }
-            ColumnKind::List { .. }
-            | ColumnKind::Struct { .. }
-            | ColumnKind::Array { .. }
-            | ColumnKind::Geometry { .. }
-            | ColumnKind::Variant { .. } => {
-                // Nested and shredded rows are materialised through a scan of their vector.
-                let vector_start = row / VECTOR_SIZE * VECTOR_SIZE;
-                let mut state = ColumnScanState::for_type(&self.ty);
-                self.initialize_scan_with_offset(&mut state, vector_start)?;
-                let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
-                let mut vector = Vector::flat(self.ty.clone(), count);
-                let vector_index = (vector_start / VECTOR_SIZE) as usize;
-                self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
-                let value: Value = vector.get_value((row - vector_start) as usize);
-                if result.row_capacity() <= result_index {
-                    result.resize(result_index + 1);
-                }
-                result.set_value(result_index, &value)
+        if let Some(updates) = self.update_segment() {
+            for (index, &row) in rows.iter().enumerate() {
+                updates.fetch_row(transaction, row, result, result_index + index)?;
             }
         }
+        if let ColumnKind::Standard { validity } = &self.kind {
+            validity.fetch_single_rows(transaction, rows, result, result_index)?;
+        }
+        Ok(())
     }
 
-    /// Reads row `row` of the part of the column `storage_index` names into
-    /// `result[result_index]` (`FetchRow` with a `StorageIndex`): a pushed-down extract is
-    /// read through a scan of the row's vector, like nested rows.
-    pub fn fetch_row_index(
+    /// Reads the rows `rows` of the part of the column `storage_index` names into
+    /// `result[result_index..]` (`FetchRows`). Nested rows and pushed-down extracts are read
+    /// through a scan of their vector, once for rows of a vector that follow each other; so
+    /// are many rows of a vector of any column.
+    pub fn fetch_rows(
         &self,
         transaction: TransactionData,
         storage_index: &StorageIndex,
-        row: u64,
+        rows: &[u64],
         result: &mut Vector,
         result_index: usize,
     ) -> Result<()> {
-        if !storage_index.pushdown_extract {
-            return self.fetch_row(transaction, row, result, result_index);
-        }
-        if row > self.count() {
+        if rows.iter().any(|&row| row >= self.count()) {
             return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
         }
-        let vector_start = row / VECTOR_SIZE * VECTOR_SIZE;
-        let mut state = ColumnScanState::initialize(&self.ty, storage_index, None)?;
+        let mut position = result_index;
+        for rows in rows.chunk_by(|row, next| row / VECTOR_SIZE == next / VECTOR_SIZE) {
+            let reads_vector = storage_index.pushdown_extract
+                || (rows.len() >= SCANNED_ROWS && self.scans_only_selected_strings());
+            match &self.kind {
+                ColumnKind::Validity | ColumnKind::Standard { .. } if !reads_vector => {
+                    self.fetch_single_rows(transaction, rows, result, position)?;
+                }
+                ColumnKind::Array { child, .. } if !reads_vector && !child.has_lists() => {
+                    for (index, &row) in rows.iter().enumerate() {
+                        if !self.fetch_array(row, result, position + index)? {
+                            let index = position + index;
+                            self.fetch_part_of_vector(transaction, storage_index, &[row], result, index)?;
+                        }
+                    }
+                }
+                _ => self.fetch_part_of_vector(transaction, storage_index, rows, result, position)?,
+            }
+            position += rows.len();
+        }
+        Ok(())
+    }
+
+    /// Whether a selection reads no other strings, which can be large
+    /// (see [`ColumnData::codec_select`]). True for columns without strings.
+    fn scans_only_selected_strings(&self) -> bool {
+        match &self.kind {
+            ColumnKind::Standard { validity } => {
+                self.ty.physical_type() != PhysicalType::Varchar
+                    || !(self.has_updates() || validity.has_updates())
+            }
+            _ => true,
+        }
+    }
+
+    /// Reads rows of one vector through a scan of it.
+    fn fetch_part_of_vector(
+        &self,
+        transaction: TransactionData,
+        storage_index: &StorageIndex,
+        rows: &[u64],
+        result: &mut Vector,
+        result_index: usize,
+    ) -> Result<()> {
+        let Some(&first) = rows.first() else {
+            return Ok(());
+        };
+        let vector_start = first / VECTOR_SIZE * VECTOR_SIZE;
+        let mut state = if storage_index.pushdown_extract {
+            ColumnScanState::initialize(&self.ty, storage_index, None)?
+        } else {
+            ColumnScanState::for_type(&self.ty)
+        };
         self.initialize_scan_with_offset(&mut state, vector_start)?;
+        state.keep_cached();
         let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
         let mut vector = Vector::flat(result.logical_type().clone(), count);
         let vector_index = (vector_start / VECTOR_SIZE) as usize;
-        self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
-        let value: Value = vector.get_value((row - vector_start) as usize);
-        if result.row_capacity() <= result_index {
-            result.resize(result_index + 1);
+        let length = rows.len();
+        let is_ascending = rows.is_sorted_by(|row, next| row < next);
+        let rows: Vec<u32> = rows.iter().map(|&row| (row - vector_start) as u32).collect();
+        let rows = if storage_index.pushdown_extract {
+            self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
+            SelectionVector::new(rows)
+        } else if is_ascending {
+            let selected = SelectionVector::new(rows);
+            self.select(transaction, vector_index, &mut state, &mut vector, &selected)?;
+            SelectionVector::incremental(length)
+        } else {
+            let mut ascending = rows.clone();
+            ascending.sort_unstable();
+            ascending.dedup();
+            let positions = rows
+                .iter()
+                .map(|&row| ascending.partition_point(|&other| other < row) as u32);
+            let positions = SelectionVector::new(positions.collect::<Vec<u32>>());
+            let selected = SelectionVector::new(ascending);
+            self.select(transaction, vector_index, &mut state, &mut vector, &selected)?;
+            positions
+        };
+        let rows = vector.slice(&rows).flattened(length);
+        let end = result_index + length;
+        if result.row_capacity() < end {
+            result.resize(end);
         }
-        result.set_value(result_index, &value)
+        copy_rows(&rows, 0, length, result, result_index)
     }
 
     /// The flat vector of this column containing row `row` (`Fetch` + `Flatten`), used as
@@ -2810,15 +3376,16 @@ impl ColumnData {
     /// Updates the sub-column at `column_path` (validity is child 0, struct fields
     /// follow) like [`ColumnData::update`] (`UpdateColumn`); the WAL logs updates per
     /// sub-column.
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         column_path: &[usize],
         update: &Vector,
         row_ids: &[i64],
         row_group_start: u64,
         registrations: &mut Vec<UpdateRegistration>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let Some((&first, rest)) = column_path.split_first() else {
             return self.update(transaction, update, row_ids, row_group_start, registrations);
         };
@@ -2854,14 +3421,15 @@ impl ColumnData {
     ///
     /// Appends every created transaction node to `registrations`, including changes
     /// before a later conflict. The caller must register these even on error.
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         update: &Vector,
         row_ids: &[i64],
         row_group_start: u64,
         registrations: &mut Vec<UpdateRegistration>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let Some(&first) = row_ids.first() else {
             return Ok(());
         };
@@ -2911,7 +3479,8 @@ impl ColumnData {
                     &mut validity_registrations,
                 )?;
                 registrations.extend(under_child(0, validity_registrations));
-                let flat_update = update.flattened(row_ids.len());
+                let mut flat_update = update.flattened(row_ids.len());
+                flat_update.propagate_nulls(row_ids.len());
                 let children = flat_update
                     .struct_children()
                     .ok_or_else(|| Error::internal("struct update with a non-struct vector"))?;
@@ -2942,7 +3511,7 @@ impl ColumnData {
 
     fn update_internal(
         &self,
-        transaction: TransactionData,
+        transaction: crate::transaction::UpdateContext<'_>,
         update: &Vector,
         row_ids: &[i64],
         base: &Vector,
@@ -2951,8 +3520,12 @@ impl ColumnData {
     ) -> Result<()> {
         let segment = {
             let mut updates = self.updates();
-            let segment =
-                Arc::clone(updates.get_or_insert_with(|| Arc::new(UpdateSegment::new(self.ty.clone()))));
+            let segment = Arc::clone(updates.get_or_insert_with(|| {
+                Arc::new(UpdateSegment::with_manager(
+                    self.ty.clone(),
+                    self.io.buffer_manager().clone(),
+                ))
+            }));
             self.has_update_segment.store(true, Ordering::Release);
             segment
         };
@@ -2976,6 +3549,7 @@ mod tests {
     use super::*;
     use crate::data_table::TableIoManager;
     use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
+    use roastedduck_types::Value;
 
     fn io() -> Arc<TableIoManager> {
         let buffer_manager = BufferManager::new(BufferManagerConfig::default()).unwrap();

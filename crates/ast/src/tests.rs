@@ -3,25 +3,24 @@
 
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::{JsonDeserializer, JsonOptions, JsonSerializer, write_json};
-use roastedduck_serde::{
-    DeserializeObject, SerializationCompatibility, SerializationOptions, SerializeObject,
-};
+use roastedduck_serde::{DeserializeObject, SerializationOptions, SerializeObject, StorageCompatibility};
 use roastedduck_types::{Value, expression_ids};
 
 use crate::{
-    AggregateHandling, CommonTableExpressionMap, ExpressionClass, ExpressionType, MacroFunction,
-    MacroFunctionKind, ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, ScalarMacroFunction,
-    SelectNode, SetOperationNode, SetOperationType, TableRef, TableRefKind,
+    AggregateHandling, AlterInfo, AlterInfoKind, CatalogEntryInfo, CatalogType, CommonTableExpressionMap,
+    ExpressionClass, ExpressionType, LogicalDependency, MacroFunction, MacroFunctionKind, OnEntryNotFound,
+    ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, ScalarMacroFunction, SelectNode,
+    SetCommentInfo, SetOperationNode, SetOperationType, TableRef, TableRefKind,
 };
 
-fn options(compatibility: SerializationCompatibility) -> SerializationOptions {
+fn options(compatibility: StorageCompatibility) -> SerializationOptions {
     SerializationOptions {
         compatibility,
         ..SerializationOptions::default()
     }
 }
 
-fn json<T: SerializeObject>(value: &T, compatibility: SerializationCompatibility) -> String {
+fn json<T: SerializeObject>(value: &T, compatibility: StorageCompatibility) -> String {
     let tree = JsonSerializer::serialize(value, JsonOptions::default(), options(compatibility)).unwrap();
     write_json(&tree, false)
 }
@@ -43,6 +42,7 @@ fn select_constant(value: i32) -> QueryNode {
                 sample: None,
                 query_location: None,
                 kind: TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -73,12 +73,13 @@ fn external_scan_ownership_survives_copies_without_changing_serialization() {
         query_location: None,
         external_dependency: crate::ExternalDependency::default(),
         kind: TableRefKind::Empty,
+        query_location_length: 0,
     };
-    let plain_json = json(&table, SerializationCompatibility::latest());
+    let plain_json = json(&table, StorageCompatibility::latest());
     table.external_dependency = crate::ExternalDependency::new(owner);
     let copied = table.clone();
     assert!(!copied.external_dependency.is_empty());
-    assert_eq!(json(&copied, SerializationCompatibility::latest()), plain_json);
+    assert_eq!(json(&copied, StorageCompatibility::latest()), plain_json);
     let decoded: TableRef = from_json(&plain_json);
     assert!(decoded.external_dependency.is_empty());
     assert_eq!(decoded, copied);
@@ -86,56 +87,6 @@ fn external_scan_ownership_survives_copies_without_changing_serialization() {
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     drop(copied);
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn retaining_external_scans_preserves_unbound_expressions_and_sampling() {
-    let mut original = crate::SelectStatement {
-        node: Box::new(select_constant(42)),
-        named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-    };
-    let sample = Some(Box::new(crate::SampleOptions {
-        sample_size: Value::integer(3),
-        is_percentage: false,
-        method: crate::SampleMethod::ReservoirSample,
-        seed: Some(1),
-        repeatable: true,
-    }));
-    let QueryNodeKind::Select(node) = &mut original.node.kind else {
-        panic!("Expected SELECT");
-    };
-    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef {
-        table_name: "external".into(),
-        schema_name: roastedduck_common::ByteString::default(),
-        catalog_name: roastedduck_common::ByteString::default(),
-        column_name_alias: Vec::new(),
-        at_clause: None,
-    }));
-    node.from_table.query_location = Some(9);
-    node.from_table.sample.clone_from(&sample);
-    let expressions = node.select_list.clone();
-    let mut bound = original.clone();
-    let QueryNodeKind::Select(node) = &mut bound.node.kind else {
-        panic!("Expected SELECT");
-    };
-    node.select_list = vec![ParsedExpression::constant(Value::integer(999))];
-    node.from_table.sample = None;
-    node.from_table.external_dependency = crate::ExternalDependency::new(std::sync::Arc::new(()));
-    node.from_table.kind = TableRefKind::Subquery(crate::SubqueryRef {
-        subquery: Box::new(crate::SelectStatement {
-            node: Box::new(select_constant(7)),
-            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-        }),
-        column_name_alias: Vec::new(),
-    });
-    crate::retain_external_replacements(&mut original, &mut bound);
-    let QueryNodeKind::Select(node) = &original.node.kind else {
-        panic!("Expected SELECT");
-    };
-    assert_eq!(node.select_list, expressions);
-    assert_eq!(node.from_table.sample, sample);
-    assert!(matches!(node.from_table.kind, TableRefKind::Subquery(_)));
-    assert!(!node.from_table.external_dependency.is_empty());
 }
 
 #[test]
@@ -172,10 +123,13 @@ fn set_operations_nest_for_old_versions_and_list_children_for_new_ones() {
             children: vec![select_constant(1), select_constant(2), select_constant(3)],
         }),
     };
-    let old = json(&union, SerializationCompatibility::default());
+    let old = json(
+        &union,
+        StorageCompatibility::from_version_name("v0.10.2").unwrap(),
+    );
     assert!(old.contains(r#""right":{"type":"SET_OPERATION_NODE""#), "{old}");
     assert!(!old.contains(r#""children""#), "{old}");
-    let new = json(&union, SerializationCompatibility::latest());
+    let new = json(&union, StorageCompatibility::latest());
     assert!(new.contains(r#""left":null,"right":null"#), "{new}");
     assert!(new.contains(r#""children":[{"type":"SELECT_NODE""#), "{new}");
 
@@ -186,9 +140,15 @@ fn set_operations_nest_for_old_versions_and_list_children_for_new_ones() {
         panic!("not a set operation")
     };
     assert_eq!(outer.children.len(), 2);
-    assert_eq!(json(&nested, SerializationCompatibility::default()), old);
+    assert_eq!(
+        json(
+            &nested,
+            StorageCompatibility::from_version_name("v0.10.2").unwrap()
+        ),
+        old
+    );
 
-    let bytes = BinarySerializer::serialize(&union, options(SerializationCompatibility::latest())).unwrap();
+    let bytes = BinarySerializer::serialize(&union, options(StorageCompatibility::latest())).unwrap();
     assert_eq!(
         BinaryDeserializer::deserialize::<QueryNode>(&bytes).unwrap(),
         union
@@ -220,13 +180,76 @@ fn macros_from_old_versions_list_default_parameters() {
         MacroFunctionKind::Scalar(ScalarMacroFunction { .. })
     ));
 
-    let old = json(&function, SerializationCompatibility::default());
+    let old = json(
+        &function,
+        StorageCompatibility::from_version_name("v0.10.2").unwrap(),
+    );
     assert!(old.contains(r#""parameters":[{"class":"COLUMN_REF","type":"COLUMN_REF","alias":"","query_location":18446744073709551615,"column_names":["a"]}]"#), "{old}");
     assert!(!old.contains(r#""types""#), "{old}");
-    let new = json(&function, SerializationCompatibility::latest());
+    let new = json(&function, StorageCompatibility::latest());
     assert!(new.contains(r#""column_names":["b"]"#), "{new}");
     assert!(
         new.contains(r#""types":[{"id":"UNKNOWN","type_info":null},{"id":"UNKNOWN","type_info":null}]"#),
         "{new}"
     );
+}
+
+#[test]
+fn alters_name_their_entry_with_a_qualified_name_from_v2_0_0() {
+    let alter = AlterInfo {
+        catalog: "w".into(),
+        schema: crate::SchemaKey::new("main"),
+        name: "t".into(),
+        if_not_found: OnEntryNotFound::ThrowException,
+        allow_internal: false,
+        kind: AlterInfoKind::SetComment(SetCommentInfo {
+            entry_catalog_type: CatalogType::TableEntry,
+            comment_value: Value::default(),
+        }),
+    };
+    let v1_5 = json(&alter, StorageCompatibility::from_version_name("v1.5.0").unwrap());
+    assert!(!v1_5.contains("qualified_name"), "{v1_5}");
+    let v2 = json(&alter, StorageCompatibility::from_version_name("v2.0.0").unwrap());
+    assert!(
+        v2.contains(
+            r#""allow_internal":false,"qualified_name":{"path":["w","main","t"]},"entry_catalog_type""#
+        ),
+        "{v2}"
+    );
+    assert_eq!(from_json::<AlterInfo>(&v2), alter);
+    // The path, not the legacy properties, names the entry.
+    let read: AlterInfo = from_json(&v2.replace(r#"["w","main","t"]"#, r#"["s","u"]"#));
+    assert_eq!(
+        (read.catalog, read.schema, read.name),
+        ("".into(), crate::SchemaKey::new("s"), "u".into())
+    );
+}
+
+#[test]
+fn dependencies_keep_their_flags_from_v2_0_0() {
+    let dependency = LogicalDependency {
+        entry: CatalogEntryInfo {
+            catalog_type: CatalogType::TableEntry,
+            schema: crate::SchemaKey::new("main"),
+            name: "t".into(),
+            table: roastedduck_common::ByteString::new(),
+        },
+        catalog: "w".into(),
+        // An index's dependency on its table (`DuckSchemaEntry::CreateIndex`).
+        flags: 0,
+    };
+    let v1_5 = json(
+        &dependency,
+        StorageCompatibility::from_version_name("v1.5.0").unwrap(),
+    );
+    assert!(!v1_5.contains("flags"), "{v1_5}");
+    let v2 = json(
+        &dependency,
+        StorageCompatibility::from_version_name("v2.0.0").unwrap(),
+    );
+    assert!(v2.ends_with(r#""catalog":"w","flags":{"value":0}}"#), "{v2}");
+    assert_eq!(from_json::<LogicalDependency>(&v2), dependency);
+    // Without flags a dependency is blocking.
+    let read: LogicalDependency = from_json(&v1_5);
+    assert_eq!(read.flags, LogicalDependency::BLOCKING);
 }

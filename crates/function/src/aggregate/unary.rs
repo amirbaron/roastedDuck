@@ -6,9 +6,13 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{NativeType, Sel, Vector, VectorKind};
+use roastedduck_types::{Gather, LogicalType, NativeType, Sel, Vector, VectorKind};
 
-use super::{AggregateInput, AggregateOps, StatePtr, set_nulls, state_mut};
+use super::state_export::no_state_export;
+use super::{
+    AggregateInput, AggregateOps, RunUpdate, StateExport, StateImport, StateLayout, StatePtr, StateRuns,
+    StateTypeInput, set_nulls, state_mut,
+};
 
 /// A single-argument aggregate written in safe Rust. NULL inputs are skipped.
 pub trait UnaryAggregate: Send + Sync + 'static {
@@ -29,6 +33,17 @@ pub trait UnaryAggregate: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Like [`UnaryAggregate::update_values`] for values that are not next to each other.
+    fn update_iter(state: &mut Self::State, values: impl Iterator<Item = Self::Input>) -> Result<()> {
+        for value in values {
+            Self::update(state, value)?;
+        }
+        Ok(())
+    }
+
+    /// When a grouped aggregate gathers the rows of a group for [`UnaryAggregate::update_iter`].
+    const RUN_UPDATE: RunUpdate = RunUpdate::FewGroups;
+
     /// Adds `value` `count` times; override when that can be done in O(1).
     fn update_repeated(state: &mut Self::State, value: Self::Input, count: usize) -> Result<()> {
         for _ in 0..count {
@@ -46,6 +61,92 @@ pub trait UnaryAggregate: Send + Sync + 'static {
     fn finalize_with(state: &Self::State, _input: AggregateInput<'_>) -> Result<Option<Self::Output>> {
         Self::finalize(state)
     }
+
+    /// DuckDB 2.0.1's specialized `RepeatedCombine`: merges `source` into `target` `count`
+    /// times; `None` when the aggregate has none.
+    fn combine_repeated(_source: &Self::State, _target: &mut Self::State, _count: u64) -> Option<Result<()>> {
+        None
+    }
+
+    /// DuckDB 2.0.1's state type (`get_state_type`); `None` when the state cannot be
+    /// exported. See [`crate::aggregate::state_export`].
+    fn state_type(_input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        None
+    }
+
+    /// Writes the states as values of the state type into `result`.
+    fn export_states(_states: &StateExport<'_, Self::State>, _result: &mut Vector) -> Result<()> {
+        Err(no_state_export())
+    }
+
+    /// Loads values of the state type into initialised states.
+    fn import_states(_states: &mut StateImport<'_, Self::State>, _values: &Vector) -> Result<()> {
+        Err(no_state_export())
+    }
+}
+
+/// Implements the state export methods of an [`crate::aggregate::Aggregate`] whose state
+/// is a primitive value (DuckDB's `HasPrimitiveLogicalType` states, exported as their
+/// `PrimitiveToLogicalType`).
+#[macro_export]
+macro_rules! typed_primitive_state {
+    ($state:ty) => {
+        fn state_type(
+            &self,
+            _: &$crate::aggregate::StateTypeInput<'_>,
+        ) -> Option<$crate::aggregate::StateLayout> {
+            Some($crate::aggregate::StateLayout::new(
+                <$state as $crate::aggregate::StateScalar>::LOGICAL_TYPE,
+            ))
+        }
+
+        fn export_states(
+            &self,
+            states: &$crate::aggregate::StateExport<'_, $state>,
+            _: $crate::aggregate::AggregateInput<'_>,
+            result: &mut roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            states.write(result, |state| *state);
+            Ok(())
+        }
+
+        fn import_states(
+            &self,
+            states: &mut $crate::aggregate::StateImport<'_, $state>,
+            _: $crate::aggregate::AggregateInput<'_>,
+            values: &roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            states.read(values, |state, value| *state = value);
+            Ok(())
+        }
+    };
+}
+
+/// Implements the state export methods of [`UnaryAggregate`] or [`BinaryAggregate`]
+/// through the state's [`crate::aggregate::ExportableState`].
+#[macro_export]
+macro_rules! exportable_state {
+    () => {
+        fn state_type(
+            input: &$crate::aggregate::StateTypeInput<'_>,
+        ) -> Option<roastedduck_types::LogicalType> {
+            Some(<Self::State as $crate::aggregate::ExportableState>::state_type(input))
+        }
+
+        fn export_states(
+            states: &$crate::aggregate::StateExport<'_, Self::State>,
+            result: &mut roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            $crate::aggregate::ExportableState::export(states, result)
+        }
+
+        fn import_states(
+            states: &mut $crate::aggregate::StateImport<'_, Self::State>,
+            values: &roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            $crate::aggregate::ExportableState::import(states, values)
+        }
+    };
 }
 
 /// Adapts a [`UnaryAggregate`] to [`AggregateOps`].
@@ -61,6 +162,17 @@ impl<A> fmt::Debug for Unary<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(std::any::type_name::<A>())
     }
+}
+
+/// Adds `value(row)` for the rows of every run.
+fn update_runs<A: UnaryAggregate>(runs: StateRuns<'_>, value: impl Fn(usize) -> A::Input) -> Result<()> {
+    for (state, rows) in runs.iter() {
+        // SAFETY: per the contract of `AggregateOps::update_runs` the state is initialised and
+        // exclusive.
+        let state = unsafe { state_mut::<A::State>(state) };
+        A::update_iter(state, rows.iter().map(|&row| value(row as usize)))?;
+    }
+    Ok(())
 }
 
 impl<A: UnaryAggregate> AggregateOps for Unary<A> {
@@ -84,6 +196,8 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         states: &[StatePtr],
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, || count);
+        let inputs: &[Vector] = &flat;
         let values = inputs[0].unified::<A::Input>();
         let states = &states[..count];
         if values.validity.is_all_valid() {
@@ -142,59 +256,37 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         Ok(())
     }
 
-    fn supports_update_selection(&self) -> bool {
-        true
+    fn run_update(&self) -> RunUpdate {
+        A::RUN_UPDATE
     }
 
-    unsafe fn update_selection(
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         _: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
-        // SAFETY: per the trait contract the state is initialised and exclusive.
-        let state = unsafe { state_mut::<A::State>(state) };
-        let values = inputs[0].unified::<A::Input>();
-        // The same `A::update` calls as `update` makes for these rows, in the same order
-        // (no `update_repeated`, which may round differently).
-        if values.validity.is_all_valid() {
-            match values.sel {
-                // Unchecked reads, so the loop has no panic path and the state can stay
-                // in registers.
-                Sel::Identity => {
-                    for &row in sel {
-                        // SAFETY: `row` is a row of the flat input (the caller's contract).
-                        A::update(state, unsafe { *values.values.get_unchecked(row as usize) })?;
-                    }
-                }
-                Sel::Constant => {
-                    let value = values.values[0];
-                    for _ in sel {
-                        A::update(state, value)?;
-                    }
-                }
-                Sel::Indices(indices) => {
-                    for &row in sel {
-                        // SAFETY: `row` is a row of the input, whose selection maps it to
-                        // a slot of its data.
-                        let value = unsafe {
-                            *values
-                                .values
-                                .get_unchecked(*indices.get_unchecked(row as usize) as usize)
-                        };
-                        A::update(state, value)?;
-                    }
-                }
+        let flat = super::flat_inputs(inputs, || runs.count());
+        let values = flat[0].unified::<A::Input>();
+        if !values.validity.is_all_valid() {
+            for (state, rows) in runs.iter() {
+                // SAFETY: per the trait contract the state is initialised and exclusive.
+                let state = unsafe { state_mut::<A::State>(state) };
+                A::update_iter(state, rows.iter().filter_map(|&row| values.get(row as usize)))?;
             }
             return Ok(());
         }
-        for &row in sel {
-            if let Some(value) = values.get(row as usize) {
-                A::update(state, value)?;
-            }
+        match values.sel {
+            // SAFETY: the runs hold rows of the flat input (the caller's contract).
+            Sel::Identity => update_runs::<A>(runs, |row| unsafe { *values.values.get_unchecked(row) }),
+            // Not `update_repeated`, which may round differently.
+            Sel::Constant => update_runs::<A>(runs, |_| values.values[0]),
+            Sel::Indices(slots) => update_runs::<A>(runs, |row| {
+                // SAFETY: the runs hold rows of the input, whose selection maps them to slots of
+                // its data.
+                unsafe { *values.values.get_unchecked(*slots.get_unchecked(row) as usize) }
+            }),
         }
-        Ok(())
     }
 
     unsafe fn simple_update(
@@ -204,6 +296,8 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         state: StatePtr,
         count: usize,
     ) -> Result<()> {
+        let flat = super::flat_inputs(inputs, || count);
+        let inputs: &[Vector] = &flat;
         // SAFETY: per the trait contract the state is initialised and exclusive.
         let state = unsafe { state_mut::<A::State>(state) };
         let input = &inputs[0];
@@ -215,27 +309,23 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         }
         let values = input.unified::<A::Input>();
         if values.validity.is_all_valid() {
-            if let Sel::Identity = values.sel {
-                A::update_values(state, &values.values[..count])?;
-            } else {
-                for row in 0..count {
-                    A::update(state, values.values[values.slot(row)])?;
+            return match values.sel {
+                Sel::Indices(indices) => {
+                    A::update_iter(state, Gather::new(values.values, &indices[..count]).iter())
                 }
-            }
-            return Ok(());
+                Sel::Constant => A::update_repeated(state, values.values[0], count),
+                Sel::Identity => A::update_values(state, &values.values[..count]),
+            };
         }
         if let (Sel::Identity, Some(words)) = (values.sel, values.validity.words()) {
-            // Flat with NULLs: 64 rows per validity word.
+            // Flat with NULLs: 64 rows per validity word, whose values that are not NULL are moved
+            // together, because a branch per row costs more than the copy.
             for (block, rows) in values.values[..count].chunks(64).enumerate() {
                 let word = words.get(block).copied().unwrap_or(u64::MAX);
                 if word == u64::MAX {
                     A::update_values(state, rows)?;
                 } else if word != 0 {
-                    for (bit, &value) in rows.iter().enumerate() {
-                        if word >> bit & 1 == 1 {
-                            A::update(state, value)?;
-                        }
-                    }
+                    A::update_values(state, valid_values(rows, word, &mut [rows[0]; 64]))?;
                 }
             }
             return Ok(());
@@ -284,6 +374,53 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
     }
+
+    unsafe fn combine_repeated(
+        &self,
+        source: StatePtr,
+        target: StatePtr,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        // SAFETY: per the trait contract; source and target are distinct states.
+        let (source, target) = unsafe { (state_mut::<A::State>(source), state_mut::<A::State>(target)) };
+        A::combine_repeated(source, target, count)
+    }
+
+    fn state_type(&self, input: &StateTypeInput<'_>) -> Option<StateLayout> {
+        A::state_type(input).map(StateLayout::new)
+    }
+
+    unsafe fn export_states(
+        &self,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        // SAFETY: per the trait contract the states are initialised and exclusive.
+        A::export_states(&unsafe { StateExport::new(states, offset) }, result)
+    }
+
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        _: AggregateInput<'_>,
+    ) -> Result<()> {
+        // SAFETY: per the trait contract the states are initialised, distinct and exclusive.
+        A::import_states(&mut unsafe { StateImport::new(states, values) }, values)
+    }
+}
+
+/// The rows whose bit in `word` is set, moved together at the start of `target`.
+fn valid_values<'a, T: Copy>(rows: &[T], word: u64, target: &'a mut [T; 64]) -> &'a [T] {
+    let mut count = 0;
+    for (bit, &value) in rows.iter().enumerate() {
+        target[count % 64] = value;
+        count += (word >> bit & 1) as usize;
+    }
+    &target[..count]
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet, Stability};
 use roastedduck_types::{DataChunk, Interval, ListEntry, LogicalType, Timestamp, Vector, VectorKind};
 
 use crate::icu_dateadd::add;
@@ -148,7 +148,7 @@ fn list_range_set(name: &str, inclusive_bound: bool) -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// `ICUListRange::AddICUListRangeFunction`: `range` and `generate_series` (inclusive

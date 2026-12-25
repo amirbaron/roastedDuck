@@ -1,5 +1,5 @@
 //! A port of DuckDB's sqllogictest runner (`test/sqlite/`) that drives both the Rust engine
-//! (`roastedduck`) and the C++ DuckDB 1.5.6 oracle, plus the tooling to run the corpus at scale.
+//! (`roastedduck`) and the C++ DuckDB 2.0.1 oracle, plus the tooling to run the corpus at scale.
 //!
 //! - [`parser`]: line-level record parsing (`sqllogic_parser.cpp`).
 //! - [`commands`]: executable records (`sqllogic_command.hpp`).
@@ -8,10 +8,10 @@
 //! - [`backend`]: the [`backend::Engine`] trait with the Rust and C++ implementations.
 //! - [`harness`]: parallel, crash-isolated runs; [`report`] and [`ratchet`] consume the results.
 //!
-//! Typical use (`$DUCKDB_REF` is the DuckDB 1.5.6 source tree with a release build):
+//! Typical use (`$DUCKDB_REF` is the DuckDB 2.0.1 source tree with a release build):
 //!
 //! ```text
-//! tools/oracle-shim/build.sh $DUCKDB_REF                  # target/oracle-shim/libslt_oracle.*
+//! tools/oracle-shim/build.sh $DUCKDB_REF                  # $CARGO_TARGET_DIR/oracle-shim/libslt_oracle.*
 //! slt run --engine cpp  --out cpp.jsonl  $DUCKDB_REF/test # C++ oracle
 //! slt run --engine rust --out rust.jsonl $DUCKDB_REF/test # roastedduck
 //! slt run --engine unittest --out ref.jsonl $DUCKDB_REF/test   # DuckDB's own runner

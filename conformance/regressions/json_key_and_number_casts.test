@@ -1,0 +1,35 @@
+# name: conformance/regressions/json_key_and_number_casts.test
+# description: Case folding in inferred structs, duplicate converted map keys and exact decimal tokens.
+# group: [regressions]
+
+require json
+
+query I
+SELECT TRY_CAST(v AS MAP(INTEGER, VARCHAR)) FROM
+(VALUES (1,'{"1":"a","2":"b"}'::JSON),(2,'{"01":"a","1":"b"}'::JSON),(3,'{"bad":"x"}'::JSON),(4,'{"3":"c"}'::JSON))
+t(i,v) ORDER BY i;
+----
+{1=a, 2=b}
+NULL
+NULL
+{3=c}
+
+statement ok
+COPY (SELECT * FROM (VALUES
+('{"First":{"Id":1},"v":12345678901234.567890123456789012,"x":1.50}'),
+('{"FIRST":{"ID":2},"v":-0.000000000000000001,"x":2.00}')) t(line))
+TO '{TEST_DIR}/json_case.ndjson' (FORMAT CSV, HEADER false, QUOTE '', ESCAPE '');
+
+query III
+SELECT "First".id, v, x FROM read_json('{TEST_DIR}/json_case.ndjson',
+    columns={'First':'STRUCT(id INT)', 'v':'DECIMAL(38,18)', 'x':'JSON'}, case_insensitive_keys=true)
+ORDER BY 1;
+----
+1	12345678901234.567890123456789012	1.5
+2	-0.000000000000000001	2.0
+
+query I
+SELECT "first".id FROM read_json('{TEST_DIR}/json_case.ndjson', case_insensitive_keys=true) ORDER BY 1;
+----
+1
+2

@@ -3,13 +3,13 @@
 //! Segment layout: an 8-byte header with the offset of the run lengths, the run values
 //! (`T`) and, at that (8-byte aligned) offset, one `u16` length per run.
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::primitive::{
-    Primitive, align8, align8_floor, corrupt, load, result_bytes, unified_values, update_numeric_stats,
-    write_values,
+    Primitive, align8, align8_floor, result_bytes, unified_values, update_numeric_stats, write_values,
 };
+use super::segment_reader::{SegmentReader, data_corruption};
 use super::{Analyzer, CodecScan, CompressionInfo, CompressionType, Compressor, SegmentScan, Sequential};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::BaseStatistics;
@@ -24,22 +24,149 @@ pub(crate) type RleCount = u16;
 /// (`RLEConstants::RLE_HEADER_SIZE`).
 pub(crate) const RLE_HEADER_SIZE: usize = 8;
 
-/// The scan state of an RLE segment (DuckDB's `RLEScanState`).
+/// `ThrowRLE*` of 2.0.1's `rle.cpp`.
+fn count_offset_invalid() -> Error {
+    data_corruption("Corrupted RLE segment: rle_count_offset is corrupted")
+}
+
+fn run_count_array_exhausted() -> Error {
+    data_corruption("Corrupted RLE segment: run counts do not cover the segment row count")
+}
+
+fn run_count_exceeds_remaining(run_count: RleCount, remaining: usize) -> Error {
+    data_corruption(format!(
+        "Corrupted RLE segment: run count {run_count} exceeds the remaining row count {remaining}"
+    ))
+}
+
+/// The scan state of an RLE segment (DuckDB's `RLEScanState` with its `SegmentLayout`).
 #[derive(Debug)]
 pub(crate) struct RleScanState<T> {
     data: PersistentData,
-    /// The run being read.
-    entry_pos: usize,
-    /// How many rows of the run were read.
-    position_in_entry: usize,
     /// The offset of the run lengths (`rle_count_offset`).
     rle_count_offset: usize,
-    /// The number of run lengths that fit between the offset and the end of the block.
-    max_entry_pos: usize,
+    /// Number of value/run-count pairs that fit in both segment regions (`entry_capacity`).
+    entry_capacity: usize,
+    position: RunPosition,
     /// For the filter last evaluated (by address): which runs pass it, and how many
     /// (DuckDB's `matching_runs` / `matching_run_count`).
     matching_runs: Option<MatchingRuns>,
     _marker: std::marker::PhantomData<T>,
+}
+
+/// How far a segment's runs were validated and read.
+#[derive(Clone, Copy, Debug)]
+struct RunPosition {
+    /// Number of run counts already validated against the segment row count.
+    validated_entry_count: usize,
+    /// Segment rows not yet covered by validated run counts.
+    unvalidated_row_count: usize,
+    /// The run being read.
+    entry_pos: usize,
+    /// How many rows of the run were read.
+    position_in_entry: usize,
+}
+
+/// The runs of a segment, read from `at` on. A scan works on this copy of its position and
+/// stores it back, so that the position can stay in registers while short runs are read.
+struct Runs<'a, T> {
+    values: &'a [u8],
+    counts: &'a [[u8; size_of::<RleCount>()]],
+    at: RunPosition,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: Primitive> Runs<'_, T> {
+    /// `SegmentLayout::ValidateThrough`: validates the next run count.
+    #[inline]
+    fn validate_next(&mut self) -> Result<()> {
+        let run_count = self
+            .counts
+            .get(self.at.validated_entry_count)
+            .map(|&raw| RleCount::from_le_bytes(raw))
+            .ok_or_else(run_count_array_exhausted)?;
+        self.at.unvalidated_row_count = self
+            .at
+            .unvalidated_row_count
+            .checked_sub(usize::from(run_count))
+            .ok_or_else(|| run_count_exceeds_remaining(run_count, self.at.unvalidated_row_count))?;
+        self.at.validated_entry_count += 1;
+        Ok(())
+    }
+
+    /// `ValidateAllRuns`: the number of runs covering the segment.
+    fn validate_all(&mut self) -> Result<usize> {
+        while self.at.unvalidated_row_count > 0 {
+            self.validate_next()?;
+        }
+        Ok(self.at.validated_entry_count)
+    }
+
+    /// `ValidateAndGetCurrentRun`: the value and the length of the current run, past empty runs.
+    #[inline]
+    fn current(&mut self) -> Result<(T, usize)> {
+        loop {
+            while self.at.validated_entry_count <= self.at.entry_pos {
+                self.validate_next()?;
+            }
+            let entry = self.at.entry_pos;
+            let run_count = RleCount::from_le_bytes(self.counts[entry]);
+            if run_count != 0 {
+                let value = T::load(&self.values[entry * T::SIZE..(entry + 1) * T::SIZE]);
+                return Ok((value, usize::from(run_count)));
+            }
+            self.forward();
+        }
+    }
+
+    /// `ForwardToNextRun`; [`Self::current`] fails when there is none.
+    #[inline]
+    fn forward(&mut self) {
+        self.at.entry_pos += 1;
+        self.at.position_in_entry = 0;
+    }
+
+    /// Reads the current run up to `limit` rows: its value and the number of rows.
+    #[inline]
+    fn take(&mut self, limit: usize) -> Result<(T, usize)> {
+        let (value, run_length) = self.current()?;
+        let run_count = run_length - self.at.position_in_entry;
+        if run_count > limit {
+            self.at.position_in_entry += limit;
+            return Ok((value, limit));
+        }
+        self.forward();
+        Ok((value, run_count))
+    }
+
+    /// `SkipInternal`.
+    fn skip(&mut self, mut skip_count: usize) -> Result<()> {
+        while skip_count > 0 {
+            skip_count -= self.take(skip_count)?.1;
+        }
+        Ok(())
+    }
+}
+
+/// Writes `value` to the first `count` slots of `target`. Runs are often short, so while there
+/// is room a fixed number of slots is written, up to 7 past `count`: a scan calls this from the
+/// first run to the last one, and the next run overwrites them.
+#[inline]
+fn fill_run<T: Primitive>(target: &mut [u8], value: T, count: usize) {
+    const FIXED: usize = 8;
+    let mut written = 0;
+    if let Some(head) = target.get_mut(..FIXED * T::SIZE) {
+        for slot in head.chunks_exact_mut(T::SIZE) {
+            value.store(slot);
+        }
+        if count <= FIXED {
+            return;
+        }
+        written = FIXED;
+    }
+    for slot in target[written * T::SIZE..count * T::SIZE].chunks_exact_mut(T::SIZE) {
+        value.store(slot);
+    }
 }
 
 /// Which runs of a segment pass a filter.
@@ -52,19 +179,29 @@ struct MatchingRuns {
 }
 
 impl<T: Primitive> RleScanState<T> {
-    /// Evaluates `filter` on every run value once per segment.
+    /// The segment's runs from the current position on.
+    fn runs(&self) -> Runs<'_, T> {
+        let bytes = self.data.bytes();
+        let counts = bytes[self.rle_count_offset..]
+            .as_chunks::<{ size_of::<RleCount>() }>()
+            .0;
+        Runs {
+            values: &bytes[RLE_HEADER_SIZE..RLE_HEADER_SIZE + self.entry_capacity * T::SIZE],
+            counts: &counts[..self.entry_capacity],
+            at: self.position,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Evaluates `filter` on every run value once per segment (the first part of `RLEFilter`).
     fn matching_runs(&mut self, segment: &ColumnSegment, filter: &TableFilter) -> Result<&MatchingRuns> {
         let key = std::ptr::from_ref(filter) as usize;
         if self.matching_runs.as_ref().is_none_or(|m| m.filter != key) {
-            // Like DuckDB, the values up to the (aligned) run length offset: padding values
-            // can only make a run look like a match, never hide one.
-            let total = (self.rle_count_offset - RLE_HEADER_SIZE) / T::SIZE;
+            let mut runs = self.runs();
+            let total = runs.validate_all()?;
+            self.position = runs.at;
             let mut values = Vector::flat(segment.logical_type().clone(), total.max(1));
-            let stored = self
-                .data
-                .bytes()
-                .get(RLE_HEADER_SIZE..RLE_HEADER_SIZE + total * T::SIZE)
-                .ok_or_else(|| corrupt("Corrupted RLE segment"))?;
+            let stored = &self.data.bytes()[RLE_HEADER_SIZE..RLE_HEADER_SIZE + total * T::SIZE];
             result_bytes::<T>(&mut values, 0, total)?.copy_from_slice(stored);
             let mut sel: Vec<u32> = (0..total as u32).collect();
             filter.select(&values, total, &mut sel)?;
@@ -80,113 +217,37 @@ impl<T: Primitive> RleScanState<T> {
         }
         self.matching_runs
             .as_ref()
-            .ok_or_else(|| corrupt("RLE filter state missing"))
-    }
-
-    /// The length of run `entry`.
-    #[inline]
-    fn run_length(&self, entry: usize) -> Result<usize> {
-        let length: RleCount = load(
-            self.data.bytes(),
-            self.rle_count_offset + entry * size_of::<RleCount>(),
-        )?;
-        Ok(usize::from(length))
-    }
-
-    /// The value of run `entry`.
-    #[inline]
-    fn run_value(&self, entry: usize) -> Result<T> {
-        load(self.data.bytes(), RLE_HEADER_SIZE + entry * T::SIZE)
-    }
-
-    /// `ForwardToNextRun`.
-    fn forward_to_next_run(&mut self) -> Result<()> {
-        self.entry_pos += 1;
-        if self.entry_pos > self.max_entry_pos {
-            return Err(corrupt(
-                "Corrupted RLE segment: index_pointer[entry_pos] would reach outside of the blocks memory",
-            ));
-        }
-        self.position_in_entry = 0;
-        Ok(())
-    }
-
-    /// `SkipInternal`: walks the run lengths, which are read from the pinned block
-    /// directly rather than one checked load per run.
-    fn skip_internal(&mut self, mut skip_count: usize) -> Result<()> {
-        if skip_count == 0 {
-            return Ok(());
-        }
-        let lengths = self
-            .data
-            .bytes()
-            .get(self.rle_count_offset..)
-            .ok_or_else(|| corrupt("Corrupted RLE segment"))?;
-        let (lengths, _) = lengths.as_chunks::<{ size_of::<RleCount>() }>();
-        let mut entry = self.entry_pos;
-        let mut position = self.position_in_entry;
-        loop {
-            let run_end = usize::from(RleCount::from_le_bytes(
-                *lengths
-                    .get(entry)
-                    .ok_or_else(|| corrupt("Corrupted RLE segment"))?,
-            ));
-            let remaining = run_end.saturating_sub(position);
-            if skip_count < remaining {
-                position += skip_count;
-                break;
-            }
-            // The run is exhausted: `ForwardToNextRun`.
-            skip_count -= remaining;
-            entry += 1;
-            position = 0;
-            if entry > self.max_entry_pos {
-                return Err(corrupt(
-                    "Corrupted RLE segment: index_pointer[entry_pos] would reach outside of the blocks memory",
-                ));
-            }
-            if skip_count == 0 {
-                break;
-            }
-        }
-        self.entry_pos = entry;
-        self.position_in_entry = position;
-        Ok(())
+            .ok_or_else(|| Error::internal("RLE filter state missing"))
     }
 }
 
 impl<T: Primitive> CodecScan for RleScanState<T> {
+    /// `RLEInitScan` / `ReadSegmentLayout`.
     fn init(segment: &ColumnSegment) -> Result<Self> {
         let data = segment.pin_persistent()?;
-        let offset: u64 = load(data.bytes(), 0)?;
-        let rle_count_offset = u32::try_from(offset).map_err(|_| corrupt("Corrupted RLE segment"))? as usize;
-        let block_size = segment.block_size();
-        let block_offset = segment.block_offset();
-        if rle_count_offset < RLE_HEADER_SIZE {
-            return Err(corrupt(
-                "Corrupted RLE segment: rle_count_offset is smaller than the header size. The index_pointer would \
-                 point into the region reserved for the header data",
-            ));
-        }
-        if block_offset + rle_count_offset > block_size {
-            return Err(corrupt(
-                "Corrupted RLE segment: rle_count_offset exceeds the block size. The index_pointer would start \
-                 outside of the segment",
-            ));
-        }
-        let max_entry_pos = (block_size - block_offset - rle_count_offset) / size_of::<RleCount>();
-        if rle_count_offset > (RLE_HEADER_SIZE + max_entry_pos * T::SIZE).next_multiple_of(8) {
-            return Err(corrupt(
-                "Corrupted RLE segment: rle_count_offset has more values than fit in the segment. \
-                 index_pointer[entry_pos] would reach outside of the segment",
-            ));
-        }
+        let (rle_count_offset, entry_capacity) = {
+            let mut reader = SegmentReader::from_segment(data.bytes(), segment, "RLE segment")?;
+            let rle_count_offset = reader.read::<u64>()?;
+            if rle_count_offset < RLE_HEADER_SIZE as u64 || rle_count_offset > reader.size() as u64 {
+                return Err(count_offset_invalid());
+            }
+            let rle_count_offset = rle_count_offset as usize;
+            let value_capacity = (rle_count_offset - RLE_HEADER_SIZE) / T::SIZE;
+            let count_capacity = (reader.size() - rle_count_offset) / size_of::<RleCount>();
+            reader.get_array::<T>(RLE_HEADER_SIZE, value_capacity)?;
+            reader.get_array::<RleCount>(rle_count_offset, count_capacity)?;
+            (rle_count_offset, value_capacity.min(count_capacity))
+        };
         Ok(Self {
             data,
-            entry_pos: 0,
-            position_in_entry: 0,
             rle_count_offset,
-            max_entry_pos,
+            entry_capacity,
+            position: RunPosition {
+                validated_entry_count: 0,
+                unvalidated_row_count: segment.count() as usize,
+                entry_pos: 0,
+                position_in_entry: 0,
+            },
             matching_runs: None,
             _marker: std::marker::PhantomData,
         })
@@ -208,35 +269,33 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         filter: &TableFilter,
     ) -> Result<()> {
         self.matching_runs(segment, filter)?;
-        let matching = std::mem::take(&mut self.matching_runs);
-        let runs = matching.as_ref().map_or(&[][..], |m| m.runs.as_slice());
+        let matching = self
+            .matching_runs
+            .as_ref()
+            .map_or(&[][..], |matching| matching.runs.as_slice());
+        let mut runs = self.runs();
         sel.clear();
         let target = result_bytes::<T>(result, 0, count)?;
         let mut row = 0;
         while row < count {
-            let run_end = self.run_length(self.entry_pos)?;
-            let run_count = run_end.saturating_sub(self.position_in_entry);
-            let take = run_count.min(count - row);
-            if runs.get(self.entry_pos).copied().unwrap_or(true) {
-                let value = self.run_value(self.entry_pos)?;
-                for slot in target[row * T::SIZE..(row + take) * T::SIZE].chunks_exact_mut(T::SIZE) {
-                    value.store(slot);
-                }
-                sel.extend(row as u32..(row + take) as u32);
+            let (value, _) = runs.current()?;
+            let matches = matching.get(runs.at.entry_pos).copied().unwrap_or(false);
+            let (_, taken) = runs.take(count - row)?;
+            if matches {
+                fill_run(&mut target[row * T::SIZE..], value, taken);
+                sel.extend(row as u32..(row + taken) as u32);
             }
-            row += take;
-            if take == run_count {
-                self.forward_to_next_run()?;
-            } else {
-                self.position_in_entry += take;
-            }
+            row += taken;
         }
-        self.matching_runs = matching;
+        self.position = runs.at;
         Ok(())
     }
 
     fn skip(&mut self, _segment: &ColumnSegment, count: usize) -> Result<()> {
-        self.skip_internal(count)
+        let mut runs = self.runs();
+        runs.skip(count)?;
+        self.position = runs.at;
+        Ok(())
     }
 
     /// `CanEmitConstantVector` + `RLEScanConstant`: a whole vector inside one run is a
@@ -245,17 +304,16 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         if count != roastedduck_common::STANDARD_VECTOR_SIZE {
             return Ok(None);
         }
-        let run_length = self.run_length(self.entry_pos)?;
-        if run_length.saturating_sub(self.position_in_entry) < count {
+        let mut runs = self.runs();
+        let (value, run_length) = runs.current()?;
+        if run_length - runs.at.position_in_entry < count {
             return Ok(None);
         }
+        runs.skip(count)?;
+        self.position = runs.at;
         let mut result = Vector::flat(segment.logical_type().clone(), 1);
-        write_values(&mut result, 0, &[self.run_value(self.entry_pos)?])?;
+        write_values(&mut result, 0, &[value])?;
         result.make_constant();
-        self.position_in_entry += count;
-        if self.position_in_entry >= run_length {
-            self.forward_to_next_run()?;
-        }
         Ok(Some(result))
     }
 
@@ -267,25 +325,14 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
-        // The target is taken once: runs are often short.
+        let mut runs = self.runs();
         let mut target = result_bytes::<T>(result, result_offset, count)?;
         while !target.is_empty() {
-            let run_end = self.run_length(self.entry_pos)?;
-            let run_count = run_end.saturating_sub(self.position_in_entry);
-            let remaining = target.len() / T::SIZE;
-            let element = self.run_value(self.entry_pos)?;
-            let take = run_count.min(remaining);
-            let (run, rest) = target.split_at_mut(take * T::SIZE);
-            for slot in run.chunks_exact_mut(T::SIZE) {
-                element.store(slot);
-            }
-            target = rest;
-            if run_count > remaining {
-                self.position_in_entry += remaining;
-                break;
-            }
-            self.forward_to_next_run()?;
+            let (value, taken) = runs.take(target.len() / T::SIZE)?;
+            fill_run(target, value, taken);
+            target = &mut target[taken * T::SIZE..];
         }
+        self.position = runs.at;
         Ok(())
     }
 
@@ -300,26 +347,30 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         sel: &[u32],
     ) -> Result<()> {
         let target = result_bytes::<T>(result, 0, count)?;
-        let mut row = 0;
-        let mut selected = sel.iter().map(|&row| row as usize).peekable();
-        while row < count {
-            let run_end = self.run_length(self.entry_pos)?;
-            let run_count = run_end.saturating_sub(self.position_in_entry);
-            let remaining = count - row;
-            let end = row + run_count.min(remaining);
-            if selected.peek().is_some_and(|&next| next < end) {
-                let element = self.run_value(self.entry_pos)?;
-                while let Some(next) = selected.next_if(|&next| next < end) {
-                    element.store(&mut target[next * T::SIZE..(next + 1) * T::SIZE]);
-                }
+        let mut runs = self.runs();
+        let Some(&last) = sel.last() else {
+            runs.skip(count)?;
+            self.position = runs.at;
+            return Ok(());
+        };
+        let (mut value, run_length) = runs.current()?;
+        // Keep the current run until the selection advances past it.
+        let mut run_end = run_length - runs.at.position_in_entry;
+        for &row in sel {
+            let row = row as usize;
+            while row >= run_end {
+                runs.forward();
+                let run_length;
+                (value, run_length) = runs.current()?;
+                run_end += run_length;
             }
-            row = end;
-            if run_count > remaining {
-                self.position_in_entry += remaining;
-                break;
-            }
-            self.forward_to_next_run()?;
+            value.store(&mut target[row * T::SIZE..(row + 1) * T::SIZE]);
         }
+        // Back to the last selected row before skipping the tail.
+        let (_, run_length) = runs.current()?;
+        runs.at.position_in_entry = run_length - (run_end - last as usize);
+        runs.skip(count - last as usize)?;
+        self.position = runs.at;
         Ok(())
     }
 }
@@ -380,7 +431,7 @@ impl<T: Primitive> RleState<T> {
                 self.seen_count += 1;
                 self.last_seen_count += 1;
                 self.all_null = false;
-            } else if self.last_value == value {
+            } else if self.last_value.bit_eq(value) {
                 self.last_seen_count += 1;
             } else {
                 if self.last_seen_count > 0 {
@@ -515,7 +566,12 @@ impl<T: Primitive> RleCompressor<T> {
 impl<T: Primitive> Compressor for RleCompressor<T> {
     fn compress(&mut self, sink: &mut SegmentSink<'_>, input: &Vector, count: usize) -> Result<()> {
         let mut state = std::mem::replace(&mut self.state, RleState::new());
+        // `Append`: a NULL row marks the segment being written as having NULLs before the
+        // run it ends (if any) is written, as 2.0.1 does.
         let result = unified_values::<T>(input, count).try_for_each(|(value, valid)| {
+            if self.write_statistics && !valid {
+                self.stats.set_has_null_fast();
+            }
             state.update(value, valid, |v, c, n| self.write_value(sink, v, c, n))
         });
         self.state = state;

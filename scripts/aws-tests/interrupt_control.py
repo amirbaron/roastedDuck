@@ -50,7 +50,7 @@ def main():
         env['PATH'] = str(executable_dir) + os.pathsep + os.environ['PATH']
         sql = "SET allow_persistent_secrets=false; LOAD azure; CREATE SECRET fixture(TYPE azure, PROVIDER credential_chain, CHAIN 'cli', ACCOUNT_NAME 'fixture'); SELECT * FROM 'az://fixture/input.csv';\n"
     command = ([str(args.api_probe.resolve()), str(marker)] if args.api_probe else
-               [str(args.cli.resolve()), '-batch', '-bail', '-init', '/dev/null', ':memory:'])
+               [str(args.cli.resolve()), '-batch', '-bail', '-no-agent', '-init', '/dev/null', ':memory:'])
     if args.api_probe and args.extension == 'azure':
         command.append('azure')
     process = subprocess.Popen(command,

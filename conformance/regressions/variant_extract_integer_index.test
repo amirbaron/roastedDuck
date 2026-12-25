@@ -1,0 +1,19 @@
+# name: conformance/regressions/variant_extract_integer_index.test
+# description: variant_extract takes an index of any integer type (2.0.1 VariantExtractBind), so an
+#              integer literal binds (review M4 part 2, backlog 6; expectations from C++ 2.0.1).
+# group: [regressions]
+
+query TTT
+SELECT variant_extract([1,2,3]::VARIANT, 1), variant_extract([1,2,3]::VARIANT, 2::UTINYINT), typeof(variant_extract([1,2,3]::VARIANT, 1));
+----
+1	2	VARIANT
+
+statement error
+SELECT variant_extract([1,2,3]::VARIANT, 0);
+----
+Binder Error: Extracting index 0 from VARIANT(ARRAY) is invalid, indexes are 1-based
+
+query T
+SELECT variant_extract({'a': [10, 20]}::VARIANT, 'a')[2];
+----
+20

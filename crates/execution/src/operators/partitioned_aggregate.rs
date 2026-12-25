@@ -16,8 +16,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 use crate::column_data_collection::ColumnDataCollection;
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
-    aggregate_names,
-};
+    aggregate_names, set_estimated_cardinality};
 use crate::operators::ungrouped_aggregate::{AggregateStates, UngroupedAggregateExecuteState};
 use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
@@ -75,7 +74,7 @@ impl PhysicalOperator for PhysicalPartitionedAggregate {
         OperatorPartitionInfo::partition_columns(self.partitions.clone())
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let groups: Vec<roastedduck_common::ByteString> = self.groups.iter().map(Expression::name).collect();
         result.insert(
@@ -83,6 +82,7 @@ impl PhysicalOperator for PhysicalPartitionedAggregate {
             roastedduck_common::ByteString::join(&groups, b"\n"),
         );
         result.insert("Aggregates".to_owned(), aggregate_names(&self.aggregates));
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -116,6 +116,7 @@ impl PhysicalPartitionedAggregate {
     /// (DuckDB's `PartitionedAggregateGlobalSinkState::Combine`).
     fn combine_partition(
         &self,
+        ctx: &ExecutionContext,
         global: &PartitionedAggregateGlobal,
         local: &mut PartitionedAggregateLocal,
     ) -> Result<()> {
@@ -125,7 +126,7 @@ impl PhysicalPartitionedAggregate {
         let mut states = global.aggregate_states.lock().map_err(|_| poisoned())?;
         let global_state = states
             .entry(local.current_partition.clone())
-            .or_insert_with(|| AggregateStates::new(&self.aggregates));
+            .or_insert_with(|| AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)));
         state.combine_into(&self.aggregates, global_state)
     }
 }
@@ -145,13 +146,13 @@ impl Sink for PhysicalPartitionedAggregate {
         Ok(PartitionedAggregateLocal {
             current_partition: Vec::new(),
             state: None,
-            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates),
+            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates)?,
         })
     }
 
     fn sink(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &DataChunk,
         _: &Self::Global,
         local: &mut Self::Local,
@@ -163,7 +164,7 @@ impl Sink for PhysicalPartitionedAggregate {
         }
         let state = local
             .state
-            .get_or_insert_with(|| AggregateStates::new(&self.aggregates));
+            .get_or_insert_with(|| AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)));
         local.execute_state.sink(&self.aggregates, state, chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
@@ -172,18 +173,18 @@ impl Sink for PhysicalPartitionedAggregate {
     /// and the partition set-up of `Sink`).
     fn next_batch(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         global: &Self::Global,
         local: &mut Self::Local,
         partition: &PartitionInfo,
     ) -> Result<()> {
-        self.combine_partition(global, local)?;
+        self.combine_partition(ctx, global, local)?;
         local.current_partition.clone_from(&partition.partition_data);
         Ok(())
     }
 
-    fn combine(&self, _: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
-        self.combine_partition(global, &mut local)
+    fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
+        self.combine_partition(ctx, global, &mut local)
     }
 
     /// Finalizes each partition into a row of its group values and aggregate results.

@@ -220,7 +220,9 @@ fn convert_arg(arg: Arg<'_>, length: Length, ty: u8) -> Arg<'_> {
     } else {
         magnitude
     };
-    let signed = matches!(ty, b'd' | b'i');
+    // A conversion of the float family keeps the argument's signedness.
+    let float = matches!(ty.to_ascii_lowercase(), b'a' | b'e' | b'f' | b'g');
+    let signed = matches!(ty, b'd' | b'i') || (float && !is_unsigned && !matches!(arg, Arg::Bool(_)));
     let native_bytes = match arg {
         Arg::Bool(_) | Arg::Char(_) => 1,
         Arg::Int(_) | Arg::UInt(_) => 4,
@@ -286,8 +288,7 @@ fn parse_flags(input: &[u8], pos: &mut usize, specs: &mut Specs) {
 }
 
 /// `duckdb_fmt::vsprintf`.
-pub(crate) fn sprintf(format: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(format.len());
+pub(crate) fn sprintf(format: &[u8], args: &[Arg<'_>], out: &mut Vec<u8>) -> Result<()> {
     let mut state = Args { args, next: 0 };
     let mut start = 0;
     let mut pos = 0;
@@ -444,10 +445,10 @@ pub(crate) fn sprintf(format: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>> {
             specs.thousands = b'.';
         }
         start = pos;
-        printf_arg(&mut out, arg, &mut specs)?;
+        printf_arg(out, arg, &mut specs)?;
     }
     out.extend_from_slice(&format[start..pos]);
-    Ok(out)
+    Ok(())
 }
 
 /// `printf_arg_formatter`.
@@ -728,18 +729,17 @@ fn write_text(out: &mut Vec<u8>, mut text: &[u8]) -> Result<()> {
 }
 
 /// `duckdb_fmt::vformat`.
-pub(crate) fn format(input: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len());
+pub(crate) fn format(input: &[u8], args: &[Arg<'_>], out: &mut Vec<u8>) -> Result<()> {
     let mut state = Args { args, next: 0 };
     let end = input.len();
     let mut begin = 0;
     while begin != end {
         let Some(offset) = memchr::memchr(b'{', &input[begin..]) else {
-            write_text(&mut out, &input[begin..])?;
+            write_text(out, &input[begin..])?;
             break;
         };
         let mut p = begin + offset;
-        write_text(&mut out, &input[begin..p])?;
+        write_text(out, &input[begin..p])?;
         p += 1;
         if p == end {
             return Err(format_error("invalid format string"));
@@ -747,21 +747,21 @@ pub(crate) fn format(input: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>> {
         match input[p] {
             b'}' => {
                 let arg = resolve(&mut state, &ArgId::Auto)?;
-                format_arg(&mut out, arg, None)?;
+                format_arg(out, arg, None)?;
             }
             b'{' => out.push(b'{'),
             _ => {
                 let id = parse_arg_id(input, &mut p)?;
                 let arg = resolve(&mut state, &id)?;
                 match input.get(p) {
-                    Some(b'}') => format_arg(&mut out, arg, None)?,
+                    Some(b'}') => format_arg(out, arg, None)?,
                     Some(b':') => {
                         p += 1;
                         let specs = parse_format_specs(input, &mut p, arg, &mut state)?;
                         if input.get(p) != Some(&b'}') {
                             return Err(format_error("missing '}' in format string"));
                         }
-                        format_arg(&mut out, arg, Some(&specs))?;
+                        format_arg(out, arg, Some(&specs))?;
                     }
                     _ => return Err(format_error("missing '}' in format string")),
                 }
@@ -769,7 +769,7 @@ pub(crate) fn format(input: &[u8], args: &[Arg<'_>]) -> Result<Vec<u8>> {
         }
         begin = p + 1;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -777,11 +777,15 @@ mod tests {
     use super::*;
 
     fn printf(format: &str, args: &[Arg<'_>]) -> String {
-        String::from_utf8(sprintf(format.as_bytes(), args).unwrap()).unwrap()
+        let mut out = Vec::new();
+        sprintf(format.as_bytes(), args, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     fn fmt(input: &str, args: &[Arg<'_>]) -> String {
-        String::from_utf8(format(input.as_bytes(), args).unwrap()).unwrap()
+        let mut out = Vec::new();
+        format(input.as_bytes(), args, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
     }
 
     #[test]

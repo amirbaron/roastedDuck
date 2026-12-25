@@ -5,9 +5,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    ExportableState, RunUpdate, StateExport, StateImport, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
 
 /// `Overflow in HUGEINT addition: a + b` (DuckDB's `Hugeint::Add`).
 pub(crate) fn hugeint_add(left: i128, right: i128) -> Result<i128> {
@@ -29,8 +32,9 @@ pub(crate) fn wrapping_sum_i64<I: NativeType + Into<i64>>(values: &[I]) -> i64 {
         .fold(0i64, |sum, &value| sum.wrapping_add(value.into()))
 }
 
-/// The wrapping sum of `values` in 128 bits. Values of at most 32 bits are summed in 64
-/// bits per run of 2^30 (which cannot overflow), so that the loop vectorises.
+/// The wrapping sum of `values` in 128 bits. Values of at most 32 bits, and the two halves of
+/// 64-bit ones, are summed in 64 bits per run of 2^30 (which cannot overflow), so that the
+/// loop vectorises.
 #[inline]
 pub(crate) fn wrapping_sum_i128<I: NativeType + Into<i128>>(values: &[I]) -> i128 {
     if size_of::<I>() <= 4 {
@@ -38,6 +42,15 @@ pub(crate) fn wrapping_sum_i128<I: NativeType + Into<i128>>(values: &[I]) -> i12
             #[allow(clippy::cast_possible_truncation, reason = "values of at most 32 bits")]
             let sum = run.iter().fold(0i64, |sum, &value| sum + value.into() as i64);
             total.wrapping_add(i128::from(sum))
+        })
+    } else if size_of::<I>() == 8 {
+        values.chunks(1 << 30).fold(0i128, |total, run| {
+            #[allow(clippy::cast_possible_truncation, reason = "the halves of a 64-bit value")]
+            let (high, low) = run.iter().fold((0i64, 0i64), |(high, low), &value| {
+                let value: i128 = value.into();
+                (high + (value >> 32) as i64, low + (value & 0xFFFF_FFFF) as i64)
+            });
+            total.wrapping_add((i128::from(high) << 32) + i128::from(low))
         })
     } else {
         values
@@ -54,6 +67,93 @@ pub(crate) fn wrapping_sum_i128<I: NativeType + Into<i128>>(values: &[I]) -> i12
 pub(crate) struct SumState<T> {
     pub(crate) is_set: bool,
     pub(crate) value: T,
+}
+
+/// `Overflow in repeated aggregate state combine`.
+pub(crate) fn repeated_overflow() -> Error {
+    Error::out_of_range("Overflow in repeated aggregate state combine")
+}
+
+/// A summed state value that can be added `count` times (2.0.1's `RepeatedStateValue`).
+pub(crate) trait RepeatedValue: Copy {
+    /// `Multiply(input, count)`.
+    fn multiply(self, count: u64) -> Result<Self>;
+    /// `Add(target, input)`.
+    fn add(self, other: Self) -> Result<Self>;
+}
+
+impl RepeatedValue for f64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        Ok(self * count as f64)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        Ok(self + other)
+    }
+}
+
+impl RepeatedValue for i64 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        self.checked_mul(count).ok_or_else(repeated_overflow)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for i128 {
+    fn multiply(self, count: u64) -> Result<Self> {
+        hugeint_multiply(self, i128::from(count))
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        self.checked_add(other).ok_or_else(repeated_overflow)
+    }
+}
+
+impl RepeatedValue for roastedduck_types::Interval {
+    fn multiply(self, count: u64) -> Result<Self> {
+        let count = i64::try_from(count).map_err(|_| repeated_overflow())?;
+        crate::operator::interval_multiply(self, count)
+    }
+    fn add(self, other: Self) -> Result<Self> {
+        crate::operator::interval_add(self, other)
+    }
+}
+
+/// 2.0.1's `RepeatedSumState::Combine`.
+pub(crate) fn repeated_sum<T: RepeatedValue>(
+    source: &SumState<T>,
+    target: &mut SumState<T>,
+    count: u64,
+) -> Result<()> {
+    if !source.is_set {
+        return Ok(());
+    }
+    target.is_set = true;
+    let (value, total) = (source.value, target.value);
+    target.value = total.add(value.multiply(count)?)?;
+    Ok(())
+}
+
+/// 2.0.1 `SumState::STATE_TYPE = OptionalStateType<T>`: the physical sum (HUGEINT, BIGINT
+/// or DOUBLE), NULL before the first value.
+impl<T: StateScalar + Default> ExportableState for SumState<T> {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        T::LOGICAL_TYPE
+    }
+
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| state.is_set.then_some(state.value));
+        Ok(())
+    }
+
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| {
+            state.is_set = true;
+            state.value = value;
+        });
+        Ok(())
+    }
 }
 
 /// Sums small integers (BOOLEAN, SMALLINT and narrow DECIMALs) into 64 bits
@@ -78,6 +178,16 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
         Ok(())
     }
 
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
+
+    fn update_iter(state: &mut SumState<i64>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value.wrapping_add(value.into()),
+        });
+        Ok(())
+    }
+
     fn update_repeated(state: &mut SumState<i64>, value: I, count: usize) -> Result<()> {
         state.is_set = true;
         state.value = state.value.wrapping_add(value.into().wrapping_mul(count as i64));
@@ -92,6 +202,12 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
 
     fn finalize(state: &SumState<i64>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(i128::from(state.value)))
+    }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
     }
 }
 
@@ -117,6 +233,16 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
         Ok(())
     }
 
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
+
+    fn update_iter(state: &mut SumState<i128>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value.wrapping_add(value.into()),
+        });
+        Ok(())
+    }
+
     fn update_repeated(state: &mut SumState<i128>, value: I, count: usize) -> Result<()> {
         state.is_set = true;
         state.value = state.value.wrapping_add(value.into().wrapping_mul(count as i128));
@@ -131,6 +257,12 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
 
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
+    }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
     }
 }
 
@@ -157,13 +289,19 @@ impl UnaryAggregate for HugeintSum {
     }
 
     fn combine(source: &SumState<i128>, target: &mut SumState<i128>) -> Result<()> {
+        target.value = hugeint_add(target.value, source.value)?;
         target.is_set |= source.is_set;
-        target.value = target.value.wrapping_add(source.value);
         Ok(())
     }
 
     fn finalize(state: &SumState<i128>) -> Result<Option<i128>> {
         Ok(state.is_set.then_some(state.value))
+    }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
     }
 }
 
@@ -182,6 +320,18 @@ impl UnaryAggregate for DoubleSum {
         Ok(())
     }
 
+    fn update_values(state: &mut SumState<f64>, values: &[f64]) -> Result<()> {
+        Self::update_iter(state, values.iter().copied())
+    }
+
+    fn update_iter(state: &mut SumState<f64>, values: impl Iterator<Item = f64>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value + value,
+        });
+        Ok(())
+    }
+
     fn update_repeated(state: &mut SumState<f64>, value: f64, count: usize) -> Result<()> {
         state.is_set = true;
         state.value = value.mul_add(count as i64 as f64, state.value);
@@ -197,15 +347,35 @@ impl UnaryAggregate for DoubleSum {
     fn finalize(state: &SumState<f64>) -> Result<Option<f64>> {
         Ok(state.is_set.then_some(state.value))
     }
+
+    roastedduck_function::exportable_state!();
+
+    fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
+        Some(repeated_sum(source, target, count))
+    }
 }
 
-/// One step of Kahan summation (DuckDB's `KahanAddInternal`).
+/// One step of compensated summation (DuckDB 2.0.1's `KahanAddInternal`, Neumaier
+/// summation): the exact rounding error of each addition (`TwoSum`) is accumulated in
+/// `error`; the compensated sum is `summed - error` ([`kahan_finalize`]).
 #[inline]
 pub(crate) fn kahan_add(input: f64, summed: &mut f64, error: &mut f64) {
-    let diff = input - *error;
-    let new_value = *summed + diff;
-    *error = (new_value - *summed) - diff;
+    let new_value = *summed + input;
+    let input_part = new_value - *summed;
+    let rounding = (*summed - (new_value - input_part)) + (input - input_part);
+    *error -= rounding;
     *summed = new_value;
+}
+
+/// `KahanFinalize`: the compensated sum; once the sum overflows the error term is
+/// meaningless (inf - inf).
+#[inline]
+pub(crate) fn kahan_finalize(summed: f64, error: f64) -> f64 {
+    if summed.is_finite() {
+        summed - error
+    } else {
+        summed
+    }
 }
 
 /// A compensated sum (DuckDB's `KahanSumState`).
@@ -214,6 +384,40 @@ struct KahanState {
     is_set: bool,
     value: f64,
     error: f64,
+}
+
+/// 2.0.1 `KahanSumState::STATE_TYPE = OptionalStateType<StructStateType<double, double>>`
+/// with the fields `value` and `err`.
+impl ExportableState for KahanState {
+    fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
+        kahan_state_type()
+    }
+
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.value);
+        states.write(&mut fields[1], |state| state.error);
+        states.null_unless(result, |state| state.is_set);
+        Ok(())
+    }
+
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.value = value);
+        states.read(&fields[1], |state, value| state.error = value);
+        for (_, state) in states.iter_mut() {
+            state.is_set = true;
+        }
+        Ok(())
+    }
+}
+
+/// `STRUCT(value DOUBLE, err DOUBLE)`.
+pub(crate) fn kahan_state_type() -> LogicalType {
+    LogicalType::struct_type(vec![
+        ("value".into(), LogicalType::DOUBLE),
+        ("err".into(), LogicalType::DOUBLE),
+    ])
 }
 
 /// `kahan_sum`/`fsum` (DuckDB's `KahanSumOperation`).
@@ -237,16 +441,19 @@ impl UnaryAggregate for KahanSum {
         Ok(())
     }
 
+    // 2.0.1 `KahanSumState::Combine`.
     fn combine(source: &KahanState, target: &mut KahanState) -> Result<()> {
         target.is_set |= source.is_set;
         kahan_add(source.value, &mut target.value, &mut target.error);
-        kahan_add(source.error, &mut target.value, &mut target.error);
+        target.error += source.error;
         Ok(())
     }
 
     fn finalize(state: &KahanState) -> Result<Option<f64>> {
-        Ok(state.is_set.then_some(state.value))
+        Ok(state.is_set.then(|| kahan_finalize(state.value, state.error)))
     }
+
+    roastedduck_function::exportable_state!();
 }
 
 /// The `sum` aggregate of a physical input type (DuckDB's `GetSumAggregate`), with
@@ -269,14 +476,103 @@ fn sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<Aggregate
     Ok(function.order_independent())
 }
 
+/// DuckDB 2.0.1's `DecimalSumOperation`: the sum `S` of a DECIMAL, whose result must fit
+/// in a DECIMAL(38) (checked when finalizing, also for imported states).
+struct DecimalSum<S>(PhantomData<fn() -> S>);
+
+impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
+    type Input = S::Input;
+    type State = S::State;
+    type Output = i128;
+
+    #[inline]
+    fn update(state: &mut S::State, value: S::Input) -> Result<()> {
+        S::update(state, value)
+    }
+
+    fn update_values(state: &mut S::State, values: &[S::Input]) -> Result<()> {
+        S::update_values(state, values)
+    }
+
+    const RUN_UPDATE: RunUpdate = S::RUN_UPDATE;
+
+    fn update_iter(state: &mut S::State, values: impl Iterator<Item = S::Input>) -> Result<()> {
+        S::update_iter(state, values)
+    }
+
+    fn update_repeated(state: &mut S::State, value: S::Input, count: usize) -> Result<()> {
+        S::update_repeated(state, value, count)
+    }
+
+    fn combine(source: &S::State, target: &mut S::State) -> Result<()> {
+        S::combine(source, target)
+    }
+
+    fn finalize(state: &S::State) -> Result<Option<i128>> {
+        let result = S::finalize(state)?;
+        if let Some(value) = result {
+            let max_value = 10i128.pow(u32::from(LogicalType::MAX_DECIMAL_WIDTH));
+            if value >= max_value || value <= -max_value {
+                return Err(Error::out_of_range(format!(
+                    "Overflow in SUM of DECIMAL: the result does not fit in DECIMAL({})",
+                    LogicalType::MAX_DECIMAL_WIDTH
+                )));
+            }
+        }
+        Ok(result)
+    }
+
+    fn combine_repeated(source: &S::State, target: &mut S::State, count: u64) -> Option<Result<()>> {
+        S::combine_repeated(source, target, count)
+    }
+
+    fn state_type(input: &StateTypeInput<'_>) -> Option<LogicalType> {
+        S::state_type(input)
+    }
+
+    fn export_states(states: &StateExport<'_, S::State>, result: &mut Vector) -> Result<()> {
+        S::export_states(states, result)
+    }
+
+    fn import_states(states: &mut StateImport<'_, S::State>, values: &Vector) -> Result<()> {
+        S::import_states(states, values)
+    }
+}
+
+/// DuckDB 2.0.1's `GetDecimalSumAggregate`: the sums of DECIMALs stored in 32 bits or more
+/// are checked against DECIMAL(38); smaller ones always fit.
+fn decimal_sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<AggregateFunction> {
+    let ret = LogicalType::HUGEINT;
+    let args = vec![input.clone()];
+    let function = match physical {
+        PhysicalType::Int32 => AggregateFunction::new(
+            "sum",
+            args,
+            ret,
+            Unary::<DecimalSum<SumToHugeint<i32>>>::default(),
+        ),
+        PhysicalType::Int64 => AggregateFunction::new(
+            "sum",
+            args,
+            ret,
+            Unary::<DecimalSum<SumToHugeint<i64>>>::default(),
+        ),
+        PhysicalType::Int128 => {
+            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<HugeintSum>>::default())
+        }
+        _ => return sum_aggregate(physical, input),
+    };
+    Ok(function.order_independent())
+}
+
 /// DuckDB's `BindDecimalSum`: sums the unscaled values into `DECIMAL(38, scale)`.
 fn bind_decimal_sum(
     function: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let decimal_type = input.argument_types[0].clone();
+    let decimal_type = crate::aggregate::decimal_argument("sum", &input.argument_types[0])?;
     let scale = decimal_type.decimal_properties().map_or(0, |(_, scale)| scale);
-    let mut bound = sum_aggregate(decimal_type.physical_type(), decimal_type)?;
+    let mut bound = decimal_sum_aggregate(decimal_type.physical_type(), decimal_type)?;
     bound.return_type = LogicalType::decimal(LogicalType::MAX_DECIMAL_WIDTH, scale);
     function.replace_with(bound);
     Ok(None)
@@ -326,12 +622,24 @@ pub fn count_if_functions() -> Result<AggregateFunctionSet> {
     .renamed("count_if"))
 }
 
-/// DuckDB's `SumNoOverflowBind`.
+/// DuckDB 2.0.1's `SumNoOverflowBind`: binding `sum_no_overflow` by name (an exported
+/// plan or aggregate state names it) binds the regular `sum`, with the no-overflow
+/// implementation swapped in as statistics propagation does; a DECIMAL argument binds
+/// `sum`'s DECIMAL overload.
 fn sum_no_overflow_bind(
-    _: &mut AggregateFunction,
-    _: &BindInput<'_>,
+    function: &mut AggregateFunction,
+    input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    Err(Error::binder("sum_no_overflow is for internal use only!"))
+    if function
+        .arguments
+        .first()
+        .is_some_and(|ty| ty.id() == LogicalTypeId::Decimal)
+    {
+        return bind_decimal_sum(function, input);
+    }
+    // The INTEGER and BIGINT overloads are the no-overflow implementations of `sum`, with
+    // its HUGEINT result.
+    Ok(None)
 }
 
 /// DuckDB's `SumNoOverflowSerialize`: nothing, the function is bound again from its
@@ -346,7 +654,7 @@ fn serialize_sum_no_overflow(
 }
 
 /// `sum_no_overflow`, which the optimizer substitutes for `sum` when statistics prove the
-/// sum fits; calling it directly is an error.
+/// sum fits; called by name, it binds as `sum`.
 pub fn sum_no_overflow_functions() -> AggregateFunctionSet {
     let mut set = AggregateFunctionSet::new("sum_no_overflow");
     for (ty, function) in [
@@ -372,6 +680,7 @@ pub fn sum_no_overflow_functions() -> AggregateFunctionSet {
         let mut function = function.with_bind(sum_no_overflow_bind).order_independent();
         function.arguments = vec![ty];
         function.serialize = Some(Arc::new(serialize_sum_no_overflow));
+        function.deserialize = Some(|_, _, _| Ok(None));
         set.add(function);
     }
     let mut decimal = decimal_overload(sum_no_overflow_bind);

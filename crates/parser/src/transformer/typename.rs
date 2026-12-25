@@ -64,6 +64,7 @@ impl<'a> Transformer<'a> {
                     name: parameter_name,
                     query_location: ty.query_location,
                     value: TypeParameterValue::Type(ty),
+                    query_location_length: 0,
                 });
             } else {
                 let expr = self.transform_expression(node)?;
@@ -76,17 +77,19 @@ impl<'a> Transformer<'a> {
                 };
                 parameters.push(TypeParameter {
                     name: parameter_name,
-                    value: TypeParameterValue::Constant(constant.value),
+                    value: TypeParameterValue::Constant(constant.value()?),
                     query_location,
+                    query_location_length: 0,
                 });
             }
         }
         Ok(UnboundTypeInfo {
             catalog: catalog.to_owned().into(),
-            schema: schema.to_owned().into(),
+            schema: roastedduck_ast::SchemaKey::new(schema),
             name,
             parameters,
             query_location: u64::try_from(type_name.location).ok(),
+            query_location_length: 0,
         })
     }
 
@@ -103,6 +106,7 @@ impl<'a> Transformer<'a> {
                     name: String::new().into(),
                     query_location: result.query_location,
                     value: TypeParameterValue::Type(result),
+                    query_location_length: 0,
                 };
                 let mut parameters = vec![element];
                 let name = if *size == -1 {
@@ -112,15 +116,17 @@ impl<'a> Transformer<'a> {
                         name: String::new().into(),
                         value: TypeParameterValue::Constant(DuckValue::bigint(*size)),
                         query_location: None,
+                        query_location_length: 0,
                     });
                     "array"
                 };
                 result = UnboundTypeInfo {
                     catalog: String::new().into(),
-                    schema: String::new().into(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     name: name.to_owned().into(),
                     parameters,
                     query_location: None,
+                    query_location_length: 0,
                 };
             }
             if let Ok(location) = u64::try_from(type_name.location) {

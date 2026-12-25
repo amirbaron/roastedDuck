@@ -1,4 +1,4 @@
-//! Nested, ENUM, BLOB, BIT and UUID casts, with expectations taken from DuckDB 1.5.6.
+//! Nested, ENUM, BLOB, BIT and UUID casts, with expectations taken from DuckDB 1.5.6 and updated for 2.0.1.
 #![allow(clippy::unwrap_used)] // Test helpers unwrap like the tests themselves.
 
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, ValueCast};
@@ -93,10 +93,7 @@ fn varchar_to_struct_map_array() {
         cast(&text("{1=a, 1=b}"), &map, false),
         "Invalid Input Error: Map keys must be unique."
     );
-    assert_eq!(
-        cast(&text("{1=a, 1=b}"), &map, true),
-        "Invalid Input Error: Map keys must be unique."
-    );
+    assert_eq!(cast(&text("{1=a, 1=b}"), &map, true), "NULL");
     assert_eq!(
         cast(&text("{NULL=a}"), &map, false),
         "Conversion Error: Type VARCHAR with value '{NULL=a}' can't be cast to the destination type MAP(INTEGER, VARCHAR)"
@@ -171,7 +168,8 @@ fn struct_and_map_casts() {
     let unrelated = LogicalType::struct_type(vec![("c".into(), LogicalType::BIGINT)]);
     assert_eq!(
         cast(&row, &unrelated, false),
-        "Binder Error: STRUCT to STRUCT cast must have at least one matching member"
+        "Binder Error: STRUCT to STRUCT cast must have at least one matching member, inputs are (STRUCT(a \
+         INTEGER, b VARCHAR)) and (STRUCT(c BIGINT))"
     );
     let unnamed_type = LogicalType::struct_type(vec![
         (roastedduck_common::ByteString::new(), LogicalType::INTEGER),
@@ -198,7 +196,7 @@ fn struct_and_map_casts() {
     );
     assert_eq!(
         cast(&unnamed_numbers, &map, false),
-        "Mismatch Type Error: Type STRUCT(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
+        "Mismatch Type Error: Type TUPLE(INTEGER, INTEGER) does not match with MAP(VARCHAR, BIGINT). Cannot cast unnamed STRUCTs to MAP"
     );
     let source_map = Value::map(
         LogicalType::VARCHAR,
@@ -247,7 +245,7 @@ fn union_casts() {
     let narrower = LogicalType::union_type(vec![("i".into(), LogicalType::BIGINT)]);
     assert_eq!(
         cast(&value, &narrower, false),
-        "Conversion Error: Type UNION(i INTEGER, s VARCHAR) can't be cast as UNION(i BIGINT). The member 's' is not present in target union"
+        "Conversion Error: Type UNION(i INTEGER, s VARCHAR) can't be cast as UNION(i BIGINT). The member \"s\" is not present in target union"
     );
 }
 
@@ -257,14 +255,14 @@ fn enum_casts() {
     assert_eq!(cast(&text("b"), &ab, false), "b");
     assert_eq!(
         cast(&text("c"), &ab, false),
-        "Conversion Error: Could not convert string 'c' to UINT8"
+        "Conversion Error: Could not convert string 'c' to ENUM('a', 'b')"
     );
     assert_eq!(cast(&text("c"), &ab, true), "NULL");
     let bc = LogicalType::enum_type(vec!["b".to_owned(), "c".to_owned()]);
     assert_eq!(cast(&typed("b", &ab), &bc, false), "b");
     assert_eq!(
         cast(&typed("a", &ab), &bc, false),
-        "Conversion Error: Type UINT8 with value 0 can't be cast because the value is out of range for the destination type UINT8"
+        "Conversion Error: Type ENUM('a', 'b') with value a can't be cast to the destination type ENUM('b', 'c')"
     );
     let digits = LogicalType::enum_type(vec!["1".to_owned(), "b".to_owned()]);
     assert_eq!(cast(&typed("1", &digits), &LogicalType::INTEGER, false), "1");
@@ -291,19 +289,18 @@ fn blob_bit_uuid_casts() {
         cast(&empty, &LogicalType::BIT, false),
         "Conversion Error: Cannot cast empty BLOB to BIT"
     );
-    assert_eq!(
-        cast(&empty, &LogicalType::BIT, true),
-        "Conversion Error: Cannot cast empty BLOB to BIT"
-    );
+    // 2.0.1 assigns the error: TRY_CAST gives NULL.
+    assert_eq!(cast(&empty, &LogicalType::BIT, true), "NULL");
     assert_eq!(
         cast(&typed("0101", &LogicalType::BIT), &LogicalType::INTEGER, false),
         "5"
     );
     let long_bits = typed("010101010101010101", &LogicalType::BIT);
     assert_eq!(
-        cast(&long_bits, &LogicalType::TINYINT, true),
+        cast(&long_bits, &LogicalType::TINYINT, false),
         "Conversion Error: Bitstring doesn't fit inside of INT8"
     );
+    assert_eq!(cast(&long_bits, &LogicalType::TINYINT, true), "NULL");
     let uuid = typed("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", &LogicalType::UUID);
     assert_eq!(
         cast(&uuid, &LogicalType::BLOB, false),
@@ -315,6 +312,6 @@ fn blob_bit_uuid_casts() {
     );
     assert_eq!(
         cast(&text("x"), &LogicalType::UUID, false),
-        "Conversion Error: Could not convert string 'x' to INT128"
+        "Conversion Error: Could not convert string 'x' to UUID"
     );
 }

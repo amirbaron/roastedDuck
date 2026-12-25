@@ -4,7 +4,7 @@
 
 **An analytical SQL engine, ported to Rust.**
 
-roastedDuck is an independent Rust implementation targeting the DuckDB 1.5.6
+roastedDuck is an independent Rust implementation targeting the DuckDB 2.0.1
 SQL, storage, and selected client contracts. It is an in-process engine, with
 a command-line shell, Python, Go, Swift, C API, and ADBC support. The engine is
 Rust; some third-party cryptography dependencies contain native code.
@@ -55,44 +55,35 @@ No crates.io publication is claimed.
 
 ## What is verified
 
-Release 1.5.6.post6 passed source and package qualification, all 15 ordinary
-PyPI installs, and public Homebrew bottle tests on three native platforms.
-Both engines passed all 19 pinned Avro test files. Cross-engine Avro file
-exchange passed in both directions. The [extension guide](website/docs/extensions.md#avro)
-describes the new Avro reader and writer.
-[Release and provider evidence](https://amirbaron.github.io/roastedDuck/releases/)
-keeps software checks and platform exceptions explicit.
+roastedDuck 2.0.1 is tested against DuckDB 2.0.1 on macOS arm64, Linux arm64 and Linux x86_64:
 
+- **SQL:** all 7,024 of DuckDB's SQL test files. On macOS 6,953 pass, 42 are skipped and 29 fail. On Linux
+  one more fails. Each failure is known; 26 of them load a C++ test extension.
+- **Clients:** the original tests of the Python, Go and Swift clients, the C API and ADBC. The Python
+  tests run with CPython 3.11 to 3.15.
+- **Files:** each engine opens and changes databases of the other, also encrypted ones and
+  ones that were not closed cleanly.
+- **Extensions:** the original tests of each bundled extension, against servers on the same machine. The
+  [extension guide](website/docs/extensions.md) has the results.
 
-The 1.5.6.post2 release has fresh native client, security, encryption, and
-15-cell Python qualification. Its source archive is rebuilt outside the checkout,
-and ordinary PyPI installs are checked on every advertised cell.
+Where roastedDuck gives another result than DuckDB on purpose, the
+[list of differences](conformance/divergences.md) says why. The
+[release notes](https://amirbaron.github.io/roastedDuck/releases/) link to the test runs, and the
+[compatibility guide](https://amirbaron.github.io/roastedDuck/compatibility/) has the exceptions.
 
-The separate November 6, 2026 software candidate records:
-
-- All 4,870 SQL corpus files exercised on macOS arm64 and Linux arm64/x86_64,
-  retaining 14 classified raw failures on each platform.
-- 1,089 workspace test passes, plus C API and ADBC consumer coverage.
-- 15 CPython 3.10–3.14 platform/ABI cells, and full selected Go/Swift suites.
-- Bidirectional persistence/WAL checks and final relocated-artifact checks.
-
-These are recorded candidate results, not a claim that every commit reruns every
-suite. Historical Linux x86_64 full-corpus qualification used translation; current
-package/client CI runs natively. iOS simulator testing and
-device builds are recorded; **physical iOS execution is unverified**. Windows,
-Intel Macs, and other clients are outside the preview's supported scope.
+**It has never run on a physical iOS device**; the iOS simulator was tested with 1.5.6. Windows, Intel
+Macs and other clients are not supported.
 
 ## The memory tradeoff
 
-For the November 6, 2026 candidate, on macOS arm64 TPC-H SF10 and ClickBench workloads, at 1 and 14
-threads, geometric-mean whole-process peak RSS was **60–76% lower**, with
-geometric-mean best execution times **7–16% longer**, versus the pinned C++
-reference. These are per-query geometric means, not maximum-memory guarantees.
+On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–76% less memory** than DuckDB 2.0.1 for the queries of
+TPC-H SF10 and ClickBench, and takes **7–22% longer**. These are geometric means over the queries of each
+suite, with 1 and 14 threads, not a promise for each query: one takes 2.9 times as long, and the
+largest peak in ClickBench with one thread shrinks by only 9%.
 
-ClickBench summed best times were **23–25% longer**. Its largest single-thread
-peak was nearly unchanged, and a separate VARIANT stress case took **5.391×**
-as long. Read the [methodology, every query, and exceptions](https://amirbaron.github.io/roastedDuck/benchmarks/)
-before applying the averages to your workload.
+Much of the difference comes from table data: DuckDB keeps the blocks it has read in memory,
+and roastedDuck reads them again. The [benchmarks](https://amirbaron.github.io/roastedDuck/benchmarks/)
+have every query and the exceptions.
 
 ## Build and contribute
 
@@ -112,8 +103,7 @@ for prerequisites, tests, and the existing branch workflow.
 
 ## Bundled extensions
 
-Release 1.5.6.post6 adds bundled Avro and Excel alongside httpfs, aws, azure,
-icu, postgres_scanner, FTS and VSS. Enable an extension with `LOAD`.
+All extensions are part of the engine and need no download. Enable one with `LOAD`.
 
 ```sql
 LOAD httpfs;   -- HTTP(S), S3, R2, GCS and HuggingFace files
@@ -123,31 +113,21 @@ LOAD icu;      -- collations, time zones and calendars
 LOAD postgres; -- ATTACH PostgreSQL databases
 LOAD avro;     -- read_avro and COPY to Avro
 LOAD excel;    -- XLSX import, export and formatting
+LOAD fts;      -- full-text search
+LOAD vss;      -- HNSW indexes for vector search
+LOAD quack;    -- DuckDB's client/server protocol
 ```
 
-The post4 extensions' original SQL tests were run unchanged on DuckDB 1.5.6 and on
-roastedDuck against local MinIO, Azure, PostgreSQL and AWS identity fixtures.
-The [extension guide](website/docs/extensions.md#what-was-tested) lists the
-results and the [compatibility guide](website/docs/compatibility.md#bundled-extensions)
-the remaining differences. No libpq, AWS SDK for C++ or Azure SDK for C++ is linked,
-and official C++ extension binaries are not loaded.
+They follow the versions that DuckDB 2.0.1 uses. Their own SQL tests ran on both engines. The [extension guide](website/docs/extensions.md#what-was-tested) has the numbers and the
+[compatibility guide](website/docs/compatibility.md#bundled-extensions) the differences. No libpq, AWS
+SDK for C++ or Azure SDK for C++ is linked, and official C++ extension binaries are not loaded.
 
 ### FTS and VSS
 
-Release 1.5.6.post3 added roastedDuck's compatible implementations of DuckDB
-1.5.6's FTS and VSS SQL surfaces, enabled in normal builds:
+FTS provides BM25 ranking, incremental indexes, and phrase, typo-tolerant, pattern and Boolean
+searches. VSS provides HNSW indexes for nearest-neighbor searches and joins. DuckDB 2.0.1 can use
+the indexes of both in the same database file, and roastedDuck those of DuckDB.
 
-```sql
-LOAD fts;
-LOAD vss;
-```
-
-FTS provides Snowball stemming, index creation/drop pragmas, and BM25 ranking over
-ordinary persisted tables. VSS provides Rust HNSW indexes, vector-search rewrites,
-join/match macros, settings, and index maintenance. HNSW is **in-memory only**;
-persisted C++ HNSW indexes remain opaque when their databases are opened.
-
-They are bundled: no separate repository, package, or binary download is needed.
 See the [loading and application guide](website/docs/extensions.md),
 [runnable examples](examples/extensions), and
 [extension contributor workflow](extensions/README.md).

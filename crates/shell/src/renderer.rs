@@ -18,6 +18,7 @@ use crate::box_renderer::{
 use crate::highlight::{HighlightElementType, ShellHighlight};
 use crate::interrupt;
 use crate::output::{Output, PrintOutput};
+use crate::plan_presenter::{ShellPlanPresenter, print_profile_hint};
 use crate::render_context::RenderContext;
 use crate::state::{
     LargeNumberRendering, PagerMode, RenderMode, ShellColumnInfo, ShellFlag, ShellState, ShellTableInfo,
@@ -207,12 +208,9 @@ impl RenderingQueryResult {
                 Some(chunk) => Some(renderer.convert_chunk(conn, &chunk)?),
                 None => None,
             },
-            // A fetch that fails ends a streaming result: DuckDB's `QueryResult::Fetch` then
-            // returns nothing and keeps the error on the result, which the shell does not
-            // look at.
-            ResultSource::Stream(stream) => match conn.fetch(stream) {
-                Ok(Some(chunk)) => Some(renderer.convert_chunk(conn, &chunk)?),
-                Ok(None) | Err(_) => None,
+            ResultSource::Stream(stream) => match conn.fetch(stream)? {
+                Some(chunk) => Some(renderer.convert_chunk(conn, &chunk)?),
+                None => None,
             },
         };
         let Some(mut chunk) = fetched else {
@@ -233,17 +231,18 @@ impl RenderingQueryResult {
         Ok(true)
     }
 
-    /// The row at `cursor` (`RenderingResultIterator`), loading chunks as needed; `None`
-    /// past the end.
-    fn row<R: ShellRenderer + ?Sized>(
+    /// Reads the row at `cursor` (`RenderingResultIterator`) into `row`, loading chunks as
+    /// needed; `false` past the end.
+    fn read_row<R: ShellRenderer + ?Sized>(
         &mut self,
         cursor: &mut RowCursor,
         renderer: &R,
         conn: &mut Connection,
-    ) -> Result<Option<RowData>> {
+        row: &mut RowData,
+    ) -> Result<bool> {
         while cursor.row_index >= self.loaded_row_count {
             if self.exhausted_result || !self.try_convert_chunk(renderer, conn)? {
-                return Ok(None);
+                return Ok(false);
             }
         }
         while cursor.row_in_chunk >= self.chunks[cursor.chunk_idx].len {
@@ -251,23 +250,18 @@ impl RenderingQueryResult {
             cursor.chunk_idx += 1;
         }
         let chunk = &self.chunks[cursor.chunk_idx];
-        let mut row = RowData {
-            data: Vec::with_capacity(chunk.columns.len()),
-            is_null: Vec::with_capacity(chunk.columns.len()),
-            row_index: cursor.row_index,
-        };
-        for column in &chunk.columns {
-            if let Some(value) = &column[cursor.row_in_chunk] {
-                row.data.push(value.clone().into());
-                row.is_null.push(false);
-            } else {
-                row.data.push(renderer.null_value().into());
-                row.is_null.push(true);
-            }
+        row.row_index = cursor.row_index;
+        row.data.resize_with(chunk.columns.len(), ByteString::new);
+        row.is_null.clear();
+        for (column, text) in chunk.columns.iter().zip(&mut row.data) {
+            let value = column[cursor.row_in_chunk].as_deref();
+            text.clear();
+            text.push_bytes(value.map_or(renderer.null_value(), str::as_bytes));
+            row.is_null.push(value.is_none());
         }
         cursor.row_index += 1;
         cursor.row_in_chunk += 1;
-        Ok(Some(row))
+        Ok(true)
     }
 }
 
@@ -291,10 +285,16 @@ pub enum TextAlignment {
 pub trait PrintStream {
     fn print(&mut self, text: &str);
     fn print_bytes(&mut self, text: &[u8]);
+    /// `PrintSQL`: SQL, highlighted if the stream shows colors.
+    fn print_sql(&mut self, sql: &[u8]) {
+        self.print_bytes(sql);
+    }
     /// Whether the stream can take terminal color codes.
     fn supports_highlight(&self) -> bool {
         true
     }
+    /// Passes on what the stream holds back, for a caller about to print past it.
+    fn flush(&mut self) {}
 }
 
 /// `RenderAlignedValue`: `text` padded to `width` columns.
@@ -351,20 +351,77 @@ fn output_quoted_string(out: &mut dyn PrintStream, text: impl AsRef<[u8]>) {
 #[derive(Debug)]
 pub struct StatePrintStream {
     out: Output,
+    highlight_sql: bool,
 }
 
 impl StatePrintStream {
-    pub fn new(out: Output) -> Self {
-        Self { out }
+    pub fn new(state: &ShellState) -> Self {
+        Self {
+            out: state.out.clone(),
+            highlight_sql: state.stdout_is_console,
+        }
     }
 }
 
 impl PrintStream for StatePrintStream {
+    fn print_sql(&mut self, sql: &[u8]) {
+        if self.highlight_sql && crate::highlight::is_enabled() {
+            let tokens = crate::linenoise::highlighting::tokenize(sql, false);
+            let text = crate::linenoise::highlighting::highlight_text(sql, 0, sql.len(), &tokens);
+            self.out.print(PrintOutput::Stdout, text);
+        } else {
+            self.out.print(PrintOutput::Stdout, sql);
+        }
+    }
     fn print_bytes(&mut self, text: &[u8]) {
         self.out.print(PrintOutput::Stdout, text);
     }
     fn print(&mut self, text: &str) {
         self.out.print(PrintOutput::Stdout, text);
+    }
+}
+
+/// Collects the text of a row, which is then printed at once.
+struct RowStream<'a> {
+    out: &'a mut dyn PrintStream,
+    text: Vec<u8>,
+}
+
+impl PrintStream for RowStream<'_> {
+    fn print(&mut self, text: &str) {
+        self.text.extend_from_slice(text.as_bytes());
+    }
+    fn print_bytes(&mut self, text: &[u8]) {
+        self.text.extend_from_slice(text);
+    }
+    fn print_sql(&mut self, sql: &[u8]) {
+        self.flush();
+        self.out.print_sql(sql);
+    }
+    fn supports_highlight(&self) -> bool {
+        self.out.supports_highlight()
+    }
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            self.out.print_bytes(&self.text);
+            self.text.clear();
+        }
+    }
+}
+
+/// Collects the output (`StringPrintStream`).
+#[derive(Debug, Default)]
+struct BufferStream(ByteString);
+
+impl PrintStream for BufferStream {
+    fn print(&mut self, text: &str) {
+        self.0.push_bytes(text);
+    }
+    fn print_bytes(&mut self, text: &[u8]) {
+        self.0.push_bytes(text);
+    }
+    fn supports_highlight(&self) -> bool {
+        false
     }
 }
 
@@ -477,6 +534,11 @@ pub trait ShellRenderer {
         &self.settings().null_value
     }
 
+    /// Whether the rows are SQL, which a terminal shows highlighted.
+    fn prints_sql(&self) -> bool {
+        false
+    }
+
     /// Whether the result must be materialized before rendering.
     fn require_materialized_result(&self) -> bool;
 
@@ -531,13 +593,21 @@ fn render_rows<R: ShellRenderer + ?Sized>(
     let metadata = result.metadata.clone();
     renderer.render_header(out, &metadata);
     let mut cursor = RowCursor::default();
-    while let Some(row) = result.row(&mut cursor, &*renderer, conn)? {
+    let mut row = RowData::default();
+    let mut text = Vec::new();
+    while result.read_row(&mut cursor, &*renderer, conn, &mut row)? {
         if interrupt::seen_interrupt() {
             // Printing stops after an interrupt, so this is not shown (as in DuckDB).
             out.print("Interrupt\n");
             return Ok(SuccessState::Failure);
         }
-        renderer.render_row(out, &metadata, &row);
+        let mut line = RowStream {
+            out,
+            text: std::mem::take(&mut text),
+        };
+        renderer.render_row(&mut line, &metadata, &row);
+        line.flush();
+        text = line.text;
     }
     renderer.render_footer(out, &metadata);
     Ok(SuccessState::Success)
@@ -813,6 +883,8 @@ column_renderer!(ModeTableRenderer, {
     }
 });
 
+mod agent_markdown;
+
 /// `.mode markdown` (`ModeMarkdownRenderer`): pipes in values are escaped.
 #[derive(Debug)]
 struct ModeMarkdownRenderer(ColumnRendererState);
@@ -1072,6 +1144,9 @@ impl ShellRenderer for ModeLineRenderer {
 #[derive(Debug)]
 struct ModeExplainRenderer {
     settings: RendererSettings,
+    /// Where an interactive session points to `.last` and `.web` after a profile.
+    hint: Option<Output>,
+    presenter: Arc<ShellPlanPresenter>,
 }
 
 impl ShellRenderer for ModeExplainRenderer {
@@ -1083,24 +1158,27 @@ impl ShellRenderer for ModeExplainRenderer {
         &mut self.settings
     }
 
+    /// The plan as it is, ending in a newline.
     fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
         let [kind, plan] = row.data.as_slice() else {
             return;
         };
-        let title = match kind.as_bytes() {
-            b"logical_plan" => Some("││ Unoptimized Logical Plan  ││\n"),
-            b"logical_opt" => Some("││  Optimized Logical Plan   ││\n"),
-            b"physical_plan" => Some("││       Physical Plan       ││\n"),
-            _ => None,
-        };
-        if let Some(title) = title {
-            out.print("\n┌─────────────────────────────┐\n");
-            out.print("│┌───────────────────────────┐│\n");
-            out.print(title);
-            out.print("│└───────────────────────────┘│\n");
-            out.print("└─────────────────────────────┘\n");
+        if kind.as_bytes() == b"sql" {
+            out.print_sql(plan);
+        } else {
+            out.print_bytes(plan);
         }
-        out.print_bytes(plan);
+        if plan.as_bytes().last().is_some_and(|&byte| byte != b'\n') {
+            out.print("\n");
+        }
+        if let Some(hint) = &self.hint
+            && out.supports_highlight()
+            && !plan.is_empty()
+            && kind.as_bytes() == b"analyzed_plan"
+        {
+            out.flush();
+            print_profile_hint(hint, self.presenter.hid_content());
+        }
     }
 
     fn require_materialized_result(&self) -> bool {
@@ -1109,21 +1187,39 @@ impl ShellRenderer for ModeExplainRenderer {
 
     fn should_use_pager(
         &mut self,
-        _state: &mut ShellState,
+        state: &mut ShellState,
         result: &mut RenderingQueryResult,
-        _conn: &mut Connection,
+        conn: &mut Connection,
         global_mode: PagerMode,
     ) -> Result<bool> {
         if global_mode == PagerMode::On {
             return Ok(true);
         }
-        let row_count: usize = result
-            .chunks
-            .iter()
-            .flat_map(|chunk| chunk.columns.get(1).into_iter().flatten().flatten())
-            .map(|plan| plan.matches('\n').count())
-            .sum();
-        Ok(row_count >= self.settings.pager_min_rows)
+        while result.try_convert_chunk(self, conn)? {}
+        let mut line_count = 0;
+        let mut sql_width = None;
+        for chunk in &result.chunks {
+            let [kinds, plans] = chunk.columns.as_slice() else {
+                continue;
+            };
+            for (kind, plan) in kinds.iter().zip(plans) {
+                let Some(plan) = plan else {
+                    continue;
+                };
+                line_count += plan.matches('\n').count();
+                if kind.as_deref() == Some("sql") {
+                    let mut measured = WidthMeasuringStream::default();
+                    measured.print(plan);
+                    if !plan.is_empty() && !plan.ends_with('\n') {
+                        measured.print("\n");
+                        line_count += 1;
+                    }
+                    sql_width = sql_width.max(Some(measured.max_width));
+                }
+            }
+        }
+        let width = sql_width.unwrap_or_else(|| self.presenter.width());
+        Ok(state.should_use_pager_for_size(line_count, width))
     }
 }
 
@@ -1530,7 +1626,14 @@ impl ShellRenderer for ModeInsertRenderer {
     row_renderer!();
     pager_only_when_on!();
 
-    fn render_row(&mut self, out: &mut dyn PrintStream, metadata: &ResultMetadata, row: &RowData) {
+    fn prints_sql(&self) -> bool {
+        true
+    }
+
+    fn render_row(&mut self, stream: &mut dyn PrintStream, metadata: &ResultMetadata, row: &RowData) {
+        // The statement is highlighted as a whole.
+        let mut buffer = BufferStream::default();
+        let out: &mut dyn PrintStream = &mut buffer;
         out.print("INSERT INTO ");
         out.print_bytes(&self.settings.dest_table);
         if self.settings.show_header {
@@ -1556,6 +1659,7 @@ impl ShellRenderer for ModeInsertRenderer {
             }
         }
         out.print(");\n");
+        stream.print_sql(&buffer.0);
     }
 }
 
@@ -1569,117 +1673,20 @@ impl ShellRenderer for ModeSemiRenderer {
     row_renderer!();
     row_pager!();
 
+    fn prints_sql(&self) -> bool {
+        true
+    }
+
     fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        out.print_bytes(&row.data[0]);
-        out.print("\n");
+        let mut line = row.data[0].clone();
+        line.push(b'\n');
+        out.print_sql(&line);
     }
-}
-
-/// The `.schema --indent` renderer (`ModePrettyRenderer`).
-#[derive(Debug)]
-struct ModePrettyRenderer {
-    settings: RendererSettings,
-}
-
-/// `wsToEol`: whether only whitespace and comments remain on the line.
-fn ws_to_eol(z: &[u8]) -> bool {
-    for (i, &c) in z.iter().enumerate() {
-        if c == b'\n' {
-            return true;
-        }
-        if is_space(c) {
-            continue;
-        }
-        return c == b'-' && z.get(i + 1) == Some(&b'-');
-    }
-    true
 }
 
 /// `StringUtil::CharacterIsSpace`.
 pub fn is_space(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
-}
-
-impl ShellRenderer for ModePrettyRenderer {
-    row_renderer!();
-    row_pager!();
-
-    fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        let [statement] = row.data.as_slice() else {
-            return;
-        };
-        if statement.starts_with(b"CREATE VIEW") || statement.starts_with(b"CREATE TRIG") {
-            out.print_bytes(statement);
-            out.print(";\n");
-            return;
-        }
-        // Collapse whitespace, dropping it after `(` and before `(` or `)`.
-        let source = statement.as_bytes();
-        let mut z: Vec<u8> = Vec::with_capacity(source.len());
-        let start = source.iter().take_while(|&&c| is_space(c)).count();
-        for &c in &source[start..] {
-            if is_space(c) {
-                if z.last() == Some(&b'\r') {
-                    *z.last_mut().unwrap_or(&mut 0) = b'\n';
-                }
-                if z.last().is_some_and(|&last| is_space(last) || last == b'(') {
-                    continue;
-                }
-            } else if (c == b'(' || c == b')') && z.last().is_some_and(|&last| is_space(last)) {
-                z.pop();
-            }
-            z.push(c);
-        }
-        while z.last().is_some_and(|&last| is_space(last)) {
-            z.pop();
-        }
-        if z.len() >= 79 {
-            // A long statement: one line per element of the outer parentheses.
-            let mut n_paren = 0;
-            let mut c_end = 0u8;
-            let mut n_line = 0;
-            let mut line: Vec<u8> = Vec::new();
-            let mut i = 0;
-            while i < z.len() {
-                let c = z[i];
-                if c == c_end {
-                    c_end = 0;
-                } else if c == b'"' || c == b'\'' || c == b'`' {
-                    c_end = c;
-                } else if c == b'[' {
-                    c_end = b']';
-                } else if c == b'-' && z.get(i + 1) == Some(&b'-') {
-                    c_end = b'\n';
-                } else if c == b'(' {
-                    n_paren += 1;
-                } else if c == b')' {
-                    n_paren -= 1;
-                    if n_line > 0 && n_paren == 0 && !line.is_empty() {
-                        out.print(&ShellState::schema_line_n(&line, line.len(), "\n"));
-                        line.clear();
-                    }
-                }
-                line.push(c);
-                if n_paren == 1
-                    && c_end == 0
-                    && (c == b'(' || c == b'\n' || (c == b',' && !ws_to_eol(&z[i + 1..])))
-                {
-                    if c == b'\n' {
-                        line.pop();
-                    }
-                    out.print(&ShellState::schema_line_n(&line, line.len(), "\n  "));
-                    line.clear();
-                    n_line += 1;
-                    while z.get(i + 1).is_some_and(|&next| is_space(next)) {
-                        i += 1;
-                    }
-                }
-                i += 1;
-            }
-            z = line;
-        }
-        out.print(&ShellState::schema_line(&String::from_utf8_lossy(&z), ";\n"));
-    }
 }
 
 /// Prints the duckbox renderer's pieces, highlighted if results are
@@ -2022,7 +2029,11 @@ pub fn renderer_for(state: &ShellState, mode: RenderMode) -> Box<dyn ShellRender
             settings: settings(),
             header_width: 0,
         }),
-        RenderMode::Explain => Box::new(ModeExplainRenderer { settings: settings() }),
+        RenderMode::Explain => Box::new(ModeExplainRenderer {
+            settings: settings(),
+            hint: (state.stdin_is_interactive && state.stdout_is_console).then(|| state.out.clone()),
+            presenter: Arc::clone(&state.plan_presenter),
+        }),
         RenderMode::List => Box::new(ModeListRenderer { settings: settings() }),
         RenderMode::Html => Box::new(ModeHtmlRenderer { settings: settings() }),
         RenderMode::Tcl => Box::new(ModeTclRenderer { settings: settings() }),
@@ -2044,9 +2055,9 @@ pub fn renderer_for(state: &ShellState, mode: RenderMode) -> Box<dyn ShellRender
         }),
         RenderMode::Insert => Box::new(ModeInsertRenderer { settings: settings() }),
         RenderMode::Semi => Box::new(ModeSemiRenderer { settings: settings() }),
-        RenderMode::Pretty => Box::new(ModePrettyRenderer { settings: settings() }),
         RenderMode::Column => Box::new(ModeColumnRenderer(ColumnRendererState::new(state))),
         RenderMode::Table => Box::new(ModeTableRenderer(ColumnRendererState::new(state))),
+        RenderMode::Markdown if state.agent.active => Box::new(agent_markdown::AgentMarkdown::new(state)),
         RenderMode::Markdown => Box::new(ModeMarkdownRenderer(ColumnRendererState::new(state))),
         RenderMode::Box => Box::new(ModeBoxRenderer(ColumnRendererState::new(state))),
         RenderMode::Latex => Box::new(ModeLatexRenderer(ColumnRendererState::new(state))),

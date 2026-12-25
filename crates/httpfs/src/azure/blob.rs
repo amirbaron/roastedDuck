@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
 
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::logging::FileSystemLogger;
@@ -10,7 +9,13 @@ use roastedduck_types::blob::write_base64;
 
 use super::client::Client;
 use super::url::encode;
-use super::{io_error, setting};
+use super::{Listed, as_directory, components, http_date, io_error, setting, strip_etag_quotes};
+use crate::body::Body;
+use crate::metadata_cache::Cache;
+
+/// How often in a row reading a download may fail before the read does (the SDK's
+/// `ReliableStreamRetryCount`).
+const READ_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Default)]
 struct WriteState {
@@ -31,6 +36,7 @@ struct BlobFile {
     client: Client,
     size: u64,
     modified: i64,
+    etag: String,
     write: Option<Mutex<WriteState>>,
     block_size: usize,
     commit_interval: u64,
@@ -48,30 +54,61 @@ fn block_id(index: u32) -> String {
 }
 
 impl BlobFile {
+    /// Fills `buffer` with the blob's bytes from `offset` on; the ETag of the blob. A
+    /// download that breaks off goes on where it stopped (the SDK's `ReliableStream`).
     fn download_chunk(&self, offset: u64, buffer: &mut [u8], etag: Option<&str>) -> Result<String> {
+        let mut etag = etag.map(ToOwned::to_owned);
+        let mut filled = 0;
+        let mut failures = 0;
+        loop {
+            let mut response =
+                self.request_range(offset + filled as u64, buffer.len() - filled, etag.as_deref())?;
+            let etag = etag.get_or_insert_with(|| {
+                let etag = response.headers().get("etag");
+                etag.and_then(|etag| etag.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            let mut body = response.body_mut().as_reader();
+            let error = loop {
+                if filled == buffer.len() {
+                    return Ok(std::mem::take(etag));
+                }
+                match body.read(&mut buffer[filled..]) {
+                    Ok(0) => break io_error("the response ended early"),
+                    Ok(count) => {
+                        filled += count;
+                        failures = 0;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => break io_error(error),
+                }
+            };
+            failures += 1;
+            if failures == READ_ATTEMPTS {
+                return Err(error);
+            }
+        }
+    }
+
+    fn request_range(
+        &self,
+        offset: u64,
+        length: usize,
+        etag: Option<&str>,
+    ) -> Result<ureq::http::Response<Body>> {
         let mut headers = vec![(
             "Range".into(),
-            format!("bytes={offset}-{}", offset + buffer.len() as u64 - 1),
+            format!("bytes={offset}-{}", offset + length as u64 - 1),
         )];
-        if let Some(etag) = etag {
+        if let Some(etag) = etag.filter(|etag| !etag.is_empty()) {
             headers.push(("If-Match".into(), etag.into()));
         }
-        let mut response = self
+        let response = self
             .client
             .request("GET", Some(&self.client.parsed.path), "", headers, &[])?;
         self.client.check(&response, "Read to")?;
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        response
-            .body_mut()
-            .as_reader()
-            .read_exact(buffer)
-            .map_err(io_error)?;
-        Ok(etag)
+        Ok(response)
     }
 
     fn download_range(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
@@ -93,8 +130,15 @@ impl BlobFile {
         }
         // ConcurrentTransfer always runs one worker on the caller, including
         // when concurrency is zero or negative in the pinned SDK.
-        let concurrency = usize::try_from(self.transfer_concurrency.max(1)).map_err(io_error)?;
+        let requested = usize::try_from(self.transfer_concurrency.max(1)).map_err(io_error)?;
         let chunks = remaining.len().div_ceil(self.transfer_chunk_size);
+        // The workers beside the caller come from the process-wide budget of I/O threads,
+        // so `azure_read_transfer_concurrency` alone does not decide how many start.
+        let mut permits: Vec<_> =
+            std::iter::from_fn(|| roastedduck_common::threads::HELPER_THREADS.try_acquire())
+                .take(requested.min(chunks).saturating_sub(1))
+                .collect();
+        let concurrency = permits.len() + 1;
         let per_worker = chunks
             .div_ceil(concurrency)
             .saturating_mul(self.transfer_chunk_size);
@@ -126,9 +170,11 @@ impl BlobFile {
                 let start = offset + first as u64 + (index * per_worker) as u64;
                 let opener = opener.clone();
                 let download = &download;
+                let permit = permits.pop();
                 workers.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || -> Result<()> {
+                            let _permit = permit;
                             let _guard = opener.map(roastedduck_function::file_system::activate_opener);
                             download(start, part)
                         })
@@ -284,9 +330,9 @@ impl FileHandle for BlobFile {
     fn modified(&self) -> Result<i64> {
         Ok(self.modified)
     }
-    // The pinned filesystem does not expose a version tag to the engine cache.
-    // Its cache validation uses Last-Modified's ten-second freshness window;
-    // ETags still protect the chunks within each DownloadTo operation above.
+    fn version_tag(&self) -> Result<String> {
+        Ok(self.etag.clone())
+    }
     fn flush(&self) -> Result<()> {
         if let Some(write) = &self.write {
             let mut state = write.lock().unwrap_or_else(PoisonError::into_inner);
@@ -320,6 +366,14 @@ fn path_text(path: &[u8]) -> Result<&str> {
     std::str::from_utf8(path).map_err(io_error)
 }
 
+fn header<'a>(response: &'a ureq::http::Response<crate::body::Body>, name: &str) -> &'a str {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
 fn open_file(path: &[u8], write: bool, direct_io: bool) -> Result<Arc<dyn FileHandle>> {
     let mut client = Client::new(path_text(path)?)?;
     if client.parsed.dfs() && client.parsed.path.len() > 1 && client.parsed.path.ends_with('/') {
@@ -338,30 +392,38 @@ fn open_file(path: &[u8], write: bool, direct_io: bool) -> Result<Arc<dyn FileHa
     } else {
         configured as usize
     };
-    let response = client.request("HEAD", Some(&client.parsed.path), "", Vec::new(), &[])?;
-    if !write || response.status().as_u16() != 404 {
-        client.check(&response, "open file")?;
+    let text = path_text(path)?;
+    if write {
+        Cache::erase(text);
     }
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-    };
-    let size = if write {
-        0
+    // A name that ends with a slash may be a directory: only its properties tell.
+    let listed = Cache::listing()
+        .filter(|_| !write && !text.ends_with('/'))
+        .and_then(|listing| listing.find(text));
+    let (size, modified, etag) = if let Some(listed) = listed {
+        (listed.size, listed.modified, listed.etag)
     } else {
-        header("content-length").parse().map_err(io_error)?
+        let response = client.properties(&client.parsed.path)?;
+        if !write || response.status().as_u16() != 404 {
+            client.check(&response, "open file")?;
+        }
+        let size = if write {
+            0
+        } else {
+            header(&response, "content-length").parse().map_err(io_error)?
+        };
+        let modified = http_date(header(&response, "last-modified")).unwrap_or(0);
+        (
+            size,
+            modified,
+            strip_etag_quotes(header(&response, "etag")).into(),
+        )
     };
-    let modified = httpdate::parse_http_date(header("last-modified"))
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_micros() as i64);
     let file = BlobFile {
         client,
         size,
         modified,
+        etag,
         write: write.then(|| Mutex::new(WriteState::default())),
         block_size,
         commit_interval: setting("azure_write_staged_blocks_per_commit", "0")
@@ -426,16 +488,17 @@ impl FileSystem for AzureBlobFileSystem {
             };
         };
         let prefix = &client.parsed.path[..wildcard];
-        let pattern: Vec<_> = client.parsed.path.split('/').collect();
+        let pattern = components(&client.parsed.path);
+        let result_prefix = client.parsed.result_prefix();
         Ok(list(&client, prefix)?
             .into_iter()
-            .filter(|key| crate::s3::path_matches(&key.split('/').collect::<Vec<_>>(), &pattern, true))
-            .map(|key| format!("{}{key}", client.parsed.result_prefix()).into())
+            .filter(|blob| crate::s3::path_matches(&components(&blob.name), &pattern, true))
+            .map(|blob| blob.matched(&result_prefix))
             .collect())
     }
     fn is_file(&self, path: &[u8]) -> Result<bool> {
         let client = Client::new(path_text(path)?)?;
-        let response = client.request("HEAD", Some(&client.parsed.path), "", Vec::new(), &[])?;
+        let response = client.properties(&client.parsed.path)?;
         if response.status().as_u16() == 404 {
             return Ok(false);
         }
@@ -444,9 +507,7 @@ impl FileSystem for AzureBlobFileSystem {
         Ok(true)
     }
     fn is_dir(&self, path: &[u8]) -> Result<bool> {
-        let path = path_text(path)?;
-        let path = format!("{}/", path.trim_end_matches('/'));
-        let client = Client::new(&path)?;
+        let client = Client::new(&as_directory(path_text(path)?))?;
         Ok(!list(&client, &client.parsed.path)?.is_empty())
     }
     fn mkdir(&self, _path: &[u8]) -> Result<()> {
@@ -457,6 +518,9 @@ impl FileSystem for AzureBlobFileSystem {
         let response = client.request("DELETE", Some(&client.parsed.path), "", Vec::new(), &[])?;
         client.check(&response, "Delete of")
     }
+    fn list_files_recursive(&self, path: &[u8]) -> Result<Vec<ByteString>> {
+        self.glob(format!("{}**", as_directory(path_text(path)?)).as_bytes())
+    }
     fn rename(&self, _source: &[u8], _target: &[u8]) -> Result<()> {
         Err(Error::not_implemented(
             "AzureBlobStorageFileSystem does not support moving files",
@@ -464,7 +528,7 @@ impl FileSystem for AzureBlobFileSystem {
     }
 }
 
-fn list(client: &Client, prefix: &str) -> Result<Vec<String>> {
+fn list(client: &Client, prefix: &str) -> Result<Vec<Listed>> {
     let mut marker = String::new();
     let mut result = Vec::new();
     loop {
@@ -482,13 +546,13 @@ fn list(client: &Client, prefix: &str) -> Result<Vec<String>> {
             .read_to_string(&mut xml)
             .map_err(io_error)?;
         let mut rest = xml.as_str();
-        while let Some(start) = rest.find("<Name>") {
-            rest = &rest[start + 6..];
+        while let Some(start) = rest.find("<Blob>") {
+            rest = &rest[start..];
             let end = rest
-                .find("</Name>")
+                .find("</Blob>")
                 .ok_or_else(|| io_error("Invalid Azure listing XML"))?;
-            result.push(unescape(&rest[..end])?);
-            rest = &rest[end + 7..];
+            result.push(listed_blob(&rest[..end])?);
+            rest = &rest[end..];
         }
         let next = crate::s3::optional_tag(&xml, "NextMarker").unwrap_or_default();
         if next.is_empty() {
@@ -501,6 +565,30 @@ fn list(client: &Client, prefix: &str) -> Result<Vec<String>> {
         marker = next;
     }
     Ok(result)
+}
+
+fn listed_blob(xml: &str) -> Result<Listed> {
+    let invalid = || io_error("Invalid Azure listing XML");
+    // `<Name Encoded="true">` holds a name XML cannot.
+    let (_, name) = xml.split_once("<Name").ok_or_else(invalid)?;
+    let (attributes, name) = name.split_once('>').ok_or_else(invalid)?;
+    let (name, _) = name.split_once("</Name>").ok_or_else(invalid)?;
+    let name = unescape(name)?;
+    let property = |name| crate::s3::optional_tag(xml, name);
+    let etag = property("Etag").map(unescape).transpose()?;
+    Ok(Listed {
+        name: if attributes.contains("Encoded=\"true\"") {
+            super::url::decode(&name)?
+        } else {
+            name
+        },
+        directory: false,
+        metadata: Listed::metadata(
+            property("Content-Length"),
+            property("Last-Modified"),
+            etag.as_deref(),
+        ),
+    })
 }
 
 fn unescape(text: &str) -> Result<String> {

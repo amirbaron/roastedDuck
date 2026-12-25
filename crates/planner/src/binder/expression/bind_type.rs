@@ -13,19 +13,88 @@ use crate::context::{ClientContext, position_missing_entry};
 /// Resolves a type written in SQL (DuckDB's `Binder::BindLogicalType`): every UNBOUND
 /// type within `ty` is replaced by the builtin or user type it names.
 pub fn bind_logical_type(context: &ClientContext, ty: &LogicalType) -> Result<LogicalType> {
+    bind_logical_type_from(context, ty, TYPE_BINDER_INITIAL_DEPTH)
+}
+
+/// The depth a constant binder starts at without an enclosing expression binder
+/// (`ExpressionBinder::InitializeStackCheck`).
+const TYPE_BINDER_INITIAL_DEPTH: u64 = 5;
+
+/// [`bind_logical_type`] by a binder whose depth starts at `initial_depth`. DuckDB binds a
+/// type as a TYPE expression, one level per nested type or constant parameter, each
+/// checked against `max_expression_depth` (`StackCheck` in a `ConstantBinder` that continues
+/// the depth of the one binding the enclosing type): a type nested that deep is the
+/// binder's depth error.
+pub fn bind_logical_type_from(
+    context: &ClientContext,
+    ty: &LogicalType,
+    initial_depth: u64,
+) -> Result<LogicalType> {
+    // A type without names to resolve is not bound again.
+    if !contains_unbound(ty) {
+        return Ok(ty.clone());
+    }
+    let max_depth = context.config.max_expression_depth;
+    if initial_depth.saturating_add(type_expression_levels(ty)) >= max_depth {
+        return Err(Error::binder(format!(
+            "Max expression depth limit of {max_depth} exceeded. Use \"SET max_expression_depth TO x\" to \
+             increase the maximum expression depth."
+        )));
+    }
     TypeBinder { context }.bind(ty)
 }
 
+/// The levels of the TYPE expression `ty` stands for, walked without recursion: one per
+/// nested type, and one more for constant parameters (`DECIMAL(18, 3)`).
+fn type_expression_levels(ty: &LogicalType) -> u64 {
+    enum Node<'a> {
+        Type(&'a LogicalType),
+        Unbound(&'a UnboundTypeInfo),
+    }
+    let mut deepest = 0;
+    let mut pending = vec![(Node::Type(ty), 1)];
+    while let Some((node, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        match node {
+            Node::Type(ty) => {
+                if let Some(TypeInfo::Unbound(info)) = ty.info() {
+                    pending.push((Node::Unbound(info), level));
+                    continue;
+                }
+                if let Some(child) = ty.child_type() {
+                    pending.push((Node::Type(child), level + 1));
+                }
+                if let Some(children) = ty.struct_children() {
+                    pending.extend(children.iter().map(|(_, child)| (Node::Type(child), level + 1)));
+                }
+            }
+            Node::Unbound(info) => {
+                for parameter in &info.parameters {
+                    match &parameter.value {
+                        roastedduck_types::TypeParameterValue::Type(nested) => {
+                            pending.push((Node::Unbound(nested), level + 1));
+                        }
+                        roastedduck_types::TypeParameterValue::Constant(_) => {
+                            deepest = deepest.max(level + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    deepest
+}
+
 /// [`bind_logical_type`] looking for user types in `catalog.schema` first (the binder of
-/// `CREATE TABLE` searches the schema of the new table first).
+/// `CREATE TABLE` and `ALTER TABLE` searches the schema of the table first), with the same
+/// depth limit.
 pub fn bind_logical_type_in_schema(
     context: &ClientContext,
     ty: &LogicalType,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
 ) -> Result<LogicalType> {
-    let context = context.with_type_search_path(catalog, schema);
-    TypeBinder { context: &context }.bind(ty)
+    bind_logical_type(&context.with_type_search_path(catalog, schema), ty)
 }
 
 /// Whether `ty` contains an UNBOUND type (`TypeVisitor::Contains`).
@@ -37,7 +106,7 @@ fn contains_unbound(ty: &LogicalType) -> bool {
         LogicalTypeId::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_unbound(key) || contains_unbound(value)),
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_unbound(child))),
         LogicalTypeId::Union => ty
@@ -77,6 +146,12 @@ impl TypeBinder<'_> {
                 None => ty.clone(),
             },
             LogicalTypeId::Struct => LogicalType::struct_type(self.bind_children(ty.struct_children())?),
+            LogicalTypeId::Tuple => LogicalType::tuple(
+                self.bind_children(ty.struct_children())?
+                    .into_iter()
+                    .map(|(_, child)| child)
+                    .collect(),
+            ),
             LogicalTypeId::Union => LogicalType::union_type(self.bind_children(ty.union_members())?),
             _ => ty.clone(),
         };
@@ -102,9 +177,10 @@ impl TypeBinder<'_> {
     fn bind_unbound(&self, info: &UnboundTypeInfo) -> Result<LogicalType> {
         let found = self.lookup_type(info).map_err(|error| {
             // Type extension hints are plain CatalogExceptions without a query
-            // position. Only the ordinary missing-type exception gets a caret.
-            if error.subtype() == Some("MISSING_ENTRY") {
-                position_missing_entry(error, info.query_location)
+            // position. Only the exceptions built with the lookup's error context (a
+            // missing type, a missing schema of its path) get a caret.
+            if error.holds_extra_info("position") {
+                position_missing_entry(error, info.location())
             } else {
                 error
             }
@@ -119,13 +195,10 @@ impl TypeBinder<'_> {
             && roastedduck_types::builtin_type_has_bind_function(&info.name) == Some(false)
         {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Type '{}' does not take any type parameters",
+                "Type \"{}\" does not take any type parameters",
                 info.name
             ))
-            .with_position(info.query_location));
-        }
-        if info.name.eq_ignore_ascii_case("enum") {
-            return bind_enum_parameters(info);
+            .with_location(info.location()));
         }
         if roastedduck_types::builtin_type_id(&info.name) == Some(LogicalTypeId::Varchar)
             && let Some(collation) = varchar_collation(info)
@@ -148,7 +221,12 @@ impl TypeBinder<'_> {
             && crs.logical_type().id() == LogicalTypeId::Varchar
             && let Some(crs) = crs.as_str()
         {
-            return bind_geometry_crs(crs, self.context.config.ignore_unknown_crs);
+            return bind_geometry_crs(crs, self.context.config.ignore_unknown_crs).map_err(|error| {
+                error.with_location(roastedduck_common::QueryLocation {
+                    offset: parameter.query_location,
+                    length: parameter.query_location_length,
+                })
+            });
         }
         // Lookup creates the root entry before its parameter expressions create
         // child entries, even when binding a modifier subsequently fails.
@@ -172,7 +250,7 @@ impl TypeBinder<'_> {
     /// path, and report a missing unqualified type from `system.main`.
     fn lookup_type(&self, info: &UnboundTypeInfo) -> Result<crate::context::EntryLookup> {
         let (catalog, schema) = self.context.bind_schema_or_catalog(&info.catalog, &info.schema)?;
-        let lookup = |catalog: &[u8], schema: &[u8], if_exists| {
+        let lookup = |catalog: &[u8], schema: &roastedduck_ast::SchemaKey, if_exists| {
             self.context
                 .get_entry(catalog, schema, CatalogType::Type, &info.name, if_exists)
         };
@@ -188,13 +266,13 @@ impl TypeBinder<'_> {
             // A qualified name missing from its requested scope reports that scope.
             lookup(&catalog, &schema, false)?;
         }
-        if let Some(entry) = lookup(&catalog, b"", true)?.filter(valid) {
+        if let Some(entry) = lookup(&catalog, &roastedduck_ast::SchemaKey::default(), true)?.filter(valid) {
             return Ok(entry);
         }
-        if let Some(entry) = lookup(b"", b"", true)?.filter(valid) {
+        if let Some(entry) = lookup(b"", &roastedduck_ast::SchemaKey::default(), true)?.filter(valid) {
             return Ok(entry);
         }
-        lookup(b"system", roastedduck_catalog::DEFAULT_SCHEMA.as_bytes(), false)?
+        lookup(b"system", &roastedduck_ast::SchemaKey::main(), false)?
             .ok_or_else(|| Error::internal("type lookup returned nothing"))
     }
 }
@@ -217,39 +295,6 @@ fn bind_geometry_crs(crs: &str, ignore_unknown_crs: bool) -> Result<LogicalType>
     LogicalType::geometry_with_crs(identified.definition)
 }
 
-/// `ENUM(...)` through the binder (`BindEnumType` with the modifiers named by their
-/// aliases, as `BindExpression(TypeExpression &)` passes them).
-fn bind_enum_parameters(info: &UnboundTypeInfo) -> Result<LogicalType> {
-    use roastedduck_types::TypeParameterValue;
-    if info.parameters.is_empty() {
-        return Err(Error::binder("ENUM type requires at least one argument"));
-    }
-    let mut values = Vec::with_capacity(info.parameters.len());
-    for (index, parameter) in info.parameters.iter().enumerate() {
-        if !parameter.name.is_empty() {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "ENUM type arguments cannot have names (argument {} has name \"{}\")",
-                index + 1,
-                parameter.name
-            )));
-        }
-        let TypeParameterValue::Constant(value) = &parameter.value else {
-            return Err(Error::binder("ENUM type requires a set of VARCHAR arguments"));
-        };
-        if value.logical_type().id() != LogicalTypeId::Varchar {
-            return Err(Error::binder("ENUM type requires a set of VARCHAR arguments"));
-        }
-        let Some(text) = value.as_str() else {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "ENUM type arguments cannot be NULL (argument {} is NULL)",
-                index + 1
-            )));
-        };
-        values.push(text.to_owned());
-    }
-    Ok(LogicalType::enum_type(values))
-}
-
 /// The type of a user type entry; user types take no modifiers.
 fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) -> Result<LogicalType> {
     let EntryKind::Type(ty) = &entry.kind else {
@@ -257,30 +302,29 @@ fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) 
     };
     if !info.parameters.is_empty() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "Type '{}' does not take any type parameters",
-            info.name
+            "Type \"{}\" does not take any type parameters",
+            entry.name()
         ))
-        .with_position(info.query_location));
+        .with_location(info.location()));
     }
     Ok(ty.user_type.clone())
 }
 
-/// The collation of `VARCHAR COLLATE name`: a named, non-NULL VARCHAR `collation`
-/// modifier among at most two (`BindVarcharType`).
+/// The collation of `VARCHAR COLLATE name` or `VARCHAR('name')` (`BindCollatedVarcharType`).
 fn varchar_collation(info: &UnboundTypeInfo) -> Option<roastedduck_common::ByteString> {
-    if info.parameters.is_empty() || info.parameters.len() > 2 {
+    // 2.0.1 `RegisterVarcharConstructors`: one VARCHAR modifier, by position or named
+    // `collation`, selects the collation constructor.
+    let [parameter] = info.parameters.as_slice() else {
         return None;
+    };
+    match &parameter.value {
+        roastedduck_types::TypeParameterValue::Constant(value)
+            if (parameter.name.is_empty() || parameter.name.eq_ignore_ascii_case("collation"))
+                && value.logical_type().id() == LogicalTypeId::Varchar
+                && !value.is_null() =>
+        {
+            value.to_varchar_bytes().ok()
+        }
+        _ => None,
     }
-    info.parameters
-        .iter()
-        .find_map(|parameter| match &parameter.value {
-            roastedduck_types::TypeParameterValue::Constant(value)
-                if parameter.name.eq_ignore_ascii_case("collation")
-                    && value.logical_type().id() == LogicalTypeId::Varchar
-                    && !value.is_null() =>
-            {
-                value.to_varchar_bytes().ok()
-            }
-            _ => None,
-        })
 }

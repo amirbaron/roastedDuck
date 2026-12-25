@@ -1,168 +1,144 @@
-//! Single-object removal and credential-separated `ListObjectsV2` deletion batches.
-use md5::{Digest, Md5};
-use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use std::io::Read as _;
+//! Removing objects from S3, many at a time where the same request may name them.
+use std::collections::HashMap;
 
-use super::{S3FileSystem, S3Request, SECRET_RESOLVER_KEY, SecretResolver, encode, io_error, tag};
-use crate::HttpFile;
+use roastedduck_common::{ByteString, Result};
+use roastedduck_function::file_system::verify_can_write;
 
-pub(super) fn remove(path: &[u8]) -> Result<()> {
-    roastedduck_function::file_system::verify_can_write(path)?;
-    let file = match S3FileSystem::open_file(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::Http && error.raw_message().contains("HTTP 404") => {
-            return Err(Error::new_bytes(
-                ErrorKind::Io,
-                roastedduck_common::byte_format!(
-                    "Could not remove file \"{path}\": No such file or directory"
-                ),
-            )
-            .with_extra_info("errno", "404"));
-        }
-        Err(error) => return Err(error),
-    };
-    let response = file.request_payload("DELETE", None, &[], true)?;
-    let status = response.status();
-    if status.as_u16() == 200 || status.as_u16() == 204 {
-        return Ok(());
+use super::auth::{Auth, Reading};
+use super::provider::Provider;
+use super::request::{Call, Operation, Requester, parameters_of};
+use super::url::ObjectUrl;
+use super::{SECRET_RESOLVER_KEY, SecretResolver, flag, xml};
+use crate::io_error;
+use crate::parameters::Parameters;
+
+pub(super) fn remove(path: &str) -> Result<()> {
+    verify_can_write(path)?;
+    let requester = Requester::new(path, Auth::resolve(path, Reading::current())?)?;
+    let answer = requester
+        .run(&Call::new(Operation::Delete, path), None)?
+        .or_error()?;
+    match answer.response.status {
+        200 | 204 => Ok(()),
+        _ => Err(answer.error()),
     }
-    Err(Error::new_bytes(
-        ErrorKind::Io,
-        roastedduck_common::byte_format!(
-            "Could not remove file \"{path}\": {}",
-            status.canonical_reason().unwrap_or_default()
-        ),
-    )
-    .with_extra_info("errno", status.as_u16().to_string()))
 }
 
-/// No Debug implementation: a batching key contains credential material.
+/// What the requests for a path are made as: the secrets that cover it, and the directory whose
+/// paths find the same ones when they are refreshed.
+struct Identity {
+    secrets: Vec<Vec<u8>>,
+    directory: String,
+}
+
+impl Identity {
+    fn of(path: &str) -> Result<Self> {
+        let resolver = roastedduck_function::file_system::opener()
+            .and_then(|client| client.object_cache())
+            .and_then(|cache| cache.get::<SecretResolver>(SECRET_RESOLVER_KEY));
+        let mut identity = Self {
+            secrets: Vec::new(),
+            directory: String::new(),
+        };
+        let Some(resolver) = resolver else {
+            return Ok(identity);
+        };
+        identity.secrets = resolver.0.batch_identity(path)?;
+        if flag("httpfs_enable_credential_refresh", true) && resolver.0.refreshes(path)? {
+            let end = path.rfind('/').map_or(path.len(), |slash| slash + 1);
+            path[..end].clone_into(&mut identity.directory);
+        }
+        Ok(identity)
+    }
+}
+
+/// Objects that one request can remove.
 struct Batch {
-    identity: Vec<Vec<u8>>,
-    request: S3Request,
+    auth: Auth,
+    parameters: Parameters,
+    /// The path that stands for all in requests, and the keys.
+    path: String,
     keys: Vec<String>,
 }
 
-fn identity(request: &S3Request, path: &str) -> Result<Vec<Vec<u8>>> {
-    let s = &request.signing;
-    let p = &request.parameters;
-    let root_path = &s.path[..s.path.len() - request.key.len()];
-    let protocol = request.url.split_once("://").map_or("", |(protocol, _)| protocol);
-    let mut key = [
-        request.bucket_url.as_str(),
-        protocol,
-        &s.host,
-        root_path,
-        &s.region,
-        &s.key_id,
-        &s.secret,
-        &s.token,
-        &s.kms_key_id,
-        &s.bearer,
-        &p.proxy,
-        &p.proxy_user,
-        &p.proxy_password,
-        &p.ca,
-    ]
-    .into_iter()
-    .map(|s| s.as_bytes().to_vec())
-    .collect::<Vec<_>>();
-    key.push(s.requester_pays.to_string().into_bytes());
-    key.push(p.verify.to_string().into_bytes());
-    let mut headers = p.headers.clone();
-    headers.sort();
-    key.push(headers.len().to_string().into_bytes());
-    for (name, value) in headers {
-        key.push(name.into_bytes());
-        key.push(value.into_bytes());
-    }
-    if let Some(resolver) = roastedduck_function::file_system::opener()
-        .and_then(|c| c.object_cache())
-        .and_then(|c| c.get::<SecretResolver>(SECRET_RESOLVER_KEY))
-    {
-        key.extend(resolver.0.batch_identity(path)?);
-    }
-    Ok(key)
-}
+/// The bucket and the identity of a request.
+type Target = (String, String, Vec<Vec<u8>>);
 
 pub(super) fn remove_files(paths: &[ByteString]) -> Result<()> {
+    let reading = Reading::current();
     let mut batches: Vec<Batch> = Vec::new();
+    let mut targets: HashMap<Target, Vec<usize>> = HashMap::new();
     for path in paths {
-        roastedduck_function::file_system::verify_can_write(path)?;
-        let request = S3FileSystem::prepare(path, false)?;
-        let key = identity(&request, std::str::from_utf8(path).map_err(io_error)?)?;
-        if let Some(batch) = batches.iter_mut().find(|batch| batch.identity == key) {
-            batch.keys.push(request.key);
+        verify_can_write(path)?;
+        let path = std::str::from_utf8(path.as_bytes()).map_err(io_error)?;
+        let auth = Auth::resolve(path, reading)?;
+        let url = ObjectUrl::parse(path, &auth)?;
+        if let Some(version) = &url.version {
+            return Err(Provider::refuse_version(version));
+        }
+        let parameters = parameters_of(path)?;
+        let Identity { secrets, directory } = Identity::of(path)?;
+        let bucket = url.prefix.clone() + &url.http_url(&url.bucket_path, "");
+        let candidates = targets.entry((bucket, directory, secrets)).or_default();
+        let batch = candidates.iter().copied().find(|index| {
+            let batch = &batches[*index];
+            batch.auth == auth && batch.parameters.identifies_like(&parameters)
+        });
+        if let Some(index) = batch {
+            batches[index].keys.push(url.key);
         } else {
-            let first = request.key.clone();
+            candidates.push(batches.len());
             batches.push(Batch {
-                identity: key,
-                request,
-                keys: vec![first],
+                auth,
+                parameters,
+                path: path.to_owned(),
+                keys: vec![url.key],
             });
         }
     }
-    for batch in batches {
-        for keys in batch.keys.chunks(1000) {
-            let mut body = String::from(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
-            );
-            // The pinned implementation writes the original key bytes verbatim.
-            for key in keys {
-                body.push_str("<Object><Key>");
-                body.push_str(key);
-                body.push_str("</Key></Object>");
+    batches.into_iter().try_for_each(Batch::remove)
+}
+
+impl Batch {
+    fn remove(self) -> Result<()> {
+        let most = self.auth.provider.most_deletes();
+        let requester = Requester::new(&self.path, self.auth)?;
+        for keys in self.keys.chunks(most) {
+            let body = xml::delete_request(keys.iter().map(String::as_str));
+            let mut call = Call::new(Operation::BulkDelete, &self.path);
+            call.query.push(("delete", String::new()));
+            call.body = body.as_bytes();
+            call.keys = keys.len();
+            let answer = requester.run(&call, None)?;
+            let url = &answer.display_url;
+            if let Some(reason) = answer.response.connection_failure() {
+                return Err(io_error(format!(
+                    "S3 bulk delete request for \"{url}\" could not be completed: {reason}"
+                )));
             }
-            body.push_str("<Quiet>true</Quiet></Delete>");
-            let mut signing = batch.request.signing.clone();
-            // C++ bulk deletion does not use the per-object region redirect wrapper.
-            signing.allow_region_redirect = false;
-            signing
-                .path
-                .truncate(signing.path.len() - batch.request.key.len());
-            signing.bucket_request = true;
-            signing.query = "delete=".into();
-            signing.content_type = "application/xml".into();
-            let digest = Md5::digest(body.as_bytes());
-            let mut encoded = Vec::new();
-            roastedduck_types::blob::write_base64(digest.as_slice(), &mut encoded);
-            signing.content_md5 = String::from_utf8(encoded).map_err(io_error)?;
-            let protocol = batch
-                .request
-                .url
-                .split_once("://")
-                .map_or("https", |(protocol, _)| protocol);
-            let url = format!(
-                "{protocol}://{}{}?delete",
-                signing.host,
-                encode(&signing.path, false)
-            );
-            let file = HttpFile::new_request(url, batch.request.parameters.clone(), Some(signing));
-            let mut response = file.request_payload("POST", None, body.as_bytes(), true)?;
-            let status = response.status();
-            let mut result = String::new();
-            response
-                .body_mut()
-                .as_reader()
-                .read_to_string(&mut result)
-                .map_err(io_error)?;
-            if status.as_u16() != 200 {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!(
-                        "Failed to remove files: HTTP {} ({})\n{result}",
-                        status.as_u16(),
-                        status.canonical_reason().unwrap_or_default()
-                    ),
-                ));
+            if answer.response.status != 200 {
+                return Err(answer.error());
             }
-            if let Some((error, _)) = tag(&result, "Error", 0)? {
-                return Err(Error::new(
-                    ErrorKind::Io,
-                    format!("Failed to remove files: {error}"),
-                ));
+            let Some(failures) = xml::parse_deletion(&answer.response.body) else {
+                return Err(io_error(format!(
+                    "Malformed S3 bulk delete response for \"{url}\""
+                )));
+            };
+            if !failures.is_empty() {
+                let failures = failures.iter().map(|failure| {
+                    let mut text = format!("\"{}\": {}", failure.key, failure.code);
+                    if !failure.message.is_empty() {
+                        text.push_str(": ");
+                        text.push_str(&failure.message);
+                    }
+                    text
+                });
+                let failures = failures.collect::<Vec<_>>().join("; ");
+                return Err(io_error(format!(
+                    "S3 bulk delete for \"{url}\" failed: {failures}"
+                )));
             }
         }
+        Ok(())
     }
-    Ok(())
 }

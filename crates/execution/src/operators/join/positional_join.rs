@@ -3,12 +3,12 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{Error, Result};
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
+use super::super::kept_rows::{KeptRows, KeptRowsScan, RowKeeper};
 use super::null_columns;
-use super::range_join::MaterializedRows;
-use crate::join_hashtable::flatten_sequences;
 use crate::operator::{ErasedOperator, ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
 use crate::{
     ExecutionContext, Operator, OperatorResult, Sink, SinkFinalize, SinkResult, Source, SourceResult,
@@ -32,28 +32,6 @@ impl PhysicalPositionalJoin {
             right_types: right.types().to_vec(),
             children: [left, right],
         }
-    }
-
-    /// Right rows `start..start + count` (NULL past the end) as columns.
-    fn right_rows(&self, rows: &MaterializedRows, start: usize, count: usize) -> Result<Vec<Vector>> {
-        let available = rows.count().saturating_sub(start).min(count);
-        if available == 0 {
-            return Ok(null_columns(&self.right_types));
-        }
-        let indices: Vec<u32> = (start as u32..(start + available) as u32).collect();
-        let mut chunk = DataChunk::default();
-        rows.gather(&indices, &mut chunk)?;
-        if available == count {
-            return Ok(chunk.into_columns());
-        }
-        let padded: Vec<Option<u32>> = (0..count as u32)
-            .map(|row| (row < available as u32).then_some(row))
-            .collect();
-        Ok(chunk
-            .columns()
-            .iter()
-            .map(|column| column.select_rows(&padded))
-            .collect())
     }
 }
 
@@ -83,21 +61,73 @@ impl PhysicalOperator for PhysicalPositionalJoin {
 /// (DuckDB's `PositionalJoinGlobalState`).
 #[derive(Debug)]
 pub struct PositionalJoinGlobalState {
-    chunks: Mutex<Vec<DataChunk>>,
-    rows: Option<MaterializedRows>,
-    /// The next right row to emit.
-    source_offset: Mutex<usize>,
+    added: Mutex<RowKeeper>,
+    right: Mutex<RightRows>,
+}
+
+/// The right rows, read once from the first to the last.
+#[derive(Debug, Default)]
+struct RightRows {
+    rows: KeptRows,
+    scan: KeptRowsScan,
+    /// The chunk being read, and how many of its rows were.
+    chunk: DataChunk,
+    position: usize,
+    next_chunk: usize,
+}
+
+impl RightRows {
+    /// The number of unread rows of the current chunk, after reading the next one if there are
+    /// none; 0 at the end (`InitializeScan`, `Refill`).
+    fn refill(&mut self) -> Result<usize> {
+        if self.position == self.chunk.len() && self.next_chunk < self.rows.chunk_count() {
+            self.rows.read(&mut self.scan, self.next_chunk, &mut self.chunk)?;
+            self.next_chunk += 1;
+            self.position = 0;
+        }
+        Ok(self.chunk.len() - self.position)
+    }
+
+    /// The next `count` rows of columns of `types`, NULL past the end (`CopyData`).
+    fn next(&mut self, types: &[LogicalType], count: usize) -> Result<Vec<Vector>> {
+        let available = self.refill()?;
+        if available == 0 {
+            return Ok(null_columns(types));
+        }
+        if self.position == 0 && available == count {
+            self.position = count;
+            return Ok(self.chunk.columns().to_vec());
+        }
+        let mut columns: Vec<Vector> = types.iter().map(|ty| Vector::flat(ty.clone(), count)).collect();
+        let mut filled = 0;
+        while filled < count {
+            let rows = self.refill()?.min(count - filled);
+            if rows == 0 {
+                break;
+            }
+            for (source, target) in self.chunk.columns().iter().zip(&mut columns) {
+                copy_rows(source, self.position, rows, target, filled)?;
+            }
+            self.position += rows;
+            filled += rows;
+        }
+        for column in &mut columns {
+            for row in filled..count {
+                column.set_null(row);
+            }
+        }
+        Ok(columns)
+    }
 }
 
 impl Sink for PhysicalPositionalJoin {
     type Global = PositionalJoinGlobalState;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<PositionalJoinGlobalState> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<PositionalJoinGlobalState> {
         Ok(PositionalJoinGlobalState {
-            chunks: Mutex::default(),
-            rows: None,
-            source_offset: Mutex::new(0),
+            added: Mutex::new(RowKeeper::new(&ctx.env.buffer_manager)),
+            right: Mutex::default(),
         })
     }
 
@@ -112,13 +142,8 @@ impl Sink for PhysicalPositionalJoin {
         global: &PositionalJoinGlobalState,
         (): &mut (),
     ) -> Result<SinkResult> {
-        let mut chunk = chunk.clone();
-        flatten_sequences(&mut chunk);
-        global
-            .chunks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(chunk);
+        let mut added = global.added.lock().unwrap_or_else(PoisonError::into_inner);
+        added.push(chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -126,19 +151,10 @@ impl Sink for PhysicalPositionalJoin {
         Ok(())
     }
 
-    fn finalize(
-        &self,
-        ctx: &ExecutionContext,
-        global: &mut PositionalJoinGlobalState,
-    ) -> Result<SinkFinalize> {
-        let chunks = std::mem::take(global.chunks.get_mut().unwrap_or_else(PoisonError::into_inner));
-        let columns: Vec<usize> = (0..self.right_types.len()).collect();
-        global.rows = Some(MaterializedRows::materialize(
-            &ctx.env.buffer_manager,
-            &chunks,
-            &columns,
-            self.right_types.clone(),
-        )?);
+    fn finalize(&self, _: &ExecutionContext, global: &mut PositionalJoinGlobalState) -> Result<SinkFinalize> {
+        let added = global.added.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let right = global.right.get_mut().unwrap_or_else(PoisonError::into_inner);
+        right.rows = added.take();
         Ok(SinkFinalize::Ready)
     }
 }
@@ -174,18 +190,10 @@ impl Operator for PhysicalPositionalJoin {
         (): &mut (),
     ) -> Result<OperatorResult> {
         let global = super::sink_state::<PositionalJoinGlobalState>(sink, "positional join")?;
-        let rows = global
-            .rows
-            .as_ref()
-            .ok_or_else(|| Error::internal("positional join probed before its sink finished"))?;
-        let mut offset = global
-            .source_offset
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut right = global.right.lock().unwrap_or_else(PoisonError::into_inner);
         let count = input.len();
         let mut columns = input.columns().to_vec();
-        columns.extend(self.right_rows(rows, *offset, count)?);
-        *offset += count;
+        columns.extend(right.next(&self.right_types, count)?);
         output.set_columns(columns, count);
         Ok(OperatorResult::NeedMoreInput)
     }
@@ -214,21 +222,13 @@ impl Source for PhysicalPositionalJoin {
         (): &mut (),
     ) -> Result<SourceResult> {
         let global = super::sink_state::<PositionalJoinGlobalState>(sink, "positional join")?;
-        let rows = global
-            .rows
-            .as_ref()
-            .ok_or_else(|| Error::internal("positional join scanned before its sink finished"))?;
-        let mut offset = global
-            .source_offset
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let count = rows.count().saturating_sub(*offset).min(STANDARD_VECTOR_SIZE);
+        let mut right = global.right.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = right.refill()?;
         if count == 0 {
             return Ok(SourceResult::Finished);
         }
         let mut columns = null_columns(&self.left_types);
-        columns.extend(self.right_rows(rows, *offset, count)?);
-        *offset += count;
+        columns.extend(right.next(&self.right_types, count)?);
         chunk.set_columns(columns, count);
         Ok(SourceResult::HaveMoreOutput)
     }

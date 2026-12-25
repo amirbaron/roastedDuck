@@ -1,9 +1,7 @@
 //! `bitstring_agg(x[, min, max])` (DuckDB's `bitstring_agg.cpp`): a BIT string with one
 //! bit per value of `[min, max]`, set for every value seen.
 //!
-//! Without explicit bounds DuckDB takes them from the column statistics; roastedduck does not
-//! propagate statistics to aggregates yet, so that form fails like DuckDB does when no
-//! statistics are available.
+//! When the bounds are omitted, the optimizer supplies them from column statistics.
 
 use std::any::Any;
 use std::fmt::Display;
@@ -65,14 +63,8 @@ macro_rules! small_input {
             }
 
             fn range(min: Self, max: Self) -> u64 {
-                match max.checked_sub(min) {
-                    // The difference is non-negative here and fits in 64 bits.
-                    Some(difference) => {
-                        let difference = difference as u64;
-                        if difference == u64::MAX { difference } else { difference + 1 }
-                    }
-                    None => u64::MAX,
-                }
+                // The span can exceed the width of the input even for very small ranges.
+                u64::try_from(i128::from(max) - i128::from(min) + 1).unwrap_or(u64::MAX)
             }
 
             fn offset(input: Self, min: Self) -> Result<u64> {
@@ -139,8 +131,12 @@ struct BitstringAgg<T>(PhantomData<T>);
 
 impl<T: BitInput + 'static> BitstringAgg<T> {
     /// The first value's state: the empty bit string of the range.
-    fn start(bounds: &Bounds) -> Result<BitAggState<T>> {
-        let Some((min, max)) = &bounds.0 else {
+    fn start(bounds: &Bounds, input: AggregateInput<'_>) -> Result<BitAggState<T>> {
+        let Some((min, max)) = bounds
+            .0
+            .as_ref()
+            .filter(|(min, max)| !min.is_null() && !max.is_null())
+        else {
             return Err(Error::binder(
                 "Could not retrieve required statistics. Alternatively, try by providing the statistics explicitly: \
                  BITSTRING_AGG(col, min, max) ",
@@ -158,6 +154,7 @@ impl<T: BitInput + 'static> BitstringAgg<T> {
                 "The range between min and max value ({min} <-> {max}) is too large for bitstring aggregation"
             )));
         }
+        input.charge(roastedduck_types::bit::stored_len(range as usize))?;
         Ok(BitAggState {
             bits: zeros(range as usize),
             min,
@@ -174,6 +171,7 @@ impl<T: BitInput + 'static> BitstringAgg<T> {
 
 impl<T: BitInput + 'static> Aggregate for BitstringAgg<T> {
     type State = Option<BitAggState<T>>;
+    const CHARGES_HASH_TABLE_MEMORY: bool = true;
 
     fn initialize(&self) -> Self::State {
         None
@@ -194,7 +192,7 @@ impl<T: BitInput + 'static> Aggregate for BitstringAgg<T> {
             };
             let state = states.get(row);
             if state.is_none() {
-                *state = Some(Self::start(bounds)?);
+                *state = Some(Self::start(bounds, input)?);
             }
             let (min, max) = Self::bounds(bounds)?;
             if value < min || value > max {
@@ -209,12 +207,18 @@ impl<T: BitInput + 'static> Aggregate for BitstringAgg<T> {
         Ok(())
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
         let Some(source) = source else {
             return Ok(());
         };
         match target {
             None => {
+                input.charge(source.bits.len())?;
                 *target = Some(BitAggState {
                     bits: source.bits.clone(),
                     min: source.min,
@@ -242,20 +246,15 @@ impl<T: BitInput + 'static> Aggregate for BitstringAgg<T> {
     }
 }
 
-/// DuckDB's `BindBitstringAgg`: constant bounds are taken out of the arguments.
+/// DuckDB's `BindBitstringAgg`: constant bounds also remain in the expression.
 fn bind_bitstring_agg(
-    function: &mut AggregateFunction,
+    _: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     if input.argument_types.len() == 3 {
-        let (Some(min), Some(max)) = (&input.constants[1], &input.constants[2]) else {
-            return Err(Error::binder(
-                "bitstring_agg requires a constant min and max argument",
-            ));
-        };
+        let min = input.required_constant("bitstring_agg", 1, "min")?;
+        let max = input.required_constant("bitstring_agg", 2, "max")?;
         let bounds = Bounds(Some((min.clone(), max.clone())));
-        function.erase_argument(2);
-        function.erase_argument(1);
         return Ok(Some(Arc::new(bounds)));
     }
     Ok(Some(Arc::new(Bounds(None))))
@@ -276,7 +275,7 @@ fn serialize_bounds(
 }
 
 fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &LogicalType) {
-    let function = AggregateFunction::new(
+    let mut function = AggregateFunction::new(
         "bitstring_agg",
         vec![ty.clone()],
         LogicalType::BIT,
@@ -284,10 +283,22 @@ fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &Logical
     )
     .with_bind(bind_bitstring_agg)
     .with_serialize(serialize_bounds)
+    // Out-of-range inputs and invalid or missing bounds throw.
+    .fallible()
     // `BitstringPropagateStats`: the argument's statistics give the bounds.
     .with_statistics(|_, arguments| {
         let (min, max) = arguments.first()?.clone()?;
         Some(Arc::new(Bounds(Some((min, max)))) as Arc<dyn FunctionData>)
+    });
+    function.deserialize = Some(|d, _, _| {
+        let min: Value = d.read_property(100, "min")?;
+        let max: Value = d.read_property(101, "max")?;
+        let bounds = if min.is_null() && max.is_null() {
+            None
+        } else {
+            Some((min, max))
+        };
+        Ok(Some(Arc::new(Bounds(bounds))))
     });
     let mut bounded = function.clone();
     bounded.arguments = vec![ty.clone(), ty.clone(), ty.clone()];

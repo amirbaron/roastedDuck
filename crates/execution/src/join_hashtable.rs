@@ -8,6 +8,9 @@
 //! non-equality conditions with a [`RowMatcher`] and walks the chains in lockstep
 //! ([`ScanStructure`]), exactly like DuckDB, so results come out in DuckDB's order.
 
+pub(crate) mod build_dictionaries;
+mod dictionaries;
+
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,10 +24,15 @@ use roastedduck_row::{
     PinProperties, RadixPartitioning, RowMatcher, RowPtr, ScanState, TupleDataCollection, TupleDataLayout,
     ValidityType,
 };
-use roastedduck_types::{DataChunk, LogicalType, PhysicalType, Sel, ValidityMask, Value, Vector, VectorKind};
+use roastedduck_types::kernels::scatter;
+use roastedduck_types::{
+    DataChunk, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector, VectorKind,
+};
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use crate::operators::join::{self, propagates_build_side};
+use build_dictionaries::{BuildDictionaries, BuildDictionary};
+use dictionaries::{DistinctKeys, OutputDictionaries, load_row_number};
 
 /// The error of a scalar subquery (SINGLE join) that finds more than one row.
 pub(crate) const SCALAR_SUBQUERY_ERROR: &str = "More than one row returned by a subquery used as an expression - \
@@ -412,6 +420,8 @@ pub struct JoinHashTable {
     /// Layout columns emitted for the build side (`output_columns`).
     output_columns: Vec<usize>,
     layout: Arc<TupleDataLayout>,
+    /// The payload columns stored as dictionary indices (`dict_info`).
+    build_dictionaries: Option<Arc<BuildDictionaries>>,
     /// Compares equality keys of build rows while inserting (`row_matcher_build`).
     row_matcher_build: RowMatcher,
     /// Resolves the non-equality conditions while probing (`row_matcher_probe`).
@@ -432,12 +442,22 @@ pub struct JoinHashTable {
     insert_duplicate_keys: bool,
     null_values_are_equal: Vec<bool>,
     correlated: Option<CorrelatedMarkJoinInfo>,
+    pub(crate) mark_rows: Option<Box<crate::mark_join::MarkJoinRows>>,
     sink_collection: PartitionedTupleData,
     data_collection: TupleDataCollection,
+    /// The chunks of the data collection that hold each radix partition.
+    partition_chunks: Vec<std::ops::Range<usize>>,
     pointer_table: Option<PointerTable>,
     /// A zeroed row that ends chains (`dead_end`).
     dead_end: Box<[u64]>,
     heap_keep_alive: Option<HeapKeepAlive>,
+    /// The output columns as dictionaries, if the build side is small (`dict_arrays`).
+    output_dictionaries: Option<OutputDictionaries>,
+    /// Whether gathered strings are copied into the output instead of referencing the
+    /// table's heap: an external join builds its partitions in rounds, and a reference that
+    /// outlives its round would keep the round's heap pinned while the next round is built
+    /// (DuckDB's vectors borrow the heap, so a round frees it when it ends).
+    own_gathered_strings: bool,
     radix_bits: usize,
     /// Pointer table entries per row (`load_factor`).
     pub(crate) load_factor: f64,
@@ -450,6 +470,9 @@ pub struct JoinHashTable {
     build_bloom_filter: bool,
     /// The bloom filter, filled while the rows are inserted (`bloom_filter`).
     bloom_filter: Option<Arc<crate::operators::join::BloomFilter>>,
+    /// The prefix-range filter the insert tasks fill from key column `.1` of type `.2`
+    /// (DuckDB 2.0.1's `prefix_range_filter` with `SetBuildPrefixRangeFilter`).
+    prefix_range_build: Option<(Arc<crate::operators::join::PrefixRangeFilter>, usize, LogicalType)>,
     /// The matches probes found (`total_probe_matches`).
     pub(crate) total_probe_matches: std::sync::atomic::AtomicUsize,
     /// Logs the builds of the pointer table, for the join's operator (`op` and `context`
@@ -469,13 +492,14 @@ impl JoinHashTable {
 
     /// A table for a join of `join_type` on `conditions` (equalities first) storing
     /// `build_types` payload columns and emitting layout columns `output_columns`.
-    pub fn new(
+    pub(crate) fn new(
         buffer_manager: BufferManager,
         conditions: &JoinHashTableConditions,
         build_types: &[LogicalType],
         join_type: JoinType,
         output_columns: Vec<usize>,
         single_join_error_on_multiple_rows: bool,
+        build_dictionaries: Option<Arc<BuildDictionaries>>,
     ) -> Result<Self> {
         let mut equality_predicates = Vec::new();
         let mut non_equality_predicates = Vec::new();
@@ -504,7 +528,16 @@ impl JoinHashTable {
         let condition_types = conditions.types.clone();
 
         let mut layout_types = condition_types.clone();
-        layout_types.extend(build_types.iter().cloned());
+        layout_types.extend(build_types.iter().enumerate().map(|(index, ty)| {
+            let is_index = build_dictionaries
+                .as_ref()
+                .is_some_and(|dictionaries| dictionaries.column(index).is_some());
+            if is_index {
+                build_dictionaries::INDEX_TYPE
+            } else {
+                ty.clone()
+            }
+        }));
         if propagates_build_side(join_type) {
             layout_types.push(LogicalType::BOOLEAN);
         }
@@ -546,6 +579,7 @@ impl JoinHashTable {
             condition_types,
             output_columns,
             layout,
+            build_dictionaries,
             row_matcher_build,
             row_matcher_probe,
             chains_longer_than_one: false,
@@ -559,17 +593,22 @@ impl JoinHashTable {
             insert_duplicate_keys,
             null_values_are_equal,
             correlated: None,
+            mark_rows: None,
             sink_collection,
             data_collection,
+            partition_chunks: Vec::new(),
             pointer_table: None,
             dead_end,
             heap_keep_alive: None,
+            output_dictionaries: None,
+            own_gathered_strings: false,
             radix_bits: Self::INITIAL_RADIX_BITS,
             load_factor: Self::DEFAULT_LOAD_FACTOR,
             current_partitions: vec![false; partitions],
             completed_partitions: vec![false; partitions],
             build_bloom_filter: false,
             bloom_filter: None,
+            prefix_range_build: None,
             total_probe_matches: std::sync::atomic::AtomicUsize::new(0),
             logger: None,
         })
@@ -586,15 +625,45 @@ impl JoinHashTable {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Makes the insert tasks fill a prefix-range filter with the keys of condition
+    /// `column` (`SetBuildPrefixRangeFilter`).
+    pub(crate) fn set_prefix_range_build(
+        &mut self,
+        build: Option<(Arc<crate::operators::join::PrefixRangeFilter>, usize, LogicalType)>,
+    ) {
+        self.prefix_range_build = build;
+    }
+
     /// Makes the next pointer table come with a bloom filter (`SetBuildBloomFilter`).
     pub fn set_build_bloom_filter(&mut self, build: bool) {
         self.build_bloom_filter = build;
+    }
+
+    /// Called only once every worker has finished populating the table.
+    pub(crate) fn seal_bloom_filter(&mut self) {
+        if let Some(filter) = self.bloom_filter.as_mut().and_then(Arc::get_mut)
+            && !filter.seal()
+        {
+            self.bloom_filter = None;
+        }
     }
 
     /// The bloom filter of the key hashes, once the pointer table was built with one
     /// (`GetBloomFilter`).
     pub fn bloom_filter(&self) -> Option<&Arc<crate::operators::join::BloomFilter>> {
         self.bloom_filter.as_ref()
+    }
+
+    pub(crate) fn keep_duplicate_keys(&mut self) {
+        self.insert_duplicate_keys = true;
+    }
+
+    pub(crate) fn enable_row_mark_join(&mut self) -> Result<()> {
+        self.mark_rows = Some(Box::new(crate::mark_join::MarkJoinRows::new(
+            self.buffer_manager.clone(),
+            &self.condition_types,
+        )?));
+        Ok(())
     }
 
     /// Turns this into the table of a correlated MARK join whose first
@@ -683,6 +752,18 @@ impl JoinHashTable {
         keys: &DataChunk,
         payload: &DataChunk,
     ) -> Result<()> {
+        self.build_with_filter(append_state, keys, payload, None)
+    }
+
+    /// A likely external join shares a Bloom filter across all local
+    /// tables. Insert the already computed hashes before repartitioning.
+    pub(crate) fn build_with_filter(
+        &mut self,
+        append_state: &mut PartitionedAppendState,
+        keys: &DataChunk,
+        payload: &DataChunk,
+        filter: Option<&crate::operators::join::BloomFilter>,
+    ) -> Result<()> {
         let count = keys.len();
         if count == 0 {
             return Ok(());
@@ -699,6 +780,9 @@ impl JoinHashTable {
                 .add_chunk(&groups, &hashes, &[Vec::new(), vec![payload_column]], &[])?;
         }
 
+        if let Some(rows) = &mut self.mark_rows {
+            rows.append(keys)?;
+        }
         let (sel, added_count) = self.prepare_keys(keys, true);
         if added_count < count {
             self.has_null = true;
@@ -707,10 +791,22 @@ impl JoinHashTable {
             return Ok(());
         }
         let hashes = hash_keys(keys, self.equality_count)?;
+        if let Some(filter) = filter {
+            let hashes = hashes.unified::<u64>();
+            for i in 0..added_count {
+                let row = sel.as_ref().map_or(i, |selection| selection[i] as usize);
+                filter.insert(hashes.values[hashes.slot(row)]);
+            }
+        }
 
         // [keys, payload, (found flag), hash]
         let mut columns: Vec<Vector> = keys.columns().to_vec();
-        columns.extend(payload.columns().iter().cloned());
+        for (index, column) in payload.columns().iter().enumerate() {
+            columns.push(match self.build_dictionary(self.condition_types.len() + index) {
+                Some(dictionary) => dictionary.encode(column, count)?,
+                None => column.clone(),
+            });
+        }
         if propagates_build_side(self.join_type) {
             columns.push(Vector::constant(&Value::boolean(false))?);
         }
@@ -751,6 +847,9 @@ impl JoinHashTable {
         self.data_collection.combine(other.data_collection)?;
         if self.join_type == JoinType::Mark {
             self.has_null |= other.has_null;
+            if let (Some(rows), Some(other_rows)) = (&mut self.mark_rows, other.mark_rows) {
+                rows.combine(*other_rows)?;
+            }
             if let (Some(info), Some(other_info)) = (&mut self.correlated, other.correlated) {
                 let mut other_counts = other_info
                     .correlated_counts
@@ -771,7 +870,24 @@ impl JoinHashTable {
 
     /// Collects all partitions into the data collection (`Unpartition`).
     pub fn unpartition(&mut self) -> Result<()> {
-        self.data_collection = self.sink_collection.take_unpartitioned()?;
+        self.reset_rows();
+        for partition in self.sink_collection.take_partitions() {
+            self.add_partition(partition)?;
+        }
+        Ok(())
+    }
+
+    fn reset_rows(&mut self) {
+        self.data_collection.reset();
+        self.partition_chunks.clear();
+    }
+
+    /// Adds the rows of a radix partition to those the pointer table is built for.
+    fn add_partition(&mut self, partition: TupleDataCollection) -> Result<()> {
+        let start = self.data_collection.chunk_count();
+        self.data_collection.combine(partition)?;
+        self.partition_chunks
+            .push(start..self.data_collection.chunk_count());
         Ok(())
     }
 
@@ -852,6 +968,33 @@ impl JoinHashTable {
         Ok(())
     }
 
+    /// The chunks each of the parallel insert tasks of `threads` threads takes. A task stays
+    /// within one radix partition: threads that insert the same key wait for each other at
+    /// its entry, and a frequent key would stall all of them.
+    pub fn insert_tasks(&self, threads: usize) -> Vec<std::ops::Range<usize>> {
+        const MIN_CHUNKS_PER_TASK: usize = 64;
+        let tasks_per_partition = (threads / self.partition_chunks.len().max(1)).max(1);
+        self.partition_chunks
+            .iter()
+            .filter(|chunks| !chunks.is_empty())
+            .flat_map(|chunks| {
+                let per_task = if tasks_per_partition == 1 {
+                    chunks.len()
+                } else {
+                    chunks
+                        .len()
+                        .div_ceil(tasks_per_partition)
+                        .max(MIN_CHUNKS_PER_TASK)
+                };
+                let end = chunks.end;
+                chunks
+                    .clone()
+                    .step_by(per_task)
+                    .map(move |start| start..(start + per_task).min(end))
+            })
+            .collect()
+    }
+
     /// [`Self::finalize`] through a shared reference, for parallel finalize tasks; returns
     /// whether some chain got longer than one entry, for [`Self::finish_parallel_finalize`].
     pub fn insert_chunks(&self, chunks: std::ops::Range<usize>, parallel: bool) -> Result<bool> {
@@ -867,8 +1010,20 @@ impl JoinHashTable {
             false,
         )?;
         let mut hashes = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+        let mut prefix_keys = self
+            .prefix_range_build
+            .as_ref()
+            .map(|(_, _, key_type)| Vector::flat(key_type.clone(), STANDARD_VECTOR_SIZE));
         while !iterator.done() {
             let rows = iterator.row_locations();
+            if let (Some((filter, column, _)), Some(keys)) = (&self.prefix_range_build, &mut prefix_keys) {
+                // `InsertPrefixRangeChunk`: the chunk's keys set their buckets.
+                let count = rows.len();
+                keys.reset_flat(count);
+                // SAFETY: the rows are pinned rows of this table.
+                unsafe { self.gather(rows, None, count, *column, keys, None)? };
+                filter.insert_keys(keys, count);
+            }
             hashes.clear();
             // SAFETY: the rows are pinned rows of this layout whose hash column holds a u64.
             hashes.extend(
@@ -904,6 +1059,22 @@ impl JoinHashTable {
         self.finalized = true;
     }
 
+    /// The next row of the chain `row` is in, null at its end (`GetNextPointer`).
+    ///
+    /// # Safety
+    /// `row` must be a pinned row of this finalized table, or its dead end.
+    #[inline]
+    unsafe fn next_in_chain(&self, row: RowPtr) -> RowPtr {
+        // SAFETY: the pointer slot holds the next row, or the row's number if there are
+        // output dictionaries.
+        unsafe {
+            match &self.output_dictionaries {
+                None => load_pointer(row, self.pointer_offset),
+                Some(dictionaries) => dictionaries.next(load_row_number(row, self.pointer_offset)),
+            }
+        }
+    }
+
     fn use_salt(&self) -> bool {
         self.capacity() > USE_SALT_THRESHOLD
     }
@@ -918,8 +1089,24 @@ impl JoinHashTable {
     // ---------------------------------------------------------------------------------
 
     /// Prepares `scan` for the probe `keys` and finds the chain of every probe row whose
-    /// equality keys exist (`Probe`). `precomputed_hashes` are the keys' hashes, if known.
+    /// equality keys exist (`Probe`). `precomputed_hashes` are the keys' hashes, if known:
+    /// those of a join that builds its table in rounds, for which nothing found in one round
+    /// holds in the next.
     pub fn probe(
+        &self,
+        scan: &mut ScanStructure,
+        keys: &DataChunk,
+        state: &mut ProbeState,
+        precomputed_hashes: Option<&Vector>,
+    ) -> Result<()> {
+        if precomputed_hashes.is_none() && self.probe_distinct_keys(scan, keys, state)? {
+            return Ok(());
+        }
+        self.probe_rows(scan, keys, state, precomputed_hashes)
+    }
+
+    /// Looks up the key of every row of `keys` (see [`Self::probe`]).
+    fn probe_rows(
         &self,
         scan: &mut ScanStructure,
         keys: &DataChunk,
@@ -1326,6 +1513,28 @@ impl JoinHashTable {
         target_sel: &[u32],
     ) -> Result<()> {
         let column = self.output_columns[index];
+        if let Some(dictionary) = self.build_dictionary(column) {
+            // SAFETY: forwarded from the caller.
+            let values = unsafe { self.gather_entries(dictionary, rows, None, count, column)? };
+            return scatter(&values, target, &target_sel[..count]);
+        }
+        if self.owns_strings_of(target) {
+            // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
+            // table for this call, and the strings are copied before it returns.
+            unsafe {
+                self.data_collection.gather(
+                    rows,
+                    None,
+                    count,
+                    &[column],
+                    std::slice::from_mut(target),
+                    Some(target_sel),
+                    None,
+                )?;
+            }
+            own_strings(target, target_sel.iter().map(|&row| row as usize));
+            return Ok(());
+        }
         // Strings point into the table's heap blocks: the gathered vector keeps their pins
         // (the table may not be finalized yet, so its own keep-alive may be unset).
         let keep_alive = self
@@ -1346,6 +1555,12 @@ impl JoinHashTable {
         }
     }
 
+    /// Whether strings gathered into `target` are copied (see `own_gathered_strings`); only
+    /// top-level strings are, nested values keep referencing the heap.
+    fn owns_strings_of(&self, target: &Vector) -> bool {
+        self.own_gathered_strings && target.logical_type().physical_type() == PhysicalType::Varchar
+    }
+
     /// A scan of data collection chunks `chunks` for [`Self::scan_full_outer`].
     pub fn full_outer_scan_state(&self, chunks: std::ops::Range<usize>) -> FullOuterScanState {
         FullOuterScanState {
@@ -1358,7 +1573,39 @@ impl JoinHashTable {
         }
     }
 
-    /// Gathers layout column `column` of `rows[scan_sel[i]]` into `target[target_sel[i]]`.
+    /// The dictionary of layout column `column` if the rows store its entry numbers.
+    fn build_dictionary(&self, column: usize) -> Option<&BuildDictionary> {
+        let payload_column = column.checked_sub(self.condition_types.len())?;
+        self.build_dictionaries.as_ref()?.column(payload_column)
+    }
+
+    /// Layout column `column` of `rows[scan_sel[i]]`, which `dictionary` belongs to, as a
+    /// dictionary vector (the pinned columns of `GatherRHS`).
+    ///
+    /// # Safety
+    /// The selected rows must be pinned rows of this table.
+    unsafe fn gather_entries(
+        &self,
+        dictionary: &BuildDictionary,
+        rows: &[RowPtr],
+        scan_sel: Option<&[u32]>,
+        count: usize,
+        column: usize,
+    ) -> Result<Vector> {
+        let offset = self.layout.offsets()[column];
+        // SAFETY: the row is one of this table, whose slot at `offset` holds an entry number.
+        let number = |row: RowPtr| unsafe { row.as_ptr().add(offset).cast::<u32>().read_unaligned() };
+        dictionary.decode(match scan_sel {
+            Some(sel) => sel[..count]
+                .iter()
+                .map(|&row| number(rows[row as usize]))
+                .collect(),
+            None => rows[..count].iter().map(|&row| number(row)).collect(),
+        })
+    }
+
+    /// Gathers layout column `column` of `rows[scan_sel[i]]` into `target[target_sel[i]]`. Without
+    /// `target_sel`, `target` may become a dictionary vector.
     ///
     /// # Safety
     /// The selected rows must be pinned rows of this table.
@@ -1371,6 +1618,35 @@ impl JoinHashTable {
         target: &mut Vector,
         target_sel: Option<&[u32]>,
     ) -> Result<()> {
+        if let Some(dictionary) = self.build_dictionary(column) {
+            // SAFETY: forwarded from the caller.
+            let values = unsafe { self.gather_entries(dictionary, rows, scan_sel, count, column)? };
+            match target_sel {
+                Some(sel) => scatter(&values, target, &sel[..count])?,
+                None => *target = values,
+            }
+            return Ok(());
+        }
+        if self.owns_strings_of(target) {
+            // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
+            // table for this call, and the strings are copied before it returns.
+            unsafe {
+                self.data_collection.gather(
+                    rows,
+                    scan_sel,
+                    count,
+                    &[column],
+                    std::slice::from_mut(target),
+                    target_sel,
+                    None,
+                )?;
+            }
+            match target_sel {
+                Some(sel) => own_strings(target, sel[..count].iter().map(|&row| row as usize)),
+                None => own_strings(target, 0..count),
+            }
+            return Ok(());
+        }
         // SAFETY: forwarded from the caller; the heap keep-alive owns the heap pins.
         unsafe {
             self.data_collection.gather(
@@ -1507,9 +1783,11 @@ impl JoinHashTable {
 
     /// Drops the current round's rows and pointer table (`Reset`).
     pub fn reset(&mut self) {
-        self.data_collection.reset();
+        self.reset_rows();
         self.pointer_table = None;
         self.heap_keep_alive = None;
+        self.output_dictionaries = None;
+        self.dead_end.fill(0);
         self.current_partitions.fill(false);
         self.finalized = false;
     }
@@ -1521,6 +1799,7 @@ impl JoinHashTable {
         if self.finalized {
             self.reset();
         }
+        self.own_gathered_strings = true;
         if self.completed_partitions.iter().all(|&completed| completed) {
             return Ok(false);
         }
@@ -1558,7 +1837,7 @@ impl JoinHashTable {
             self.current_partitions[index] = true;
             let partition = &mut self.sink_collection.partitions_mut()[index];
             let rows = std::mem::replace(partition, partition.empty_like());
-            self.data_collection.combine(rows)?;
+            self.add_partition(rows)?;
             self.completed_partitions[index] = true;
         }
         Ok(true)
@@ -1833,6 +2112,8 @@ pub struct ProbeState {
     ht_offsets_and_salts: Vec<u64>,
     keys_to_compare: Vec<u32>,
     keys_no_match: Vec<u32>,
+    /// What the values of dictionary and constant keys match.
+    distinct: Option<Box<DistinctKeys>>,
 }
 
 impl ProbeState {
@@ -1865,6 +2146,7 @@ pub struct FullOuterScanState {
 /// (DuckDB's `JoinHashTable::ScanStructure`).
 #[derive(Debug)]
 pub struct ScanStructure {
+    residual: Option<(crate::ExpressionExecutor, Vec<LogicalType>)>,
     /// The current chain row of every probe row.
     pointers: Vec<RowPtr>,
     /// Number of probe rows still walking a chain.
@@ -1887,11 +2169,15 @@ pub struct ScanStructure {
     last_sel: Vec<u32>,
     /// Reused buffer for advancing chains.
     advance_scratch: Vec<u32>,
+    /// The matches of the current probe. The hash table's counter is shared by all threads:
+    /// adding to it at every step of a chain would make them wait for each other.
+    probe_matches: usize,
 }
 
 impl Default for ScanStructure {
     fn default() -> Self {
         Self {
+            residual: None,
             pointers: vec![RowPtr::NULL; STANDARD_VECTOR_SIZE],
             count: 0,
             sel_vector: Vec::with_capacity(STANDARD_VECTOR_SIZE),
@@ -1906,11 +2192,19 @@ impl Default for ScanStructure {
             last_match_count: 0,
             last_sel: Vec::new(),
             advance_scratch: Vec::with_capacity(STANDARD_VECTOR_SIZE),
+            probe_matches: 0,
         }
     }
 }
 
 impl ScanStructure {
+    pub(crate) fn with_residual(residual: Option<(crate::ExpressionExecutor, Vec<LogicalType>)>) -> Self {
+        Self {
+            residual,
+            ..Self::default()
+        }
+    }
+
     /// Whether every chain is exhausted (`PointersExhausted`).
     pub fn pointers_exhausted(&self) -> bool {
         self.count == 0
@@ -1935,23 +2229,30 @@ impl ScanStructure {
                 self.next_inner_join(ht, &formats, left, result_types, result)
             }
             JoinType::Semi => {
-                self.scan_key_matches(ht, &formats)?;
+                self.scan_key_matches(ht, &formats, left)?;
                 join::construct_semi_or_anti_join_result(left, result, &self.found_match, true);
                 self.finished = true;
                 Ok(())
             }
             JoinType::Anti => {
-                self.scan_key_matches(ht, &formats)?;
+                self.scan_key_matches(ht, &formats, left)?;
                 join::construct_semi_or_anti_join_result(left, result, &self.found_match, false);
                 self.finished = true;
                 Ok(())
             }
             JoinType::Mark => self.next_mark_join(ht, &formats, keys, left, result),
-            JoinType::RightSemi | JoinType::RightAnti => self.next_right_semi_or_anti_join(ht, &formats),
+            JoinType::RightSemi | JoinType::RightAnti => {
+                self.next_right_semi_or_anti_join(ht, &formats, left)
+            }
             JoinType::Outer | JoinType::Left => self.next_left_join(ht, &formats, left, result_types, result),
             JoinType::Single => self.next_single_join(ht, &formats, left, result_types, result),
             JoinType::Invalid => Err(Error::internal("Unhandled join type in JoinHashTable")),
+        }?;
+        if self.pointers_exhausted() {
+            ht.total_probe_matches
+                .fetch_add(std::mem::take(&mut self.probe_matches), Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Resolves the non-equality conditions for the current chain rows: their matches go
@@ -1962,43 +2263,83 @@ impl ScanStructure {
         ht: &JoinHashTable,
         keys: &ChunkFormat<'_>,
         with_no_match: bool,
+        left: Option<&DataChunk>,
     ) -> Result<usize> {
         self.chain_match_sel.clear();
         self.chain_match_sel
             .extend_from_slice(&self.sel_vector[..self.count]);
         self.chain_no_match_sel.clear();
-        let Some(matcher) = &ht.row_matcher_probe else {
-            ht.total_probe_matches
-                .fetch_add(self.count, std::sync::atomic::Ordering::Relaxed);
-            return Ok(self.count);
-        };
-        let no_match = if with_no_match {
-            Some(&mut self.chain_no_match_sel)
-        } else {
-            None
-        };
-        // SAFETY: the chain pointers of the selected rows are pinned rows of `ht`.
-        let matched = unsafe {
-            matcher.match_rows(
-                &ht.layout,
-                keys,
-                &mut self.chain_match_sel,
-                self.count,
+        if let Some(matcher) = &ht.row_matcher_probe {
+            let no_match = with_no_match.then_some(&mut self.chain_no_match_sel);
+            // SAFETY: the chain pointers of the selected rows are pinned rows of `ht`.
+            let matched = unsafe {
+                matcher.match_rows(
+                    &ht.layout,
+                    keys,
+                    &mut self.chain_match_sel,
+                    self.count,
+                    &self.pointers,
+                    no_match,
+                )?
+            };
+            self.chain_match_sel.truncate(matched);
+        }
+        if !self.chain_match_sel.is_empty()
+            && let Some((residual, types)) = &mut self.residual
+        {
+            let Some(left) = left else {
+                return Err(Error::internal("Residual predicate missing its candidate rows"));
+            };
+            // Evaluate the residual before setting either side's found flag.
+            // A rejected match must keep searching its chain and may still
+            // yield a null-extended output when the chain is exhausted.
+            let n = self.chain_match_sel.len();
+            let mut columns = join::slice_columns(left, &self.chain_match_sel);
+            Self::gather_build_columns(
+                ht,
                 &self.pointers,
-                no_match,
-            )?
-        };
-        self.chain_match_sel.truncate(matched);
-        ht.total_probe_matches
-            .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+                Some(&self.chain_match_sel),
+                n,
+                types,
+                left.column_count(),
+                &mut [],
+                &mut columns,
+            )?;
+            let candidates = DataChunk::new(columns, n);
+            residual.select(&candidates, &mut self.advance_scratch)?;
+            if with_no_match {
+                // A rejected SEMI/ANTI candidate still has to visit the
+                // next build row for its key.
+                let mut passed = [false; STANDARD_VECTOR_SIZE];
+                for &idx in &self.advance_scratch {
+                    passed[idx as usize] = true;
+                }
+                for (idx, &row) in self.chain_match_sel.iter().enumerate() {
+                    if !passed[idx] {
+                        self.chain_no_match_sel.push(row);
+                    }
+                }
+            }
+            for idx in &mut self.advance_scratch {
+                *idx = self.chain_match_sel[*idx as usize];
+            }
+            std::mem::swap(&mut self.advance_scratch, &mut self.chain_match_sel);
+        }
+        let matched = self.chain_match_sel.len();
+        self.probe_matches += matched;
         Ok(matched)
     }
 
     /// Finds the next chain rows with a match, advancing chains until some are found
     /// (`ScanInnerJoin`). The matches are in `chain_match_sel`.
-    fn scan_inner_join(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<usize> {
+    fn scan_inner_join(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<usize> {
         loop {
-            let result_count = self.resolve_predicates(ht, keys, false)?;
+            let result_count = self.resolve_predicates(ht, keys, false, Some(left))?;
             for &row in &self.chain_match_sel {
                 self.found_match[row as usize] = true;
             }
@@ -2033,7 +2374,7 @@ impl ScanStructure {
             let pointer = &mut self.pointers[row as usize];
             // SAFETY: chain pointers are pinned rows of `ht` (or its dead end), whose
             // pointer column holds the next row of the chain.
-            *pointer = unsafe { load_pointer(*pointer, ht.pointer_offset) };
+            *pointer = unsafe { ht.next_in_chain(*pointer) };
             if !pointer.is_null() {
                 next.push(row);
             }
@@ -2055,6 +2396,11 @@ impl ScanStructure {
         previous: &mut [Vector],
         columns: &mut Vec<Vector>,
     ) -> Result<()> {
+        // SAFETY: the selected rows are pinned rows of `ht`.
+        if let Some(vectors) = unsafe { ht.dictionary_output(rows, scan_sel, count) } {
+            columns.extend(vectors);
+            return Ok(());
+        }
         for (index, &column) in ht.output_columns.iter().enumerate() {
             let mut vector = match previous.get_mut(left_columns + index) {
                 // Reuse the buffer of the last output chunk's column when nothing else
@@ -2089,7 +2435,7 @@ impl ScanStructure {
         self.rhs_pointers.clear();
         while self.count > 0 {
             let result_count = if self.last_match_count == 0 {
-                self.scan_inner_join(ht, keys)?
+                self.scan_inner_join(ht, keys, left)?
             } else {
                 std::mem::swap(&mut self.chain_match_sel, &mut self.last_sel);
                 std::mem::replace(&mut self.last_match_count, 0)
@@ -2157,9 +2503,14 @@ impl ScanStructure {
 
     /// Walks the chains until every probe row found a match or ran out, setting
     /// `found_match` (`ScanKeyMatches`).
-    fn scan_key_matches(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<()> {
+    fn scan_key_matches(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<()> {
         while self.count > 0 {
-            let match_count = self.resolve_predicates(ht, keys, true)?;
+            let match_count = self.resolve_predicates(ht, keys, true, Some(left))?;
             for &row in &self.chain_match_sel[..match_count] {
                 self.found_match[row as usize] = true;
             }
@@ -2172,11 +2523,16 @@ impl ScanStructure {
 
     /// RIGHT SEMI and RIGHT ANTI joins: marks the matched build rows; they are emitted by
     /// the final scan (`NextRightSemiOrAntiJoin`).
-    fn next_right_semi_or_anti_join(&mut self, ht: &JoinHashTable, keys: &ChunkFormat<'_>) -> Result<()> {
+    fn next_right_semi_or_anti_join(
+        &mut self,
+        ht: &JoinHashTable,
+        keys: &ChunkFormat<'_>,
+        left: &DataChunk,
+    ) -> Result<()> {
         let dead_end = RowPtr::from_ptr(ht.dead_end.as_ptr().cast::<u8>().cast_mut());
         while !self.pointers_exhausted() {
-            let result_count = self.resolve_predicates(ht, keys, false)?;
-            if ht.row_matcher_probe.is_none() {
+            let result_count = self.resolve_predicates(ht, keys, false, Some(left))?;
+            if ht.row_matcher_probe.is_none() && self.residual.is_none() {
                 // Equality only: the whole chain matches.
                 for i in 0..result_count {
                     let row = self.chain_match_sel[i] as usize;
@@ -2191,7 +2547,7 @@ impl ScanStructure {
                         }
                         loop {
                             found_flag(pointer, ht.tuple_size).store(1, Ordering::Relaxed);
-                            let next = load_pointer(pointer, ht.pointer_offset);
+                            let next = ht.next_in_chain(pointer);
                             if next.is_null() {
                                 break;
                             }
@@ -2223,9 +2579,12 @@ impl ScanStructure {
         left: &DataChunk,
         result: &mut DataChunk,
     ) -> Result<()> {
-        self.scan_key_matches(ht, formats)?;
+        self.scan_key_matches(ht, formats, left)?;
         self.finished = true;
         let count = left.len();
+        if let Some(rows) = &ht.mark_rows {
+            return rows.construct_result(keys, left, Some(&self.found_match), result);
+        }
         let Some(info) = &ht.correlated else {
             // NULL where a NULL-rejecting key is NULL; NULL instead of false if the build
             // side has NULLs.
@@ -2341,7 +2700,7 @@ impl ScanStructure {
     ) -> Result<()> {
         let mut result_sel: Vec<u32> = Vec::with_capacity(STANDARD_VECTOR_SIZE);
         while self.count > 0 {
-            let match_count = self.resolve_predicates(ht, keys, true)?;
+            let match_count = self.resolve_predicates(ht, keys, true, None)?;
             for &row in &self.chain_match_sel[..match_count] {
                 self.found_match[row as usize] = true;
                 result_sel.push(row);
@@ -2390,11 +2749,30 @@ impl ScanStructure {
         if ht.single_join_error_on_multiple_rows && !result_sel.is_empty() {
             // A second match for any row is an error.
             self.advance_pointers_of(ht, &result_sel);
-            if self.count > 0 && self.resolve_predicates(ht, keys, false)? > 0 {
+            if self.count > 0 && self.resolve_predicates(ht, keys, false, None)? > 0 {
                 return Err(Error::invalid_input(SCALAR_SUBQUERY_ERROR));
             }
             self.count = 0;
         }
         Ok(())
+    }
+}
+
+/// Copies the non-inlined strings at `rows` of `target` into its own heap, so that they stop
+/// referencing the memory they were gathered from.
+fn own_strings(target: &mut Vector, rows: impl Iterator<Item = usize>) {
+    let mut bytes = Vec::new();
+    for row in rows {
+        if target.is_null(row) {
+            continue;
+        }
+        let value = target.values::<StringT>()[row];
+        if value.is_inlined() {
+            continue;
+        }
+        bytes.clear();
+        bytes.extend_from_slice(target.string_value(&value));
+        let owned = target.add_string(&bytes);
+        target.values_mut::<StringT>()[row] = owned;
     }
 }

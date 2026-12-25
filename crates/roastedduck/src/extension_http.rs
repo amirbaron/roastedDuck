@@ -207,6 +207,40 @@ pub(crate) fn get(
             failed,
         });
     }
+    let logger =
+        roastedduck_httpfs::HttpLogger::current().filter(roastedduck_httpfs::HttpLogger::should_record);
+    let mut headers = Vec::new();
+    let started = std::time::SystemTime::now();
+    let clock = std::time::Instant::now();
+    let response = get_plain(url, db, etag, logger.as_ref().map(|_| &mut headers));
+    if let Some(logger) = logger {
+        let sent = roastedduck_httpfs::Sent {
+            method: "GET",
+            url: &String::from_utf8_lossy(url),
+            headers: &headers,
+            body_length: 0,
+            started,
+            elapsed: clock.elapsed(),
+        };
+        let reply = match &response {
+            Ok(answer) => roastedduck_httpfs::Reply::Answer {
+                status: answer.status,
+                reason: &String::from_utf8_lossy(answer.reason.as_ref()),
+                headers: &answer.headers,
+            },
+            Err(error) => roastedduck_httpfs::Reply::Failure(error),
+        };
+        logger.record(&sent, reply);
+    }
+    response
+}
+
+fn get_plain(
+    url: &[u8],
+    db: &crate::Database,
+    etag: Option<&[u8]>,
+    logged_headers: Option<&mut Vec<(String, String)>>,
+) -> std::result::Result<Response, String> {
     let connection_error = || "Could not establish connection".to_owned();
     let url_text = std::str::from_utf8(url).map_err(|_| connection_error())?;
     let rest = url_text.strip_prefix("http://").ok_or_else(connection_error)?;
@@ -239,7 +273,8 @@ pub(crate) fn get(
         url_text.to_owned()
     });
     let mut request = byte_format!(
-        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: duckdb/v1.5.6({})\r\nConnection: close\r\n",
+        "GET {request_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: duckdb/{}({})\r\nConnection: close\r\n",
+        roastedduck_common::LIBRARY_VERSION,
         crate::external_extensions::platform()
     );
     let username = setting(db, "http_proxy_username");
@@ -253,6 +288,16 @@ pub(crate) fn get(
         request.push_bytes(byte_format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     request.push_bytes("\r\n");
+    if let Some(headers) = logged_headers {
+        for line in request.split(|&byte| byte == b'\n').skip(1) {
+            if let Some(split) = line.iter().position(|&byte| byte == b':') {
+                headers.push((
+                    String::from_utf8_lossy(&line[..split]).into_owned(),
+                    String::from_utf8_lossy(line[split + 1..].trim_ascii()).into_owned(),
+                ));
+            }
+        }
+    }
     let mut writer = &stream;
     writer
         .write_all(&request)

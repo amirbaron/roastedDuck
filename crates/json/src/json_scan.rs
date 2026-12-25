@@ -7,11 +7,13 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_common::{Error, Result};
-use roastedduck_csv::multi_file::{FileList, MultiFileBindData, MultiFileOptions, hive_parse};
+use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_csv::multi_file::{
+    FileList, MultiFileBindData, MultiFileOptions, dynamic_to_string, hive_parse,
+};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
-    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, TableScanState,
+    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, ScanMetrics, TableScanState,
 };
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
@@ -53,10 +55,15 @@ pub(crate) struct JsonScanData {
     pub(crate) types: Vec<LogicalType>,
     /// The JSON keys of the first `key_names.len()` columns.
     pub(crate) key_names: Vec<roastedduck_common::ByteString>,
+    /// Physical keys in file order when an explicit schema maps input names.
+    pub(crate) file_keys: Vec<Vec<roastedduck_common::ByteString>>,
     pub(crate) date_format_map: Arc<DateFormatMap>,
     pub(crate) transform: TransformFlags,
     pub(crate) casts: Arc<CastFunctionSet>,
+    /// The estimated rows of the first file.
     pub(crate) estimated_cardinality_per_file: Option<u64>,
+    /// The estimated rows of every file, if each was opened for a scan of given columns.
+    pub(crate) file_estimates: Vec<u64>,
     /// The number of threads of the database.
     pub(crate) threads: u64,
 }
@@ -65,11 +72,23 @@ impl FunctionData for JsonScanData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
 }
 
 impl JsonScanData {
     /// `JSONMultiFileInfo::GetCardinality`.
     pub(crate) fn cardinality(&self) -> u64 {
+        if !self.file_options.schema.is_empty()
+            && let Some(rows) = self.files.estimate_rows()
+        {
+            return rows;
+        }
+        if !self.file_estimates.is_empty() {
+            return self.file_estimates.iter().sum();
+        }
         self.estimated_cardinality_per_file.unwrap_or(42) * self.files.files.len() as u64
     }
 
@@ -100,10 +119,15 @@ impl JsonScanData {
             names: self.names.clone(),
             types: self.types.clone(),
             key_names: self.key_names.clone(),
+            file_keys: keep
+                .iter()
+                .filter_map(|&index| self.file_keys.get(index).cloned())
+                .collect(),
             date_format_map: Arc::clone(&self.date_format_map),
             transform: self.transform,
             casts: Arc::clone(&self.casts),
             estimated_cardinality_per_file: self.estimated_cardinality_per_file,
+            file_estimates: Vec::new(),
             threads: self.threads,
         }
     }
@@ -114,6 +138,7 @@ impl JsonScanData {
 enum ColumnSource {
     /// The converted JSON column at this position of the projected keys.
     Key(usize),
+    Default(Value),
     Filename,
     FileIndex,
     /// A hive partition key.
@@ -129,11 +154,23 @@ struct Projection {
     /// The keys converted, and their types.
     names: Vec<roastedduck_common::ByteString>,
     types: Vec<LogicalType>,
+    feature_properties: Vec<bool>,
     error_unknown_key: bool,
 }
 
 impl Projection {
-    fn new(data: &JsonScanData, column_ids: &[u64]) -> Self {
+    fn for_files(data: &JsonScanData, column_ids: &[u64]) -> Vec<Self> {
+        if data.file_keys.is_empty() {
+            return vec![Self::new(data, column_ids, &[])];
+        }
+        data.file_keys
+            .iter()
+            .map(|keys| Self::new(data, column_ids, keys))
+            .collect()
+    }
+
+    fn new(data: &JsonScanData, column_ids: &[u64], keys: &[roastedduck_common::ByteString]) -> Self {
+        let mut feature_properties = Vec::new();
         let mut sources = Vec::with_capacity(column_ids.len());
         let mut names = Vec::new();
         let mut types = Vec::new();
@@ -154,6 +191,18 @@ impl Projection {
                     {
                         ColumnSource::Hive(key.clone())
                     } else if let Some(name) = data.key_names.get(index) {
+                        let name = if let Some(field) = data.file_options.schema.get(index) {
+                            let Some(source) = field.source_name(keys) else {
+                                sources.push(ColumnSource::Default(field.default_value.clone()));
+                                continue;
+                            };
+                            source
+                        } else {
+                            name
+                        };
+                        if let Some(&from_properties) = data.options.feature_properties.get(index) {
+                            feature_properties.push(from_properties);
+                        }
                         names.push(name.clone());
                         types.push(data.column_type(id));
                         ColumnSource::Key(names.len() - 1)
@@ -166,11 +215,13 @@ impl Projection {
         }
         let error_unknown_key = data.transform.error_unknown_key
             && names.len() >= data.key_names.len()
-            && !data.file_options.union_by_name;
+            && !data.file_options.union_by_name
+            && data.file_options.schema.is_empty();
         Self {
             sources,
             names,
             types,
+            feature_properties,
             error_unknown_key,
         }
     }
@@ -189,7 +240,7 @@ struct WorkUnit {
 /// The shared state of a scan: the next files and ranges to read.
 #[derive(Debug)]
 struct ScanGlobal {
-    projection: Projection,
+    projections: Vec<Projection>,
     queue: Mutex<WorkQueue>,
     max_threads: usize,
 }
@@ -263,6 +314,9 @@ struct ScanLocal {
     reader: Option<(JsonReader, WorkUnit)>,
     batch: ScanBatch,
     batch_index: u64,
+    rows_scanned: u64,
+    /// The bytes of the stored files read (`CountBytesScanned`).
+    bytes_scanned: u64,
 }
 
 /// The bind data of a scan.
@@ -290,7 +344,7 @@ fn init_global(
 ) -> Result<ParallelScanGlobal> {
     let data = scan_data(bind_data)?;
     Ok(Arc::new(ScanGlobal {
-        projection: Projection::new(data, column_ids),
+        projections: Projection::for_files(data, column_ids),
         queue: Mutex::new(WorkQueue::default()),
         max_threads: max_threads(data),
     }))
@@ -311,11 +365,62 @@ fn transform_hint(auto_detect: bool) -> &'static str {
     }
 }
 
+/// Transform Feature members and properties separately. The source position,
+/// independent of any output renaming, distinguishes an id from a property id.
+fn convert_features(
+    doc: &Doc<'_>,
+    batch: &ScanBatch,
+    projection: &Projection,
+    options: &mut TransformOptions,
+) -> Result<(Vec<Vector>, bool)> {
+    let mut columns: Vec<Option<Vector>> = vec![None; projection.names.len()];
+    for properties in [false, true] {
+        let indices: Vec<_> = projection
+            .feature_properties
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &property)| (properties == property).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            continue;
+        }
+        let names: Vec<_> = indices.iter().map(|&i| projection.names[i].clone()).collect();
+        let types: Vec<_> = indices.iter().map(|&i| projection.types[i].clone()).collect();
+        let values: Vec<_>;
+        let objects = if properties {
+            values = batch
+                .values
+                .iter()
+                .map(|v| {
+                    v.filter(|&v| doc.is_obj(v))
+                        .and_then(|v| doc.obj_getn(v, b"properties"))
+                })
+                .collect();
+            &values
+        } else {
+            &batch.values
+        };
+        let (group, ok) = transform_object(doc, objects, &names, &types, options, false)?;
+        if !ok {
+            return Ok((Vec::new(), false));
+        }
+        for (index, column) in indices.into_iter().zip(group) {
+            columns[index] = Some(column);
+        }
+    }
+    let columns = columns
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::internal("Incomplete GeoJSON projection"))?;
+    Ok((columns, true))
+}
+
 /// Converts the values of a batch into the projected key columns (`ReadJSONFunction` /
 /// `ReadJSONObjectsFunction`).
 fn convert_batch(
     data: &JsonScanData,
     projection: &Projection,
+    file_index: usize,
     reader: &JsonReader,
     batch: &ScanBatch,
 ) -> Result<Vec<Vector>> {
@@ -340,12 +445,19 @@ fn convert_batch(
         data.transform.strict_cast,
         data.transform.error_duplicate_key,
         data.transform.error_missing_key,
-        data.transform.error_unknown_key && projection.error_unknown_key,
+        // Unsampled files use explicit columns from the combined schema.
+        // Keep diagnosing unexpected fields in the sampled files.
+        data.transform.error_unknown_key
+            && projection.error_unknown_key
+            && (file_index as u64) < data.options.maximum_sample_files,
         Arc::clone(&data.casts),
     );
     options.delay_error = true;
+    options.case_insensitive_keys = data.options.case_insensitive_keys;
     options.date_format_map = Some(Arc::clone(&data.date_format_map));
-    let (columns, success) = if data.options.record_type == JsonRecordType::Records {
+    let (columns, success) = if !projection.feature_properties.is_empty() {
+        convert_features(&doc, batch, projection, &mut options)?
+    } else if data.options.record_type == JsonRecordType::Records {
         let error_unknown_key = options.error_unknown_key;
         transform_object(
             &doc,
@@ -392,6 +504,7 @@ fn assemble(
                 let constant = data.file_options.hive_partition_value(&value, key, &data.casts)?;
                 Vector::constant(&constant)?
             }
+            ColumnSource::Default(value) => Vector::constant(value)?,
             ColumnSource::Null(ty) => Vector::constant_null(ty.clone()),
         });
     }
@@ -408,9 +521,17 @@ fn scan_next(
     loop {
         if let Some((reader, unit)) = local.reader.as_mut() {
             let count = reader.scan(&mut local.batch)?;
+            local.bytes_scanned += reader.take_stored_bytes();
             if count > 0 {
-                let columns = convert_batch(data, &global.projection, reader, &local.batch)?;
-                *chunk = assemble(data, &global.projection, unit.file_index, columns, count)?;
+                local.rows_scanned += count as u64;
+                let index = if data.file_keys.is_empty() {
+                    0
+                } else {
+                    unit.file_index
+                };
+                let projection = &global.projections[index];
+                let columns = convert_batch(data, projection, unit.file_index, reader, &local.batch)?;
+                *chunk = assemble(data, projection, unit.file_index, columns, count)?;
                 local.batch_index = unit.batch_index;
                 return Ok(true);
             }
@@ -460,6 +581,22 @@ fn parallel_scan(
     result
 }
 
+/// `MultiFileGetMetrics`: the number of files opened and the first file names.
+fn scan_dynamic_to_string(
+    bind_data: Option<&dyn FunctionData>,
+    global: &ParallelScanGlobal,
+) -> Vec<(ByteString, ByteString)> {
+    let (Ok(data), Ok(global)) = (scan_data(bind_data), global_state(global)) else {
+        return Vec::new();
+    };
+    let files_loaded = global
+        .queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .next_file;
+    dynamic_to_string(files_loaded, &data.files.files)
+}
+
 /// The parallel scan of the JSON readers.
 pub(crate) fn json_parallel_scan() -> ParallelTableScan {
     ParallelTableScan {
@@ -473,8 +610,17 @@ pub(crate) fn json_parallel_scan() -> ParallelTableScan {
                 .map_or(0, |local| local.batch_index)
         }),
         partition_data: None,
-        dynamic_to_string: None,
-        row_group_metrics: None,
+        dynamic_to_string: Some(Arc::new(scan_dynamic_to_string)),
+        metrics: Some(Arc::new(|_, local| {
+            let (rows_scanned, bytes_scanned) = local
+                .downcast_ref::<ScanLocal>()
+                .map_or((0, 0), |local| (local.rows_scanned, local.bytes_scanned));
+            ScanMetrics {
+                rows_scanned,
+                bytes_scanned: Some(bytes_scanned),
+                ..ScanMetrics::default()
+            }
+        })),
     }
 }
 
@@ -488,7 +634,7 @@ pub(crate) fn json_scan(
     let data = scan_data(bind_data)?;
     if scan_state.local.is_none() {
         let global = ScanGlobal {
-            projection: Projection::new(data, column_ids),
+            projections: Projection::for_files(data, column_ids),
             queue: Mutex::new(WorkQueue::default()),
             max_threads: 1,
         };

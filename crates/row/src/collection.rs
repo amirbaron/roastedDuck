@@ -1,6 +1,7 @@
 //! A buffer-managed collection of rows (DuckDB's `TupleDataCollection`).
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use roastedduck_buffer::{BufferHandle, BufferManager, MemoryTag};
@@ -13,7 +14,8 @@ use crate::layout::TupleDataLayout;
 use crate::row::{RowPtr, copy};
 use crate::scatter::{compute_heap_sizes, input_row, scatter};
 use crate::segment::{
-    HeapBases, Segment, SegmentContext, find_heap_pointers, read_heap_sizes, recompute_heap_pointers,
+    HeapBases, NewStates, Segment, SegmentContext, find_heap_pointers, read_heap_sizes,
+    recompute_heap_pointers,
 };
 use crate::state::{AppendState, ChunkState, IdRange, ParallelScanState, PinProperties, PinState, ScanState};
 
@@ -21,6 +23,9 @@ use crate::state::{AppendState, ChunkState, IdRange, ParallelScanState, PinPrope
 ///
 /// Appends need `&mut self`; scans, gathers and pins work through `&self`, so several
 /// threads can scan one collection in parallel.
+///
+/// If the layout has aggregates with destructors, the collection owns the states of its rows
+/// and destroys them with the rows, unless [`Self::take_states`] was called.
 pub struct TupleDataCollection {
     buffer_manager: BufferManager,
     layout: Arc<TupleDataLayout>,
@@ -29,6 +34,14 @@ pub struct TupleDataCollection {
     count: usize,
     data_size: usize,
     partition_index: Option<usize>,
+    /// Whether the rows hold aggregate states that have to be destroyed.
+    states_live: AtomicBool,
+}
+
+impl Drop for TupleDataCollection {
+    fn drop(&mut self) {
+        self.destroy_states();
+    }
 }
 
 impl std::fmt::Debug for TupleDataCollection {
@@ -59,6 +72,7 @@ impl TupleDataCollection {
             count: 0,
             data_size: 0,
             partition_index: None,
+            states_live: AtomicBool::new(false),
         })
     }
 
@@ -73,6 +87,26 @@ impl TupleDataCollection {
             count: 0,
             data_size: 0,
             partition_index: None,
+            states_live: AtomicBool::new(false),
+        }
+    }
+
+    /// Hands the aggregate states of all rows over to the caller, who destroys them. Returns
+    /// whether there are any that need it.
+    pub fn take_states(&self) -> bool {
+        self.states_live.swap(false, Ordering::AcqRel)
+    }
+
+    /// The rows hold aggregate states copied from rows of a collection that gave them up.
+    pub(crate) fn own_states(&mut self) {
+        *self.states_live.get_mut() = self.layout.has_destructor();
+    }
+
+    fn destroy_states(&self) {
+        if self.take_states() {
+            for segment in &self.segments {
+                segment.destroy_states(self.context());
+            }
         }
     }
 
@@ -129,15 +163,24 @@ impl TupleDataCollection {
 
     /// Bytes of row and heap data plus metadata.
     pub fn size_in_bytes(&self) -> usize {
-        let metadata: usize = self
-            .segments
+        self.data_size + self.metadata_size()
+    }
+
+    /// Bytes of the blocks that hold the rows, however full they are, plus metadata
+    /// (`GetAllocatedSizeInBytes`).
+    pub fn allocated_size_in_bytes(&self) -> usize {
+        let blocks: usize = self.segments.iter().map(|segment| segment.allocated_size).sum();
+        blocks + self.metadata_size()
+    }
+
+    fn metadata_size(&self) -> usize {
+        self.segments
             .iter()
             .map(|segment| {
                 segment.chunks.capacity() * size_of::<crate::segment::Chunk>()
                     + segment.parts.capacity() * size_of::<crate::segment::ChunkPart>()
             })
-            .sum();
-        self.data_size + metadata
+            .sum()
     }
 
     /// Releases every pin stored by `KeepEverythingPinned`.
@@ -223,7 +266,9 @@ impl TupleDataCollection {
     }
 
     /// Appends rows `sel[..count]` (or the first `count`) of already formatted input.
-    /// After the call, `state.chunk_state.row_locations()` hold the new rows.
+    /// After the call, `state.chunk_state.row_locations()` hold the new rows. Their aggregate
+    /// states are initialised if the layout [has a destructor](TupleDataLayout::has_destructor),
+    /// also those of rows that were added before an error.
     pub fn append_formatted(
         &mut self,
         state: &mut AppendState,
@@ -249,7 +294,7 @@ impl TupleDataCollection {
         if !self.layout.all_constant() {
             compute_heap_sizes(&self.layout, formats, sel, count, &mut chunk_state.heap_sizes)?;
         }
-        self.build(pin_state, chunk_state, 0, count)?;
+        self.build(pin_state, chunk_state, 0, count, NewStates::Empty)?;
         self.scatter(chunk_state, formats, sel, count);
         Ok(())
     }
@@ -270,6 +315,7 @@ impl TupleDataCollection {
         chunk_state: &mut ChunkState,
         offset: usize,
         count: usize,
+        states: NewStates,
     ) -> Result<()> {
         if self.segments.is_empty() {
             self.segments.push(Segment::new());
@@ -284,7 +330,10 @@ impl TupleDataCollection {
             unreachable!("a segment was just ensured")
         };
         let size_before = segment.data_size;
-        segment.build(ctx, pin_state, chunk_state, offset, count)?;
+        if states == NewStates::Empty && ctx.layout.has_destructor() {
+            self.states_live.store(true, Ordering::Release);
+        }
+        segment.build(ctx, pin_state, chunk_state, offset, count, states)?;
         self.data_size += segment.data_size - size_before;
         self.count += count;
         Ok(())
@@ -409,11 +458,15 @@ impl TupleDataCollection {
         self.count += other.count;
         self.data_size += other.data_size;
         self.segments.append(&mut other.segments);
+        if other.take_states() {
+            self.own_states();
+        }
         Ok(())
     }
 
     /// Removes all rows.
     pub fn reset(&mut self) {
+        self.destroy_states();
         self.segments.clear();
         self.count = 0;
         self.data_size = 0;

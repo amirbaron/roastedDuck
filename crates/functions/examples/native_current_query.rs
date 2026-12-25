@@ -41,6 +41,9 @@ fn execute(query: &[u8]) -> Result<Value> {
         &BindInput {
             argument_types: &[],
             constants: &[],
+            expression_types: &[],
+            constant_errors: &[],
+            locations: &[],
             aliases: &[],
             names: &[],
             client: &client,

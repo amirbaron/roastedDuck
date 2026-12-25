@@ -218,14 +218,18 @@ pub fn decrypt_module(key: &[u8], aad: &[u8], bytes: &[u8]) -> Result<(Vec<u8>, 
 pub fn decrypt_data(key: &[u8], aad: &[u8], bytes: &[u8], expected: usize) -> Result<(Vec<u8>, usize)> {
     let total = module_len(bytes)?;
     let length = total - LENGTH_BYTES;
-    if length < NONCE_BYTES + TAG_BYTES || expected > length - NONCE_BYTES - TAG_BYTES {
-        return Err(Error::invalid_input(
-            "Too many bytes requested from crypto buffer",
-        ));
+    if length < NONCE_BYTES + TAG_BYTES {
+        return Err(Error::invalid_input(format!(
+            "Encoded ciphertext length {length} is smaller than the nonce and tag"
+        )));
     }
-    if expected != length - NONCE_BYTES - TAG_BYTES {
-        return Err(Error::invalid_input(
-            "Encoded ciphertext length differs from actual ciphertext length",
+    // `DecryptionTransport::read_virt`: the page header and the module must agree on the
+    // decrypted size before decryption.
+    let actual = length - NONCE_BYTES - TAG_BYTES;
+    if expected != actual {
+        return Err(Error::new(
+            roastedduck_common::ErrorKind::DataCorruption,
+            format!("Encrypted Parquet module size mismatch (expected {expected} bytes, actual {actual} bytes)"),
         ));
     }
     decrypt_module(key, aad, bytes)
@@ -255,6 +259,16 @@ pub fn serialize_encryption_config(
     Ok(())
 }
 
+pub(crate) fn deserialize_encryption_config(
+    d: &mut dyn roastedduck_serde::Deserializer,
+) -> Result<FooterKey> {
+    let bytes: roastedduck_common::ByteString = d.read_property(100, "footer_key")?;
+    if !matches!(bytes.len(), 16 | 24 | 32) {
+        return Err(Error::serialization("Invalid Parquet footer key length"));
+    }
+    Ok(FooterKey(Arc::from(bytes.as_bytes())))
+}
+
 impl std::fmt::Debug for FooterKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FooterKey").finish_non_exhaustive()
@@ -275,7 +289,14 @@ pub fn parse_encryption_config(
     let children = value.children().unwrap_or_default();
     let mut footer_key = Vec::new();
     for ((name, _), child) in names.iter().zip(children) {
-        match name.to_ascii_lowercase().as_bytes() {
+        let lower = name.to_ascii_lowercase();
+        if matches!(lower.as_bytes(), b"footer_key" | b"footer_key_value") && child.is_null() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Parquet encryption_config {} cannot be NULL",
+                crate::copy::quoted_identifier(name)
+            )));
+        }
+        match lower.as_bytes() {
             b"footer_key" => {
                 let key_name = child.to_varchar()?;
                 let key = cache

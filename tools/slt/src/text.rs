@@ -3,6 +3,55 @@
 //! These differ from the obvious `std` equivalents in small ways (e.g. `split` drops empty
 //! pieces, `trim` also strips trailing non-ASCII bytes) that are observable in test files.
 
+use std::borrow::Cow;
+
+/// Invalid UTF-8 bytes of a test file are carried in `String`s as `ESCAPE_BASE + byte`, code
+/// points of Supplementary Private Use Area-B that test files do not use, and restored by
+/// [`encode_lossless`] before the SQL reaches an engine (DuckDB's runner passes raw bytes).
+const ESCAPE_BASE: u32 = 0x0010_FF00;
+
+/// Decodes `bytes` as UTF-8, escaping every byte of an invalid sequence (see [`ESCAPE_BASE`]).
+pub fn decode_lossless(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                out.push_str(valid);
+                return out;
+            }
+            Err(error) => {
+                let (valid, invalid) = rest.split_at(error.valid_up_to());
+                // `valid` is valid UTF-8 up to `valid_up_to`.
+                out.push_str(std::str::from_utf8(valid).unwrap_or_default());
+                let bad = error.error_len().unwrap_or(invalid.len());
+                for &byte in &invalid[..bad] {
+                    out.push(char::from_u32(ESCAPE_BASE + u32::from(byte)).unwrap_or('\u{fffd}'));
+                }
+                rest = &invalid[bad..];
+            }
+        }
+    }
+}
+
+/// The bytes [`decode_lossless`] decoded `text` from.
+pub fn encode_lossless(text: &str) -> Cow<'_, [u8]> {
+    let is_escape = |c: char| (ESCAPE_BASE..=ESCAPE_BASE + 0xff).contains(&u32::from(c));
+    if !text.chars().any(is_escape) {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if is_escape(c) {
+            out.push(u8::try_from(u32::from(c) - ESCAPE_BASE).unwrap_or(b'?'));
+        } else {
+            let mut buffer = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `StringUtil::CharacterIsSpace`.
 pub fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
@@ -74,6 +123,17 @@ mod tests {
         assert_eq!(trim("  HTTP Error \n"), "HTTP Error");
         assert_eq!(trim("abcé"), "abc");
         assert_eq!(trim("   "), "");
+    }
+
+    #[test]
+    fn invalid_utf8_round_trips() {
+        let bytes = b"SELECT 42\nFR\xf9OM t; -- \xc3\xa9 \xe2\x82";
+        let text = decode_lossless(bytes);
+        assert!(text.starts_with("SELECT 42\nFR"));
+        assert!(text.contains('\u{e9}'));
+        assert!(!text.contains('\u{fffd}'));
+        assert_eq!(encode_lossless(&text).as_ref(), bytes);
+        assert!(matches!(encode_lossless("plain é"), Cow::Borrowed(_)));
     }
 
     #[test]

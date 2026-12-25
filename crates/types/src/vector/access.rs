@@ -6,33 +6,55 @@
 //! strings that point into it.
 
 use std::any::Any;
-use std::fmt;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use super::{Aux, Repr, StringHeap, Vector};
-use crate::TypeInfo;
-
-/// Shared ownership of memory that `StringT` values of a vector point into.
-#[derive(Clone)]
-pub(super) struct KeepAlive(
-    #[expect(dead_code, reason = "held only to keep the owner alive")] Arc<dyn Any + Send + Sync>,
-);
-
-impl fmt::Debug for KeepAlive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeepAlive")
-    }
-}
+use crate::buffer::{KeepAlive, RawBuffer};
+use crate::{ListEntry, LogicalType, NativeType, TypeInfo};
 
 impl Vector {
+    /// A flat STRUCT vector of `capacity` rows whose fields are `children`, or a flat ARRAY
+    /// vector whose only child holds the elements: a reader that has the children allocates
+    /// nothing for them.
+    pub fn flat_with_children(ty: LogicalType, children: Vec<Self>, capacity: usize) -> Self {
+        let mut vector = Self::flat(ty, 0);
+        let storage = vector.storage_mut();
+        storage.capacity = capacity;
+        match &mut storage.aux {
+            Aux::Struct(slots) if slots.len() == children.len() => *slots = children,
+            Aux::Array(slot) => {
+                if let Some(child) = children.into_iter().next() {
+                    **slot = child;
+                }
+            }
+            _ => debug_assert!(false, "a STRUCT with its fields or an ARRAY with its elements"),
+        }
+        vector
+    }
+
+    /// A flat vector of the slot values `values`, all valid. `ty` has the physical type `T`.
+    pub fn flat_from_slice<T: NativeType>(ty: LogicalType, values: &[T]) -> Self {
+        let mut vector = Self::flat_for_overwrite(ty, values.len().max(1));
+        vector.values_mut::<T>()[..values.len()].copy_from_slice(values);
+        vector
+    }
+
+    /// A flat LIST vector whose rows have the elements `entries` of `child`, of which the first
+    /// `child_count` are in use.
+    pub fn flat_list(ty: LogicalType, entries: &[ListEntry], child: Self, child_count: usize) -> Self {
+        let mut vector = Self::flat(ty, 0);
+        vector.resize(entries.len().max(1));
+        vector.values_mut::<ListEntry>()[..entries.len()].copy_from_slice(entries);
+        vector.set_list_child(child, child_count);
+        vector
+    }
+
     /// The raw bytes of the data buffer, `capacity() * width` long.
     ///
     /// Dictionary vectors expose their child's buffer (index it through [`Vector::sel`]);
-    /// sequence vectors have no buffer and return an empty slice.
+    /// sequence vectors share the expansion used by the unified format.
     pub fn data_bytes(&self) -> &[u8] {
-        if matches!(self.repr, Repr::Sequence { .. }) {
-            return &[];
-        }
         let data = &self.storage().data;
         // SAFETY: the buffer owns `len` initialised (zeroed or written) bytes and lives as
         // long as `self`.
@@ -67,9 +89,12 @@ impl Vector {
     /// vectors that reference it (clones of this one), which see writes through the
     /// pointer; it stays valid until the vector is restructured or dropped.
     pub fn data_ptr_mut(&mut self) -> *mut u8 {
-        let data = &self.storage_mut().data;
+        let data = &mut self.storage_mut().data;
         if data.len() == 0 {
             return std::ptr::null_mut();
+        }
+        if data.is_borrowed() {
+            *data = Arc::new((**data).clone());
         }
         data.as_ptr().cast_mut()
     }
@@ -95,7 +120,7 @@ impl Vector {
     /// otherwise point into the released heaps.
     pub fn reset_from_cache(&mut self, capacity: usize) {
         let reusable = match &mut self.repr {
-            Repr::Flat(flat) => flat.capacity >= capacity && Arc::get_mut(&mut flat.data).is_some(),
+            Repr::Flat(flat) => flat.capacity >= capacity && Arc::get_mut(&mut flat.data).is_some_and(|data| !data.is_borrowed()),
             _ => false,
         };
         if !reusable {
@@ -130,6 +155,7 @@ impl Vector {
                 let child_capacity = child.capacity();
                 child.reset_from_cache(child_capacity);
             }
+            Aux::External { .. } => flat.aux = Aux::None,
             Aux::None => {}
         }
     }
@@ -141,12 +167,34 @@ impl Vector {
         }
     }
 
+    /// Reads the values of this flat vector in place from `data`, which `owner` keeps alive;
+    /// a write to the vector copies them first.
+    ///
+    /// # Safety
+    /// `data` must hold a value of the vector's physical type for every slot, be aligned for
+    /// that type and stay unchanged as long as `owner` lives.
+    pub unsafe fn borrow_values(&mut self, data: NonNull<u8>, owner: Arc<dyn Any + Send + Sync>) {
+        let storage = self.storage_mut();
+        // SAFETY: guaranteed by the caller; the buffer the vector has is as long.
+        storage.data = Arc::new(unsafe { RawBuffer::borrowed(data, storage.data.len(), owner) });
+    }
+
     /// Keeps `owner` alive as long as this vector (or any clone of it) exists.
     ///
     /// Used when `StringT` values are written that point into memory owned elsewhere
     /// (e.g. a pinned buffer-managed block), so the strings stay valid without being
     /// copied. Applies to every string-carrying descendant of nested vectors.
     pub fn add_keep_alive(&mut self, owner: Arc<dyn Any + Send + Sync>) {
+        self.retain_owner(owner, false);
+    }
+
+    /// Imported columns can be referenced independently of the data chunk,
+    /// including a child of a nested vector. Retain the producer on every leaf.
+    pub fn retain_import_owner(&mut self, owner: Arc<dyn Any + Send + Sync>) {
+        self.retain_owner(owner, true);
+    }
+
+    fn retain_owner(&mut self, owner: Arc<dyn Any + Send + Sync>, fixed_width: bool) {
         match &mut self.storage_mut().aux {
             Aux::Strings(heaps) => {
                 let heap = StringHeap {
@@ -158,13 +206,14 @@ impl Vector {
                 heaps.push(Arc::new(heap));
                 heaps.extend(own);
             }
-            Aux::List { child, .. } | Aux::Array(child) => child.add_keep_alive(owner),
+            Aux::List { child, .. } | Aux::Array(child) => child.retain_owner(owner, fixed_width),
             Aux::Struct(children) => {
                 for child in children {
-                    child.add_keep_alive(Arc::clone(&owner));
+                    child.retain_owner(Arc::clone(&owner), fixed_width);
                 }
             }
-            Aux::None => {}
+            slot @ Aux::None if fixed_width => *slot = Aux::External { _owner: KeepAlive(owner) },
+            Aux::None | Aux::External { .. } => {}
         }
     }
 }
@@ -172,7 +221,7 @@ impl Vector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ListEntry, LogicalType, StringT, Value};
+    use crate::{StringT, Value};
 
     #[test]
     fn resize_keeps_values_and_grows_struct_children() {

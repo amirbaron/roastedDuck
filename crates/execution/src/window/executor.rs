@@ -306,8 +306,8 @@ impl WindowExecutor {
         }
     }
 
-    /// The partition plus ORDER BY width: which peer mask the executor reads.
-    pub(crate) fn key_count(&self) -> usize {
-        self.wexpr.window.partitions.len() + self.wexpr.window.orders.len()
+    /// Number of ORDER BY columns this executor uses from the shared sort.
+    pub(crate) fn order_count(&self) -> usize {
+        self.wexpr.window.orders.len()
     }
 }

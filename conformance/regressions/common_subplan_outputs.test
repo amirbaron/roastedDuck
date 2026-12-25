@@ -1,0 +1,31 @@
+# name: conformance/regressions/common_subplan_outputs.test
+# description: A shared join must supply all reader projections, including disjoint columns and different types.
+# group: [regressions]
+
+statement ok
+CREATE TABLE input_rows AS SELECT i AS k, 10*i AS v, 'row ' || i::VARCHAR AS label FROM range(100) t(i);
+
+statement ok
+CREATE TABLE keys AS SELECT range AS k FROM range(100);
+
+foreach optimizer enable disable
+
+statement ok
+PRAGMA {optimizer}_optimizer;
+
+query III
+SELECT (SELECT sum(a.k) FROM input_rows a JOIN keys b ON a.k=b.k),
+       (SELECT sum(a.v) FROM input_rows a JOIN keys b ON a.k=b.k),
+       (SELECT min(a.label) FROM input_rows a JOIN keys b ON a.k=b.k);
+----
+4950	49500	row 0
+
+query III rowsort
+SELECT sum(k), min(label), sum(v) FROM (SELECT a.k, a.label, a.v FROM input_rows a JOIN keys b ON a.k=b.k)
+UNION ALL
+SELECT sum(v), max(label), sum(k) FROM (SELECT a.v, a.label, a.k FROM input_rows a JOIN keys b ON a.k=b.k);
+----
+4950	row 0	49500
+49500	row 99	4950
+
+endloop

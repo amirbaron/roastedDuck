@@ -2,14 +2,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionData, TableFunction, TablePartitionInfo, TableScanState};
-use roastedduck_storage::table_filter::DynamicTableFilterSet;
+use roastedduck_function::{FunctionData, ScanMetrics, TableFunction, TablePartitionInfo, TableScanState};
+use roastedduck_storage::table_filter::{DynamicTableFilterSet, TableFilter};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
-    ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
+    ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType, PhysicalOperator,
+    PhysicalRef, SinkState,
 };
-use crate::{ExecutionContext, ScanMetrics, Source, SourceResult};
+use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans a table function (DuckDB's `PhysicalTableScan`): the function produces all of
 /// its columns, of which `column_ids` are output.
@@ -124,6 +125,9 @@ impl PhysicalTableScan {
 }
 
 impl PhysicalOperator for PhysicalTableScan {
+    fn dynamic_filters(&self) -> Option<&DynamicTableFilterSet> {
+        self.dynamic_filters.as_deref()
+    }
     fn name(&self) -> &'static str {
         "TABLE_SCAN"
     }
@@ -141,6 +145,17 @@ impl PhysicalOperator for PhysicalTableScan {
     }
     fn parallel_source(&self) -> bool {
         self.function.parallel_scan.is_some()
+    }
+    fn source_order(&self) -> OrderPreservationType {
+        let unordered = self
+            .function
+            .is_unordered
+            .is_some_and(|is_unordered| is_unordered(self.bind_data.as_deref()));
+        if unordered {
+            OrderPreservationType::NoOrder
+        } else {
+            OrderPreservationType::InsertionOrder
+        }
     }
     fn supports_partitioning(&self, partition_info: &OperatorPartitionInfo) -> bool {
         self.function.parallel_scan.as_ref().is_some_and(|parallel| {
@@ -173,42 +188,20 @@ impl PhysicalOperator for PhysicalTableScan {
                     .then(|| self.explain.projection_name(index))
                     .flatten()
             };
-            let names: Vec<&[u8]> = if self.projection.is_empty() {
-                (0..self.explain.column_names.len()).filter_map(name).collect()
-            } else {
+            let names: Vec<&[u8]> = if self.function.filter_prune {
                 self.projection.iter().filter_map(|&index| name(index)).collect()
+            } else {
+                (0..self.explain.column_names.len()).filter_map(name).collect()
             };
             result.insert(
                 "Projections".to_owned(),
                 roastedduck_common::ByteString::join(&names, b"\n"),
             );
         }
-        if self.function.filter_pushdown {
-            let mut add_filters = |label: &str, filters: &roastedduck_storage::TableFilterSet| {
-                let info: Vec<roastedduck_common::ByteString> = filters
-                    .filters
-                    .iter()
-                    .filter_map(|(&column, filter)| {
-                        self.explain
-                            .column_names
-                            .get(column)
-                            .map(|name| filter.to_sql(name))
-                    })
-                    .collect();
-                result.insert(
-                    label.to_owned(),
-                    roastedduck_common::ByteString::join(&info, b"\n"),
-                );
-            };
-            if let Some(filters) = &self.filters {
-                add_filters("Filters", filters);
-            }
-            if let Some(dynamic) = &self.dynamic_filters
-                && dynamic.has_filters()
-                && let Some(filters) = dynamic.final_table_filters(None)
-            {
-                add_filters("Dynamic Filters", &filters);
-            }
+        if self.function.filter_pushdown
+            && let Some(filters) = &self.filters
+        {
+            result.insert("Filters".to_owned(), self.explain.filter_info(filters));
         }
         for (key, value) in &self.explain.file_filters {
             result.insert(key.clone(), value.clone());
@@ -237,6 +230,71 @@ impl std::fmt::Debug for TableScanGlobal {
 }
 
 impl PhysicalTableScan {
+    /// The bind data without the files whose path determines a column value `filters`
+    /// reject, `None` if all of them stay (DuckDB's `MultiFileList::DynamicFilterPushdown`):
+    /// a join on a partition column only opens the partitions its other side has.
+    fn prune_files(
+        &self,
+        bind_data: &dyn FunctionData,
+        filters: &roastedduck_storage::TableFilterSet,
+    ) -> Result<Option<Arc<dyn FunctionData>>> {
+        let Some(pushdown) = &self.function.file_filter_pushdown else {
+            return Ok(None);
+        };
+        let Some(files) = (pushdown.files)(bind_data) else {
+            return Ok(None);
+        };
+        // A column only read for the static filters has no output type; the optimizer
+        // pruned the files by those already.
+        let columns: Vec<_> = filters
+            .filters
+            .iter()
+            .filter_map(|(&position, filter)| {
+                let output = if self.projection.is_empty() {
+                    position
+                } else {
+                    self.projection.iter().position(|&column| column == position)?
+                };
+                let column = usize::try_from(*self.column_ids.get(position)?).ok()?;
+                Some((column, self.types.get(output)?, filter))
+            })
+            .collect();
+        let mut keep = Vec::with_capacity(files.len());
+        'files: for (index, path) in files.iter().enumerate() {
+            for (column, ty, filter) in &columns {
+                if let Some(value) = (pushdown.known_value)(bind_data, path, *column, ty)?
+                    && !filter.passes_constant(&value)?
+                {
+                    continue 'files;
+                }
+            }
+            keep.push(index);
+        }
+        if keep.len() == files.len() {
+            return Ok(None);
+        }
+        (pushdown.with_files)(bind_data, &keep).map(Some)
+    }
+
+    /// Waits until the function has rows for the thread: by descheduling its task, for which
+    /// this returns whether it must, or here if the caller cannot be descheduled.
+    fn wait_for_rows(ctx: &ExecutionContext, wait: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool) -> bool {
+        /// How often a thread that waits here looks whether its query was cancelled.
+        const WAIT_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+        if ctx.interrupt_state.can_block() {
+            let task = ctx.interrupt_state.clone();
+            return wait(Box::new(move || task.callback()));
+        }
+        let (wake, woken) = std::sync::mpsc::channel();
+        if wait(Box::new(move || {
+            // Without a receiver the wait is over already.
+            let _ = wake.send(());
+        })) {
+            let _ = woken.recv_timeout(WAIT_TIME);
+        }
+        false
+    }
+
     /// The output columns of a chunk the function produced: the scanned columns (with
     /// NULLs for virtual columns the function lacks), restricted to `projection`.
     fn project(&self, output: DataChunk) -> Result<(Vec<Vector>, usize)> {
@@ -281,14 +339,20 @@ impl Source for PhysicalTableScan {
 
     fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<TableScanGlobal> {
         let mut bind_data = self.bind_data.clone();
-        if let Some(dynamic) = &self.dynamic_filters
-            && dynamic.has_filters()
-            && let (Some(pushdown), Some(data), Some(filters)) = (
-                &self.function.pushdown_filters,
-                &bind_data,
-                dynamic.final_table_filters(self.filters.as_ref()),
-            )
+        // A filter that comes from a join is not needed for the result: a function that
+        // cannot apply it does without.
+        let is_supported = |position: usize, filter: &TableFilter| {
+            let (Some(supports), Some(data)) = (&self.function.filter_support, &self.bind_data) else {
+                return true;
+            };
+            let column = self.column_ids.get(position).copied().map(usize::try_from);
+            column.is_some_and(|column| supports(data.as_ref(), column.unwrap_or(usize::MAX), filter))
+        };
+        if let (Some(pushdown), Some(data)) = (&self.function.pushdown_filters, &bind_data)
+            && let Some(filters) = self.explain.applied_filters(ctx, self, is_supported)
         {
+            let pruned = self.prune_files(data.as_ref(), &filters)?;
+            let data = pruned.as_ref().unwrap_or(data);
             bind_data = Some(pushdown(data.as_ref(), &self.column_ids, &filters)?);
         }
         let parallel = match &self.function.parallel_scan {
@@ -336,39 +400,22 @@ impl Source for PhysicalTableScan {
                 .as_ref()
                 .map(|dynamic| dynamic(global.bind_data.as_deref(), shared))
                 .unwrap_or_default(),
-            _ => Vec::new(),
+            _ => self
+                .function
+                .dynamic_to_string
+                .as_ref()
+                .map(|dynamic| {
+                    let state = global.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    dynamic(global.bind_data.as_deref(), &state.0)
+                })
+                .unwrap_or_default(),
         }
     }
 
-    /// A function without scan metrics reports its estimated cardinality as the rows
-    /// scanned once the thread exhausted it (`AddEstimatedTableScanRowsScanned`).
-    fn scan_metrics(
-        &self,
-        global: &TableScanGlobal,
-        local: &Self::Local,
-        exhausted: bool,
-    ) -> Option<ScanMetrics> {
-        let rows_scanned = if exhausted {
-            self.function
-                .cardinality
-                .as_ref()
-                .and_then(|cardinality| cardinality(self.bind_data.as_deref()))
-        } else {
-            None
-        };
-        // `get_metrics`: functions that report the row groups they read.
-        let row_groups = match (&self.function.parallel_scan, &global.parallel, local) {
-            (Some(parallel), Some(shared), Some(local)) => parallel
-                .row_group_metrics
-                .as_ref()
-                .map(|metrics| metrics(shared, local)),
-            _ => None,
-        };
-        Some(ScanMetrics {
-            rows_scanned,
-            row_groups_scanned: row_groups.map(|(scanned, _)| scanned),
-            total_row_groups: row_groups.map(|(_, total)| total),
-        })
+    /// Functions that do not count what they scan report nothing.
+    fn scan_metrics(&self, global: &TableScanGlobal, local: &Self::Local) -> Option<ScanMetrics> {
+        let metrics = self.function.parallel_scan.as_ref()?.metrics.as_ref()?;
+        Some(metrics(global.parallel.as_ref()?, local.as_ref()?))
     }
 
     fn partition_data(
@@ -394,9 +441,25 @@ impl Source for PhysicalTableScan {
         })
     }
 
+    #[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+    fn progress(&self, global: &TableScanGlobal) -> Option<f64> {
+        let state = global.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, total) = state.0.progress?;
+        Some(if total == 0 {
+            0.0
+        } else {
+            // The table callback reports percent. PhysicalTableScan normalizes
+            // to 1,000 units before Pipeline rescales to its estimate. Keep
+            // that order because the C API truncates fractional row counts.
+            let percentage = 100.0 * done.min(total) as f64 / total as f64;
+            let normalized = (percentage / 100.0) * 1_000.0;
+            normalized / 1_000.0
+        })
+    }
+
     fn get_data(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &mut DataChunk,
         global: &TableScanGlobal,
         local: &mut Self::Local,
@@ -414,6 +477,13 @@ impl Source for PhysicalTableScan {
             )? {
                 chunk.set_columns(Vec::new(), 0);
                 return Ok(SourceResult::Finished);
+            }
+            if output.is_empty()
+                && let Some(wait) = &self.function.scan_wait
+                && Self::wait_for_rows(ctx, |wake| wait(shared, local, wake))
+            {
+                chunk.set_columns(Vec::new(), 0);
+                return Ok(SourceResult::Blocked);
             }
             let (projected, count) = self.project(output)?;
             chunk.set_columns(projected, count);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use roastedduck_buffer::{
     BlockHandle, BlockId, BlockManager, BlockRegistry, BlockState, BufferHandle, BufferManager,
-    BufferManagerConfig, DEFAULT_BLOCK_ALLOC_SIZE, FileBuffer, MemoryTag,
+    BufferManagerConfig, DEFAULT_BLOCK_ALLOC_SIZE, FileBuffer, MemoryTag, PrefetchRun,
 };
 use roastedduck_common::{ErrorKind, Result};
 
@@ -113,7 +113,7 @@ fn out_of_memory_without_temp_directory_matches_duckdb() {
          * Reducing the number of threads (SET threads=X)\n\
          * Disabling insertion-order preservation (SET preserve_insertion_order=false)\n\
          * Increasing the memory limit (SET memory_limit='...GB')\n\n\
-         See also https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads"
+         See also https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads"
     );
     // Unpinned blocks that must be kept cannot be evicted without a temp directory either.
     let blocks: Vec<_> = pins.iter().map(|pin| Arc::clone(pin.block())).collect();
@@ -165,7 +165,7 @@ fn spills_to_temp_files_and_reads_back() {
     assert!(buffers.has_files_in_temporary_directory());
     let files = buffers.temporary_files();
     assert_eq!(files.len(), 1);
-    assert!(files[0].path.ends_with("duckdb_temp_storage_DEFAULT-0.tmp"));
+    assert!(files[0].path.ends_with("_storage_DEFAULT-0.tmp"));
     assert_eq!(buffers.used_swap(), 32 * BLOCK as u64);
 
     // Every block reads back intact, in any order.
@@ -201,7 +201,7 @@ fn odd_sized_buffers_spill_to_their_own_files() {
     assert!(
         files[0]
             .path
-            .ends_with(&format!("duckdb_temp_block-{}.block", big_block.block_id()))
+            .ends_with(&format!("_block-{}.block", big_block.block_id()))
     );
     drop(filler);
     let pin = buffers.pin(&big_block).unwrap();
@@ -326,6 +326,7 @@ fn concurrent_pins_and_evictions_keep_data_intact() {
 struct MapBlockManager {
     blocks: Mutex<HashMap<BlockId, Vec<u8>>>,
     registry: BlockRegistry,
+    runs: Mutex<Vec<(BlockId, usize)>>,
 }
 
 impl BlockManager for MapBlockManager {
@@ -350,6 +351,15 @@ impl BlockManager for MapBlockManager {
         Ok(())
     }
 
+    fn read_contiguous(&self, first: BlockId, bytes: &mut [u8]) -> Result<bool> {
+        self.runs.lock().unwrap().push((first, bytes.len()));
+        let blocks = self.blocks.lock().unwrap();
+        for (id, target) in (first..).zip(bytes.as_chunks_mut::<BLOCK>().0) {
+            target.copy_from_slice(&blocks[&id]);
+        }
+        Ok(true)
+    }
+
     fn write(&self, block_id: BlockId, buffer: &FileBuffer) -> Result<()> {
         // SAFETY: the block is being converted with a single reader (the caller).
         let data = unsafe { std::slice::from_raw_parts(buffer.data_ptr().sub(8), buffer.alloc_size()) };
@@ -360,6 +370,50 @@ impl BlockManager for MapBlockManager {
     fn registry(&self) -> &BlockRegistry {
         &self.registry
     }
+}
+
+#[test]
+fn prefetch_groups_cold_blocks_and_releases_staging_memory() {
+    let buffers = manager(4 * BLOCK, None);
+    let store = Arc::new(MapBlockManager::default());
+    let source: Arc<dyn BlockManager> = store.clone();
+    for id in [3_u8, 4, 6] {
+        let mut bytes = vec![0; 8];
+        bytes.extend(pattern(id, BLOCK - 8));
+        store.blocks.lock().unwrap().insert(i64::from(id), bytes);
+    }
+    let blocks = [4, 6, 3, 4].map(|id| buffers.register_block(&source, id));
+    let runs = PrefetchRun::plan(blocks.to_vec());
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        buffers.prefetch_run(run).unwrap();
+    }
+    assert_eq!(*store.runs.lock().unwrap(), [(3, 2 * BLOCK), (6, BLOCK)]);
+    assert_eq!(buffers.used_memory(), (3 * BLOCK) as u64);
+    assert!(PrefetchRun::plan(blocks.to_vec()).is_empty());
+    store.blocks.lock().unwrap().clear();
+    for (block, seed) in blocks.iter().zip([4, 6, 3]) {
+        assert_eq!(block.readers(), 0);
+        check(&buffers.pin(block).unwrap(), seed);
+    }
+}
+
+#[test]
+fn prefetch_splits_long_runs_and_declines_oversize_reservations() {
+    let buffers = manager(BLOCK, None);
+    let store = Arc::new(MapBlockManager::default());
+    let source: Arc<dyn BlockManager> = store.clone();
+    let blocks: Vec<_> = (0..257).map(|id| buffers.register_block(&source, id)).collect();
+    let runs = PrefetchRun::plan(blocks);
+    assert_eq!(
+        runs.iter().map(PrefetchRun::block_count).collect::<Vec<_>>(),
+        [128, 129]
+    );
+    for run in &runs {
+        buffers.prefetch_run(run).unwrap();
+    }
+    assert!(store.runs.lock().unwrap().is_empty());
+    assert_eq!(buffers.used_memory(), 0);
 }
 
 #[test]
@@ -462,7 +516,7 @@ fn encrypted_temp_files_hide_their_data() {
     let files = buffers.temporary_files();
     let default_file = files
         .iter()
-        .find(|file| file.path.ends_with("duckdb_temp_storage_DEFAULT-0.tmp"))
+        .find(|file| file.path.ends_with("_storage_DEFAULT-0.tmp"))
         .unwrap();
     // Each slot is preceded by its 32-byte nonce and tag.
     assert_eq!(default_file.size % (BLOCK as u64 + 32), 0);
@@ -474,7 +528,7 @@ fn encrypted_temp_files_hide_their_data() {
     }
     let block_file = files
         .iter()
-        .find(|file| file.path.contains("duckdb_temp_block-"))
+        .find(|file| file.path.contains("_block-"))
         .unwrap();
     assert_eq!(
         std::fs::metadata(&block_file.path).unwrap().len(),

@@ -1,0 +1,28 @@
+# name: conformance/regressions/cross/parquet_variant_bytes.write.test
+# description: Write VARIANT byte-length boundaries and a mixture of decimal scales.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT i,CASE WHEN i<=3 THEN i::INTEGER::VARIANT
+ WHEN i=4 THEN repeat('x',63)::VARIANT WHEN i=5 THEN repeat('é',32)::VARIANT
+ WHEN i=6 THEN repeat('z',65)::VARIANT ELSE NULL END v FROM range(1,8)t(i))
+TO '${REGRESSION_CROSS_DIR}/strings.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT (i%10)::DECIMAL(4,1)::VARIANT v FROM range(122880)t(i))
+TO '${REGRESSION_CROSS_DIR}/tenths.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT (i%10)::DECIMAL(4,2)::VARIANT v FROM range(122880,200000)t(i))
+TO '${REGRESSION_CROSS_DIR}/hundredths.parquet' (FORMAT PARQUET);
+
+statement ok
+COPY (SELECT v FROM read_parquet(['${REGRESSION_CROSS_DIR}/tenths.parquet','${REGRESSION_CROSS_DIR}/hundredths.parquet']))
+TO '${REGRESSION_CROSS_DIR}/merged.parquet' (FORMAT PARQUET);

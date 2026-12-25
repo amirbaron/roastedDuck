@@ -1,10 +1,13 @@
 //! The `strftime`/`strptime` format engine (DuckDB's `strftime_format.cpp`).
 
 use roastedduck_common::{Error, Result};
+use roastedduck_types::timestamp::combine_units;
 use roastedduck_types::{Date, Interval, Time, Timestamp};
 
 use super::calendar::{self, DAY_NAMES, DAY_NAMES_ABBREVIATED, MONTH_NAMES, MONTH_NAMES_ABBREVIATED};
 use crate::temporal::timestamp_from_datetime;
+
+const NANOS_PER_DAY: i64 = Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY;
 
 /// A format specifier (DuckDB's `StrTimeSpecifier`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,53 +235,20 @@ impl StrTimeFormat {
 
     /// [`StrTimeFormat::format`] with the text `%Z` writes (DuckDB's `tz_name`).
     pub fn format_with_tz_name(&self, date: Date, data: &[i32; 8], tz_name: Option<&str>, out: &mut Vec<u8>) {
-        if !self.specifiers.contains(&Spec::NanosecondPadded) {
-            for (literal, spec) in self.literals.iter().zip(&self.specifiers) {
-                out.extend_from_slice(literal);
-                if spec.is_date_specifier() {
-                    write_date_specifier(*spec, date, out);
-                } else if *spec == Spec::TzName {
-                    out.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
-                } else {
-                    write_standard_specifier(*spec, data, out);
-                }
-            }
-            if let Some(last) = self.literals.last() {
-                out.extend_from_slice(last);
-            }
-            return;
-        }
-        // DuckDB's `WritePadded` with an odd width writes 9 digits for `%n` but advances only
-        // 6, so what follows overwrites the last 3 and the string ends with whatever was in
-        // the (zeroed) buffer. Reproduce that layout.
-        let mut segments: Vec<(Vec<u8>, usize)> = Vec::new();
+        // 2.0.1's `WritePadded` returns the end of all `padding` digits, so `%n` writes nine
+        // digits (1.5.6 advanced only six).
         for (literal, spec) in self.literals.iter().zip(&self.specifiers) {
-            segments.push((literal.clone(), literal.len()));
-            let mut bytes = Vec::new();
+            out.extend_from_slice(literal);
             if spec.is_date_specifier() {
-                write_date_specifier(*spec, date, &mut bytes);
+                write_date_specifier(*spec, date, out);
             } else if *spec == Spec::TzName {
-                bytes.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
+                out.extend_from_slice(tz_name.unwrap_or_default().as_bytes());
             } else {
-                write_standard_specifier(*spec, data, &mut bytes);
+                write_standard_specifier(*spec, data, out);
             }
-            let advance = if *spec == Spec::NanosecondPadded {
-                6
-            } else {
-                bytes.len()
-            };
-            segments.push((bytes, advance));
         }
         if let Some(last) = self.literals.last() {
-            segments.push((last.clone(), last.len()));
-        }
-        let total: usize = segments.iter().map(|(bytes, _)| bytes.len()).sum();
-        let start = out.len();
-        out.resize(start + total, 0);
-        let mut cursor = start;
-        for (bytes, advance) in segments {
-            out[cursor..cursor + bytes.len()].copy_from_slice(&bytes);
-            cursor += advance;
+            out.extend_from_slice(last);
         }
     }
 
@@ -367,10 +337,7 @@ impl StrTimeFormat {
                     }
                     continue;
                 }
-                let matched = at(pos) == literal[l];
-                pos += 1;
-                l += 1;
-                if !matched {
+                if pos >= size || at(pos) != literal[l] {
                     result.error_message = format!(
                         "Literal does not match, expected {}",
                         String::from_utf8_lossy(literal)
@@ -378,6 +345,8 @@ impl StrTimeFormat {
                     result.error_position = Some(pos);
                     return Err(());
                 }
+                pos += 1;
+                l += 1;
             }
             if i == self.specifiers.len() {
                 break;
@@ -706,8 +675,15 @@ impl StrTimeFormat {
                 values[2] = d;
             }
             Spec::DayOfYearPadded | Spec::DayOfYearDecimal => {
+                let year = values[0];
                 let yeardate = calendar::days_from_ymd(values[0], 1, 1) + yearday as i64 - 1;
                 let (y, m, d) = Date(yeardate as i32).to_ymd();
+                if y != year {
+                    // DuckDB 2.0.1: day 366 of a year that is not a leap year.
+                    "Year day out of range for the year".clone_into(&mut result.error_message);
+                    result.error_position = Some(0);
+                    return Err(());
+                }
                 values[0] = y;
                 values[1] = m;
                 values[2] = d;
@@ -793,14 +769,25 @@ impl ParseResult {
             });
         }
         let date = self.date()?;
-        from_datetime(date, self.time())
+        Timestamp::from_datetime(date, self.time())
             .ok_or_else(|| Error::conversion("Date and time not in timestamp range"))
     }
 
-    /// DuckDB's `TryToTimestamp` (which ignores special values).
+    /// DuckDB's `TryToDate`: a special value (`infinity`, `-infinity`, `epoch`) is itself.
+    pub fn try_to_date(&self) -> Option<Date> {
+        if let Some(special) = self.special {
+            return Some(special);
+        }
+        Date::from_ymd(self.data[0], self.data[1], self.data[2])
+    }
+
+    /// DuckDB's `TryToTimestamp`: a special value goes through `ToTimestamp`.
     pub fn try_to_timestamp(&self) -> Option<Timestamp> {
-        let date = Date::from_ymd(self.data[0], self.data[1], self.data[2])?;
-        from_datetime(date, self.time())
+        if self.special.is_some() {
+            return self.to_timestamp().ok();
+        }
+        let date = self.try_to_date()?;
+        Timestamp::from_datetime(date, self.time())
     }
 
     /// DuckDB's `ToTimestampNS`.
@@ -811,39 +798,33 @@ impl ParseResult {
             } else if special == Date::NEG_INFINITY {
                 Timestamp::NEG_INFINITY.0
             } else {
-                i64::from(special.0) * Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY
+                i64::from(special.0) * NANOS_PER_DAY
             });
         }
         let date = self.date()?;
-        let days = i64::from(date.0)
-            .checked_mul(Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY)
-            .ok_or_else(|| {
-                Error::conversion(format!(
-                    "Date out of nanosecond range: {}-{}-{}",
-                    self.data[0], self.data[1], self.data[2]
-                ))
-            })?;
-        days.checked_add(self.time_nanos())
-            .ok_or_else(|| Error::conversion("Overflow exception in date/time -> timestamp_ns conversion"))
+        let value = combine_units(i64::from(date.0), self.time_nanos(), NANOS_PER_DAY).ok_or_else(|| {
+            Error::conversion(format!(
+                "Date out of nanosecond range: {}-{}-{}",
+                self.data[0], self.data[1], self.data[2]
+            ))
+        })?;
+        if !Timestamp(value).is_finite() {
+            return Err(Error::conversion(
+                "Overflow exception in date/time -> timestamp_ns conversion",
+            ));
+        }
+        Ok(value)
     }
 
-    /// DuckDB's `TryToTimestampNS`.
+    /// DuckDB's `TryToTimestampNS`: a special value goes through `ToTimestampNS`.
     pub(crate) fn try_to_timestamp_ns(&self) -> Option<i64> {
-        let date = Date::from_ymd(self.data[0], self.data[1], self.data[2])?;
-        let value = i64::from(date.0)
-            .checked_mul(Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY)?
-            .checked_add(self.time_nanos())?;
+        if self.special.is_some() {
+            return self.to_timestamp_ns().ok();
+        }
+        let date = self.try_to_date()?;
+        let value = combine_units(i64::from(date.0), self.time_nanos(), NANOS_PER_DAY)?;
         Timestamp(value).is_finite().then_some(value)
     }
-}
-
-/// `Timestamp::TryFromDatetime`: the timestamp, unless it overflows or is infinite.
-fn from_datetime(date: Date, time: Time) -> Option<Timestamp> {
-    let value = i64::from(date.0)
-        .checked_mul(Interval::MICROS_PER_DAY)?
-        .checked_add(time.0)?;
-    let timestamp = Timestamp(value);
-    timestamp.is_finite().then_some(timestamp)
 }
 
 /// `StringUtil::CharacterIsSpace`.
@@ -948,6 +929,16 @@ fn write_padded(out: &mut Vec<u8>, value: u32, width: usize) {
     }
 }
 
+/// 2.0.1's `StrfTimeFormat::WriteYear`: a year in [0, 9999] padded to four digits, any other
+/// year in full with its sign.
+fn write_year(out: &mut Vec<u8>, year: i32) {
+    if (0..=9999).contains(&year) {
+        write_padded(out, year as u32, 4);
+    } else {
+        out.extend_from_slice(year.to_string().as_bytes());
+    }
+}
+
 /// `Write2`: the decimal digits of `value` (one or two for the date parts).
 fn write2(out: &mut Vec<u8>, value: u32) {
     if value < 10 {
@@ -993,7 +984,7 @@ fn write_date_specifier(spec: Spec, date: Date, out: &mut Vec<u8>) {
         Spec::WeekNumberPaddedSunFirst => write_padded(out, week_number_regular(date, false), 2),
         Spec::WeekNumberIso => write_padded(out, calendar::iso_year_week(date).1 as u32, 2),
         Spec::DayOfYearDecimal => out.extend_from_slice(calendar::day_of_year(date).to_string().as_bytes()),
-        Spec::YearIso => write_padded(out, calendar::iso_year_week(date).0 as u32, 4),
+        Spec::YearIso => write_year(out, calendar::iso_year_week(date).0),
         Spec::WeekdayIso => out.push(b'0' + calendar::iso_day_of_week(days) as u8),
         _ => {}
     }
@@ -1012,13 +1003,7 @@ fn write_standard_specifier(spec: Spec, data: &[i32; 8], out: &mut Vec<u8>) {
         Spec::FullMonthName => out.extend_from_slice(MONTH_NAMES[(data[1] - 1) as usize].as_bytes()),
         Spec::MonthDecimalPadded => write_padded(out, data[1] as u32, 2),
         Spec::YearWithoutCenturyPadded => write_padded(out, data[0].unsigned_abs() % 100, 2),
-        Spec::YearDecimal => {
-            if (0..=9999).contains(&data[0]) {
-                write_padded(out, data[0] as u32, 4);
-            } else {
-                out.extend_from_slice(data[0].to_string().as_bytes());
-            }
-        }
+        Spec::YearDecimal => write_year(out, data[0]),
         Spec::Hour24Padded => write_padded(out, data[3] as u32, 2),
         Spec::Hour12Padded => write_padded(out, hour12(), 2),
         Spec::AmPm => out.extend_from_slice(if data[3] >= 12 { b"PM" } else { b"AM" }),
@@ -1075,5 +1060,20 @@ mod tests {
             StrTimeFormat::parse("%q").unwrap_err(),
             "Unrecognized format for strftime/strptime: %q"
         );
+    }
+
+    #[test]
+    fn special_values_convert() {
+        // 2.0.1's `TryToDate` / `TryToTimestamp`: a special value is itself, not the
+        // default 1900-01-01 of the unparsed fields.
+        let format = StrTimeFormat::parse("%d.%m.%Y").unwrap();
+        let parsed = format.parse_text(b"-infinity", false);
+        assert!(parsed.ok);
+        assert_eq!(parsed.try_to_date(), Some(Date::NEG_INFINITY));
+        assert_eq!(parsed.try_to_timestamp(), Some(Timestamp::NEG_INFINITY));
+        let parsed = format.parse_text(b"epoch", false);
+        assert_eq!(parsed.try_to_date(), Some(Date::EPOCH));
+        assert_eq!(parsed.try_to_timestamp(), Some(Timestamp(0)));
+        assert_eq!(parsed.try_to_timestamp_ns(), Some(0));
     }
 }

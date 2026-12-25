@@ -4,19 +4,34 @@
 #
 # Usage: scripts/conformance.sh [--update] [test paths...]   (default: the whole corpus)
 #   --update   add newly passing files to conformance/passing.txt
-# Env: REF (DuckDB 1.5.6 source root), JOBS (parallel workers, default 1).
+# A targeted run checks only the selected files. Only a complete run refreshes
+# rust.jsonl and the tracked dashboard. rust-run.jsonl contains the latest ordinary run.
+# SLT_EXTRA_OPTIONS runs write rust-custom.jsonl and check the same ratchet, but
+# cannot refresh the ordinary dashboard or promote configuration-specific passes.
+# Env: REF (DuckDB 2.0.1 source root with its release build; default: the workspace's
+#      .context/artifacts/duckdb-src/duckdb-2.0.1, else the shared montreal checkout),
+#      JOBS (parallel workers, default 1).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-REF="${REF:-$ROOT/.context/duckdb-download/duckdb-1.5.6}"
+if [[ -z "${REF:-}" ]]; then
+  REF="$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1"
+  if [[ ! -d "$REF" ]]; then
+    REF="/Users/amirbaron/conductor/workspaces/duckdb-rust/montreal/.context/artifacts/duckdb-src/duckdb-2.0.1"
+  fi
+fi
 JOBS="${JOBS:-1}"
 UPDATE=0
 if [[ "${1:-}" == "--update" ]]; then UPDATE=1; shift; fi
+if [[ -n "${SLT_EXTRA_OPTIONS:-}" && $UPDATE -eq 1 ]]; then
+  echo "Cannot update ordinary conformance results with SLT_EXTRA_OPTIONS set. Unset it and rerun --update." >&2
+  exit 2
+fi
 PATHS=("$@")
 [[ ${#PATHS[@]} -eq 0 ]] && PATHS=(test)
 
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo build --release -p slt -j "$JOBS" >/dev/null
+cargo build --locked --release -p slt -j "${CARGO_BUILD_JOBS:-$JOBS}" >/dev/null
 CONFORMANCE_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 if [[ "$CONFORMANCE_TARGET_DIR" != /* ]]; then
   CONFORMANCE_TARGET_DIR="$ROOT/$CONFORMANCE_TARGET_DIR"
@@ -25,33 +40,24 @@ fi
 SLT="$CONFORMANCE_TARGET_DIR/release/slt"
 OUT="$CONFORMANCE_TARGET_DIR/slt"
 mkdir -p "$OUT"
+RUN="$OUT/rust-run.jsonl"
+if [[ -n "${SLT_EXTRA_OPTIONS:-}" ]]; then
+  RUN="$OUT/rust-custom.jsonl"
+  echo "Checking a custom configuration. Results will be written to $RUN."
+fi
 
 "$SLT" run --engine rust --root "$REF" --jobs "$JOBS" --timeout-secs 300 \
-  --out "$OUT/rust-run.jsonl" "${PATHS[@]}" | sed -n '/^group/,$p'
+  --out "$RUN" "${PATHS[@]}" | sed -n '/^group/,$p'
 
-# A partial run updates the latest full results (target/slt/rust.jsonl) for the files it
-# ran, so the ratchet compares every file against its most recent verdict.
-python3 - "$OUT/rust.jsonl" "$OUT/rust-run.jsonl" <<'PY'
-import json, sys, os
-full, run = sys.argv[1], sys.argv[2]
-rows = {}
-if os.path.exists(full):
-    for line in open(full):
-        if line.strip():
-            row = json.loads(line)
-            rows[row["file"]] = row
-for line in open(run):
-    if line.strip():
-        row = json.loads(line)
-        rows[row["file"]] = row
-with open(full, "w") as out:
-    for name in sorted(rows):
-        out.write(json.dumps(rows[name]) + "\n")
-PY
-
-"$SLT" compare conformance/reference-cpp.jsonl "$OUT/rust.jsonl" --out conformance/dashboard.md
-"$SLT" ratchet check "$OUT/rust.jsonl"
-if [[ $UPDATE -eq 1 ]]; then
-  "$SLT" ratchet update "$OUT/rust.jsonl"
+# Never fill missing verdicts from an earlier build or a different reference.
+SCOPE=--partial
+if [[ ${#PATHS[@]} -eq 1 && "${PATHS[0]%/}" == test ]]; then SCOPE=--full; fi
+"$SLT" ratchet check "$SCOPE" "$RUN"
+if [[ "$SCOPE" == --full && -z "${SLT_EXTRA_OPTIONS:-}" ]]; then
+  cp "$RUN" "$OUT/rust.jsonl"
+  "$SLT" compare conformance/reference-cpp.jsonl "$OUT/rust.jsonl" --out conformance/dashboard.md
 fi
-echo "passing files: $(grep -cv '^\s*$' conformance/passing.txt 2>/dev/null || echo 0)"
+if [[ $UPDATE -eq 1 ]]; then
+  "$SLT" ratchet update "$SCOPE" "$RUN"
+fi
+echo "listed files: $(awk 'NF && $1 !~ /^#/ {n++} END {print n+0}' conformance/passing.txt)"

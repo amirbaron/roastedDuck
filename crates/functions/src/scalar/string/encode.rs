@@ -64,13 +64,50 @@ fn binary_bytes(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Encode the big-endian magnitude, omitting leading zero digits. Negative
+/// BIGNUMs store the complement of each byte after the sign/length header.
+fn encode_bignum<const BITS: usize>(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use roastedduck_types::bignum::HEADER_SIZE;
+    if input.len() <= HEADER_SIZE {
+        return Err(Error::invalid_input("Invalid blob size."));
+    }
+    let negative = input[0] & 0x80 == 0;
+    let mut started = false;
+    for &byte in &input[HEADER_SIZE..] {
+        let magnitude = if negative { !byte } else { byte };
+        for shift in (0..8).step_by(BITS).rev() {
+            let digit = (magnitude >> shift) & ((1 << BITS) - 1);
+            if !started {
+                if digit == 0 {
+                    continue;
+                }
+                if negative {
+                    out.push(b'-');
+                }
+                started = true;
+            }
+            out.push(HEX_TABLE[usize::from(digit)]);
+        }
+    }
+    if !started {
+        out.push(b'0');
+    }
+    Ok(())
+}
+
 /// `hex(string|blob|bignum|integer)`.
 pub fn hex_functions() -> ScalarFunctionSet {
-    let strings = [LogicalType::VARCHAR, LogicalType::BIGNUM, LogicalType::BLOB];
     set_of(
         "hex",
         vec![
-            string_set::<Str>("hex", &strings, &LogicalType::VARCHAR, hex_bytes),
+            string_set::<Str>("hex", &[LogicalType::VARCHAR], &LogicalType::VARCHAR, hex_bytes),
+            string_set::<Str>(
+                "hex",
+                &[LogicalType::BIGNUM],
+                &LogicalType::VARCHAR,
+                encode_bignum::<4>,
+            ),
+            string_set::<Str>("hex", &[LogicalType::BLOB], &LogicalType::VARCHAR, hex_bytes),
             string_set::<i64>("hex", &[LogicalType::BIGINT], &LogicalType::VARCHAR, |v, out| {
                 out.extend_from_slice(format!("{:X}", v as u64).as_bytes());
                 Ok(())
@@ -98,11 +135,21 @@ pub fn hex_functions() -> ScalarFunctionSet {
 
 /// `bin(string|bignum|integer)`.
 pub fn bin_functions() -> ScalarFunctionSet {
-    let strings = [LogicalType::VARCHAR, LogicalType::BIGNUM];
     set_of(
         "bin",
         vec![
-            string_set::<Str>("bin", &strings, &LogicalType::VARCHAR, binary_bytes),
+            string_set::<Str>(
+                "bin",
+                &[LogicalType::VARCHAR],
+                &LogicalType::VARCHAR,
+                binary_bytes,
+            ),
+            string_set::<Str>(
+                "bin",
+                &[LogicalType::BIGNUM],
+                &LogicalType::VARCHAR,
+                encode_bignum::<1>,
+            ),
             string_set::<u64>("bin", &[LogicalType::UBIGINT], &LogicalType::VARCHAR, |v, out| {
                 out.extend_from_slice(format!("{v:b}").as_bytes());
                 Ok(())
@@ -194,7 +241,8 @@ pub fn unhex_unbin_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
                 &LogicalType::BLOB,
                 unhex,
             )],
-        ),
+        )
+        .fallible(),
         set_of(
             "unbin",
             vec![string_set::<Str>(
@@ -203,89 +251,77 @@ pub fn unhex_unbin_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
                 &LogicalType::BLOB,
                 unbin,
             )],
-        ),
+        )
+        .fallible(),
     )
 }
 
-/// `to_base(number, radix[, min_length])`.
+/// `to_base(number, radix, min_length := 0)`.
 pub fn to_base_functions() -> ScalarFunctionSet {
     const ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut set = ScalarFunctionSet::new("to_base");
-    for arguments in [
-        vec![LogicalType::BIGINT, LogicalType::INTEGER],
+    let mut function = ScalarFunction::new(
+        "to_base",
         vec![LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::INTEGER],
-    ] {
-        set.add(ScalarFunction::new(
-            "to_base",
-            arguments,
-            LogicalType::VARCHAR,
-            |args, _, result| {
-                // Columns are BIGINT, INTEGER[, INTEGER]: read them as i64 through the
-                // variadic executor on a widened copy.
-                let count = args.len();
-                let input = crate::scalar::executor::addressable(args.column(0), count);
-                let radix = crate::scalar::executor::addressable(args.column(1), count);
-                let min_length = args
-                    .columns()
-                    .get(2)
-                    .map(|column| crate::scalar::executor::addressable(column, count));
-                let constant = args.columns().iter().all(roastedduck_types::Vector::is_constant);
-                let rows = if constant { 1 } else { count };
-                let inputs = input.unified::<i64>();
-                let radixes = radix.unified::<i32>();
-                let lengths = min_length.as_ref().map(|column| column.unified::<i32>());
-                StrOut::write(result, rows, |row, out| {
-                    let (Some(mut value), Some(radix)) = (inputs.get(row), radixes.get(row)) else {
-                        return Ok(false);
-                    };
-                    let min_length = match &lengths {
-                        Some(lengths) => match lengths.get(row) {
-                            Some(length) => length,
-                            None => return Ok(false),
-                        },
-                        None => 0,
-                    };
-                    if value < 0 {
-                        return Err(Error::invalid_input(
-                            "'to_base' number must be greater than or equal to 0",
-                        ));
-                    }
-                    if !(2..=36).contains(&radix) {
-                        return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
-                    }
-                    if !(0..=64).contains(&min_length) {
-                        return Err(Error::invalid_input(
-                            "'to_base' min_length must be between 0 and 64",
-                        ));
-                    }
-                    let radix = i64::from(radix);
-                    let mut digits = Vec::new();
-                    loop {
-                        digits.push(ALPHABET[(value % radix) as usize]);
-                        value /= radix;
-                        if value == 0 {
-                            break;
-                        }
-                    }
-                    while digits.len() < min_length as usize {
-                        digits.push(b'0');
-                    }
-                    out.extend(digits.iter().rev());
-                    Ok(true)
-                })?;
-                if constant {
-                    result.make_constant();
+        LogicalType::VARCHAR,
+        |args, _, result| {
+            let count = args.len();
+            let input = crate::scalar::executor::addressable(args.column(0), count);
+            let radix = crate::scalar::executor::addressable(args.column(1), count);
+            let min_length = crate::scalar::executor::addressable(args.column(2), count);
+            let constant = args.columns().iter().all(roastedduck_types::Vector::is_constant);
+            let rows = if constant { 1 } else { count };
+            let inputs = input.unified::<i64>();
+            let radixes = radix.unified::<i32>();
+            let lengths = min_length.unified::<i32>();
+            StrOut::write(result, rows, |row, out| {
+                let (Some(mut value), Some(radix), Some(min_length)) =
+                    (inputs.get(row), radixes.get(row), lengths.get(row))
+                else {
+                    return Ok(false);
+                };
+                if value < 0 {
+                    return Err(Error::invalid_input(
+                        "'to_base' number must be greater than or equal to 0",
+                    ));
                 }
-                Ok(())
-            },
-        ));
-    }
-    set
+                if !(2..=36).contains(&radix) {
+                    return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
+                }
+                if !(0..=64).contains(&min_length) {
+                    return Err(Error::invalid_input(
+                        "'to_base' min_length must be between 0 and 64",
+                    ));
+                }
+                let radix = i64::from(radix);
+                let mut digits = Vec::new();
+                loop {
+                    digits.push(ALPHABET[(value % radix) as usize]);
+                    value /= radix;
+                    if value == 0 {
+                        break;
+                    }
+                }
+                while digits.len() < min_length as usize {
+                    digits.push(b'0');
+                }
+                out.extend(digits.iter().rev());
+                Ok(true)
+            })?;
+            if constant {
+                result.make_constant();
+            }
+            Ok(())
+        },
+    );
+    function.trailing_defaults = vec![Value::integer(0)];
+    set.add(function);
+    set.fallible()
 }
 
 /// `StringUtil::URLEncode` (slashes encoded).
 #[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
-fn url_encode(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn url_encode_into(input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     for &c in input {
         if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'~' | b'.') {
             out.push(c);
@@ -334,7 +370,7 @@ pub fn url_functions() -> Vec<ScalarFunctionSet> {
                 "url_encode",
                 &[LogicalType::VARCHAR],
                 &LogicalType::VARCHAR,
-                url_encode,
+                url_encode_into,
             )],
         ),
         set_of(
@@ -345,7 +381,8 @@ pub fn url_functions() -> Vec<ScalarFunctionSet> {
                 &LogicalType::VARCHAR,
                 url_decode,
             )],
-        ),
+        )
+        .fallible(),
     ]
 }
 
@@ -447,13 +484,22 @@ fn parse_formatted_bytes(input: &[u8]) -> Result<u64> {
             )));
         }
     };
-    let max_value = u64::MAX as f64;
-    if limit > max_value / multiplier as f64 {
-        return Err(Error::invalid_input(
-            "Memory value out of range: value is too large",
-        ));
+    // DuckDB 2.0.1: integer values are multiplied exactly (a double loses precision above
+    // 2^53).
+    let too_large = || Error::invalid_input("Memory value out of range: value is too large");
+    if !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()) {
+        return number
+            .parse::<u64>()
+            .ok()
+            .and_then(|integer| integer.checked_mul(multiplier))
+            .ok_or_else(too_large);
     }
-    Ok((multiplier as f64 * limit) as u64)
+    // double(u64::MAX) rounds up to 2^64, so the product itself has to be below it.
+    let bytes = multiplier as f64 * limit;
+    if bytes.is_nan() || bytes >= u64::MAX as f64 {
+        return Err(too_large());
+    }
+    Ok(bytes as u64)
 }
 
 /// `parse_formatted_bytes(string)`.
@@ -470,7 +516,7 @@ pub fn parse_formatted_bytes_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 /// DuckDB's `BarScalarFunction`.
@@ -533,7 +579,7 @@ pub fn bar_functions() -> ScalarFunctionSet {
             },
         ));
     }
-    set
+    set.fallible()
 }
 
 #[cfg(test)]

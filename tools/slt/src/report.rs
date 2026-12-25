@@ -95,6 +95,14 @@ struct Row {
     cpp_fail: usize,
     rust_passing: usize,
     both_pass: usize,
+    /// Rust passed a file C++ skipped (e.g. a `require` the oracle lacks).
+    rust_pass_cpp_skip: usize,
+    /// Rust passed a file C++ failed or has no verdict for.
+    rust_pass_cpp_other: usize,
+    /// Both skipped the file for the same reason.
+    both_skip: usize,
+    /// Files the Rust run ran without a runner setting the C++ run had (`unset_options`).
+    rust_unset_options: usize,
     rust_fail: usize,
     rust_crash: usize,
     rust_skip_only: usize,
@@ -114,9 +122,15 @@ impl Row {
         };
         if ratchet::is_passing(rust, cpp) {
             self.rust_passing += 1;
+            match (rust.status, cpp_status) {
+                (Status::Pass, Some(Status::Pass)) => self.both_pass += 1,
+                (Status::Pass, Some(Status::Skip)) => self.rust_pass_cpp_skip += 1,
+                (Status::Pass, _) => self.rust_pass_cpp_other += 1,
+                _ => self.both_skip += 1,
+            }
         }
-        if rust.status == Status::Pass && cpp_status == Some(Status::Pass) {
-            self.both_pass += 1;
+        if !rust.unset_options.is_empty() {
+            self.rust_unset_options += 1;
         }
         match rust.status {
             Status::Fail => self.rust_fail += 1,
@@ -133,6 +147,10 @@ impl Row {
         self.cpp_fail += other.cpp_fail;
         self.rust_passing += other.rust_passing;
         self.both_pass += other.both_pass;
+        self.rust_pass_cpp_skip += other.rust_pass_cpp_skip;
+        self.rust_pass_cpp_other += other.rust_pass_cpp_other;
+        self.both_skip += other.both_skip;
+        self.rust_unset_options += other.rust_unset_options;
         self.rust_fail += other.rust_fail;
         self.rust_crash += other.rust_crash;
         self.rust_skip_only += other.rust_skip_only;
@@ -145,13 +163,15 @@ impl Row {
             100.0 * self.rust_passing as f64 / self.files as f64
         };
         format!(
-            "| {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {percent:.1}% |\n",
+            "| {name} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {percent:.1}% |\n",
             self.files,
             self.cpp_pass,
             self.cpp_skip,
             self.cpp_fail,
             self.rust_passing,
             self.both_pass,
+            self.rust_pass_cpp_skip,
+            self.both_skip,
             self.rust_fail,
             self.rust_crash,
             self.rust_skip_only,
@@ -181,13 +201,64 @@ pub fn comparison_dashboard(cpp: &[FileResult], rust: &[FileResult]) -> String {
     let mut out = String::from("# roastedduck conformance dashboard\n\n");
     let _ = writeln!(
         out,
-        "Rust passing: **{} / {} files** ({} pass on both engines). \"Passing\" means the Rust run passed, or \
-         both engines skipped the file for the same reason.\n",
-        total.rust_passing, total.files, total.both_pass
+        "**{} of {} C++ passes also pass on Rust.**\n\n\
+         | Measure | Files |\n|---|---:|\n\
+         | C++ passes without a Rust pass | {} |\n\
+         | Rust passes | {} |\n\
+         | Rust passes where C++ skipped | {} |\n\
+         | Rust passes where C++ failed or had no verdict | {} |\n\
+         | Both engines skipped for the same reason | {} |\n\
+         | Rust failures | {} |\n\
+         | Failures reporting an internal error | {} |\n\
+         | Failures reporting a caught task panic | {} |\n\
+         | Rust crashes | {} |\n\
+         | Rust timeouts | {} |\n\
+         | Missing Rust results | {} |\n\n\
+         The regression check counts Rust passes and matching skips together ({} of {}). \
+         The last column below uses this count.\n",
+        total.both_pass,
+        total.cpp_pass,
+        total.cpp_pass - total.both_pass,
+        total.rust_passing - total.both_skip,
+        total.rust_pass_cpp_skip,
+        total.rust_pass_cpp_other,
+        total.both_skip,
+        total.rust_fail,
+        rust_by_file.values().filter(|row| row.internal_error()).count(),
+        rust_by_file
+            .values()
+            .filter(|row| row.caught_task_panic())
+            .count(),
+        rust_by_file
+            .values()
+            .filter(|r| r.status == Status::Crash)
+            .count(),
+        rust_by_file
+            .values()
+            .filter(|r| r.status == Status::Timeout)
+            .count(),
+        files.len() - rust_by_file.len(),
+        total.rust_passing,
+        total.files
     );
+    if total.rust_unset_options > 0 {
+        let mut options: Vec<&str> = rust
+            .iter()
+            .flat_map(|result| result.unset_options.iter().map(String::as_str))
+            .collect();
+        options.sort_unstable();
+        options.dedup();
+        let _ = writeln!(
+            out,
+            "{} files ran on Rust without runner settings the C++ run had: {}.\n",
+            total.rust_unset_options,
+            options.join(", ")
+        );
+    }
     out.push_str(
-        "| group | files | C++ pass | C++ skip | C++ fail | Rust passing | both pass | Rust fail | Rust \
-         crash/timeout | Rust skip (C++ pass) | Rust % |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both \
+         skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |\n\
+         |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for (group, row) in &groups {
         out.push_str(&row.markdown(group));
@@ -248,6 +319,7 @@ mod tests {
             reason: reason.map(str::to_owned),
             failure: None,
             duration_ms: 0,
+            unset_options: Vec::new(),
         }
     }
 
@@ -272,7 +344,74 @@ mod tests {
             result("test/sql/a/2.test", Status::Skip, Some("require icu")),
         ];
         let dashboard = comparison_dashboard(&cpp, &rust);
-        assert!(dashboard.contains("| test/sql/a | 2 | 1 | 1 | 0 | 1 | 0 | 1 | 0 | 0 | 50.0% |"));
+        assert!(dashboard.contains("| test/sql/a | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 50.0% |"));
+    }
+
+    #[test]
+    fn dashboard_distinguishes_caught_panics_from_worker_crashes() {
+        let mut rust = [
+            result("a", Status::Fail, None),
+            result("b", Status::Fail, None),
+            result("c", Status::Crash, None),
+        ];
+        rust[0].failure = Some(crate::outcome::Failure::new(
+            "INTERNAL Error: task panicked: division by zero",
+        ));
+        rust[1].failure = Some(crate::outcome::Failure::new(
+            "SELECT x\nQuery failed with an internal error:\nINTERNAL Error: invalid column",
+        ));
+        let dashboard = comparison_dashboard(&[], &rust);
+        assert!(dashboard.contains("| Rust failures | 2 |"));
+        assert!(dashboard.contains("| Failures reporting an internal error | 2 |"));
+        assert!(dashboard.contains("| Failures reporting a caught task panic | 1 |"));
+        assert!(dashboard.contains("| Rust crashes | 1 |"));
+    }
+
+    #[test]
+    fn dashboard_separates_passes_from_skips() {
+        let cpp = [
+            result("test/sql/a/1.test", Status::Pass, None),
+            result("test/sql/a/2.test", Status::Skip, Some("require httpfs")),
+            result("test/sql/a/3.test", Status::Skip, Some("require quack")),
+            result("test/sql/a/4.test", Status::Pass, None),
+        ];
+        let mut rust = vec![
+            result("test/sql/a/1.test", Status::Pass, None),
+            result("test/sql/a/2.test", Status::Pass, None),
+            result("test/sql/a/3.test", Status::Skip, Some("require quack")),
+            result("test/sql/a/4.test", Status::Fail, None),
+        ];
+        rust[0].unset_options = vec!["allow_extension_repositories=allowed".to_owned()];
+        let dashboard = comparison_dashboard(&cpp, &rust);
+        assert!(
+            dashboard.contains("1 of 2 C++ passes also pass on Rust."),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains("| C++ passes without a Rust pass | 1 |"),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains("matching skips together (3 of 4)"),
+            "{dashboard}"
+        );
+        assert!(dashboard.contains("| Rust passes | 2 |"), "{dashboard}");
+        assert!(
+            dashboard.contains("| Rust passes where C++ skipped | 1 |"),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains("| Both engines skipped for the same reason | 1 |"),
+            "{dashboard}"
+        );
+        assert!(
+            dashboard.contains(
+                "1 files ran on Rust without runner settings the C++ run had: \
+                                allow_extension_repositories=allowed."
+            ),
+            "{dashboard}"
+        );
+        assert!(dashboard.contains("| test/sql/a | 4 | 2 | 2 | 0 | 3 | 1 | 1 | 1 | 1 | 0 | 0 | 75.0% |"));
     }
 
     #[test]

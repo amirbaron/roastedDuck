@@ -3,7 +3,6 @@
 //! `date_part.cpp` and `date_part_specifier.cpp`.
 
 use std::any::Any;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
@@ -27,6 +26,7 @@ const MONTHS_PER_MILLENNIUM: i64 = 12_000;
 
 /// A date part (DuckDB's `DatePartSpecifier`), in DuckDB's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum Part {
     Year,
     Month,
@@ -52,6 +52,25 @@ pub enum Part {
     TimezoneMinute,
     Epoch,
     JulianDay,
+}
+
+impl roastedduck_serde::Serialize for Part {
+    fn serialize(&self, serializer: &mut dyn roastedduck_serde::Serializer) -> Result<()> {
+        roastedduck_serde::write_enum(serializer, self.specifier_name(), |s| s.write_u8(*self as u8));
+        Ok(())
+    }
+}
+
+impl roastedduck_serde::Deserialize for Part {
+    fn deserialize(d: &mut dyn roastedduck_serde::Deserializer) -> Result<Self> {
+        // DatePartSpecifier is a uint8_t in binary plans and an enum name in JSON.
+        const PARTS: &[Part] = &[
+            Part::Year, Part::Month, Part::Day, Part::Decade, Part::Century, Part::Millennium, Part::Microseconds, Part::Milliseconds, Part::Second, Part::Minute, Part::Hour, Part::Dow, Part::IsoDow, Part::Week, Part::IsoYear, Part::Quarter, Part::Doy, Part::YearWeek, Part::Era, Part::Timezone, Part::TimezoneHour, Part::TimezoneMinute, Part::Epoch, Part::JulianDay
+        ];
+        roastedduck_serde::read_enum(d, "DatePartSpecifier",
+            |name| PARTS.iter().copied().find(|part| part.specifier_name().eq_ignore_ascii_case(name)),
+            |d| Ok(PARTS.get(usize::from(d.read_u8()?)).copied()))
+    }
 }
 
 impl Part {
@@ -141,6 +160,17 @@ impl Part {
     /// Whether the part is a BIGINT (the others are DOUBLE).
     pub const fn is_bigint(self) -> bool {
         !matches!(self, Self::Epoch | Self::JulianDay)
+    }
+
+    /// The registered unary function used by `date_part` for a constant part.
+    pub const fn unary_name(self) -> &'static str {
+        match self {
+            Self::Dow => "dayofweek",
+            Self::Doy => "dayofyear",
+            Self::Milliseconds => "millisecond",
+            Self::Microseconds => "microsecond",
+            _ => self.unit_name(),
+        }
     }
 
     /// The operator's name in DuckDB's "units not recognized" errors.
@@ -351,7 +381,7 @@ impl Temporal for Timestamp {
         Ok(self.0)
     }
     fn to_epoch_ms(self) -> Result<i64> {
-        Ok(self.0 / Interval::MICROS_PER_MSEC)
+        Ok(roastedduck_types::timestamp::us_to_ms(self))
     }
     fn to_epoch_ns(self) -> Result<i64> {
         self.0
@@ -377,6 +407,63 @@ pub(crate) fn interval_micros(interval: Interval) -> Result<i64> {
         .checked_add(month)
         .and_then(|total| total.checked_add(day))
         .ok_or_else(|| Error::conversion("Could not convert Interval to Microseconds"))
+}
+
+/// A `TIMESTAMP_NS` value (`timestamp_ns_t`). 2.0.1's part operators read it through the
+/// microsecond timestamp it truncates to (`GetDateNS`, `Truncate`: floor division), except
+/// the nanosecond and `epoch_ns` parts, which see every nanosecond.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct TimestampNanos(pub(crate) i64);
+
+// SAFETY: a transparent `i64`, POD.
+unsafe impl NativeType for TimestampNanos {
+    const PHYSICAL: roastedduck_types::PhysicalType = roastedduck_types::PhysicalType::Int64;
+}
+
+impl TimestampNanos {
+    /// `Truncate<timestamp_ns_t, timestamp_t>`: towards negative infinity; infinities kept.
+    const fn micros(self) -> Timestamp {
+        if Timestamp::is_finite_raw(self.0) {
+            Timestamp(self.0.div_euclid(Interval::NANOS_PER_MICRO))
+        } else {
+            Timestamp(self.0)
+        }
+    }
+}
+
+impl Temporal for TimestampNanos {
+    fn is_finite_value(self) -> bool {
+        Timestamp::is_finite_raw(self.0)
+    }
+    fn bigint_part(self, part: Part) -> Result<i64> {
+        self.micros().bigint_part(part)
+    }
+    fn to_epoch(self) -> Result<f64> {
+        self.micros().to_epoch()
+    }
+    fn to_julian(self) -> Result<f64> {
+        self.micros().to_julian()
+    }
+    fn to_epoch_us(self) -> Result<i64> {
+        self.micros().to_epoch_us()
+    }
+    fn to_epoch_ms(self) -> Result<i64> {
+        // DuckDB 2.0.1 has no EpochMillisOperator specialization for
+        // TIMESTAMP_NS. Its generic cast has the same error as TIME_NS.
+        Err(Error::conversion("Unimplemented type for cast (INT64 -> INT64)"))
+    }
+    fn to_epoch_ns(self) -> Result<i64> {
+        Ok(self.0)
+    }
+    /// `NanosecondsOperator::Operation(timestamp_ns_t)`.
+    fn to_nanosecond(self) -> Result<i64> {
+        if !Timestamp::is_finite_raw(self.0) {
+            return Err(Error::conversion("Can't get nanoseconds of infinite TIMESTAMP"));
+        }
+        let time_nanos = self.0.rem_euclid(Interval::MICROS_PER_DAY * Interval::NANOS_PER_MICRO);
+        Ok(time_nanos % (Interval::MICROS_PER_MINUTE * Interval::NANOS_PER_MICRO))
+    }
 }
 
 impl Temporal for Interval {
@@ -565,7 +652,8 @@ fn date_part_set(name: &str, part: Part) -> ScalarFunctionSet {
     add!(Date, LogicalType::DATE);
     add!(Timestamp, LogicalType::TIMESTAMP);
     add!(Interval, LogicalType::INTERVAL);
-    set
+    // `GetGenericDatePartFunction` marks the set fallible.
+    set.fallible()
 }
 
 /// A part function over every temporal type (DuckDB's `GetTimePartFunction`).
@@ -582,6 +670,13 @@ fn time_part_set<R: NativeType>(name: &str, return_type: LogicalType, op: TimeOp
         LogicalType::TIMESTAMP,
         return_type.clone(),
         op.timestamp,
+    ));
+    // 2.0.1's `GetTimePartFunction` has a `timestamp_ns_t` overload.
+    set.add(overload::<TimestampNanos, R>(
+        name,
+        LogicalType::TIMESTAMP_NS,
+        return_type.clone(),
+        op.timestamp_ns,
     ));
     set.add(overload::<Interval, R>(
         name,
@@ -615,6 +710,7 @@ fn time_part_set<R: NativeType>(name: &str, return_type: LogicalType, op: TimeOp
 struct TimeOps<R> {
     date: fn(Date) -> Result<R>,
     timestamp: fn(Timestamp) -> Result<R>,
+    timestamp_ns: fn(TimestampNanos) -> Result<R>,
     interval: fn(Interval) -> Result<R>,
     time: fn(Time) -> Result<R>,
     time_ns: fn(TimeNs) -> Result<R>,
@@ -626,6 +722,7 @@ macro_rules! time_ops {
         TimeOps {
             date: |value| value.$method($($arg)?),
             timestamp: |value| value.$method($($arg)?),
+            timestamp_ns: |value| value.$method($($arg)?),
             interval: |value| value.$method($($arg)?),
             time: |value| value.$method($($arg)?),
             time_ns: |value| value.$method($($arg)?),
@@ -637,7 +734,7 @@ macro_rules! time_ops {
 /// `date_part(specifier, value)` per row (DuckDB's `DatePartFunction`).
 fn date_part_rows<T: Temporal>(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let mut cached: Option<(Vec<u8>, Part)> = None;
-    binary::<Str, T, i64>(args, result, |specifier, value, out| {
+    binary::<Str, T, f64>(args, result, |specifier, value, out| {
         if !value.is_finite_value() {
             return Ok(false);
         }
@@ -649,132 +746,26 @@ fn date_part_rows<T: Temporal>(args: &DataChunk, result: &mut Vector) -> Result<
                 part
             }
         };
-        *out = value.bigint_part(part)?;
+        // A different part can be selected for every row. A single
+        // DOUBLE vector represents both integral and fractional parts.
+        *out = match part {
+            Part::Epoch => value.to_epoch()?,
+            Part::JulianDay => value.to_julian()?,
+            _ => value.bigint_part(part)? as f64,
+        };
         Ok(true)
     })
 }
 
-/// The value column alone, for kernels that ignore a bound constant first argument.
-fn second_column(args: &DataChunk) -> DataChunk {
-    DataChunk::new(vec![args.column(1).clone()], args.len())
-}
-
-fn bind_date_part<T: Temporal>(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
-    let Some(Some(value)) = input.constants.first() else {
-        return Ok(None);
-    };
-    if input.argument_types[0].id() == LogicalTypeId::Unknown {
-        return Ok(None);
-    }
-    let part = Part::parse(&crate::values::as_text(value)?)?;
-    let ty = input.argument_types[1].id();
-    match part {
-        Part::JulianDay => {
-            function.return_type = LogicalType::DOUBLE;
-            function.kernel = match ty {
-                LogicalTypeId::Timestamp
-                | LogicalTypeId::TimestampSec
-                | LogicalTypeId::TimestampMs
-                | LogicalTypeId::TimestampNs => {
-                    let kernel = part_kernel::<Timestamp, f64>(<Timestamp as Temporal>::to_julian);
-                    Arc::new(move |args, state, result| kernel(&second_column(args), state, result))
-                }
-                LogicalTypeId::Date => {
-                    let kernel = part_kernel::<Date, f64>(<Date as Temporal>::to_julian);
-                    Arc::new(move |args, state, result| kernel(&second_column(args), state, result))
-                }
-                _ => return Err(Error::binder("julian can only take DATE or TIMESTAMP arguments")),
-            };
-        }
-        Part::Epoch => {
-            function.return_type = LogicalType::DOUBLE;
-            let kernel: roastedduck_function::ScalarKernel = match ty {
-                LogicalTypeId::Timestamp
-                | LogicalTypeId::TimestampSec
-                | LogicalTypeId::TimestampMs
-                | LogicalTypeId::TimestampNs => {
-                    Arc::new(part_kernel::<Timestamp, f64>(<Timestamp as Temporal>::to_epoch))
-                }
-                LogicalTypeId::Date => Arc::new(part_kernel::<Date, f64>(<Date as Temporal>::to_epoch)),
-                LogicalTypeId::Interval => {
-                    Arc::new(part_kernel::<Interval, f64>(<Interval as Temporal>::to_epoch))
-                }
-                LogicalTypeId::Time => Arc::new(part_kernel::<Time, f64>(<Time as Temporal>::to_epoch)),
-                LogicalTypeId::TimeNs => Arc::new(part_kernel::<TimeNs, f64>(<TimeNs as Temporal>::to_epoch)),
-                LogicalTypeId::TimeTz => Arc::new(part_kernel::<TimeTz, f64>(<TimeTz as Temporal>::to_epoch)),
-                _ => return Err(Error::binder("epoch can only take temporal arguments")),
-            };
-            function.kernel =
-                Arc::new(move |args, state, result| kernel(&second_column(args), state, result));
-        }
-        _ => {
-            simplified_function_exists(part, &input.argument_types[1])?;
-            function.kernel = Arc::new(move |args, _, result| {
-                unary::<T, i64>(&second_column(args), result, |value, out| {
-                    if !value.is_finite_value() {
-                        return Ok(false);
-                    }
-                    *out = value.bigint_part(part)?;
-                    Ok(true)
-                })
-            });
-        }
+fn bind_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
+    if let Some(Some(value)) = input.constants.first()
+        && !value.is_null()
+        && input.argument_types[0].id() != LogicalTypeId::Unknown
+    {
+        let part = checked_part(&crate::values::as_text(value)?, input.argument_types[1].id())?;
+        function.specialize_unary(part.unary_name(), 1);
     }
     Ok(None)
-}
-
-/// DuckDB's `DatePartSimplificationRule` rewrites `date_part('dow', x)` with a constant
-/// specifier into `dayofweek(x)`; binding that call fails for types the named function
-/// does not take (`extract(dow FROM TIME)`), with the usual no-match error.
-fn simplified_function_exists(part: Part, ty: &LogicalType) -> Result<()> {
-    let name = match part {
-        Part::Year => "year",
-        Part::Month => "month",
-        Part::Day => "day",
-        Part::Decade => "decade",
-        Part::Century => "century",
-        Part::Millennium => "millennium",
-        Part::Quarter => "quarter",
-        Part::Week => "week",
-        Part::YearWeek => "yearweek",
-        Part::Dow => "dayofweek",
-        Part::IsoDow => "isodow",
-        Part::Doy => "dayofyear",
-        Part::Microseconds => "microsecond",
-        Part::Milliseconds => "millisecond",
-        Part::Second => "second",
-        Part::Minute => "minute",
-        Part::Hour => "hour",
-        _ => return Ok(()),
-    };
-    let Some((set, _)) = named_part_functions()
-        .into_iter()
-        .find(|(set, _)| set.name.as_bytes() == name.as_bytes())
-    else {
-        return Ok(());
-    };
-    let matches = set.functions.iter().any(|function| {
-        function.arguments.len() == 1
-            && (function.arguments[0] == *ty
-                || roastedduck_types::implicit_cast_cost(ty, &function.arguments[0]) >= 0)
-    });
-    if matches {
-        return Ok(());
-    }
-    let mut candidates = String::new();
-    for function in &set.functions {
-        let arguments: Vec<String> = function.arguments.iter().map(ToString::to_string).collect();
-        let _ = writeln!(
-            candidates,
-            "\t{name}({}) -> {}",
-            arguments.join(", "),
-            function.return_type
-        );
-    }
-    Err(Error::binder(format!(
-        "No function matches the given name and argument types '{name}({ty})'. You might need to add explicit \
-         type casts.\n\tCandidate functions:\n{candidates}"
-    )))
 }
 
 /// The name DuckDB's `EnumUtil::ToString(LogicalTypeId)` gives a temporal type.
@@ -782,6 +773,7 @@ fn type_id_name(id: LogicalTypeId) -> &'static str {
     match id {
         LogicalTypeId::Date => "DATE",
         LogicalTypeId::Timestamp => "TIMESTAMP",
+        LogicalTypeId::TimestampNs => "TIMESTAMP_NS",
         LogicalTypeId::TimestampTz => "TIMESTAMP WITH TIME ZONE",
         LogicalTypeId::Time => "TIME",
         LogicalTypeId::TimeNs => "TIME_NS",
@@ -791,30 +783,16 @@ fn type_id_name(id: LogicalTypeId) -> &'static str {
     }
 }
 
-/// DuckDB's `GetDateTypePartSpecifier`: the parts each type supports in the STRUCT form.
-fn struct_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
+/// DuckDB's `GetDateTypePartSpecifier`: validate scalar and list specifiers before rewriting.
+fn checked_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
     let part = Part::parse(specifier)?;
     let allowed = match ty {
-        LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz => true,
-        LogicalTypeId::Date => matches!(
-            part,
-            Part::Year
-                | Part::Month
-                | Part::Day
-                | Part::Decade
-                | Part::Century
-                | Part::Millennium
-                | Part::Dow
-                | Part::IsoDow
-                | Part::IsoYear
-                | Part::Week
-                | Part::Quarter
-                | Part::Doy
-                | Part::YearWeek
-                | Part::Era
-                | Part::Epoch
-                | Part::JulianDay
-        ),
+        LogicalTypeId::Timestamp
+        | LogicalTypeId::TimestampMs
+        | LogicalTypeId::TimestampSec
+        | LogicalTypeId::TimestampNs
+        | LogicalTypeId::TimestampTz
+        | LogicalTypeId::Date => true,
         LogicalTypeId::Time | LogicalTypeId::TimeNs | LogicalTypeId::TimeTz => matches!(
             part,
             Part::Microseconds
@@ -850,7 +828,7 @@ fn struct_part(specifier: &str, ty: LogicalTypeId) -> Result<Part> {
     } else {
         Err(not_implemented(format!(
             "\"{}\" units \"{specifier}\" not recognized",
-            type_id_name(ty)
+            type_id_name(ty).to_ascii_lowercase()
         )))
     }
 }
@@ -878,11 +856,64 @@ fn serialize_struct_date_part(
         .and_then(|data| data.as_any().downcast_ref::<StructParts>())
         .ok_or_else(|| Error::internal("date_part STRUCT variant without bind data"))?;
     serializer.write_property(100, "stype", &data.stype)?;
-    let names: Vec<&str> = data.parts.iter().map(|part| part.specifier_name()).collect();
-    serializer.write_property(101, "part_codes", &names)
+    serializer.write_property(101, "part_codes", &data.parts)
 }
 
 /// DuckDB's `StructDatePart::Bind`.
+/// Verify the serialized field layout before a kernel indexes its vectors.
+pub fn restore_struct_parts(function: &mut ScalarFunction, parts: &[Part]) -> Result<()> {
+    let fields = function
+        .return_type
+        .struct_children()
+        .ok_or_else(|| Error::serialization("Expected a date_part STRUCT"))?;
+    if fields.len() != parts.len() || fields.is_empty() || function.arguments.len() != 2 {
+        return Err(Error::serialization("Inconsistent date_part dimensions"));
+    }
+    for ((name, ty), part) in fields.iter().zip(parts) {
+        let expected = if part.is_bigint() {
+            LogicalType::BIGINT
+        } else {
+            LogicalType::DOUBLE
+        };
+        if *ty != expected || Part::parse_bytes(name.as_bytes()).ok() != Some(*part) {
+            return Err(Error::serialization(
+                "Inconsistent date_part field type or specifier",
+            ));
+        }
+    }
+    function.erase_argument(0);
+    Ok(())
+}
+
+fn configure_struct(function: &mut ScalarFunction, ty: LogicalTypeId) -> Result<()> {
+    function.kernel = match ty {
+        LogicalTypeId::Date => Arc::new(struct_kernel::<Date>),
+        LogicalTypeId::Timestamp => Arc::new(struct_kernel::<Timestamp>),
+        LogicalTypeId::TimestampNs => Arc::new(struct_kernel::<TimestampNanos>),
+        LogicalTypeId::Time => Arc::new(struct_kernel::<Time>),
+        LogicalTypeId::TimeNs => Arc::new(struct_kernel::<TimeNs>),
+        LogicalTypeId::Interval => Arc::new(struct_kernel::<Interval>),
+        LogicalTypeId::TimeTz => Arc::new(struct_kernel::<TimeTz>),
+        _ => return Err(Error::internal("date_part STRUCT variant on a non-temporal type")),
+    };
+    Ok(())
+}
+
+fn deserialize_struct_date_part(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+    _: &dyn std::any::Any,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let stype: LogicalType = d.read_property(100, "stype")?;
+    let parts: Vec<Part> = d.read_property(101, "part_codes")?;
+    if stype != function.return_type {
+        return Err(Error::serialization("Unexpected date_part result type"));
+    }
+    restore_struct_parts(function, &parts)?;
+    configure_struct(function, function.arguments[0].id())?;
+    Ok(Some(Arc::new(StructParts { stype, parts })))
+}
+
 fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     if input.argument_types[0].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
@@ -893,9 +924,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
             function.name
         ))
     };
-    let Some(Some(list)) = input.constants.first() else {
-        return Err(not_constant());
-    };
+    let list = input.required_constant(&function.name, 0, "part_list")?;
     if list.logical_type().id() != LogicalTypeId::List {
         return Err(not_constant());
     }
@@ -913,15 +942,15 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
     for child in children {
         if child.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "NULL struct entry name in {}",
+                "NULL struct entry name in \"{}\"",
                 function.name
             )));
         }
         let name = crate::values::as_text(child)?;
-        let part = struct_part(&name, ty)?;
+        let part = checked_part(&name, ty)?;
         if names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Duplicate struct entry name \"{name}\" in {}",
+                "Duplicate struct entry name \"{name}\" in \"{}\"",
                 function.name
             )));
         }
@@ -937,15 +966,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
     // The part names are consumed (`EraseArgument`).
     function.erase_argument(0);
     function.return_type = LogicalType::struct_type(fields);
-    function.kernel = match ty {
-        LogicalTypeId::Date => Arc::new(struct_kernel::<Date>),
-        LogicalTypeId::Timestamp => Arc::new(struct_kernel::<Timestamp>),
-        LogicalTypeId::Time => Arc::new(struct_kernel::<Time>),
-        LogicalTypeId::TimeNs => Arc::new(struct_kernel::<TimeNs>),
-        LogicalTypeId::Interval => Arc::new(struct_kernel::<Interval>),
-        LogicalTypeId::TimeTz => Arc::new(struct_kernel::<TimeTz>),
-        _ => return Err(Error::internal("date_part STRUCT variant on a non-temporal type")),
-    };
+    configure_struct(function, ty)?;
     Ok(Some(Arc::new(StructParts {
         stype: function.return_type.clone(),
         parts,
@@ -985,6 +1006,10 @@ fn struct_kernel<T: Temporal>(
                     bigints[index].push(None);
                     doubles[index].push(None);
                 }
+                // The struct form zeroes all time fields for finite dates,
+                // including zone components that have no unary DATE overload.
+                (Some(_), Part::Timezone | Part::TimezoneHour | Part::TimezoneMinute)
+                    if input.logical_type().id() == LogicalTypeId::Date => bigints[index].push(Some(0)),
                 (Some(value), Part::Epoch) => doubles[index].push(Some(value.to_epoch()?)),
                 (Some(value), Part::JulianDay) => doubles[index].push(Some(value.to_julian()?)),
                 (Some(value), part) => bigints[index].push(Some(value.bigint_part(*part)?)),
@@ -1046,15 +1071,16 @@ pub fn date_part_functions() -> ScalarFunctionSet {
                 ScalarFunction::new(
                     "date_part",
                     vec![LogicalType::VARCHAR, $logical],
-                    LogicalType::BIGINT,
+                    LogicalType::DOUBLE,
                     |args, _, result| date_part_rows::<$ty>(args, result),
                 )
-                .with_bind(bind_date_part::<$ty>),
+                .with_bind(bind_date_part),
             );
         };
     }
     add!(Date, LogicalType::DATE);
     add!(Timestamp, LogicalType::TIMESTAMP);
+    add!(TimestampNanos, LogicalType::TIMESTAMP_NS);
     add!(Time, LogicalType::TIME);
     add!(TimeNs, LogicalType::TIME_NS);
     add!(Interval, LogicalType::INTERVAL);
@@ -1063,6 +1089,7 @@ pub fn date_part_functions() -> ScalarFunctionSet {
     for ty in [
         LogicalType::DATE,
         LogicalType::TIMESTAMP,
+        LogicalType::TIMESTAMP_NS,
         LogicalType::TIME,
         LogicalType::TIME_NS,
         LogicalType::INTERVAL,
@@ -1079,17 +1106,23 @@ pub fn date_part_functions() -> ScalarFunctionSet {
             .with_serialize(serialize_struct_date_part),
         );
     }
-    set
+    for function in &mut set.functions {
+        if function.arguments[0].id() == LogicalTypeId::List {
+            function.deserialize = Some(deserialize_struct_date_part);
+        }
+    }
+    set.fallible()
 }
 
 /// `last_day(date)`: the last day of the month (DuckDB's `LastDayOperator`).
-#[allow(clippy::unnecessary_wraps, reason = "the signature of a fallible kernel")]
 fn last_day(date: Date) -> Result<Date> {
     let (mut year, mut month, _) = date.to_ymd();
     year += month / 12;
     month %= 12;
     month += 1;
-    Ok(Date((calendar::days_from_ymd(year, month, 1) - 1) as i32))
+    let next = Date::from_ymd(year, month, 1)
+        .ok_or_else(|| Error::conversion(format!("Date out of range: {year}-{month}-1")))?;
+    Ok(Date(next.0 - 1))
 }
 
 fn name_set(name: &str, names: &'static [&'static str], index: fn(Date) -> usize) -> ScalarFunctionSet {
@@ -1143,6 +1176,23 @@ fn timestamp_from_millis() -> ScalarFunction {
     )
 }
 
+/// `timezone_hour` and `timezone_minute` throw on every DATE and INTERVAL, but not on the
+/// other types (DuckDB's `SetDateAndIntervalFallible` over a time part set, which is not
+/// fallible as a whole).
+fn date_and_interval_fallible(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        function.errors = if matches!(
+            function.arguments.first().map(LogicalType::id),
+            Some(LogicalTypeId::Date | LogicalTypeId::Interval)
+        ) {
+            roastedduck_function::FunctionErrors::CanThrowRuntimeError
+        } else {
+            roastedduck_function::FunctionErrors::CannotError
+        };
+    }
+    set
+}
+
 fn renamed(mut function: ScalarFunction, name: &str) -> ScalarFunction {
     function.name = name.into();
     function
@@ -1165,8 +1215,14 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         (date_part_set("week", Part::Week), &[]),
         (date_part_set("isoyear", Part::IsoYear), &[]),
         (date_part_set("era", Part::Era), &[]),
-        (date_part_set("timezone_hour", Part::TimezoneHour), &[]),
-        (date_part_set("timezone_minute", Part::TimezoneMinute), &[]),
+        (
+            date_and_interval_fallible(time_part_set("timezone_hour", LogicalType::BIGINT, time_ops!(bigint_part, Part::TimezoneHour))),
+            &[],
+        ),
+        (
+            date_and_interval_fallible(time_part_set("timezone_minute", LogicalType::BIGINT, time_ops!(bigint_part, Part::TimezoneMinute))),
+            &[],
+        ),
         (date_part_set("yearweek", Part::YearWeek), &[]),
         (date_part_set("dayofmonth", Part::Day), &[]),
         (date_part_set("weekday", Part::Dow), &[]),
@@ -1212,7 +1268,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
             &[],
         ),
     ];
-    let mut timezone = date_part_set("timezone", Part::Timezone);
+    let mut timezone = time_part_set("timezone", LogicalType::BIGINT, time_ops!(bigint_part, Part::Timezone));
     timezone.add(ScalarFunction::new(
         "timezone",
         vec![LogicalType::INTERVAL, LogicalType::TIME_TZ],
@@ -1220,14 +1276,21 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         |args, _, result| {
             binary::<Interval, TimeTz, TimeTz>(args, result, |interval, time_tz, out| {
                 // DuckDB's `TimezoneOperator`: the time moves to UTC, then by the interval.
+                let offset = interval.micros / Interval::MICROS_PER_SEC;
+                if !(i64::from(TimeTz::MIN_OFFSET)..=i64::from(TimeTz::MAX_OFFSET)).contains(&offset) {
+                    return Err(Error::out_of_range(format!(
+                        "Timezone offset out of range: {}",
+                        roastedduck_types::Value::interval(interval).to_varchar()?
+                    )));
+                }
                 let utc = crate::temporal::time_tz_normalized_micros(time_tz);
                 let (time, _) = crate::temporal::time_add_interval(Time(utc), interval);
-                *out = TimeTz::new(time, (interval.micros / Interval::MICROS_PER_SEC) as i32);
+                *out = TimeTz::new(time, offset as i32);
                 Ok(true)
             })
         },
     ));
-    sets.push((timezone, &[]));
+    sets.push((timezone.fallible(), &[]));
 
     let mut epoch_ns = time_part_set("epoch_ns", LogicalType::BIGINT, time_ops!(to_epoch_ns));
     epoch_ns.add(overload::<Timestamp, i64>(
@@ -1236,18 +1299,14 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::BIGINT,
         <Timestamp as Temporal>::to_epoch_ns,
     ));
-    epoch_ns.add(ScalarFunction::new(
+    // TIMESTAMP(NS) WITH TIME ZONE has the same representation as TIMESTAMP(NS) (2.0.1).
+    epoch_ns.add(overload::<TimestampNanos, i64>(
         "epoch_ns",
-        vec![LogicalType::TIMESTAMP_NS],
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::BIGINT,
-        |args, _, result| {
-            unary::<i64, i64>(args, result, |nanos, out| {
-                *out = nanos;
-                Ok(true)
-            })
-        },
+        <TimestampNanos as Temporal>::to_epoch_ns,
     ));
-    sets.push((epoch_ns, &[]));
+    sets.push((epoch_ns.fallible(), &[]));
     let mut epoch_us = time_part_set("epoch_us", LogicalType::BIGINT, time_ops!(to_epoch_us));
     epoch_us.add(overload::<Timestamp, i64>(
         "epoch_us",
@@ -1255,7 +1314,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::BIGINT,
         <Timestamp as Temporal>::to_epoch_us,
     ));
-    sets.push((epoch_us, &[]));
+    sets.push((epoch_us.fallible(), &[]));
     let mut epoch_ms = time_part_set("epoch_ms", LogicalType::BIGINT, time_ops!(to_epoch_ms));
     epoch_ms.add(overload::<Timestamp, i64>(
         "epoch_ms",
@@ -1264,28 +1323,18 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         <Timestamp as Temporal>::to_epoch_ms,
     ));
     epoch_ms.add(timestamp_from_millis());
-    sets.push((epoch_ms, &[]));
+    sets.push((epoch_ms.fallible(), &[]));
     let mut make_timestamp_ms = ScalarFunctionSet::new("make_timestamp_ms");
     make_timestamp_ms.add(renamed(timestamp_from_millis(), "make_timestamp_ms"));
-    sets.push((make_timestamp_ms, &[]));
+    sets.push((make_timestamp_ms.fallible(), &[]));
 
     let mut nanosecond = time_part_set("nanosecond", LogicalType::BIGINT, time_ops!(to_nanosecond));
-    nanosecond.add(ScalarFunction::new(
+    // 2.0.1 adds TIMESTAMPTZ_NS, which has TIMESTAMP_NS's representation.
+    nanosecond.add(overload::<TimestampNanos, i64>(
         "nanosecond",
-        vec![LogicalType::TIMESTAMP_NS],
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::BIGINT,
-        |args, _, result| {
-            unary::<i64, i64>(args, result, |nanos, out| {
-                if !Timestamp(nanos).is_finite() {
-                    return Err(Error::conversion("Can't get nanoseconds of infinite TIMESTAMP"));
-                }
-                let micros = nanos.div_euclid(Interval::NANOS_PER_MICRO);
-                let rest = nanos.rem_euclid(Interval::NANOS_PER_MICRO);
-                let time = Timestamp(micros).to_time();
-                *out = (time.0 % Interval::MICROS_PER_MINUTE) * Interval::NANOS_PER_MICRO + rest;
-                Ok(true)
-            })
-        },
+        <TimestampNanos as Temporal>::to_nanosecond,
     ));
     nanosecond.add(overload::<Timestamp, i64>(
         "nanosecond",
@@ -1308,7 +1357,7 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         LogicalType::DATE,
         |ts| last_day(ts.to_date()),
     ));
-    sets.push((last_day_set, &[]));
+    sets.push((last_day_set.fallible(), &[]));
     sets.push((
         name_set("monthname", &calendar::MONTH_NAMES, |date| {
             (date.to_ymd().1 - 1) as usize
@@ -1335,5 +1384,21 @@ pub fn named_part_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str]
         <Timestamp as Temporal>::to_julian,
     ));
     sets.push((julian, &[]));
+    // DuckDB's SetNonDecreasingExceptInterval and SetUnaryArgProperties.
+    for (set, _) in &mut sets {
+        if matches!(
+            &*set.name,
+            b"year" | b"decade" | b"century" | b"millennium" | b"isoyear" | b"era"
+                | b"epoch" | b"epoch_ns" | b"epoch_us" | b"epoch_ms" | b"last_day"
+        ) {
+            for function in &mut set.functions {
+                if let [ty] = function.arguments.as_slice()
+                    && matches!(ty.id(), LogicalTypeId::Date | LogicalTypeId::Timestamp | LogicalTypeId::TimestampTz)
+                {
+                    function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
+                }
+            }
+        }
+    }
     sets
 }

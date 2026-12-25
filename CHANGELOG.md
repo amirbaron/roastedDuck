@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.1
+
+- Follow DuckDB 2.0.1 "Cyanoptera" instead of 1.5.6: SQL, functions, optimizer, storage format v2.0,
+  shell, C API, and the Go, Swift, Python and ADBC clients. Release branch `v2.0-cyanoptera`.
+- Add the `quack` extension: a client/server protocol that works with DuckDB on either side.
+- Move the bundled extensions to the versions of DuckDB 2.0.1.
+- Replace ICU 66 and `jiff` by a port of DuckDB's own collations, calendars and time zones.
+- Fix rows missing beside a checkpoint, and wrong rows from `STRUCT` columns after an `UPDATE`
+  and from `ORDER BY ... LIMIT` beside inserts or after deletes. 1.5.6.post6 has these defects.
+- Linux x86_64 needs a processor with AVX2 and FMA, as DuckDB 2.0 does. Linux packages carry no debug
+  information any more and are much smaller.
+- See the [release notes](website/docs/releases.md#201) and the
+  [port's record](docs/v2.0-port-plan.md). C API v2, which DuckDB calls unstable, is not ported.
+
 ## 1.5.6.post2 — November 10, 2026
 
 - Rename legacy Rust crate/module identifiers to `roastedduck-*`/`roastedduck_*`, retaining DuckDB-compatible public interfaces.

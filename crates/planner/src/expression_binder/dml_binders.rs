@@ -11,6 +11,16 @@ use crate::binder::expression::bind_expression_base;
 use crate::binder::{Binder, Scope};
 use crate::expression::Expression;
 
+/// `BindQualifiedColumnName` for both CHECK and ALTER ... USING.
+fn qualified_column(column: &roastedduck_ast::ColumnRefExpression, table: &[u8]) -> Result<ParsedExpression> {
+    let names = &column.column_names[column.column_name_index(table)..];
+    let mut result = ParsedExpression::column_ref([names[0].clone()]);
+    for field in &names[1..] {
+        result = super::create_struct_extract(result, field)?;
+    }
+    Ok(result)
+}
+
 /// A column of the table a CHECK constraint belongs to.
 #[derive(Clone, Debug)]
 pub struct CheckColumn {
@@ -82,18 +92,15 @@ impl<'a> CheckBinder<'a> {
             return Err(Error::internal("expected a column reference"));
         };
         let names = column.column_names.clone();
-        if names.len() == 1 && matching_lambda_binding(&self.state().lambda_bindings, &names[0]).is_some() {
+        // The CHECK executor cannot evaluate references to either a
+        // lambda parameter or a captured table column inside a lambda.
+        if !self.state_ref().lambda_bindings.is_empty() {
             return Err(Error::not_implemented(
                 "Lambda functions are currently not supported in CHECK constraints.",
             ));
         }
         if names.len() > 1 {
-            // `BindQualifiedColumnName`: drop a leading table name, the rest are fields.
-            let start = usize::from(names[0] == self.table);
-            let mut result = ParsedExpression::column_ref(vec![names[names.len() - 1].clone()]);
-            for field in &names[start..names.len() - 1] {
-                result = super::create_struct_extract(result, field)?;
-            }
+            let mut result = qualified_column(column, &self.table)?;
             return self.bind_expression(&mut result, depth, false);
         }
         let name = &names[0];
@@ -103,7 +110,8 @@ impl<'a> CheckBinder<'a> {
             .find(|column| column.name.eq_ignore_ascii_case(name))
         else {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Table does not contain column {name} referenced in check constraint!"
+                "Table does not contain column {} referenced in check constraint!",
+                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"')
             )));
         };
         if let Some(generated) = &column.generated {
@@ -338,11 +346,7 @@ impl<'a> AlterBinder<'a> {
             .into());
         }
         if names.len() > 1 {
-            let start = usize::from(names[0] == self.table);
-            let mut result = ParsedExpression::column_ref(vec![names[names.len() - 1].clone()]);
-            for field in &names[start..names.len() - 1] {
-                result = super::create_struct_extract(result, field)?;
-            }
+            let mut result = qualified_column(column, &self.table)?;
             return self.bind_expression(&mut result, depth, false);
         }
         let name = &names[0];
@@ -352,7 +356,8 @@ impl<'a> AlterBinder<'a> {
             .find(|column| column.name.eq_ignore_ascii_case(name))
         else {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Table does not contain column {name} referenced in alter statement!"
+                "Table does not contain column {} referenced in alter statement!",
+                roastedduck_types::identifier::write_quoted_bytes(name.as_ref(), b'"')
             )));
         };
         let Some(physical) = column.physical else {

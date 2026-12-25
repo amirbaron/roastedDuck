@@ -6,7 +6,7 @@ use roastedduck_planner::{Expression, ExpressionKind};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
-use crate::expression_util::{boolean_value, evaluate_scalar};
+use crate::expression_util::{boolean_value, try_evaluate_scalar};
 
 pub fn case_simplification(
     context: &RuleContext<'_>,
@@ -22,8 +22,17 @@ pub fn case_simplification(
             i += 1;
             continue;
         }
-        let value = evaluate_scalar(context.client, &case.case_checks[i].when_expr)?;
-        if boolean_value(&value)? == Some(true) {
+        // `TryEvaluateScalar` and `DefaultTryCastAs(BOOLEAN)`: a condition that cannot be
+        // evaluated is left to execution.
+        let Some(value) = try_evaluate_scalar(context.client, &case.case_checks[i].when_expr) else {
+            i += 1;
+            continue;
+        };
+        let Ok(condition) = boolean_value(&value) else {
+            i += 1;
+            continue;
+        };
+        if condition == Some(true) {
             // Always true: its THEN is the result when no earlier check matched.
             let check = case.case_checks.swap_remove(i);
             case.else_expr = check.then_expr;

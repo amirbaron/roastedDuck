@@ -22,18 +22,24 @@ mod enums;
 mod generated;
 mod impls;
 pub mod json;
+pub mod profile_result;
 mod options;
 mod pointee;
 mod serializer;
+mod storage_version;
 
 pub use default_value::DefaultValue;
 pub use deserializer::{Deserialize, DeserializeObject, Deserializer};
 pub use enums::{read_enum, write_enum};
 pub use impls::{IndexVector, OptionalIdx};
-pub use options::{SerializationCompatibility, SerializationOptions};
+pub use options::SerializationOptions;
 pub use pointee::{DeserializePointee, Pointee, deserialize_present, required, serialize_present};
 pub use roastedduck_common::{Error, Result};
 pub use serializer::{Serialize, SerializeObject, Serializer};
+pub use storage_version::{
+    SERIALIZATION_VERSION_INVALID, SERIALIZATION_VERSION_V0_10_2, StorageCompatibility, StorageVersion,
+    duckdb_versions, serialization_version_deprecated, storage_candidates,
+};
 
 /// Numeric id of a property within an object (DuckDB's `field_id_t`).
 pub type FieldId = u16;

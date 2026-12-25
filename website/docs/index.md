@@ -9,7 +9,7 @@ hide:
 
 Run analytical SQL over local data, embed the engine in an application, or use
 the selected Python, Go, and Swift clients. roastedDuck ports the engine to Rust
-while targeting the SQL and storage behavior of **DuckDB 1.5.6**.
+while targeting the SQL and storage behavior of **DuckDB 2.0.1**.
 
 This is a **public preview**. The compatibility target has extensive recorded
 differential testing, with known exceptions. It is independently maintained;
@@ -27,14 +27,13 @@ it is not an official DuckDB release or an endorsed replacement.
 
 ## Less memory on the measured workloads
 
-The recorded November 6, 2026 macOS arm64 TPC-H SF10 and ClickBench configurations show
-**60–76% lower geometric-mean whole-process peak RSS**, with **7–16% longer
-geometric-mean best query times**, at 1 and 14 threads. Individual workloads
-vary substantially: ClickBench summed times are 23–25% longer, and its largest
-single-thread peak is almost unchanged.
+On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–76% less memory** than DuckDB 2.0.1 for the queries of
+TPC-H SF10 and ClickBench, and takes **7–22% longer**. These are geometric means over the queries of each
+suite, with 1 and 14 threads. Single queries differ a lot: one takes 2.9 times as long, and the
+largest peak in ClickBench with one thread shrinks by only 9%.
 
-The [benchmark explorer](benchmarks.md) puts the aggregates, every query,
-and the exceptions together. No native Linux performance claim is made.
+The [benchmarks](benchmarks.md) show the averages, every query and the exceptions. There are no
+measurements for Linux.
 
 ## Built on a substantial foundation
 

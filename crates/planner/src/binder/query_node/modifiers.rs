@@ -12,9 +12,14 @@ use crate::binder::expression::{expand_star_expression, push_collation};
 use crate::binder::{BindScope, Binder};
 use crate::context::ClientContext;
 use crate::expression::{BoundOrderByNode, BoundOrderModifier, Expression, ExpressionKind};
-use crate::expression_binder::{BaseBinder, ExpressionBinder, OrderBinder, SelectBindState};
+use crate::expression_binder::{
+    BaseBinder, ExpressionBinder, OrderBinder, SelectBindState, parsed_has_parameter,
+};
 use crate::generated::enums::DistinctType;
 use crate::operator::{BoundLimitNode, LogicalKind, LogicalOperator};
+
+/// The largest LIMIT or OFFSET found while a query runs (`PhysicalLimit::MAX_LIMIT_VALUE`).
+const MAX_LIMIT_VALUE: i64 = 1 << 62;
 
 /// Where ORDER BY terms are matched: the node's own select list (SELECT), or the select
 /// lists of the operands' binders (set operations, which cannot add columns).
@@ -126,6 +131,34 @@ pub fn prepare_modifiers(
                     }));
                     continue;
                 }
+                let mut order = order;
+                // `debug_order_verification = 'create_sort_key'`: ORDER BY x, y becomes ORDER BY
+                // create_sort_key(x, 'ASCENDING NULLS_LAST', y, ...), when the order can name
+                // expressions outside the select list and no key is a literal.
+                if config.order_verification == crate::context::OrderVerification::CreateSortKey
+                    && matches!(targets, OrderTargets::SelectList(_))
+                    && !order
+                        .orders
+                        .iter()
+                        .any(|node| node.expression.expression_type == roastedduck_ast::ExpressionType::ValueConstant)
+                {
+                    let mut parameters = Vec::with_capacity(order.orders.len() * 2);
+                    for node in std::mem::take(&mut order.orders) {
+                        let order_type = config.resolve_order(node.order_type);
+                        let null_order = config.resolve_null_order(order_type, node.null_order);
+                        parameters.push(*node.expression);
+                        parameters.push(ParsedExpression::string_constant(format!(
+                            "{} {}",
+                            order_type.name(),
+                            null_order.name()
+                        )));
+                    }
+                    order.orders.push(roastedduck_ast::OrderByNode {
+                        order_type: roastedduck_ast::OrderType::Ascending,
+                        null_order: roastedduck_ast::OrderByNullType::NullsLast,
+                        expression: Box::new(ParsedExpression::function("create_sort_key", parameters)),
+                    });
+                }
                 let mut orders = Vec::new();
                 for node in order.orders {
                     let order_type = config.resolve_order(node.order_type);
@@ -143,22 +176,11 @@ pub fn prepare_modifiers(
                 }
             }
             ResultModifier::Limit(limit) => {
+                let is_percentage = limit.limit_type == roastedduck_ast::LimitValueType::Percentage;
                 let limit_node = match limit.limit {
-                    Some(value) => bind_limit_value(scope, &mut targets, bind_state, *value, false, false)?,
-                    None => BoundLimitNode::Unset,
-                };
-                let offset_node = match limit.offset {
-                    Some(value) => bind_limit_value(scope, &mut targets, bind_state, *value, false, true)?,
-                    None => BoundLimitNode::Unset,
-                };
-                bound.push(BoundResultModifier::Limit {
-                    limit: limit_node,
-                    offset: offset_node,
-                });
-            }
-            ResultModifier::LimitPercent(limit) => {
-                let limit_node = match limit.limit {
-                    Some(value) => bind_limit_value(scope, &mut targets, bind_state, *value, true, false)?,
+                    Some(value) => {
+                        bind_limit_value(scope, &mut targets, bind_state, *value, is_percentage, false)?
+                    }
                     None => BoundLimitNode::Unset,
                 };
                 let offset_node = match limit.offset {
@@ -222,8 +244,11 @@ fn bind_limit_value(
             BoundLimitNode::ExpressionValue(Box::new(reference))
         });
     }
-    if expr.is_foldable() {
-        let value = scope.context.evaluator.evaluate_scalar(&expr)?;
+    // A failed constant expression only raises once a row reaches the
+    // LIMIT operator. Empty inputs never evaluate that expression.
+    if expr.is_foldable()
+        && let Ok(value) = scope.context.evaluator.evaluate_scalar(&expr)
+    {
         let value = value.cast_with(&scope.context.casts, &target_type, &mut CastParameters::new())?;
         if is_percentage {
             let percentage = if value.is_null() {
@@ -244,7 +269,19 @@ fn bind_limit_value(
             value.as_i128().unwrap_or_default() as i64
         };
         if constant < 0 {
-            return Err(Error::binder("LIMIT/OFFSET cannot be negative").with_position(expr.query_location));
+            return Err(Error::binder("LIMIT/OFFSET cannot be negative").with_location(expr.location()));
+        }
+        // In a plan DuckDB prepared earlier a parameter is an expression, whose value is checked
+        // when the first row reaches the LIMIT operator.
+        if constant > MAX_LIMIT_VALUE
+            && !value.is_null()
+            && scope
+                .binder
+                .with_parameters(|parameters| parameters.reuses_plan)
+                .unwrap_or(false)
+            && parsed_has_parameter(&mut original.clone())
+        {
+            return Ok(BoundLimitNode::ExpressionValue(Box::new(expr)));
         }
         return Ok(BoundLimitNode::ConstantValue(constant as u64));
     }
@@ -272,12 +309,11 @@ fn create_order_expression(
             "ORDER term out of range - should be between 1 and {}",
             types.len()
         ))
-        .with_position(expr.query_location));
+        .with_location(expr.location()));
     };
-    let mut alias = expr.alias.clone();
-    if alias.is_empty() {
-        alias = names.get(index).cloned().unwrap_or_default();
-    }
+    // A selected column has its output name. Only extra sort columns
+    // need the original expression's alias.
+    let alias = names.get(index).unwrap_or(&expr.alias).clone();
     Ok(Expression::column_ref(
         alias,
         ty.clone(),
@@ -313,7 +349,7 @@ fn finalize_order_expression(
                 if !collation.is_empty() {
                     if types[index].id() != LogicalTypeId::Varchar {
                         return Err(Error::binder("COLLATE can only be applied to varchar columns")
-                            .with_position(result.query_location));
+                            .with_location(result.location()));
                     }
                     result.return_type = LogicalType::with_info(
                         LogicalTypeId::Varchar,
@@ -402,9 +438,21 @@ pub fn bind_modifiers(
                         .collect();
                 }
                 for node in &mut finalized {
-                    let ty = node.expression.return_type.clone();
-                    let expression =
+                    let mut expression =
                         std::mem::replace(&mut node.expression, Expression::constant(Value::default()));
+                    // `debug_order_verification = 'variant'`: order through the VARIANT
+                    // comparator, the cast on the bound expression.
+                    if context.config.order_verification == crate::context::OrderVerification::Variant
+                        && expression.return_type.id() != roastedduck_types::LogicalTypeId::Variant
+                    {
+                        expression = crate::function_binder::add_cast_to_type(
+                            context,
+                            expression,
+                            &roastedduck_types::LogicalType::variant(),
+                            false,
+                        )?;
+                    }
+                    let ty = expression.return_type.clone();
                     node.expression = push_collation(context, expression, &ty)?;
                 }
                 order.orders = finalized;
@@ -448,7 +496,11 @@ pub fn visit_query_node(modifiers: Vec<BoundResultModifier>, mut root: LogicalOp
                 .with_children(vec![root]);
             }
             BoundResultModifier::Limit { limit, offset } => {
-                root = LogicalOperator::new(LogicalKind::Limit { limit, offset }).with_children(vec![root]);
+                root = LogicalOperator::new(LogicalKind::Limit {
+                    limit,
+                    offset,
+                    unpruned_offset: None,
+                }).with_children(vec![root]);
             }
         }
     }

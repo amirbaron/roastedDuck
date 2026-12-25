@@ -6,13 +6,13 @@ use std::collections::HashSet;
 
 use roastedduck_ast::visit::{VisitorMut, walk_expression, walk_query_node};
 use roastedduck_ast::{
-    CastExpression, ExpressionType, FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression,
-    ParsedExpressionKind, QueryNode, lambda_parameters,
+    FunctionExpression, MacroFunction, MacroFunctionKind, ParsedExpression, ParsedExpressionKind, QueryNode,
+    lambda_parameters,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
-use crate::binder::{Binder, Binding, DUMMY_NAME};
+use crate::binder::{Binder, Binding, DUMMY_NAME, Scope};
 use crate::expression_binder::{BaseBinder, BindResult, ExpressionBinder, qualify_column_names};
 
 /// The cost of passing an argument to an untyped parameter (DuckDB's `1000000`).
@@ -74,14 +74,7 @@ pub fn format_macro_function(function: &MacroFunction, name: impl AsRef<[u8]>) -
 
 /// A cast of a macro argument to its parameter's type.
 fn cast_argument(ty: &LogicalType, argument: ParsedExpression) -> ParsedExpression {
-    ParsedExpression::new(
-        ExpressionType::OperatorCast,
-        ParsedExpressionKind::Cast(CastExpression {
-            child: Box::new(argument),
-            cast_type: ty.clone(),
-            try_cast: false,
-        }),
-    )
+    ParsedExpression::cast(argument, ty)
 }
 
 /// The cost of passing an argument of type `argument` to a parameter of type `parameter`;
@@ -140,12 +133,58 @@ fn overload_cost(
     Some(cost)
 }
 
+/// Overload selection needs the caller's column and lambda scopes. Probe
+/// copies so that binding an unused argument cannot mark a lateral join
+/// correlated. The expanded body registers the references it really uses.
+struct ArgumentScope {
+    binder: Binder,
+    lambdas: Vec<Binding>,
+}
+
+impl ArgumentScope {
+    fn capture(scope: &mut dyn Scope) -> Vec<Self> {
+        let mut levels = Vec::new();
+        let mut current = Some(scope);
+        while let Some(level) = current {
+            let lambdas = level.expression_binder().map(|b| b.lambda_bindings().to_vec());
+            if levels.is_empty() || lambdas.is_some() {
+                levels.push(Self {
+                    binder: level.scope_binder().clone(),
+                    lambdas: lambdas.unwrap_or_default(),
+                });
+            }
+            current = level.parts().1;
+        }
+        levels
+    }
+
+    fn infer<'a>(
+        scopes: &'a mut [Self],
+        outer: Option<&'a mut dyn Scope>,
+        arg: &mut ParsedExpression,
+        depth: u64,
+    ) -> Result<LogicalType> {
+        let Some((level, inner)) = scopes.split_last_mut() else {
+            return Ok(LogicalType::UNKNOWN);
+        };
+        let mut probe = BaseBinder::new(&mut level.binder, outer);
+        probe.state().lambda_bindings.clone_from(&level.lambdas);
+        if !inner.is_empty() {
+            return Self::infer(inner, Some(&mut probe), arg, depth);
+        }
+        if probe.bind_in_place(arg, depth, false)?.is_some() {
+            return Ok(LogicalType::UNKNOWN);
+        }
+        Ok(crate::expression_binder::take_bound(arg)?.return_type)
+    }
+}
+
 /// Separates the arguments of a macro call into positional and named ones and picks the
 /// overload they fit best (DuckDB's `MacroFunction::BindMacroFunction`). Typed parameters
 /// get casts, and parameters without argument their default. `Ok(Err(message))` if no
 /// single overload fits.
 pub fn bind_macro_function(
-    binder: &mut Binder,
+    scope: &mut dyn Scope,
     functions: &[MacroFunction],
     name: impl AsRef<[u8]>,
     function: &mut FunctionExpression,
@@ -155,30 +194,29 @@ pub fn bind_macro_function(
     let requires_bind = functions
         .iter()
         .any(|function| function.types.iter().any(|ty| ty.id() != LogicalTypeId::Unknown));
+    let mut scopes = requires_bind.then(|| ArgumentScope::capture(scope));
+    let binder = scope.scope_binder();
     let mut positional = Vec::new();
     let mut positional_types = Vec::new();
     let mut named: CaseInsensitiveMap<ParsedExpression, ByteString> = CaseInsensitiveMap::default();
     let mut named_types: CaseInsensitiveMap<LogicalType, ByteString> = CaseInsensitiveMap::default();
-    for argument in std::mem::take(&mut function.children) {
-        let mut argument_type = LogicalType::UNKNOWN;
-        if requires_bind {
-            let mut copy = argument.clone();
-            let mut expression_binder = BaseBinder::new(binder, None);
-            if let BindResult::Bound(bound) =
-                expression_binder.bind_expression(&mut copy, depth + 1, false)?
-            {
-                argument_type = bound.return_type;
-            }
-        }
-        if !argument.alias.is_empty() {
-            if named.contains_key(&argument.alias) {
+    for arg in std::mem::take(&mut function.arguments) {
+        // Only an explicit argument name changes parameter binding.
+        // A positional column reference may have an inferred display alias.
+        let argument = *arg.expression;
+        let argument_type = match &mut scopes {
+            Some(levels) => ArgumentScope::infer(levels, None, &mut argument.clone(), depth)?,
+            None => LogicalType::UNKNOWN,
+        };
+        if !arg.name.is_empty() {
+            if named.contains_key(&arg.name) {
                 return Ok(Err(roastedduck_common::byte_format!(
-                    "Macro {name}() has named argument repeated '{}'",
-                    argument.alias
+                    "Macro \"{name}\"() has named argument repeated \"{}\"",
+                    arg.name
                 )));
             }
-            named_types.insert(argument.alias.clone(), argument_type);
-            named.insert(argument.alias.clone(), argument);
+            named_types.insert(arg.name.clone(), argument_type);
+            named.insert(arg.name, argument);
         } else if !named.is_empty() {
             return Ok(Err(roastedduck_common::byte_format!(
                 "Macro {name}() has positional argument following named argument"
@@ -310,7 +348,7 @@ impl ParameterReplacer<'_> {
 
     /// `ReplaceMacroParametersInLambda`: only the bodies of lambdas are replaced in.
     fn replace_in_lambda(&mut self, function: &mut FunctionExpression) {
-        for child in &mut function.children {
+        for child in function.children_mut() {
             let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
                 self.visit_expression(child);
                 continue;
@@ -392,7 +430,7 @@ pub fn replace_macro_parameters_in_node(node: &mut QueryNode, binding: &Binding)
 /// as aggregate in `OVER`), the body must be a function call, which takes the window's
 /// place.
 pub fn unfold_macro_expression(
-    binder: &mut Binder,
+    scope: &mut dyn Scope,
     function: &mut FunctionExpression,
     name: impl AsRef<[u8]>,
     macros: &[MacroFunction],
@@ -400,27 +438,19 @@ pub fn unfold_macro_expression(
     depth: u64,
 ) -> Result<()> {
     let name = name.as_ref();
-    let location = expr.query_location;
-    let arguments = match bind_macro_function(binder, macros, name, function, depth)? {
+    let location = expr.location();
+    let arguments = match bind_macro_function(scope, macros, name, function, depth)? {
         Ok(arguments) => arguments,
-        Err(message) => return Err(Error::binder(message).with_position(location)),
+        Err(message) => return Err(Error::binder(message).with_location(location)),
     };
+    let binder = scope.scope_binder();
     let definition = &macros[arguments.index];
     let MacroFunctionKind::Scalar(scalar) = &definition.kind else {
         return Err(Error::internal("expected a scalar macro"));
     };
     let binding = create_dummy_binding(definition, name, arguments)?;
-    if let ParsedExpressionKind::Window(window) = &mut expr.kind {
-        let ParsedExpressionKind::Function(body) = &scalar.expression.kind else {
-            return Err(Error::binder("Window function macros must be functions"));
-        };
-        let body = body.clone();
-        window.catalog = body.catalog;
-        window.schema = body.schema;
-        window.function_name = body.function_name;
-        window.children = body.children;
-        window.distinct = body.distinct;
-        window.filter_expr = body.filter;
+    if matches!(expr.kind, ParsedExpressionKind::Window(_)) {
+        unfold_window_macro_expression(binder, expr, &scalar.expression)?;
     } else {
         *expr = (*scalar.expression).clone();
     }
@@ -431,8 +461,103 @@ pub fn unfold_macro_expression(
     replace_macro_parameters(expr, &binding)
 }
 
+/// Whether `expr` calls an aggregate function of the catalog (the lookup of DuckDB's
+/// `ExpressionBinder::FindAggregateExprs`).
+fn is_aggregate_call(binder: &Binder, expr: &ParsedExpression) -> Result<bool> {
+    let ParsedExpressionKind::Function(function) = &expr.kind else {
+        return Ok(false);
+    };
+    let entry = binder.context.get_entry(
+        function.qualified_name.catalog(),
+        &function.qualified_name.schema_key(),
+        roastedduck_catalog::CatalogType::AggregateFunction,
+        function.function_name().clone(),
+        true,
+    )?;
+    Ok(entry.is_some_and(|found| {
+        matches!(found.entry.kind, roastedduck_catalog::EntryKind::AggregateFunction(_))
+    }))
+}
+
+/// DuckDB's `ExpressionBinder::FindAggregateExprs`: the number of aggregate calls in `expr`,
+/// not looking inside them.
+fn count_aggregate_exprs(binder: &Binder, expr: &mut ParsedExpression) -> Result<usize> {
+    if is_aggregate_call(binder, expr)? {
+        return Ok(1);
+    }
+    let mut count = 0;
+    crate::expression_binder::for_each_child(expr, &mut |child| {
+        count += count_aggregate_exprs(binder, child)?;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// Replaces the aggregate call of `expr` (found in the order of [`count_aggregate_exprs`]) by
+/// what `replace` makes of it; returns whether one was found.
+fn replace_aggregate_expr(
+    binder: &Binder,
+    expr: &mut ParsedExpression,
+    replace: &mut Option<impl FnOnce(ParsedExpression) -> ParsedExpression>,
+) -> Result<()> {
+    if replace.is_none() {
+        return Ok(());
+    }
+    if is_aggregate_call(binder, expr)? {
+        if let Some(replace) = replace.take() {
+            let aggregate = std::mem::replace(expr, ParsedExpression::constant(roastedduck_types::Value::default()));
+            *expr = replace(aggregate);
+        }
+        return Ok(());
+    }
+    crate::expression_binder::for_each_child(expr, &mut |child| replace_aggregate_expr(binder, child, replace))
+}
+
+/// DuckDB's `ExpressionBinder::UnfoldWindowMacroExpression`: a macro used as a windowed
+/// aggregate pushes the window down onto the only aggregate call of its body, which then
+/// takes the window's place.
+fn unfold_window_macro_expression(binder: &Binder, expr: &mut ParsedExpression, body: &ParsedExpression) -> Result<()> {
+    let mut body = body.clone();
+    if count_aggregate_exprs(binder, &mut body)? != 1 {
+        return Err(Error::binder(
+            "Window function macro bodies must contain exactly one aggregate function",
+        ));
+    }
+    let window_expr = std::mem::replace(expr, ParsedExpression::constant(roastedduck_types::Value::default()));
+    let mut replace = Some(move |aggregate: ParsedExpression| {
+        let mut window_expr = window_expr;
+        let (ParsedExpressionKind::Window(window), ParsedExpressionKind::Function(function)) =
+            (&mut window_expr.kind, aggregate.kind)
+        else {
+            unreachable!("a window call and an aggregate call");
+        };
+        let function = *function;
+        // Transfer the macro function attributes.
+        window.qualified_name = function.qualified_name;
+        window.arguments = function.arguments;
+        if !window.distinct {
+            window.distinct = function.distinct;
+        }
+        window.filter_expr = match (window.filter_expr.take(), function.filter) {
+            // Two FILTER clauses: combine them.
+            (Some(window_filter), Some(macro_filter)) => {
+                Some(Box::new(ParsedExpression::and(*window_filter, *macro_filter)))
+            }
+            (window_filter, macro_filter) => macro_filter.or(window_filter),
+        };
+        // The argument ORDER BYs.
+        window.arg_orders = function.order_bys.orders;
+        window_expr
+    });
+    replace_aggregate_expr(binder, &mut body, &mut replace)?;
+    *expr = body;
+    Ok(())
+}
+
 /// A call of a scalar macro (DuckDB's `ExpressionBinder::BindMacro`): unfolds the macro
-/// and binds the result.
+/// and binds the result. The unfolded body counts three more levels of the expression
+/// binder's depth (`StackCheck(*expr, 3)`), so nesting macros reaches
+/// `max_expression_depth` (a macro calling itself, directly or not, among them).
 pub fn bind_macro<B: ExpressionBinder + ?Sized>(
     binder: &mut B,
     expr: &mut ParsedExpression,
@@ -441,24 +566,18 @@ pub fn bind_macro<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let name = name.as_ref();
-    let ParsedExpressionKind::Function(function) = &mut expr.kind else {
-        return Err(Error::internal("expected a function call"));
-    };
-    let mut function = std::mem::replace(function, Box::new(empty_function()));
-    unfold_macro_expression(binder.binder(), &mut function, name, macros, expr, depth)?;
-    binder.bind_expression(expr, depth, false)
+    super::with_stack_check(binder, 3, |binder| {
+        let ParsedExpressionKind::Function(function) = &mut expr.kind else {
+            return Err(Error::internal("expected a function call"));
+        };
+        // Expanding nested macros can take a long time: the query may be interrupted.
+        binder.binder().context.function_client.interrupt_check()?;
+        let mut function = std::mem::replace(function, Box::new(empty_function()));
+        unfold_macro_expression(binder.as_scope(), &mut function, name, macros, expr, depth)?;
+        binder.bind_expression(expr, depth, false)
+    })
 }
 
 fn empty_function() -> FunctionExpression {
-    FunctionExpression {
-        function_name: String::new().into(),
-        schema: String::new().into(),
-        children: Vec::new(),
-        filter: None,
-        order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-        distinct: false,
-        is_operator: false,
-        export_state: false,
-        catalog: String::new().into(),
-    }
+    FunctionExpression::new(roastedduck_ast::QualifiedName::default(), Vec::new())
 }

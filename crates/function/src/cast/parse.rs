@@ -110,6 +110,9 @@ impl<S: ScanInt, T: Default> Default for IntegerDecimalState<S, T> {
     }
 }
 
+/// Digits past this position cannot affect the result for any `i16` exponent.
+const MAX_DECIMAL_DIGITS: u16 = i16::MIN.unsigned_abs();
+
 /// The 64-bit store of [`IntegerDecimalState`].
 pub(super) trait DecimalStore: ScanInt {
     const MAX_DIGITS: u16;
@@ -186,11 +189,13 @@ where
         let shift = i32::from(exponent) - i32::from(self.decimal_digits);
         let mut remainder = S::ZERO;
         if shift < 0 {
-            if shift.unsigned_abs() <= u32::from(S::MAX_DIGITS) {
+            if shift.unsigned_abs() < u32::from(S::MAX_DIGITS) {
                 let (quotient, rest) = self.decimal.split_div(S::pow10(shift.unsigned_abs()));
                 self.decimal = quotient;
                 remainder = rest;
             } else {
+                // The power would overflow and exceed the decimals: all of them are fractional.
+                remainder = self.decimal;
                 self.decimal = S::ZERO;
             }
         } else {
@@ -216,8 +221,10 @@ where
     }
 
     fn decimal<const NEG: bool>(&mut self, digit: u8) -> bool {
-        // Digits that no longer fit are ignored.
-        if let Some(next) = self.decimal.mul_add(10, digit) {
+        // Digits that no longer fit, or lie past what any exponent can shift back, are ignored.
+        if self.decimal_digits < MAX_DECIMAL_DIGITS
+            && let Some(next) = self.decimal.mul_add(10, digit)
+        {
             self.decimal_digits += 1;
             self.decimal = next;
         }
@@ -372,6 +379,20 @@ impl<W: WideInt> WideIntState<W, W::Intermediate> {
 
 impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
     #[inline]
+    fn hex_digit(&mut self, digit: u8) -> bool {
+        self.result
+            .mul_add(16, digit)
+            .map(|next| self.result = next)
+            .is_some()
+    }
+
+    fn binary_digit(&mut self, digit: u8) -> bool {
+        self.result
+            .mul_add(2, digit)
+            .map(|next| self.result = next)
+            .is_some()
+    }
+
     fn digit<const NEG: bool>(&mut self, digit: u8) -> bool {
         let next = if NEG {
             self.intermediate.mul_sub(10, digit)
@@ -440,12 +461,16 @@ impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
         let shift = e - self.decimal_total_digits as i32;
         if shift < 0 {
             if shift < -38 {
-                return false;
+                // Even the most significant stored digit is fractional.
+                // Keep it for the rounding step without computing 10^39.
+                remainder = self.decimal;
+                self.decimal = W::ZERO;
+            } else {
+                let (quotient, rest) = self.decimal.div_rem(W::pow10(shift.unsigned_abs()));
+                self.decimal = quotient;
+                remainder = rest;
             }
-            let (quotient, rest) = self.decimal.div_rem(W::pow10(shift.unsigned_abs()));
-            self.decimal = quotient;
-            remainder = rest;
-            self.decimal_total_digits = self.decimal_total_digits.wrapping_sub(e.unsigned_abs());
+            self.decimal_total_digits -= e.unsigned_abs();
         } else {
             if shift > 38 {
                 return false;
@@ -471,6 +496,10 @@ impl<W: WideInt> NumberState for WideIntState<W, W::Intermediate> {
     fn decimal<const NEG: bool>(&mut self, digit: u8) -> bool {
         if !self.flush() {
             return false;
+        }
+        // No further digit can affect rounding even at the largest i16 exponent.
+        if self.decimal_total_digits + self.decimal_intermediate_digits >= 32_768 {
+            return true;
         }
         // DuckDB flushes once `decimal_intermediate > (INT64_MAX - digit) / 10`, for both
         // HUGEINT and UHUGEINT.
@@ -624,12 +653,13 @@ impl NumberState for DecimalState {
         if exponent < 0 {
             let mut round_up = false;
             for _ in 0..exponent.unsigned_abs() {
+                if self.result == 0 {
+                    // At least one more digit must be shifted out.
+                    return true;
+                }
                 let digit = self.result % 10;
                 round_up = if NEG { digit <= -5 } else { digit >= 5 };
                 self.result /= 10;
-                if self.result == 0 {
-                    break;
-                }
             }
             if round_up {
                 self.round_up::<NEG>();
@@ -637,6 +667,8 @@ impl NumberState for DecimalState {
             true
         } else {
             (0..exponent).all(|_| self.digit::<NEG>(0))
+                && self.result > -self.limit
+                && self.result < self.limit
         }
     }
 
@@ -740,8 +772,11 @@ fn scan_decimal_digits<S: NumberState, const NEG: bool, const ALLOW_EXPONENT: bo
                 byte = buf[pos];
             }
             if is_space(byte) {
-                // Only whitespace may follow; like DuckDB, a lone sign followed by spaces
-                // counts as a number (zero).
+                // A sign followed only by whitespace is not a number (2.0.1's
+                // `IntegerCastLoop`); otherwise only whitespace may follow.
+                if pos == start {
+                    return false;
+                }
                 return buf[pos..].iter().all(|&b| is_space(b)) && state.finalize::<NEG>() && len > start;
             }
             if ALLOW_EXPONENT && (byte == b'e' || byte == b'E') {
@@ -1235,6 +1270,14 @@ mod tests {
         assert_eq!(i8::parse_text(b"0x80", false), None);
         assert_eq!(i32::parse_text(b"007", true), None);
         assert_eq!(i32::parse_text(b"+7", true), None);
+        // 2.0.1: a sign followed only by whitespace is not a number.
+        assert_eq!(int("- "), None);
+        assert_eq!(int("+ "), None);
+        assert_eq!(int("-1 "), Some(-1));
+        assert_eq!(int("1. "), Some(1));
+        assert_eq!(i128::parse_text(b"- ", false), None);
+        assert_eq!(parse_decimal(b"- ", 10, 2), None);
+        assert_eq!(parse_decimal(b"-.5 ", 4, 1), Some(-5));
     }
 
     #[test]

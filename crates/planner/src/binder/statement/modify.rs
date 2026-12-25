@@ -33,16 +33,17 @@ fn count_result(plan: LogicalOperator) -> BoundStatement {
 }
 
 /// `Binder::CheckInsertColumnCountMismatch`.
-pub(super) fn check_column_count(
+pub(crate) fn check_column_count(
     expected: usize,
     result: usize,
     columns_provided: bool,
     table: impl AsRef<[u8]>,
 ) -> Result<()> {
-    let table = table.as_ref();
     if expected == result {
         return Ok(());
     }
+    // The table's `Identifier` prints quoted, inner quotes doubled.
+    let table = roastedduck_types::identifier::write_quoted_bytes(table.as_ref(), b'"');
     Err(Error::binder(if columns_provided {
         roastedduck_common::byte_format!(
             "Column name/value mismatch for insert on {table}: expected {expected} columns but {result} values were supplied"
@@ -119,16 +120,31 @@ pub(super) fn expand_default_in_values_list(
 /// `INSERT` (DuckDB's `Binder::Bind(InsertStatement &)`).
 pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Result<BoundStatement> {
     let found = find_table(scope, &stmt.catalog, &stmt.schema, &stmt.table)?;
-    if stmt.on_conflict_info.is_some() {
-        // ON CONFLICT is bound as the equivalent MERGE INTO.
-        let mut merge_into = super::merge_into::generate_merge_into(stmt, &found.entry)?;
-        return super::merge_into::bind_merge_into(scope, &mut merge_into);
+    // The table's triggers (`TryExpandTriggers`, `TryExpandRowTriggers`).
+    let name = roastedduck_ast::QualifiedName::from_parts(
+        found.catalog.clone(),
+        &found.schema,
+        found.entry.name().clone(),
+    );
+    let mut triggered = super::trigger_expansion::TriggeredStatement::insert(stmt, name);
+    if let Some(expanded) = super::trigger_expansion::try_expand_triggers(
+        scope,
+        &mut triggered,
+        &found.entry,
+        (&found.catalog, &found.schema),
+        roastedduck_ast::TriggerEventType::InsertEvent,
+    )? {
+        return Ok(expanded);
     }
-    let entry = Arc::clone(&found.entry);
-    let table = table_of(&entry)?;
-    let table_name = entry.name().to_owned();
-    let table_index = scope.generate_table_index();
-    let mut root_select = None;
+    if let Some(expanded) = super::trigger_expansion::try_expand_row_triggers(
+        scope,
+        &mut triggered,
+        &found.entry,
+        (&found.catalog, &found.schema),
+        roastedduck_ast::TriggerEventType::InsertEvent,
+    )? {
+        return Ok(expanded);
+    }
     if stmt.column_order == InsertColumnOrder::InsertByName {
         if values_list(stmt).is_some() {
             return Err(Error::binder(
@@ -145,6 +161,18 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
                 "INSERT BY NAME cannot be combined with an explicit column list",
             ));
         }
+    }
+    if stmt.on_conflict_info.is_some() {
+        // ON CONFLICT is bound as the equivalent MERGE INTO.
+        let mut merge_into = super::merge_into::generate_merge_into(&scope.context, stmt, &found.entry)?;
+        return super::merge_into::bind_merge_into(scope, &mut merge_into);
+    }
+    let entry = Arc::clone(&found.entry);
+    let table = table_of(&entry)?;
+    let table_name = entry.name().to_owned();
+    let table_index = scope.generate_table_index();
+    let mut root_select = None;
+    if stmt.column_order == InsertColumnOrder::InsertByName {
         let select = stmt
             .select_statement
             .as_mut()
@@ -158,8 +186,15 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
         expected_types,
         column_index_map,
     } = bind_insert_column_list(table, &table_name, &stmt.columns, stmt.default_values)?;
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
     let expected_columns = if stmt.columns.is_empty() {
         table.physical_columns().count()
     } else {
@@ -184,11 +219,31 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
             None => bind_child_select(scope, &mut select.node)?,
         };
         check_column_count(expected_columns, bound.types.len(), columns_provided, &table_name)?;
+        // Keep an explicit SELECT conversion separate from a second cast
+        // imposed by the target column, as in ResolveInputProjection.
+        let mut source = bound.plan;
+        if matches!(source.kind, LogicalKind::Projection { .. })
+            && source
+                .expressions
+                .iter()
+                .zip(&expected_types)
+                .any(|(expr, target)| {
+                    matches!(expr.kind, crate::ExpressionKind::Cast(_)) && &expr.return_type != target
+                })
+        {
+            let columns = source
+                .column_bindings()
+                .into_iter()
+                .zip(&bound.types)
+                .map(|(binding, ty)| Expression::column_ref("", ty.clone(), binding, 0))
+                .collect();
+            source = LogicalOperator::projection(scope.generate_table_index(), columns, source);
+        }
         insert.add_child(cast_operator_to_types(
             scope.binder,
             &bound.types,
             &expected_types,
-            bound.plan,
+            source,
         )?);
     } else if stmt.default_values {
         insert.add_child(LogicalOperator::new(LogicalKind::DummyScan {
@@ -326,6 +381,21 @@ pub(super) fn bind_row_id_column(get: &mut LogicalOperator) -> Result<Expression
     ))
 }
 
+/// Where the scan has column `logical`, which is added if it is missing.
+fn scan_column(get: &mut LogicalOperator, logical: usize) -> Result<(u64, u64)> {
+    if let LogicalKind::Get(scan) = &get.kind
+        && let Some(shared) = &scan.shared_column_ids
+        && let Some(position) = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .position(|id| id.index == logical as u64)
+    {
+        return Ok((scan.table_index, position as u64));
+    }
+    add_scan_column(get, logical)
+}
+
 /// Adds column `logical` to the scan (`LogicalGet::AddColumnId`) and returns its position.
 fn add_scan_column(get: &mut LogicalOperator, logical: usize) -> Result<(u64, u64)> {
     let LogicalKind::Get(get) = &mut get.kind else {
@@ -348,15 +418,60 @@ fn table_catalog(get: &crate::operator::LogicalGet) -> roastedduck_common::ByteS
         .unwrap_or_default()
 }
 
+/// Adds the table's physical columns to the scan and to the expressions of a DELETE, whose
+/// `RETURNING` then reads them from its input instead of fetching the rows by row id
+/// (`BindDeleteReturningColumns`). Gives the expression of each column.
+fn bind_delete_returning_columns(
+    table: &roastedduck_catalog::TableEntry,
+    get: &mut LogicalOperator,
+    expressions: &mut Vec<Expression>,
+) -> Result<Vec<u64>> {
+    let mut return_columns = Vec::new();
+    for (_, logical, column) in table.physical_columns() {
+        let (table_index, position) = scan_column(get, logical)?;
+        return_columns.push(expressions.len() as u64);
+        expressions.push(Expression::column_ref(
+            "",
+            column.logical_type.clone(),
+            ColumnBinding::new(table_index, position),
+            0,
+        ));
+    }
+    Ok(return_columns)
+}
+
 /// `DELETE` (DuckDB's `Binder::Bind(DeleteStatement &)`).
 pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Result<BoundStatement> {
     let bound_table = bind_table_ref(scope, &mut stmt.table)?;
     let mut root = bound_table.plan;
-    let (entry, catalog) = match &root.kind {
-        LogicalKind::Get(get) => get.table.clone().map(|entry| (entry, table_catalog(get))),
+    let (entry, catalog, table_schema) = match &root.kind {
+        LogicalKind::Get(get) => get
+            .table
+            .clone()
+            .map(|entry| (entry, table_catalog(get), get.table_schema.clone().unwrap_or_default())),
         _ => None,
     }
     .ok_or_else(|| Error::binder("Can only delete from base table"))?;
+    // The table's triggers (`TryExpandTriggers`, `TryExpandRowTriggers`).
+    let mut triggered = super::trigger_expansion::TriggeredStatement::delete(stmt);
+    if let Some(expanded) = super::trigger_expansion::try_expand_triggers(
+        scope,
+        &mut triggered,
+        &entry,
+        (&table_schema.0, &table_schema.1),
+        roastedduck_ast::TriggerEventType::DeleteEvent,
+    )? {
+        return Ok(expanded);
+    }
+    if let Some(expanded) = super::trigger_expansion::try_expand_row_triggers(
+        scope,
+        &mut triggered,
+        &entry,
+        (&table_schema.0, &table_schema.1),
+        roastedduck_ast::TriggerEventType::DeleteEvent,
+    )? {
+        return Ok(expanded);
+    }
     let table = table_of(&entry)?;
     let table_name = entry.name().to_owned();
     for using in &mut stmt.using_clauses {
@@ -384,12 +499,18 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
         root = LogicalOperator::filter(bound, root);
     }
     let mut table_index = scope.generate_table_index();
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
-    let row_id = {
-        let get = base_get(&mut root).ok_or_else(|| Error::binder("Can only delete from base table"))?;
-        bind_row_id_column(get)?
-    };
+    // Binding the table's CHECKs copies, walks and drops the trees it stores: on the stack
+    // they take.
+    let bound_constraints = roastedduck_common::stack::grow_to(entry.stack_size(), || {
+        bind_constraints(scope, &table_name, table)
+    })?;
+    let get = base_get(&mut root).ok_or_else(|| Error::binder("Can only delete from base table"))?;
+    let mut expressions = vec![bind_row_id_column(get)?];
+    let mut return_columns = Vec::new();
     if !stmt.returning_list.is_empty() {
+        if table.backend.is_none() {
+            return_columns = bind_delete_returning_columns(table, get, &mut expressions)?;
+        }
         // The returned rows get a table index of their own.
         table_index = scope.generate_table_index();
     }
@@ -405,13 +526,25 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
         table_index,
         bound_constraints,
         return_chunk: !stmt.returning_list.is_empty(),
+        return_columns,
     })))
-    .with_expressions(vec![row_id])
+    .with_expressions(expressions)
     .with_children(vec![root]);
     if !stmt.returning_list.is_empty() {
         let returning = std::mem::take(&mut stmt.returning_list);
         let alias = stmt.table.alias.clone();
-        return bind_returning(scope, returning, &table_name, &entry, &alias, table_index, delete);
+        // `Binder::Bind(DeleteStatement &)`: the table's virtual columns (`rowid`) can be
+        // returned too; the delete outputs them after the table's columns.
+        return super::table::bind_returning_with_virtual(
+            scope,
+            returning,
+            &table_name,
+            &entry,
+            &alias,
+            table_index,
+            delete,
+            Some(("rowid", LogicalType::BIGINT)),
+        );
     }
     scope.with_properties(|properties| properties.return_type = StatementReturnType::ChangedRows);
     Ok(count_result(delete))
@@ -422,7 +555,7 @@ fn supports_regular_update(ty: &LogicalType) -> bool {
     use roastedduck_types::LogicalTypeId as Id;
     match ty.id() {
         Id::List | Id::Array | Id::Map | Id::Union | Id::Variant | Id::Geometry => false,
-        Id::Struct => ty
+        Id::Struct | Id::Tuple => ty
             .struct_children()
             .unwrap_or_default()
             .iter()
@@ -442,6 +575,20 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
         _ => None,
     }
     .ok_or_else(|| Error::binder("Can only update base table"))?;
+    // The table's triggers (`TryExpandTriggers`).
+    let mut triggered = super::trigger_expansion::TriggeredStatement::update(stmt);
+    if let Some(expanded) = super::trigger_expansion::try_expand_triggers(
+        scope,
+        &mut triggered,
+        &entry,
+        (&catalog, &schema),
+        roastedduck_ast::TriggerEventType::UpdateEvent,
+    )? {
+        return Ok(expanded);
+    }
+    // The base UPDATE of a trigger chain whose AFTER triggers read the OLD TABLE also
+    // returns the rows' old values.
+    let old_capture = super::trigger_expansion::take_old_capture(scope, &entry);
     let table = table_of(&entry)?;
     let table_name = entry.name().to_owned();
     let mut root = bound_table.plan;
@@ -460,9 +607,16 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
             .bind_context
             .add_context(std::mem::take(&mut from_binder.bind_context));
     }
-    let return_chunk = !stmt.returning_list.is_empty();
-    let bound_defaults = bind_default_values(scope, table)?;
-    let bound_constraints = bind_constraints(scope, &table_name, table)?;
+    let return_chunk = !stmt.returning_list.is_empty() || old_capture.is_some();
+    // Binding the table's defaults, CHECKs and generated columns copies, walks and drops
+    // the trees it stores: on the stack they take.
+    let (bound_defaults, bound_constraints) =
+        roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<_> {
+            Ok((
+                bind_default_values(scope, table)?,
+                bind_constraints(scope, &table_name, table)?,
+            ))
+        })?;
     if let Some(condition) = &mut stmt.set_info.condition {
         let mut bound = {
             let (inner, outer) = scope.split();
@@ -483,24 +637,31 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
     let saved_context = if stmt.prioritize_table_when_binding
         && let TableRefKind::BaseTable(base) = &stmt.table.kind
     {
-        let catalog = if base.catalog_name.is_empty() {
+        // The table's qualification, resolved as the table was (a nested schema path names
+        // its catalog).
+        let (catalog, schema) = scope
+            .context
+            .resolve_qualification(base.catalog_name(), &base.schema_name());
+        let catalog = if catalog.is_empty() {
             scope.context.default_catalog()
         } else {
-            base.catalog_name.clone()
+            catalog
         };
-        let schema = if base.schema_name.is_empty() {
+        let schema = if schema.is_empty() {
             if table.backend.is_some() {
                 scope.context.default_schema_for(&catalog)
             } else {
-                roastedduck_common::ByteString::from("main")
+                roastedduck_ast::SchemaKey::main()
             }
         } else {
-            base.schema_name.clone()
+            schema
         };
         let mut context = (*scope.binder.context).clone();
         context.search_path = vec![(catalog.clone(), schema.clone())];
-        if !schema.eq_ignore_ascii_case("main") {
-            context.search_path.push((catalog, "main".into()));
+        if !schema.is_named("main") {
+            context
+                .search_path
+                .push((catalog, roastedduck_ast::SchemaKey::main()));
         }
         Some(std::mem::replace(&mut scope.binder.context, Arc::new(context)))
     } else {
@@ -534,13 +695,30 @@ pub fn bind_update(scope: &mut BindScope<'_>, stmt: &mut UpdateStatement) -> Res
         bound_constraints,
         update_is_del_and_insert,
         return_chunk,
+        capture_old_rows: old_capture.is_some(),
     })))
     .with_expressions(update_expressions)
     .with_children(vec![projection]);
-    if return_chunk {
+    if !stmt.returning_list.is_empty() {
         let returning = std::mem::take(&mut stmt.returning_list);
         let alias = stmt.table.alias.clone();
-        return bind_returning(scope, returning, &table_name, &entry, &alias, table_index, update);
+        let mut result = bind_returning(scope, returning, &table_name, &entry, &alias, table_index, update)?;
+        if let Some(old_names) = old_capture {
+            // The old values follow the new row in the update's output, under the reserved
+            // names the trigger expansion renames (`BindNode(UpdateQueryNode &)`).
+            let new_column_count = table.physical_columns().count() as u64;
+            for ((physical, _, column), name) in table.physical_columns().zip(old_names) {
+                result.plan.expressions.push(Expression::column_ref(
+                    name.clone(),
+                    column.logical_type.clone(),
+                    crate::ColumnBinding::new(table_index, new_column_count + physical as u64),
+                    0,
+                ));
+                result.names.push(name);
+                result.types.push(column.logical_type.clone());
+            }
+        }
+        return Ok(result);
     }
     scope.with_properties(|properties| properties.return_type = StatementReturnType::ChangedRows);
     Ok(count_result(update))
@@ -679,10 +857,10 @@ pub(super) fn bind_update_set(
     Ok(())
 }
 
-/// The columns of a `physical_index_set_t` filled from `columns`, in libc++'s iteration
+/// The columns of a `physical_index_set_t` filled from `columns`, in the platform's iteration
 /// order (`std::hash<idx_t>` is the identity).
 fn physical_index_set(columns: &[usize]) -> Vec<usize> {
-    let mut set = roastedduck_common::libcxx::UnorderedOrder::default();
+    let mut set = roastedduck_common::platform_order::UnorderedOrder::default();
     for &column in columns {
         set.insert(column as u64, column, |a, b| a == b);
     }

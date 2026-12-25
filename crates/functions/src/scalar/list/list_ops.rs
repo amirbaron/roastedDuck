@@ -135,7 +135,10 @@ pub fn list_select_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str
         list,
         |args, _, result| list_select(args, result, false),
     ));
-    vec![(select, &["array_select"]), (where_set, &["array_where"])]
+    vec![
+        (select.fallible(), &["array_select"]),
+        (where_set.fallible(), &["array_where"]),
+    ]
 }
 
 /// DuckDB's `ListResizeFunction`: truncates or pads (with the default or NULL).
@@ -238,7 +241,13 @@ fn bind_list_resize(function: &mut ScalarFunction, input: &BindInput<'_>) -> Bin
             function.return_type = list;
             return Ok(None);
         }
-        _ => {}
+        LogicalTypeId::List => {}
+        _ => {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "\"{}\" can only operate on LISTs",
+                function.name
+            )));
+        }
     }
     function.arguments[0] = list.clone();
     if function.arguments.len() == 3 {
@@ -270,7 +279,7 @@ pub fn list_resize_functions() -> ScalarFunctionSet {
         function.null_handling = NullHandling::Special;
         set.add(function);
     }
-    set
+    set.fallible()
 }
 
 /// DuckDB's `ListZipBind`.

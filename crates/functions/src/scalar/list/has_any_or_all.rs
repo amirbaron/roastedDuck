@@ -124,6 +124,11 @@ pub fn has_any_or_all_functions() -> Vec<(ScalarFunctionSet, &'static [&'static 
         LogicalType::BOOLEAN,
         |args, _, result| has_all(args, result, true),
     ));
+    for set in [&mut any, &mut all, &mut contained] {
+        for function in &mut set.functions {
+            function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
+        }
+    }
     vec![
         (any, &["array_has_any", "&&"]),
         (all, &["array_has_all", "@>"]),

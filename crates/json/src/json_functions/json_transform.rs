@@ -48,6 +48,7 @@ pub(crate) struct TransformOptions {
     /// Values that cannot be converted are errors instead of NULL.
     pub(crate) strict_cast: bool,
     pub(crate) error_duplicate_key: bool,
+    pub(crate) case_insensitive_keys: bool,
     pub(crate) error_missing_key: bool,
     pub(crate) error_unknown_key: bool,
     /// Report errors through the return value instead of raising them.
@@ -74,6 +75,7 @@ impl TransformOptions {
         Self {
             strict_cast,
             error_duplicate_key,
+            case_insensitive_keys: false,
             error_missing_key,
             error_unknown_key,
             delay_error: false,
@@ -182,7 +184,8 @@ fn group_vector(doc: &Doc<'_>, vals: &Vals, rows: &[u32], source: Source) -> Res
         Source::Str => {
             let mut builder = StrBuilder::default();
             for i in 0..count {
-                builder.push(doc.str(val_at(i)));
+                let v = val_at(i);
+                builder.push(doc.number_text(v).unwrap_or_else(|| doc.str(v)));
             }
             builder.finish(&ty)?
         }
@@ -208,6 +211,9 @@ fn transform_scalar(
             continue;
         };
         match source_of(doc, val) {
+            Some(Source::UInt | Source::SInt | Source::Real) if target.id() == LogicalTypeId::Decimal => {
+                groups[Source::Str as usize].push(row as u32);
+            }
             Some(source) => groups[source as usize].push(row as u32),
             None => failed_rows.push(row),
         }
@@ -248,6 +254,11 @@ fn transform_scalar(
         }
         let val = vals[first].unwrap_or(0);
         options.fail(&mut success, first, || {
+            if target.id() == LogicalTypeId::Decimal
+                && let Some(bytes) = doc.number_text(val)
+            {
+                return format!("{error_prefix}: {}", String::from_utf8_lossy(bytes));
+            }
             format!("{error_prefix}: {}", val_to_string(doc, val, Some(50)))
         });
     }
@@ -284,6 +295,49 @@ fn transform_to_string(
     builder.finish(target)
 }
 
+/// `TransformToBlob`: JSON strings go through the VARCHAR -> BLOB cast so their `\xNN`
+/// escapes decode into bytes; other values are their VARCHAR rendering as bytes (the cast
+/// would misread ordinary JSON escapes).
+fn transform_to_blob(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    let mut builder = StrBuilder::default();
+    let mut success = true;
+    let mut blob = Vec::new();
+    for (row, &val) in vals.iter().enumerate() {
+        let Some(val) = val.filter(|&val| !doc.is_null(val)) else {
+            builder.push_null();
+            continue;
+        };
+        match doc.tag(val) {
+            tag::STR | tag::STR_NOESC => {
+                blob.clear();
+                match roastedduck_types::blob::parse_text(doc.str(val), &mut blob) {
+                    Ok(()) => builder.push(&blob),
+                    Err(message) => {
+                        builder.push_null();
+                        options.fail(&mut success, row, || message);
+                    }
+                }
+            }
+            tag::RAW => builder.push(doc.str(val)),
+            tag::ARR | tag::OBJ => builder.push_with(|buf| write_val(buf, doc, val)),
+            tag::TRUE => builder.push(b"true"),
+            tag::FALSE => builder.push(b"false"),
+            tag::UINT => builder.push_with(|buf| crate::yyjson::write_u64(buf, doc.get_uint(val))),
+            tag::SINT => builder.push_with(|buf| crate::yyjson::write_i64(buf, doc.get_sint(val))),
+            _ => {
+                let text = Value::double(doc.get_real(val)).to_varchar().unwrap_or_default();
+                builder.push(text.as_bytes());
+            }
+        }
+    }
+    Ok((builder.finish(target)?, success))
+}
+
 /// `TransformToJSON`: the values as JSON text.
 fn transform_to_json(doc: &Doc<'_>, vals: &Vals, target: &LogicalType) -> Result<Vector> {
     let mut builder = StrBuilder::default();
@@ -300,7 +354,7 @@ fn transform_to_json(doc: &Doc<'_>, vals: &Vals, target: &LogicalType) -> Result
 pub(crate) fn type_id_string(ty: LogicalTypeId) -> String {
     use LogicalTypeId as L;
     let name = match ty {
-        L::AggregateState => "AGGREGATE_STATE",
+        L::LegacyAggregateState => "AGGREGATE_STATE",
         L::Enum => "ENUM",
         L::Date => "DATE",
         L::Interval => "INTERVAL",
@@ -309,6 +363,7 @@ pub(crate) fn type_id_string(ty: LogicalTypeId) -> String {
         L::TimeTz => "TIME WITH TIME ZONE",
         L::Timestamp => "TIMESTAMP",
         L::TimestampTz => "TIMESTAMP WITH TIME ZONE",
+        L::TimestampTzNs => "TIMESTAMPTZ_NS",
         L::TimestampNs => "TIMESTAMP_NS",
         L::TimestampMs => "TIMESTAMP_MS",
         L::TimestampSec => "TIMESTAMP_S",
@@ -350,6 +405,45 @@ pub(crate) fn get_string_vector(
     Ok((builder.finish(&LogicalType::VARCHAR)?, success))
 }
 
+/// A JSON column can mix `GeoJSON` fragments, WKT strings and nulls.
+/// Preserve the normal vector cast and its diagnostics for text-only input.
+fn transform_geometry(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    if !vals.iter().flatten().any(|&v| doc.is_obj(v)) {
+        return transform_from_string(doc, vals, target, options);
+    }
+    let mut builder = StrBuilder::default();
+    let mut success = true;
+    for (row, &val) in vals.iter().enumerate() {
+        let Some(val) = val.filter(|&v| !doc.is_null(v)) else {
+            builder.push_null();
+            continue;
+        };
+        let converted = if doc.is_obj(val) {
+            super::geojson::from_geojson(doc, val)
+        } else if doc.is_str(val) {
+            roastedduck_types::geometry::from_text(doc.str(val))
+        } else {
+            Err(Error::invalid_input(format!(
+                "Unable to cast '{}' to GEOMETRY",
+                val_to_string(doc, val, Some(50))
+            )))
+        };
+        match converted {
+            Ok(bytes) => builder.push(&bytes),
+            Err(error) => {
+                builder.push_null();
+                options.fail(&mut success, row, || error.raw_message().to_string());
+            }
+        }
+    }
+    Ok((builder.finish(target)?, success))
+}
+
 /// `TransformFromString`: strings cast to the target type.
 fn transform_from_string(
     doc: &Doc<'_>,
@@ -359,7 +453,10 @@ fn transform_from_string(
 ) -> Result<(Vector, bool)> {
     let (strings, mut success) = get_string_vector(doc, vals, target.id(), options)?;
     let mut params = CastParameters::try_cast();
-    let result = cast_vector(&options.casts, &strings, target, vals.len(), &mut params)?;
+    // `VectorOperations::DefaultTryCast`: the default casts, not the connection's (so a
+    // TIMESTAMPTZ(_NS) string without an offset is UTC and zone names are refused, as without
+    // ICU).
+    let result = cast_vector(&CastFunctionSet::new(), &strings, target, vals.len(), &mut params)?;
     if let Some(message) = params.take_error_message()
         && options.strict_cast
     {
@@ -449,19 +546,30 @@ fn struct_names(ty: &LogicalType) -> Vec<roastedduck_common::ByteString> {
 pub(crate) struct KeyMap<'n> {
     names: &'n [roastedduck_common::ByteString],
     map: Option<HashMap<&'n [u8], usize>>,
+    folded: Option<roastedduck_common::CaseInsensitiveMap<usize, roastedduck_common::ByteString>>,
     /// Whether the names are distinct, so that a guessed match is the first match.
     distinct: bool,
 }
 
 impl<'n> KeyMap<'n> {
-    pub(crate) fn new(names: &'n [roastedduck_common::ByteString]) -> Self {
+    pub(crate) fn new(names: &'n [roastedduck_common::ByteString], case_insensitive: bool) -> Self {
+        if case_insensitive {
+            let mut folded =
+                roastedduck_common::CaseInsensitiveMap::<usize, roastedduck_common::ByteString>::default();
+            for (index, name) in names.iter().enumerate() {
+                if !folded.contains_key(name) {
+                    folded.insert(name.clone(), index);
+                }
+            }
+            return Self { names, map: None, folded: Some(folded), distinct: false };
+        }
         let mut map = HashMap::with_capacity(names.len());
         for (index, name) in names.iter().enumerate() {
             map.entry(name.as_bytes()).or_insert(index);
         }
         let distinct = map.len() == names.len();
         let map = (names.len() > 8).then_some(map);
-        Self { names, map, distinct }
+        Self { names, map, distinct, folded: None }
     }
 
     /// [`Self::find`], trying column `hint` first: objects usually list their keys in the
@@ -481,6 +589,9 @@ impl<'n> KeyMap<'n> {
 
     #[inline]
     pub(crate) fn find(&self, key: &[u8]) -> Option<usize> {
+        if let Some(map) = &self.folded {
+            return map.get(key).copied();
+        }
         match &self.map {
             Some(map) => map.get(key).copied(),
             None => self.names.iter().position(|name| key_eq(name.as_bytes(), key)),
@@ -500,7 +611,7 @@ pub(crate) fn transform_object(
 ) -> Result<(Vec<Vector>, bool)> {
     let count = objects.len();
     let column_count = names.len();
-    let key_map = KeyMap::new(names);
+    let key_map = KeyMap::new(names, options.case_insensitive_keys);
     let mut nested: Vec<Vec<Option<ValId>>> = vec![vec![None; count]; column_count];
     let mut found = vec![false; column_count];
     let mut success = true;
@@ -616,6 +727,69 @@ fn transform_struct(
         if is_null(doc, obj) {
             result.set_null(row);
         }
+    }
+    Ok((result, success))
+}
+
+/// `TransformArrayToTuple`: a TUPLE is a JSON array read positionally; missing elements are
+/// NULL, extra elements are ignored.
+fn transform_tuple(
+    doc: &Doc<'_>,
+    arrays: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
+    let count = arrays.len();
+    let members: Vec<LogicalType> = target
+        .struct_children()
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, ty)| ty.clone())
+        .collect();
+    let mut success = true;
+    let mut nulls = Vec::new();
+    // `member_vals[member][row]`.
+    let mut member_vals: Vec<Vec<Option<ValId>>> = vec![vec![None; count]; members.len()];
+    for (i, &arr) in arrays.iter().enumerate() {
+        let Some(arr) = arr.filter(|&arr| !doc.is_null(arr)) else {
+            nulls.push(i);
+            continue;
+        };
+        if !doc.is_arr(arr) {
+            nulls.push(i);
+            options.fail(&mut success, i, || {
+                format!(
+                    "Expected ARRAY, but got {}: {}",
+                    val_type_to_string(doc, arr),
+                    val_to_string(doc, arr, Some(50))
+                )
+            });
+            continue;
+        }
+        for (member, val) in doc.arr_iter(arr).take(members.len()).enumerate() {
+            member_vals[member][i] = Some(val);
+        }
+    }
+    let mut result = Vector::flat(target.clone(), count.max(1));
+    let mut children = Vec::with_capacity(members.len());
+    for (member_type, vals) in members.iter().zip(&member_vals) {
+        let (child, child_ok) = transform(doc, vals, member_type, options)?;
+        success &= child_ok;
+        children.push(child);
+    }
+    if let Some(slots) = result.struct_children_mut() {
+        for (slot, child) in slots.iter_mut().zip(children) {
+            *slot = child;
+        }
+    }
+    for row in nulls {
+        result.set_null(row);
+    }
+    if !options.delay_error && !success {
+        return Err(Error::new_bytes(
+            roastedduck_common::ErrorKind::InvalidInput,
+            options.error_message.clone(),
+        ));
     }
     Ok((result, success))
 }
@@ -800,16 +974,25 @@ fn transform_map(
         entries[i] = ListEntry::new(offset, keys.len() - offset);
     }
     let (key_vector, keys_ok) = transform(doc, &keys, &key_type, options)?;
-    if !keys_ok {
-        let mut message = options.error_message.clone();
-        message.extend_from_slice(b". Cannot default to NULL, because map keys cannot be NULL");
-        return Err(Error::new_bytes(
-            roastedduck_common::ErrorKind::Conversion,
-            message,
-        ));
-    }
+    success &= keys_ok;
     let (value_vector, values_ok) = transform(doc, &values, &value_type, options)?;
     success &= values_ok;
+    // Validate *converted* keys. Distinct text keys can map to the same
+    // integer. For a failed cast invalidate only the containing map row.
+    let mut seen = std::collections::HashSet::new();
+    for (row, entry) in entries.iter().enumerate() {
+        seen.clear();
+        for i in entry.range() {
+            let reason = if key_vector.is_null(i) {
+                "Map keys can not be NULL"
+            } else if !seen.insert(key_vector.get_value(i)) {
+                "Map keys must be unique"
+            } else {continue};
+            nulls.push(row);
+            options.fail(&mut success, row, || reason.to_owned());
+            break;
+        }
+    }
     let entry_type = LogicalType::struct_type(vec![
         ("key".to_owned().into(), key_type),
         ("value".to_owned().into(), value_type),
@@ -928,6 +1111,16 @@ pub(crate) fn transform(
     target: &LogicalType,
     options: &mut TransformOptions,
 ) -> Result<(Vector, bool)> {
+    // A nested target recurses once per level: on a stack that grows where it runs low.
+    roastedduck_common::stack::grow(|| transform_level(doc, vals, target, options))
+}
+
+fn transform_level(
+    doc: &Doc<'_>,
+    vals: &Vals,
+    target: &LogicalType,
+    options: &mut TransformOptions,
+) -> Result<(Vector, bool)> {
     use LogicalTypeId as L;
     let count = vals.len();
     if matches!(target.id(), L::Timestamp | L::Date)
@@ -960,7 +1153,7 @@ pub(crate) fn transform(
             transform_scalar(doc, vals, target, options, "Failed to cast value to numerical")
         }
         L::Decimal => transform_scalar(doc, vals, target, options, "Failed to cast value to decimal"),
-        L::AggregateState
+        L::LegacyAggregateState
         | L::Enum
         | L::Date
         | L::Interval
@@ -969,13 +1162,17 @@ pub(crate) fn transform(
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec
         | L::Uuid
-        | L::Geometry => transform_from_string(doc, vals, target, options),
-        L::Varchar | L::Blob => Ok((transform_to_string(doc, vals, target, options)?, true)),
+        => transform_from_string(doc, vals, target, options),
+        L::Geometry => transform_geometry(doc, vals, target, options),
+        L::Varchar => Ok((transform_to_string(doc, vals, target, options)?, true)),
+        L::Blob => transform_to_blob(doc, vals, target, options),
         L::Struct => transform_struct(doc, vals, target, options),
+        L::Tuple => transform_tuple(doc, vals, target, options),
         L::List => transform_list(doc, vals, target, options),
         L::Map => transform_map(doc, vals, target, options),
         L::Union => transform_union(doc, vals, target, options),
@@ -1152,8 +1349,17 @@ pub(crate) fn string_to_logical_type(
     }
 }
 
-/// `StructureStringToType`: the type described by a JSON structure.
+/// `StructureStringToType`: the type described by a JSON structure, a level of it at a
+/// time on a stack that grows where it runs low.
 fn structure_string_to_type(
+    doc: &Doc<'_>,
+    val: ValId,
+    context: Option<&roastedduck_planner::ClientContext>,
+) -> Result<LogicalType> {
+    roastedduck_common::stack::grow(|| structure_string_to_type_level(doc, val, context))
+}
+
+fn structure_string_to_type_level(
     doc: &Doc<'_>,
     val: ValId,
     context: Option<&roastedduck_planner::ClientContext>,
@@ -1171,7 +1377,10 @@ fn structure_string_to_type(
             let mut children = Vec::new();
             for (key, value) in doc.obj_iter(val) {
                 let name = String::from_utf8_lossy(doc.str(key)).into_owned();
-                if !names.insert(name.clone()) {
+                if name.is_empty() {
+                    return Err(Error::binder("Empty key in object in JSON structure"));
+                }
+                if !names.insert(name.to_ascii_lowercase()) {
                     return Err(Error::invalid_input(roastedduck_common::byte_format!(
                         "Duplicate keys in object in JSON structure: {}",
                         val_to_string(doc, value, None)
@@ -1197,16 +1406,7 @@ fn transform_bind(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    if input
-        .argument_types
-        .get(1)
-        .is_some_and(|ty| ty.id() == LogicalTypeId::Unknown)
-    {
-        return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-    }
-    let Some(Some(structure)) = input.constants.get(1) else {
-        return Err(Error::binder("JSON structure must be a constant!"));
-    };
+    let structure = input.required_constant(&function.name, 1, "structure")?;
     let context = bind_context(input);
     if structure.is_null()
         || input
@@ -1310,12 +1510,12 @@ fn transform_set(name: &str, strict: bool) -> ScalarFunctionSet {
 
 /// `JSONFunctions::GetTransformFunction`.
 pub(crate) fn transform_function() -> ScalarFunctionSet {
-    transform_set("json_transform", false)
+    transform_set("json_transform", false).fallible()
 }
 
 /// `JSONFunctions::GetTransformStrictFunction`.
 pub(crate) fn transform_strict_function() -> ScalarFunctionSet {
-    transform_set("json_transform_strict", true)
+    transform_set("json_transform_strict", true).fallible()
 }
 
 /// `JSONToAnyCast`: JSON to any type, strict, with errors through the cast parameters.

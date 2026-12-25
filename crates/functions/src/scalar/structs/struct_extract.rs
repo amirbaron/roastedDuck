@@ -10,15 +10,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId};
 use crate::scalar::nested::struct_field;
 use crate::values::as_bigint;
 
-/// The extracted field (DuckDB's `StructExtractBindData`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FieldIndex(pub(crate) usize);
-
-impl FunctionData for FieldIndex {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
+pub(crate) use roastedduck_function::StructExtractBindData as FieldIndex;
 
 /// The field types of a STRUCT argument, with DuckDB's checks.
 fn struct_children<'a>(input: &'a BindInput<'_>) -> Result<&'a [(ByteString, LogicalType)]> {
@@ -26,9 +18,14 @@ fn struct_children<'a>(input: &'a BindInput<'_>) -> Result<&'a [(ByteString, Log
     if ty.id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
+    if !ty.is_struct() {
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "struct_extract can only be used on a STRUCT, not on {ty}"
+        )));
+    }
     let children = ty.struct_children().unwrap_or_default();
     if children.is_empty() {
-        return Err(Error::internal("Can't extract something from an empty struct"));
+        return Err(Error::binder("Can't extract something from an empty struct"));
     }
     Ok(children)
 }
@@ -45,21 +42,11 @@ fn bind_key(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Opti
     if input.argument_types[1].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
-    let key = match &input.constants[1] {
-        Some(value) if input.argument_types[1].id() == LogicalTypeId::Varchar => value,
-        _ => {
-            return Err(Error::binder(
-                "Key name for struct_extract needs to be a constant string",
-            ));
-        }
-    };
-    let key = key.as_bytes().unwrap_or_default();
+    let key = input.required_constant("struct_extract", 1, "entry")?;
+    let key = ByteString::from(key.as_bytes().unwrap_or_default());
     if key.is_empty() {
-        return Err(Error::binder(
-            "Key name for struct_extract needs to be neither NULL nor empty",
-        ));
+        return Err(Error::binder("Key name for struct_extract must not be empty"));
     }
-    let key = ByteString::from(key.to_ascii_lowercase());
     let Some(index) = children
         .iter()
         .position(|(name, _)| name.eq_ignore_ascii_case(&key))
@@ -89,11 +76,7 @@ fn bind_index(
         if input.argument_types[1].id() == LogicalTypeId::Unknown {
             return Err(crate::parameter_not_resolved());
         }
-        let Some(key) = &input.constants[1] else {
-            return Err(Error::binder(
-                "Key index for struct_extract needs to be a constant value",
-            ));
-        };
+        let key = input.required_constant(&function.name, 1, "index")?;
         let index = as_bigint(key)?;
         if index <= 0 || index as u64 > children.len() as u64 {
             return Err(Error::binder(roastedduck_common::byte_format!(
@@ -131,6 +114,7 @@ fn extract(
         },
     )
     .with_bind(bind)
+    .resolving_types()
 }
 
 /// `struct_extract(struct, 'name')` under `name`.
@@ -138,9 +122,11 @@ pub(crate) fn key_extract(name: &str) -> ScalarFunction {
     extract(name, LogicalType::VARCHAR, bind_key)
 }
 
-/// `struct_extract(struct, index)` (unnamed structs) under `name`.
+/// `struct_extract(tuple, index)` under `name`.
 pub(crate) fn index_extract(name: &str) -> ScalarFunction {
-    extract(name, LogicalType::BIGINT, bind_index(true))
+    let mut function = extract(name, LogicalType::BIGINT, bind_index(true));
+    function.arguments[0] = LogicalType::simple(LogicalTypeId::Tuple);
+    function
 }
 
 /// The `struct_extract` set.

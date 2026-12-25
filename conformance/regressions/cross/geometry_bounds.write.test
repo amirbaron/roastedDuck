@@ -1,0 +1,29 @@
+# name: conformance/regressions/cross/geometry_bounds.write.test
+# description: Preserve partially unknown bounds and normalized WKB across storage engines.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/geometry_bounds.db' AS spatial_data (STORAGE_VERSION 'v2.0.0', ROW_GROUP_SIZE 2048)
+
+statement ok
+CREATE TABLE spatial_data.points AS SELECT i,
+    (CASE WHEN i = 7 THEN 'POINT(nan 5)' WHEN i = 4094 THEN 'POINT(4 nan)' ELSE 'POINT(1 1)' END)::GEOMETRY AS g
+FROM range(5000) r(i)
+
+statement ok
+CREATE TABLE spatial_data.binary_points AS SELECT raw::GEOMETRY AS g, raw
+FROM (VALUES
+    (from_hex('00000000013FF00000000000004000000000000000')),
+    (from_hex('0101000080000000000000F03F00000000000000400000000000000840')),
+    (NULL)
+) t(raw)
+
+statement ok
+CHECKPOINT spatial_data
+
+statement ok
+DETACH spatial_data

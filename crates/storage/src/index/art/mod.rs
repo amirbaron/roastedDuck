@@ -6,6 +6,7 @@
 //! in `Node7Leaf`/`Node15Leaf`/`Node256Leaf` nodes. All nodes are stored in DuckDB's byte
 //! layout (see [`node`]) in fixed-size allocators, so the index serializes as is.
 
+pub(crate) mod builder;
 mod iterator;
 mod key;
 mod leaf;
@@ -28,7 +29,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value};
 
 pub use iterator::{ArtIterator, RowIdSetOutput, ScanOutput, ScanResult};
 pub use key::{
-    ArtKey, ROW_ID_SIZE, create_key, decode_row_id, generate_keys, is_supported_key_type, row_id_key,
+    ArtKey, ArtKeys, ROW_ID_SIZE, create_key, decode_row_id, generate_keys, is_supported_key_type, row_id_key,
 };
 pub use node::{GateStatus, NType, Node, Slot};
 pub use storage::{ArtStorageInfo, read_legacy_index_storage};
@@ -52,6 +53,12 @@ pub trait IndexKeyExecutor: Send + Sync + fmt::Debug {
     fn execute(&self, table_chunk: &DataChunk) -> Result<DataChunk>;
     /// The display names of the key expressions (`Expression::GetName`).
     fn names(&self) -> &[roastedduck_common::ByteString];
+
+    /// The same expressions for another thread, if threads would wait for each other in
+    /// [`IndexKeyExecutor::execute`].
+    fn for_thread(&self) -> Option<Arc<dyn IndexKeyExecutor>> {
+        None
+    }
 
     /// Internal planner expression matching, with references normalized to physical
     /// table columns. Storage does not depend on planner expression types.
@@ -78,6 +85,18 @@ pub enum IndexKeyExpressions {
     Custom(Arc<dyn IndexKeyExecutor>),
 }
 
+impl IndexKeyExpressions {
+    /// The expressions for another thread that computes keys at the same time.
+    pub(crate) fn for_thread(&self) -> Self {
+        match self {
+            Self::Columns(names) => Self::Columns(names.clone()),
+            Self::Custom(executor) => {
+                Self::Custom(executor.for_thread().unwrap_or_else(|| Arc::clone(executor)))
+            }
+        }
+    }
+}
+
 /// The outcome of inserting one key (`ARTConflictType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConflictType {
@@ -86,7 +105,13 @@ pub(crate) enum ConflictType {
 }
 
 /// The storage version from which GEOMETRY keys use their new representation.
-const GEOMETRY_KEY_STORAGE_VERSION: u64 = 7;
+const GEOMETRY_KEY_STORAGE_VERSION: u64 = roastedduck_serde::StorageVersion::V1_5_0.raw();
+
+/// `sizeof(Node256Leaf)`: the count and a mask of 256 bits (storage version v2.0.0).
+pub(crate) const NODE256_LEAF_COMPACT_SIZE: usize = 40;
+/// The persisted layout of older versions, with a mask of 2048 bits
+/// (`LegacyNode256Leaf`).
+pub(crate) const NODE256_LEAF_LEGACY_SIZE: usize = 264;
 
 /// An adaptive radix tree index.
 #[derive(Debug)]
@@ -106,6 +131,9 @@ pub struct Art {
     /// Unloaded buffers already use the deprecated layout; only resident nodes
     /// can require conversion before writing that same layout again.
     persisted_deprecated_layout: bool,
+    /// The segment size of `Node256Leaf` nodes (`GetNode256LeafSegmentSize`): the compact
+    /// layout of storage version v2.0.0, or the legacy one with its oversized mask.
+    node256_leaf_size: usize,
 }
 
 impl Art {
@@ -141,9 +169,40 @@ impl Art {
             block_size,
             buffer_loader: None,
             persisted_deprecated_layout: false,
+            node256_leaf_size: NODE256_LEAF_LEGACY_SIZE,
         };
         art.init_allocators()?;
         Ok(art)
+    }
+
+    /// Chooses the `Node256Leaf` layout of a new index of a database with storage version
+    /// `storage_version` (`GetNode256LeafSegmentSize` without persisted allocators): the
+    /// compact one from v2.0.0 on, which older readers do not know.
+    pub fn use_layout_of(&mut self, storage_version: roastedduck_serde::StorageVersion) -> Result<()> {
+        let size = if storage_version >= roastedduck_serde::StorageVersion::V2_0_0 {
+            NODE256_LEAF_COMPACT_SIZE
+        } else {
+            NODE256_LEAF_LEGACY_SIZE
+        };
+        if size != self.node256_leaf_size {
+            if self.tree.has_metadata() {
+                return Err(Error::internal("changing the node layout of a non-empty index"));
+            }
+            self.node256_leaf_size = size;
+            self.init_allocators()?;
+        }
+        Ok(())
+    }
+
+    /// The `Node256Leaf` segment size of persisted allocators (`GetNode256LeafSegmentSize`).
+    pub(crate) fn persisted_node256_leaf_size(segment_size: u64) -> Result<usize> {
+        match usize::try_from(segment_size) {
+            Ok(size @ (NODE256_LEAF_COMPACT_SIZE | NODE256_LEAF_LEGACY_SIZE)) => Ok(size),
+            _ => Err(Error::serialization(format!(
+                "Invalid Node256Leaf segment size {segment_size} (expected {NODE256_LEAF_COMPACT_SIZE} or \
+                 {NODE256_LEAF_LEGACY_SIZE})"
+            ))),
+        }
     }
 
     /// An empty index with this one's definition, layout included (a copy after
@@ -163,6 +222,7 @@ impl Art {
             block_size: self.block_size,
             buffer_loader: self.buffer_loader.clone(),
             persisted_deprecated_layout: false,
+            node256_leaf_size: self.node256_leaf_size,
         };
         art.init_allocators()?;
         Ok(art)
@@ -193,7 +253,7 @@ impl Art {
             NType::Node256.segment_size(),
             NType::Node7Leaf.segment_size(),
             NType::Node15Leaf.segment_size(),
-            NType::Node256Leaf.segment_size(),
+            self.node256_leaf_size,
         ];
         for size in sizes {
             let mut allocator = FixedSizeAllocator::new(size, self.block_size, self.buffer_manager.clone())?;
@@ -223,6 +283,8 @@ impl Art {
             self.block_size,
         )?;
         art.storage_version = self.storage_version;
+        art.node256_leaf_size = self.node256_leaf_size;
+        art.init_allocators()?;
         if let Some(loader) = &self.buffer_loader {
             art.set_buffer_loader(Arc::clone(loader));
         }
@@ -285,6 +347,10 @@ impl Art {
 
     pub fn set_storage_version(&mut self, version: Option<u64>) {
         self.storage_version = version;
+    }
+
+    pub(crate) fn buffer_manager(&self) -> &BufferManager {
+        &self.buffer_manager
     }
 
     /// Whether the index holds no keys.
@@ -427,25 +493,39 @@ impl Art {
 
     /// Whether the index predates v1.5.0 (or does not know its version), when GEOMETRY
     /// keys were the spatial extension's representation.
-    fn has_legacy_geometry_keys(&self) -> bool {
+    pub(crate) fn has_legacy_geometry_keys(&self) -> bool {
         self.storage_version
             .is_none_or(|v| v < GEOMETRY_KEY_STORAGE_VERSION)
     }
 
-    /// `KeyInputNeedConversion`: GEOMETRY keys of old indexes are built from the legacy
-    /// representation.
-    fn key_input_needs_conversion(&self, chunk: &DataChunk) -> bool {
+    /// `ART::HasLegacyGeometryKeys`: whether the keys of a GEOMETRY column are in the
+    /// legacy representation, which keys built from column values cannot reproduce (so a
+    /// vacuum cannot remap the index's row ids).
+    pub fn has_legacy_geometry_key_types(&self) -> bool {
         self.has_legacy_geometry_keys()
-            && chunk
-                .columns()
+            && self
+                .key_types()
                 .iter()
-                .any(|column| column.logical_type().id() == roastedduck_types::LogicalTypeId::Geometry)
+                .any(|ty| ty.id() == roastedduck_types::LogicalTypeId::Geometry)
+    }
+
+    /// The size of every key, if it is the same for all.
+    pub(crate) fn fixed_key_size(&self) -> Option<usize> {
+        self.key_types.iter().map(key::fixed_key_size).sum()
+    }
+
+    fn generate_key_vectors(&self, key_chunk: &DataChunk) -> Result<ArtKeys> {
+        Self::keys_of(key_chunk, self.has_legacy_geometry_keys())
     }
 
     /// The keys of `key_chunk` (`GenerateKeyVectors`), its GEOMETRY columns converted to
-    /// the legacy representation when the index needs them (`ConvertKeyInput`).
-    fn generate_key_vectors(&self, key_chunk: &DataChunk) -> Result<Vec<Option<ArtKey>>> {
-        if !self.key_input_needs_conversion(key_chunk) {
+    /// the legacy representation if the index has it (`KeyInputNeedConversion` and
+    /// `ConvertKeyInput`).
+    pub(crate) fn keys_of(key_chunk: &DataChunk, legacy_geometry: bool) -> Result<ArtKeys> {
+        let mut columns = key_chunk.columns().iter();
+        if !legacy_geometry
+            || !columns.any(|column| column.logical_type().id() == roastedduck_types::LogicalTypeId::Geometry)
+        {
             return generate_keys(key_chunk);
         }
         let count = key_chunk.len();
@@ -514,7 +594,7 @@ impl Art {
     /// `ART::InsertKeys`.
     pub(crate) fn insert_keys(
         &mut self,
-        keys: &[Option<ArtKey>],
+        keys: &ArtKeys,
         row_ids: &[i64],
         delete_arts: &[&Self],
         mode: IndexAppendMode,
@@ -971,6 +1051,12 @@ impl IndexScanPredicate {
             );
         }
         match filter {
+            TableFilter::Expression(expression) => {
+                let (CompareOp::Equal, value) = expression.index_comparison()? else {
+                    return None;
+                };
+                Some(vec![Self::Single { op: CompareOp::Equal, value }])
+            }
             TableFilter::ConstantComparison { op, constant } if !constant.is_null() => match op {
                 CompareOp::Equal
                 | CompareOp::GreaterThan
@@ -1013,7 +1099,14 @@ fn extract_comparisons(
             extract_comparisons(&optional.child, comparisons, in_values)
         }
         // Bloom filters cannot find comparisons or IN filters, but do not prevent them.
-        TableFilter::Expression(expression) => expression.is_bloom_filter(),
+        TableFilter::Expression(expression) => {
+            if let Some(comparison) = expression.index_comparison() {
+                comparisons.push(comparison);
+                true
+            } else {
+                expression.is_bloom_filter()
+            }
+        }
         _ => false,
     }
 }

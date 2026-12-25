@@ -47,12 +47,21 @@ pub struct ColumnBindingReplacer {
 }
 
 impl ColumnBindingReplacer {
+    /// The same replacements, leaving the types of the expressions as they are.
+    #[must_use]
+    pub fn without_types(mut self) -> Self {
+        for replacement in &mut self.replacement_bindings {
+            replacement.new_type = None;
+        }
+        self
+    }
+
     /// Rewrites `op` and everything below it, children first.
     pub fn visit_operator(&self, op: &mut LogicalOperator) {
         for child in &mut op.children {
             self.visit_operator(child);
         }
-        op.for_each_expression_mut(|expression| self.visit_expression(expression));
+        self.visit_operator_expressions(op);
     }
 
     /// Rewrites `op` and everything below it, children first, except the subtree of the
@@ -65,7 +74,29 @@ impl ColumnBindingReplacer {
         for child in &mut op.children {
             self.visit_operator_until(child, stop_operator);
         }
+        self.visit_operator_expressions(op);
+    }
+
+    /// Rewrites `op` itself, not what is below it.
+    pub fn visit_operator_expressions(&self, op: &mut LogicalOperator) {
+        self.replace_outputs(op);
         op.for_each_expression_mut(|expression| self.visit_expression(expression));
+    }
+
+    fn replace_outputs(&self, op: &mut LogicalOperator) {
+        // Source expressions are in the public view's own coordinate system.
+        // Only the output bindings belong to this plan.
+        if let roastedduck_planner::LogicalKind::SecureView(view) = &mut op.kind
+            && let Some(source) = &mut view.source
+        {
+            for (binding, _) in &mut source.outputs {
+                for change in &self.replacement_bindings {
+                    if *binding == change.old_binding {
+                        *binding = change.new_binding;
+                    }
+                }
+            }
+        }
     }
 
     /// Rewrites the column references in `expression`.

@@ -1,0 +1,72 @@
+# name: conformance/regressions/constant_fold_errors.test
+# description: The optimizer folds constant children of AND/OR, CASE and LIKE with
+#              TryEvaluateScalar: a child whose evaluation fails is left to execution, which may
+#              never evaluate it. roastedDuck folded them with EvaluateScalar and raised the
+#              child's error (review of M4 part 1, B4).
+# group: [regressions]
+
+query T
+SELECT (1 // 0 > 1) AND false;
+----
+false
+
+query T
+SELECT (1 // 0) IS NOT NULL OR true;
+----
+true
+
+query T
+SELECT (1 % 0 = 1) OR true;
+----
+true
+
+query T
+SELECT (1::DECIMAL(4,1) // 0 > 1) AND false;
+----
+false
+
+query T
+SELECT CAST('a' AS INT) > 1 AND false;
+----
+false
+
+query T
+SELECT false AND (1 // 0 > 1);
+----
+false
+
+query T
+SELECT (1 // 0 > 1) AND (x > 5) AND false FROM range(2) t(x);
+----
+false
+false
+
+query I
+SELECT x FROM (VALUES (1), (2)) t(x) WHERE x > 1 AND (1 // 0 > 1 OR true);
+----
+2
+
+query I
+SELECT * FROM range(3) t(x) WHERE (1 // 0 > 1) AND false;
+----
+
+# the error stays where execution evaluates the failing expression
+statement error
+SELECT CASE WHEN 1 // 0 > 1 THEN 'a' WHEN true THEN 'b' END;
+----
+Division by zero in expression (1 // 0)
+
+statement error
+SELECT CASE WHEN CAST('x' AS INT) = 1 THEN 1 ELSE 2 END;
+----
+Could not convert string 'x' to INT32
+
+statement error
+SELECT 'abc' LIKE CAST(1 // 0 AS VARCHAR);
+----
+Division by zero in expression (1 // 0)
+
+statement error
+SELECT * FROM range(3) t(x) WHERE CASE WHEN 1 // 0 > 1 THEN true ELSE x > 1 END;
+----
+Division by zero in expression (1 // 0)

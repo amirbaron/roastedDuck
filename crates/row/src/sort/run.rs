@@ -13,6 +13,7 @@ use super::key::{SortKey, dispatch_sort_key};
 use crate::collection::TupleDataCollection;
 use crate::format::ChunkFormat;
 use crate::row::RowPtr;
+use crate::segment::NewStates;
 use crate::state::{AppendState, ChunkState, PinProperties};
 
 /// The interrupt flag of a query, checked during long sorts.
@@ -171,8 +172,13 @@ impl SortedRun {
             }
             *size = if length > inline { length } else { 0 };
         }
-        self.key_data
-            .build(&mut state.pin_state, &mut state.chunk_state, 0, count)?;
+        self.key_data.build(
+            &mut state.pin_state,
+            &mut state.chunk_state,
+            0,
+            count,
+            NewStates::Empty,
+        )?;
         let payload_rows = match (&mut self.payload_data, payload) {
             (Some(payload_data), Some(formats)) => {
                 payload_data.append_formatted(&mut self.payload_append, formats, None, count)?;
@@ -305,7 +311,13 @@ impl SortedRun {
                     old_payload.find_heap_pointers(&mut payload_input, next);
                 }
                 append.chunk_state.heap_sizes[..next].copy_from_slice(&payload_input.heap_sizes[..next]);
-                payload.build(&mut append.pin_state, &mut append.chunk_state, 0, next)?;
+                payload.build(
+                    &mut append.pin_state,
+                    &mut append.chunk_state,
+                    0,
+                    next,
+                    NewStates::Empty,
+                )?;
                 payload.copy_rows(&append.chunk_state, &payload_input, None, next);
                 for i in 0..next {
                     let mut key = blocks.get(start + i);
@@ -322,7 +334,13 @@ impl SortedRun {
                     key_input.heap_sizes[i] = key.heap_size();
                 }
                 append.chunk_state.heap_sizes[..next].copy_from_slice(&key_input.heap_sizes[..next]);
-                keys.build(&mut append.pin_state, &mut append.chunk_state, 0, next)?;
+                keys.build(
+                    &mut append.pin_state,
+                    &mut append.chunk_state,
+                    0,
+                    next,
+                    NewStates::Empty,
+                )?;
                 keys.copy_rows(&append.chunk_state, &key_input, None, next);
             }
             start += next;
@@ -372,7 +390,13 @@ impl SortedRun {
                 }
                 let append = &mut self.payload_append;
                 append.chunk_state.heap_sizes[..count].copy_from_slice(&payload_input.heap_sizes[..count]);
-                payload.build(&mut append.pin_state, &mut append.chunk_state, 0, count)?;
+                payload.build(
+                    &mut append.pin_state,
+                    &mut append.chunk_state,
+                    0,
+                    count,
+                    NewStates::Empty,
+                )?;
                 payload.copy_rows(&append.chunk_state, &payload_input, None, count);
                 for (key, row) in batch.iter_mut().zip(&append.chunk_state.row_locations) {
                     key.set_payload(row.as_ptr());
@@ -383,8 +407,13 @@ impl SortedRun {
             }
             let append = &mut self.key_append;
             append.chunk_state.heap_sizes[..count].copy_from_slice(&key_input.heap_sizes[..count]);
-            self.key_data
-                .build(&mut append.pin_state, &mut append.chunk_state, 0, count)?;
+            self.key_data.build(
+                &mut append.pin_state,
+                &mut append.chunk_state,
+                0,
+                count,
+                NewStates::Empty,
+            )?;
             self.key_data
                 .copy_rows(&append.chunk_state, &key_input, None, count);
         }

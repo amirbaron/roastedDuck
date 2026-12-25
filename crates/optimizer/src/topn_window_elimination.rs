@@ -15,7 +15,6 @@ use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionClass, ExpressionKind, LogicalKind, LogicalOperator,
     LogicalOperatorType,
 };
-use roastedduck_storage::statistics::BaseStatistics;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
@@ -297,21 +296,22 @@ fn lhs_column_info(op: &LogicalOperator, column: usize) -> Result<LhsColumnInfo>
 }
 
 /// Rewrites the grouped Top-N windows of `plan` (DuckDB's `TopNWindowElimination::Optimize`).
-pub(crate) fn eliminate_topn_windows(
-    optimizer: &Optimizer,
-    plan: &mut LogicalOperator,
-    stats: &HashMap<ColumnBinding, BaseStatistics>,
-) -> Result<()> {
-    TopNWindowElimination { optimizer, stats }.optimize(plan)
+pub(crate) fn eliminate_topn_windows(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Result<bool> {
+    let mut pass = TopNWindowElimination {
+        optimizer,
+        used_late_materialization: false,
+    };
+    pass.optimize(plan)?;
+    Ok(pass.used_late_materialization)
 }
 
 struct TopNWindowElimination<'a> {
     optimizer: &'a Optimizer,
-    stats: &'a HashMap<ColumnBinding, BaseStatistics>,
+    used_late_materialization: bool,
 }
 
 impl TopNWindowElimination<'_> {
-    fn optimize(&self, op: &mut LogicalOperator) -> Result<()> {
+    fn optimize(&mut self, op: &mut LogicalOperator) -> Result<()> {
         let mut replacer = Replacer::default();
         self.optimize_internal(op, &mut replacer)?;
         if !replacer.replacer.replacement_bindings.is_empty() {
@@ -320,7 +320,7 @@ impl TopNWindowElimination<'_> {
         Ok(())
     }
 
-    fn optimize_internal(&self, op: &mut LogicalOperator, replacer: &mut Replacer) -> Result<()> {
+    fn optimize_internal(&mut self, op: &mut LogicalOperator, replacer: &mut Replacer) -> Result<()> {
         let Some(projection_depth) = can_optimize(op) else {
             // Look for the pattern further down.
             if op.children.len() > 1 {
@@ -342,10 +342,22 @@ impl TopNWindowElimination<'_> {
             }
             return Ok(());
         };
-        // A filter over projections over the window.
-        if op.types.len() != op.column_bindings().len() {
-            op.resolve_operator_types()?;
+        // A nested Top-N may replace the bindings referenced by both the
+        // outer window and its filter. Carry replacements to the owner
+        // before snapshotting the outer projection and aggregate payload.
+        let mut window = &mut op.children[0];
+        for _ in 0..projection_depth {
+            window = &mut window.children[0];
         }
+        let mut nested = Replacer::default();
+        if let Some(input) = window.children.first_mut() {
+            self.optimize_internal(input, &mut nested)?;
+        }
+        if !nested.replacer.replacement_bindings.is_empty() {
+            nested.visit_operator(op);
+            replacer.replacer.replacement_bindings.extend(nested.replacer.replacement_bindings);
+        }
+        op.resolve_operator_types()?;
         let topmost_bindings = op.column_bindings();
         let topmost_types = op.types.clone();
         let Some(mut new_bindings) = traverse_projection_bindings(op, &topmost_bindings, projection_depth)
@@ -375,7 +387,7 @@ impl TopNWindowElimination<'_> {
             window_index,
             &mut group_projection_indexes,
         )?;
-        let mut params = Self::extract_parameters(
+        let mut params = self.extract_parameters(
             &window,
             window_index,
             &filter_expression,
@@ -393,11 +405,7 @@ impl TopNWindowElimination<'_> {
             }
         }
         let used_late_materialization = late_mat_lhs.is_some();
-
-        // The window's input may hold more windows to rewrite.
-        if let Some(child) = window.children.first_mut() {
-            self.optimize(child)?;
-        }
+        self.used_late_materialization |= used_late_materialization;
 
         let mut new_op = self.create_aggregate_operator(window, aggregate_payload, &params)?;
         new_op = self.try_create_unnest_operator(new_op, &params)?;
@@ -474,6 +482,7 @@ impl TopNWindowElimination<'_> {
         };
         let BoundWindowExpression {
             partitions,
+            partition_stats,
             mut orders,
             ..
         } = *window_call;
@@ -503,14 +512,10 @@ impl TopNWindowElimination<'_> {
             // A constant group keeps the window's result for an empty input.
             groups.push(Expression::constant(Value::boolean(true)));
         }
-        // The group statistics allow a perfect hash aggregate.
-        let group_stats = groups
-            .iter()
-            .map(|group| match &group.kind {
-                ExpressionKind::ColumnRef(column) => self.stats.get(&column.binding).cloned(),
-                _ => None,
-            })
-            .collect();
+        // Perfect hashing needs the original partition ranges, including
+        // groups that a join above the window will later discard.
+        let mut group_stats = partition_stats;
+        group_stats.resize_with(groups.len(), || None);
         let child = window
             .children
             .pop()
@@ -777,6 +782,7 @@ impl TopNWindowElimination<'_> {
 
     /// DuckDB's `ExtractOptimizerParameters`.
     fn extract_parameters(
+        &self,
         window: &LogicalOperator,
         window_index: u64,
         filter_expression: &Expression,
@@ -813,7 +819,7 @@ impl TopNWindowElimination<'_> {
         } else {
             PayloadType::SingleColumn
         };
-        let nullability = NotNullExpressionAnalyzer::new(None);
+        let nullability = NotNullExpressionAnalyzer::new(None).with_context(self.optimizer.context());
         let mut can_be_null = !nullability.is_not_null(child, &order.expression);
         if !can_be_null
             && payload_type == PayloadType::SingleColumn
@@ -858,61 +864,47 @@ impl TopNWindowElimination<'_> {
             return Ok(None);
         }
 
-        let (mut row_id_index, rhs_table_index, rhs_projection_ids) = {
+        let mut row_id = {
             let LogicalKind::Get(rhs_get) = &mut descendant_mut(window_child, &path)?.kind else {
                 return Err(Error::internal("TopNWindowElimination: expected a scan"));
             };
-            (
-                get_or_insert_row_id(rhs_get),
-                rhs_get.table_index,
-                rhs_get.projection_ids.clone(),
-            )
+            ColumnBinding::new(rhs_get.table_index, get_or_insert_row_id(rhs_get))
         };
         // Project the row id up through the operators above the scan.
-        let mut last_table_index = rhs_table_index;
         for depth in (0..path.len()).rev() {
             let node = descendant_mut(window_child, &path[..depth])?;
-            match &mut node.kind {
+            let child = path[depth];
+            let map = match &mut node.kind {
                 LogicalKind::Projection { table_index } => {
-                    let table_index = *table_index;
                     node.expressions.push(Expression::column_ref(
                         ROW_ID_NAME,
                         LogicalType::BIGINT,
-                        ColumnBinding::new(last_table_index, row_id_index),
+                        row_id,
                         0,
                     ));
-                    row_id_index = node.expressions.len() as u64 - 1;
-                    last_table_index = table_index;
+                    row_id = ColumnBinding::new(*table_index, node.expressions.len() as u64 - 1);
+                    continue;
                 }
-                LogicalKind::Filter { projection_map } => {
-                    if !projection_map.is_empty() {
-                        // The row id's position in the scan's output.
-                        let mut schema_index = row_id_index;
-                        if last_table_index == rhs_table_index && !rhs_projection_ids.is_empty() {
-                            schema_index = rhs_projection_ids
-                                .iter()
-                                .position(|&id| id == row_id_index)
-                                .unwrap_or(rhs_projection_ids.len())
-                                as u64;
-                        }
-                        projection_map.push(schema_index);
-                    }
-                }
-                LogicalKind::ComparisonJoin(join) => {
-                    let projection_map = if path[depth] == 0 {
-                        &mut join.left_projection_map
-                    } else {
-                        &mut join.right_projection_map
-                    };
-                    // An empty map already projects every column, the row id included.
-                    if !projection_map.is_empty() {
-                        projection_map.push(row_id_index);
-                    }
-                }
+                LogicalKind::Filter { projection_map } => projection_map,
+                LogicalKind::ComparisonJoin(join) if child == 0 => &mut join.left_projection_map,
+                LogicalKind::ComparisonJoin(join) => &mut join.right_projection_map,
                 _ => {
                     return Err(Error::internal(
                         "Unsupported operator in late materialization right-hand side.",
                     ));
+                }
+            };
+            // Projection maps index the immediate child's output, which
+            // may omit filter columns or already contain the row id.
+            if !map.is_empty() {
+                let position = node.children[child]
+                    .column_bindings()
+                    .iter()
+                    .position(|binding| *binding == row_id)
+                    .ok_or_else(|| Error::internal("Missing row id in late materialization input"))?
+                    as u64;
+                if !map.contains(&position) {
+                    map.push(position);
                 }
             }
         }
@@ -920,7 +912,7 @@ impl TopNWindowElimination<'_> {
         *args = vec![Expression::column_ref(
             ROW_ID_NAME,
             LogicalType::BIGINT,
-            ColumnBinding::new(last_table_index, row_id_index),
+            row_id,
             0,
         )];
         Ok(Some(lhs))
@@ -1079,7 +1071,14 @@ fn can_optimize(op: &LogicalOperator) -> Option<usize> {
         let [reference] = references.as_slice() else {
             return None;
         };
-        references = referenced_bindings(child.expressions.get(reference.column_index as usize)?);
+        let projected = child.expressions.get(reference.column_index as usize)?;
+        // 2.0.1 (issue #27811): the filter has to name the window column itself. An expression
+        // that only mentions it, such as row_number + 10, is a different predicate, and
+        // following the inner reference would drop that expression.
+        if projected.expression_type != ExpressionType::BoundColumnRef {
+            return None;
+        }
+        references = referenced_bindings(projected);
         child = child.children.first()?;
         depth += 1;
     }
@@ -1110,6 +1109,11 @@ fn can_optimize(op: &LogicalOperator) -> Option<usize> {
         return None;
     }
     if first_expression.expression_type != ExpressionType::WindowRowNumber {
+        return None;
+    }
+    // Argument ordering ranks within the current frame. A grouped Top-N
+    // on the window's ORDER BY cannot reproduce that ranking.
+    if !first.arg_orders.is_empty() {
         return None;
     }
     let [order] = first.orders.as_slice() else {
@@ -1171,6 +1175,13 @@ fn generate_aggregate_payload(
     // The partitions' positions, to restore their order later.
     let mut group_bindings = HashMap::new();
     for (index, partition) in call.partitions.iter().enumerate() {
+        // A group can contain both signs of zero. Carry the original
+        // value with each ranked row, including nested floating fields.
+        if partition.return_type.contains_type(|ty| {
+            matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double)
+        }) {
+            continue;
+        }
         if let Some(&binding) = referenced_bindings(partition).first() {
             group_bindings.insert(binding, index);
         }
@@ -1244,21 +1255,32 @@ fn can_use_late_materialization(
         .first()
         .ok_or_else(|| Error::internal("TopNWindowElimination: window without input"))?;
     let mut path = Vec::new();
+    // The final projection can re-apply one ordinary cast to a base
+    // column. TRY_CAST, computed expressions and cast chains must retain
+    // their original evaluation, including across stacked projections.
+    let mut cast_seen = vec![false; projections.len()];
     // Walk down to a single table scan.
     while !op.children.is_empty() {
         match &op.kind {
             LogicalKind::Projection { table_index } => {
-                for projection in &mut projections {
+                for (projection, seen) in projections.iter_mut().zip(&mut cast_seen) {
                     if projection.table_index != *table_index {
                         return Ok(None);
                     }
                     let Some(expression) = op.expressions.get(projection.column_index as usize) else {
                         return Ok(None);
                     };
-                    let Some(binding) = single_binding(expression, true) else {
+                    let column = match &expression.kind {
+                        ExpressionKind::Cast(cast) if !cast.try_cast && !*seen => {
+                            *seen = true;
+                            &cast.child
+                        }
+                        _ => expression,
+                    };
+                    let Some(reference) = column.as_column_ref() else {
                         return Ok(None);
                     };
-                    *projection = binding;
+                    *projection = reference.binding;
                 }
                 path.push(0);
                 op = &op.children[0];
@@ -1364,10 +1386,16 @@ fn can_use_late_materialization(
     }
     // A projection restores the payload order if the scan's differs.
     let mut lhs_projections = Vec::new();
-    if projections
+    // A row ID selected as payload must also appear last as the join key.
+    let projects_row_id = get
+        .column_ids
         .iter()
-        .enumerate()
-        .any(|(index, projection)| projection.column_index != index as u64)
+        .any(roastedduck_types::ColumnIndex::is_row_id_column);
+    if projects_row_id
+        || projections
+            .iter()
+            .enumerate()
+            .any(|(index, projection)| projection.column_index != index as u64)
     {
         lhs_projections = projections
             .iter()

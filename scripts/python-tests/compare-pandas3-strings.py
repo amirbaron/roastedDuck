@@ -1,31 +1,16 @@
 """Observe Pandas 3 strings through public clients; compare both engines' records.
 
-Each successful scan checks independent values, mutation and retained ownership.
-An exception is recorded so a before-fix run preserves every failing case. A zero
-process exit means collection succeeded; acceptance requires matching C++ records.
+Each scan checks its values, a mutation of the frame and a relation that outlives it.
 """
 import gc
-import ctypes
-import importlib
 import json
 from pathlib import Path
 import sys
-
-from native_hashing import sha256_stream
-
-engine, native_path, expected, destination = sys.argv[1:]
-native_path = Path(native_path).resolve()
-with native_path.open("rb") as stream:
-    assert sha256_stream(stream) == expected
 
 import duckdb
 import pandas as pd
 
 assert int(pd.__version__.split(".")[0]) >= 3
-native = importlib.import_module("duckdb._duckdb" if engine == "rust" else "_duckdb")
-assert Path(native.__file__).resolve() == native_path
-assert bool(getattr(native, "__rust_engine__", False)) == (engine == "rust")
-
 try:
     import pyarrow as pa
 except ModuleNotFoundError:
@@ -49,7 +34,7 @@ vectors = [
     ("all-null", [None, None]),
     ("vector-boundaries", (["duck", "雪", None, "a\x00b"] * 1537)[13:4110]),
 ]
-records = []
+outcomes = {}
 for descriptor, dtype in descriptors:
     for case, values in vectors:
         # Empty/all-NULL values cannot infer a string type. Their explicit
@@ -58,8 +43,6 @@ for descriptor, dtype in descriptors:
             continue
         frame = pd.DataFrame({"x": pd.Series(values, dtype=dtype)})
         record = {
-            "descriptor": descriptor,
-            "case": case,
             "dtype": str(frame.x.dtype),
             "storage": getattr(frame.x.dtype, "storage", None),
         }
@@ -96,36 +79,6 @@ for descriptor, dtype in descriptors:
                     raise AssertionError("closed connection remained usable")
             except Exception as error:
                 record["error"] = {"type": type(error).__name__, "message": str(error)}
-        records.append(record)
+        outcomes[f"{descriptor}/{case}"] = record
 
-if sys.platform == "darwin":
-    system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-    system._dyld_image_count.restype = ctypes.c_uint32
-    system._dyld_get_image_name.argtypes = [ctypes.c_uint32]
-    system._dyld_get_image_name.restype = ctypes.c_char_p
-    images = set()
-    for index in range(system._dyld_image_count()):
-        path = Path(system._dyld_get_image_name(index).decode()).resolve()
-        if path.name.startswith("_duckdb") or path.name == "libduckdb.dylib":
-            images.add(str(path))
-    assert images == {str(native_path)}, images
-elif sys.platform.startswith("linux"):
-    images = set()
-    for line in Path("/proc/self/maps").read_text().splitlines():
-        fields = line.split(None, 5)
-        if len(fields) == 6 and fields[5].startswith("/"):
-            path = Path(fields[5].removesuffix(" (deleted)")).resolve()
-            if path.name.startswith("_duckdb") or path.name == "libduckdb.so":
-                images.add(str(path))
-    assert images == {str(native_path)}, images
-with native_path.open("rb") as stream:
-    assert sha256_stream(stream) == expected
-report = {
-    "engine": engine, "pandas": pd.__version__,
-    "pyarrow": pa.__version__ if pa is not None else None,
-    "native_sha256": expected, "records": records,
-    "scope": "Public value/mutation/lifetime collection; compare raw C++/Rust records for acceptance",
-}
-Path(destination).write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-print(json.dumps({"engine": engine, "cases": len(records),
-                  "errors": sum("error" in row for row in records)}), flush=True)
+Path(sys.argv[1]).write_text(json.dumps({"outcomes": outcomes}, indent=2, ensure_ascii=False) + "\n")

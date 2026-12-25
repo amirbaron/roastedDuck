@@ -12,15 +12,12 @@ use roastedduck_function::{
 use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Value, Vector};
 
 use crate::icu_dateadd::add;
-use crate::icu_datefunc::{TzCalendar, create_calendar_with_cutover, session_settings};
-use crate::icu4c::calendar::Calendar;
-use crate::icu4c::timezone::TimeZone;
+use crate::icu_datefunc::{BindData, TzCalendar};
 
 /// `ICUTableRange::ICURangeBindData`.
 #[derive(Debug)]
 struct IcuRangeBindData {
-    cal_setting: String,
-    calendar: Calendar,
+    data: BindData,
     cardinality: u64,
     /// The constant arguments, the input row of a call that is not lateral.
     inputs: Vec<Value>,
@@ -33,22 +30,24 @@ impl FunctionData for IcuRangeBindData {
 }
 
 impl IcuRangeBindData {
-    /// `ICURangeBindData(ClientContext &context, const vector<Value> &inputs)`: the calendar
-    /// keeps ICU's default Julian/Gregorian cutover.
-    fn new(client: &roastedduck_function::FunctionClient, inputs: &[Value]) -> Self {
-        let (tz_setting, cal_setting) = session_settings(client);
-        let calendar = create_calendar_with_cutover(TimeZone::create(&tz_setting), &cal_setting, false);
-        let mut result = Self {
-            cal_setting,
-            calendar,
-            cardinality: 0,
+    /// `ICURangeBindData(ClientContext &context, const vector<Value> &inputs)`.
+    fn new(client: &roastedduck_function::FunctionClient, inputs: &[Value]) -> Result<Self> {
+        Ok(Self {
+            data: BindData::from_client(client)?,
+            cardinality: Self::estimate_cardinality(inputs),
             inputs: inputs.to_vec(),
-        };
+        })
+    }
+
+    /// The number of steps between constant bounds, estimated in microseconds; 0 if it is not
+    /// known.
+    #[allow(clippy::cast_sign_loss, reason = "DuckDB converts the quotient to idx_t")]
+    fn estimate_cardinality(inputs: &[Value]) -> u64 {
         let mut bounds = [Timestamp(0); 2];
         let mut step = Interval::default();
         for (i, input) in inputs.iter().enumerate() {
             if input.is_null() {
-                return result;
+                return 0;
             }
             if i >= 2 {
                 step = input.as_interval().unwrap_or_default();
@@ -56,18 +55,13 @@ impl IcuRangeBindData {
                 bounds[i] = input.as_timestamp().unwrap_or_default();
             }
         }
-        // Estimate cardinality using micros.
         let Some(increment) = step.total_micros().filter(|&increment| increment != 0) else {
-            return result;
+            return 0;
         };
         let Some(delta) = bounds[1].0.checked_sub(bounds[0].0) else {
-            return result;
+            return 0;
         };
-        #[allow(clippy::cast_sign_loss, reason = "DuckDB converts the quotient to idx_t")]
-        {
-            result.cardinality = (delta / increment) as u64;
-        }
-        result
+        (delta.wrapping_div(increment)) as u64
     }
 }
 
@@ -97,9 +91,10 @@ impl IcuRangeLocalState {
         }
     }
 
-    /// `ICUTableRange::GenerateRangeDateTimeParameters`. Like DuckDB, an empty range
-    /// leaves `empty_range` set for the following rows.
+    /// `ICUTableRange::GenerateRangeDateTimeParameters`. Each lateral
+    /// input starts a new range, even when the previous range was empty.
     fn generate_parameters(&mut self, input: &DataChunk, row_id: usize, generate_series: bool) -> Result<()> {
+        self.empty_range = false;
         let values: Vec<Value> = input
             .columns()
             .iter()
@@ -162,7 +157,7 @@ fn table_range_function(
 + Clone {
     move |bind_data, scan_state, input, output| {
         let bind_data = range_bind_data(bind_data)?;
-        let mut calendar = TzCalendar::new(&bind_data.calendar, &bind_data.cal_setting);
+        let mut calendar = TzCalendar::new(&bind_data.data.calendar, &bind_data.data.cal_setting);
         let state = scan_state
             .local
             .get_or_insert_with(|| Box::new(IcuRangeLocalState::default()))
@@ -233,7 +228,7 @@ fn bind(generate_series: bool) -> impl Fn(&TableFunctionBindInput<'_>) -> Result
             .binder
             .and_then(|binder| binder.downcast_ref::<roastedduck_planner::ClientContext>())
             .ok_or_else(|| Error::internal("ICU range bound without a client context"))?;
-        let result = IcuRangeBindData::new(&context.function_client, input.inputs);
+        let result = IcuRangeBindData::new(&context.function_client, input.inputs)?;
         Ok(TableFunctionBindOutput {
             return_types: vec![LogicalType::TIMESTAMP_TZ],
             names: vec![

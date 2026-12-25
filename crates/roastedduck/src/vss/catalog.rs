@@ -1,19 +1,21 @@
-//! Actual HNSW catalog inspection and compaction.
+//! `PRAGMA hnsw_compact_index` and `pragma_hnsw_index_info()` (`hnsw_index_pragmas.cpp`).
 
 use std::any::Any;
 use std::sync::Arc;
 
-use roastedduck_catalog::{CatalogType, EntryKind};
+use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE, byte_format};
 use roastedduck_function::{
     FunctionClient, FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet,
 };
 use roastedduck_planner::ClientContext;
-use roastedduck_storage::index::hnsw::HnswIndex;
+use roastedduck_storage::index::hnsw::{HnswIndex, LevelStats, Metric, Stats};
+use roastedduck_storage::index::{IndexEntry, IndexId};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
-/// Resolve execution-time context rather than retaining a prepared statement's
-/// original transaction in its bind data.
+use super::target::{as_hnsw, bind_indexes};
+
+/// The context of the running statement: a prepared one keeps no transaction.
 pub(super) fn current_context(client: &FunctionClient) -> Result<Arc<ClientContext>> {
     client
         .transaction_context()
@@ -21,45 +23,56 @@ pub(super) fn current_context(client: &FunctionClient) -> Result<Arc<ClientConte
         .ok_or_else(|| Error::internal("VSS execution without an active transaction context"))
 }
 
-pub(crate) fn execute_compact(context: &ClientContext, parameters: &[Value]) -> Result<()> {
-    if parameters.len() != 1 {
+/// The HNSW index `index` of a table, loaded if it was not yet.
+fn find_index(
+    context: &Arc<ClientContext>,
+    table: &Arc<CatalogEntry>,
+    index: &CatalogEntry,
+) -> Result<Option<Arc<IndexEntry>>> {
+    let EntryKind::Table(contents) = &table.kind else {
+        return Err(Error::internal("an HNSW index of something that is not a table"));
+    };
+    let Some(storage) = &contents.storage else {
+        return Ok(None);
+    };
+    bind_indexes(context, table)?;
+    let found = storage.indexes().find_id(IndexId::Catalog(index.oid));
+    Ok(found.filter(|entry| as_hnsw(entry.lock().index.as_secondary()).is_some()))
+}
+
+pub(crate) fn execute_compact(context: &Arc<ClientContext>, parameters: &[Value]) -> Result<()> {
+    let [name] = parameters else {
         return Err(Error::binder("Expected one argument for hnsw_compact_index"));
-    }
-    if parameters[0].logical_type() != &LogicalType::VARCHAR {
+    };
+    if name.logical_type() != &LogicalType::VARCHAR {
         return Err(Error::binder("Expected a string argument for hnsw_compact_index"));
     }
-    let name = parameters[0].to_varchar()?;
+    let name = name.to_varchar()?;
     let (catalog, schema, index_name) = crate::sequence::parse_qualified_name(&name)?;
-    let (catalog, schema) = context.bind_schema_or_catalog(catalog, schema)?;
-    let found = context
+    let (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
+    let index = context
         .get_entry(&catalog, &schema, CatalogType::Index, &index_name, false)?
-        .ok_or_else(|| Error::internal("VSS index lookup returned no entry"))?;
-    let EntryKind::Index(index) = &found.entry.kind else {
-        return Err(Error::internal("VSS index lookup returned another entry type"));
+        .ok_or_else(|| Error::internal("index lookup returned no entry"))?;
+    let EntryKind::Index(definition) = &index.entry.kind else {
+        return Err(Error::internal("index lookup returned another type of entry"));
     };
     let table = context
         .get_entry(
-            &found.catalog,
-            &index.schema,
+            &index.catalog,
+            &definition.schema,
             CatalogType::Table,
-            &index.info.table,
+            &definition.info.table,
             false,
         )?
-        .ok_or_else(|| Error::internal("VSS index table lookup returned no entry"))?;
-    let EntryKind::Table(table) = &table.entry.kind else {
-        return Err(Error::internal("VSS index belongs to a non-table"));
-    };
-    if let Some(storage) = &table.storage
-        && let Some(entry) = storage.indexes().find(found.entry.name())
+        .ok_or_else(|| Error::internal("table lookup returned no entry"))?;
+    let entry = find_index(context, &table.entry, &index.entry)?
+        .ok_or_else(|| Error::binder(byte_format!("Index {name} not found")))?;
+    if let Some(index) = entry.lock().index.as_secondary_mut()
+        && let Some(hnsw) = index.as_any_mut().downcast_mut::<HnswIndex>()
     {
-        let mut state = entry.lock();
-        if let Some(index) = state.index.as_secondary_mut()
-            && index.as_any().is::<HnswIndex>()
-        {
-            return index.compact();
-        }
+        hnsw.compact();
     }
-    Err(Error::binder(byte_format!("Index {name} not found")))
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -76,81 +89,86 @@ impl FunctionData for InfoBindData {
 #[derive(Debug)]
 struct InfoRows(Vec<Vec<Value>>);
 
-fn info_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+fn info_rows(context: &Arc<ClientContext>) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for catalog in &context.catalogs {
+        if !context.start_transaction(catalog)? {
+            continue;
+        }
         for schema in catalog.schemas().scan(&context.transaction) {
             let Some(contents) = schema.as_schema() else {
                 continue;
             };
-            for entry in contents.indexes.scan(&context.transaction) {
-                let EntryKind::Index(definition) = &entry.kind else {
+            for index in contents.indexes.scan(&context.transaction) {
+                let EntryKind::Index(definition) = &index.kind else {
                     continue;
                 };
                 if !definition.info.index_type_name.eq_ignore_ascii_case("HNSW") {
                     continue;
                 }
+                let table = &definition.info.table;
                 let table = catalog
                     .get_entry(
                         &context.transaction,
                         CatalogType::Table,
                         &definition.schema,
-                        &definition.info.table,
+                        table,
                     )
-                    .ok_or_else(|| Error::internal("HNSW catalog entry has no table"))?;
-                let EntryKind::Table(table) = &table.kind else {
-                    return Err(Error::internal("HNSW catalog entry belongs to a non-table"));
+                    .ok_or_else(|| Error::internal("an HNSW index has no table"))?;
+                let entry = find_index(context, &table, &index)?
+                    .ok_or_else(|| Error::binder(byte_format!("Index {} not found", index.name())))?;
+                let (metric, dimensions, stats) = {
+                    let state = entry.lock();
+                    let hnsw = as_hnsw(state.index.as_secondary())
+                        .ok_or_else(|| Error::internal("an HNSW index changed its type"))?;
+                    (hnsw.metric(), hnsw.dimensions(), hnsw.stats())
                 };
-                let index = table
-                    .storage
-                    .as_ref()
-                    .and_then(|storage| storage.indexes().find(entry.name()))
-                    .ok_or_else(|| Error::binder(byte_format!("Index {} not found", entry.name())))?;
-                let state = index.lock();
-                let graph = state
-                    .index
-                    .as_secondary()
-                    .and_then(|index| index.as_any().downcast_ref::<HnswIndex>())
-                    .ok_or_else(|| Error::binder(byte_format!("Index {} not found", entry.name())))?;
-                let stats = graph.stats();
-                let level_type = LogicalType::struct_type(
-                    ["nodes", "edges", "max_edges", "allocated_bytes"]
-                        .into_iter()
-                        .map(|name| (name.into(), LogicalType::BIGINT))
-                        .collect(),
-                );
-                let levels = stats
-                    .levels_stats
-                    .iter()
-                    .map(|level| {
-                        Value::struct_value(vec![
-                            ("nodes".into(), Value::bigint(level.nodes as i64)),
-                            ("edges".into(), Value::bigint(level.edges as i64)),
-                            ("max_edges".into(), Value::bigint(level.max_edges as i64)),
-                            (
-                                "allocated_bytes".into(),
-                                Value::bigint(level.allocated_bytes as i64),
-                            ),
-                        ])
-                    })
-                    .collect();
-                rows.push(vec![
+                let mut row = vec![
                     Value::try_varchar(&catalog.name())?,
                     Value::try_varchar(schema.name())?,
-                    Value::try_varchar(entry.name())?,
-                    Value::try_varchar(&definition.info.table)?,
-                    Value::varchar(graph.metric()),
-                    Value::bigint(graph.dimensions() as i64),
-                    Value::bigint(graph.active_count() as i64),
-                    Value::bigint(stats.capacity as i64),
-                    Value::bigint(stats.approx_memory_usage as i64),
-                    Value::bigint(stats.levels as i64),
-                    Value::list(level_type, levels),
-                ]);
+                    Value::try_varchar(index.name())?,
+                    Value::try_varchar(table.name())?,
+                    Value::varchar(metric_name(metric)),
+                    Value::bigint(dimensions as i64),
+                ];
+                row.extend(graph_info(&stats));
+                rows.push(row);
             }
         }
     }
     Ok(rows)
+}
+
+const fn metric_name(metric: Metric) -> &'static str {
+    match metric {
+        Metric::L2Squared => "l2sq",
+        Metric::Cosine => "cosine",
+        Metric::InnerProduct => "ip",
+    }
+}
+
+fn graph_info(stats: &Stats) -> [Value; 5] {
+    let level = |level: &LevelStats| {
+        Value::struct_value(vec![
+            ("nodes".into(), Value::bigint(level.nodes as i64)),
+            ("edges".into(), Value::bigint(level.edges as i64)),
+            ("max_edges".into(), Value::bigint(level.max_edges as i64)),
+            (
+                "allocated_bytes".into(),
+                Value::bigint(level.allocated_bytes as i64),
+            ),
+        ])
+    };
+    [
+        Value::bigint(stats.count as i64),
+        Value::bigint(stats.capacity as i64),
+        Value::bigint(stats.memory_usage as i64),
+        Value::bigint(stats.max_level as i64),
+        Value::list(
+            super::metadata::level_type(),
+            stats.levels.iter().map(level).collect(),
+        ),
+    ]
 }
 
 pub(super) fn index_info_function() -> TableFunctionSet {
@@ -174,9 +192,7 @@ pub(super) fn index_info_function() -> TableFunctionSet {
                 .and_then(|data| data.as_any().downcast_ref::<InfoBindData>())
                 .ok_or_else(|| Error::internal("HNSW index info scan without bind data"))?;
             if state.local.is_none() {
-                state.local = Some(Box::new(InfoRows(info_rows(
-                    current_context(&data.client)?.as_ref(),
-                )?)));
+                state.local = Some(Box::new(InfoRows(info_rows(&current_context(&data.client)?)?)));
             }
             let rows = &state
                 .local

@@ -17,14 +17,14 @@ class EnvironmentAuditTests(unittest.TestCase):
         for platform in ["linux-amd64", "linux-arm64", "macos-arm64"]:
             q = self.root / ("qualification-" + platform) / "qualification"
             q.mkdir(parents=True)
-            cells = [{"abi": abi, "passed": True} for abi in ["cp310", "cp311", "cp312", "cp313", "cp314"]]
+            cells = [{"abi": abi, "passed": True} for abi in ["cp311", "cp312", "cp313", "cp314", "cp315"]]
             (q / "summary.json").write_text(json.dumps({"cells": cells}))
             for cell in cells:
                 for engine in ["cpp", "rust"]:
                     d = q / cell["abi"] / engine
                     d.mkdir(parents=True)
                     self.write(d, engine, "9.0.3")
-        self.sample = self.root / "qualification-linux-amd64/qualification/cp310/rust"
+        self.sample = self.root / "qualification-linux-amd64/qualification/cp311/rust"
 
     def write(self, directory, engine, pytest_version):
         packages = {"pytest": pytest_version, "duckdb" if engine == "cpp" else "roastedduck": "1.5.6"}

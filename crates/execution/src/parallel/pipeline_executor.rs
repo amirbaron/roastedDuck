@@ -10,10 +10,13 @@ use std::time::Instant;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
 
-use super::pipeline::{BATCH_INCREMENT, Pipeline, SharedState};
+use super::chunk_cache::ChunkCache;
+use super::cte_exchange::BatchCursor;
+use super::pipeline::{BATCH_INCREMENT, CachingMode, Pipeline, SharedState};
 use crate::operator::{
     ErasedOperator, ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalRef,
 };
+use crate::profiler::{OperatorProfiler, operator_key};
 use crate::{ExecutionContext, OperatorResult, SinkResult, SourceResult};
 
 /// How many chunks a partial execution processes before returning
@@ -27,7 +30,8 @@ pub(crate) enum PipelineExecuteResult {
     NotFinished,
     /// The pipeline is exhausted and the thread's sink state was combined.
     Finished,
-    /// The sink blocked (`INTERRUPTED`): call again once the task is rescheduled.
+    /// The source or the sink blocked (`INTERRUPTED`): call again once the task is
+    /// rescheduled.
     Interrupted,
 }
 
@@ -89,14 +93,6 @@ pub(crate) struct PipelineStates {
     pub no_output_possible: Vec<bool>,
 }
 
-/// The operators of a profiled pipeline.
-struct Profiling {
-    profiler: Arc<crate::QueryProfiler>,
-    source: usize,
-    operators: Vec<usize>,
-    sink: usize,
-}
-
 /// How far the operators holding rows back have been flushed
 /// (`TryFlushCachingOperators`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +113,9 @@ pub(crate) struct PipelineExecutor {
     pipeline: Arc<Pipeline>,
     states: PipelineStates,
     local_source_state: Box<dyn Any + Send>,
+    buffered_cursor: BatchCursor,
+    /// Per operator: the rows held back because they came in small chunks.
+    caches: Vec<Option<ChunkCache>>,
     /// Per operator.
     intermediate_states: Vec<Box<dyn Any + Send>>,
     /// Taken by the final combine.
@@ -142,7 +141,10 @@ pub(crate) struct PipelineExecutor {
     /// (`remaining_sink_chunk`).
     remaining_sink_chunk: bool,
     flush: FlushState,
-    profiling: Option<Profiling>,
+    /// What the thread measured of the source, the operators and the sink, in this order.
+    profiler: Option<OperatorProfiler>,
+    /// A producer task owns one local state of each synchronous consumer.
+    direct_consumers: Vec<PipelineExecutor>,
 }
 
 fn role<'a, T: ?Sized>(
@@ -197,30 +199,36 @@ impl PipelineExecutor {
         };
         chunks.push(output_chunk(&pipeline.source));
         let mut finished_processing_idx = None;
+        let caching = pipeline.caching_mode(&ctx.client);
+        let mut caches = Vec::with_capacity(pipeline.operators.len());
         for (index, op) in pipeline.operators.iter().enumerate() {
             let operator = role(op, |op| op.as_operator())?;
             intermediate_states.push(operator.local_operator_state(&ctx, states.operators[index].as_ref())?);
             chunks.push(output_chunk(op));
+            let cached = operator.combines_small_chunks() && !operator.requires_final_execute();
+            caches.push(match caching {
+                CachingMode::None => None,
+                _ if !cached => None,
+                mode => ChunkCache::new(op.types(), mode == CachingMode::Ordered),
+            });
             if states.no_output_possible[index] {
                 // A join already knows it produces nothing: skip the pipeline.
                 finished_processing_idx = Some(usize::MAX);
             }
         }
-        let profiling = ctx.profiler.clone().map(|profiler| Profiling {
-            profiler,
-            source: crate::profiler::operator_key(pipeline.source.as_ref()),
-            operators: pipeline
-                .operators
-                .iter()
-                .map(|op| crate::profiler::operator_key(op.as_ref()))
-                .collect(),
-            sink: crate::profiler::operator_key(pipeline.sink.as_ref()),
+        let profiler = ctx.profiler.clone().map(|profiler| {
+            let operators = std::iter::once(&pipeline.source)
+                .chain(&pipeline.operators)
+                .chain(std::iter::once(&pipeline.sink));
+            OperatorProfiler::new(profiler, operators.map(|op| operator_key(op.as_ref())))
         });
         Ok(Self {
             ctx,
             pipeline,
             states,
             local_source_state,
+            buffered_cursor: BatchCursor::default(),
+            caches,
             intermediate_states,
             local_sink_state: Some(local_sink_state),
             chunks,
@@ -232,8 +240,46 @@ impl PipelineExecutor {
             exhausted_source: false,
             remaining_sink_chunk: false,
             flush: FlushState::NotStarted,
-            profiling,
+            profiler,
+            direct_consumers: Vec::new(),
         })
+    }
+
+    pub fn add_consumer(&mut self, pipeline: Arc<Pipeline>, states: PipelineStates) -> Result<()> {
+        let mut ctx = self.ctx.clone();
+        ctx.partition_info = PartitionInfo::default();
+        self.direct_consumers.push(Self::new(ctx, pipeline, states)?);
+        Ok(())
+    }
+
+    /// Push the producer's chunk through our ordinary operator and sink
+    /// implementations, without fetching it from a materialized CTE scan.
+    fn consume(&mut self, chunk: &DataChunk) -> Result<SinkResult> {
+        if self.is_finished() {
+            return Ok(SinkResult::Finished);
+        }
+        // Only a single direct batch sink can block. Retry the saved output
+        // without evaluating the consumer projections a second time.
+        let start = if self.remaining_sink_chunk {
+            self.remaining_sink_chunk = false;
+            self.final_index()
+        } else {
+            let started = self.start_timer();
+            self.chunks[0].clone_from(chunk);
+            self.record(0, started);
+            0
+        };
+        match self.execute_push_internal(start, &mut ExecutionBudget::new(usize::MAX))? {
+            PushResult::NeedMoreInput => Ok(SinkResult::NeedMoreInput),
+            PushResult::Finished => Ok(SinkResult::Finished),
+            PushResult::Blocked if self.required_partition_info.batch_index => {
+                self.remaining_sink_chunk = true;
+                Ok(SinkResult::Blocked)
+            }
+            _ => Err(Error::internal(
+                "Direct CTE consumer did not consume its input synchronously",
+            )),
+        }
     }
 
     fn source(&self) -> Result<&dyn ErasedSource> {
@@ -254,19 +300,22 @@ impl PipelineExecutor {
     }
 
     fn start_timer(&self) -> Option<Instant> {
-        self.profiling.as_ref().map(|_| Instant::now())
+        self.profiler.as_ref().map(|_| Instant::now())
     }
 
-    /// Records a profiled call of the operator `key` selects, which produced
-    /// `chunks[output]` (`OperatorProfiler::EndOperator`; a sink produces no chunk).
-    fn record(&self, key: impl FnOnce(&Profiling) -> usize, output: Option<usize>, started: Option<Instant>) {
-        if let (Some(profiling), Some(started)) = (&self.profiling, started) {
-            let elapsed = started.elapsed();
-            let (rows, bytes) = output.map_or((0, 0), |index| {
-                let chunk = &self.chunks[index];
-                (chunk.len() as u64, chunk.allocation_size() as u64)
-            });
-            profiling.profiler.record(key(profiling), rows, elapsed, bytes);
+    /// Records a profiled call of the source (position 0) or an operator (its 1-based
+    /// position), which returned `chunks[position]`.
+    fn record(&mut self, position: usize, started: Option<Instant>) {
+        if let (Some(profiler), Some(started)) = (&mut self.profiler, started) {
+            profiler.record(position, started, Some(&self.chunks[position]));
+        }
+    }
+
+    /// Records a profiled call of the sink.
+    fn record_sink(&mut self, started: Option<Instant>) {
+        let position = self.final_index() + 1;
+        if let (Some(profiler), Some(started)) = (&mut self.profiler, started) {
+            profiler.record(position, started, None);
         }
     }
 
@@ -323,6 +372,15 @@ impl PipelineExecutor {
             } else {
                 self.chunks[0].reset();
                 let source_result = self.fetch_from_source()?;
+                if source_result == SourceResult::Blocked {
+                    if self.pipeline.buffered_input.is_some() && self.required_partition_info.batch_index {
+                        // A worker with no new claim must release the batch
+                        // it just drained before going to sleep.
+                        self.next_batch(true)?;
+                    }
+                    // `SOURCE INTERRUPT`: fetch again once the task is rescheduled.
+                    return Ok(PipelineExecuteResult::Interrupted);
+                }
                 if source_result == SourceResult::Finished {
                     self.exhausted_pipeline = true;
                     self.exhausted_source = true;
@@ -365,11 +423,9 @@ impl PipelineExecutor {
             FlushState::NotStarted => (self.finished_processing_idx.unwrap_or(0), true),
         };
         while index < self.pipeline.operators.len() {
-            if !self.operator(index)?.requires_final_execute() {
-                index += 1;
-                continue;
-            }
-            if !again && self.in_process_operators.is_empty() {
+            let cached = self.caches[index].as_ref().is_some_and(|cache| !cache.is_empty());
+            let holds_rows = cached || self.operator(index)?.requires_final_execute();
+            if self.in_process_operators.is_empty() && !(again && holds_rows) {
                 again = true;
                 index += 1;
                 continue;
@@ -380,7 +436,10 @@ impl PipelineExecutor {
                 let output = index + 1;
                 self.chunks[output].reset();
                 let started = self.start_timer();
-                again = {
+                again = if let Some(cache) = self.caches[index].as_mut().filter(|_| cached) {
+                    cache.flush(&mut self.chunks[output]);
+                    false
+                } else {
                     let operator = role(&self.pipeline.operators[index], |op| op.as_operator())?;
                     operator.final_execute(
                         &self.ctx,
@@ -389,7 +448,7 @@ impl PipelineExecutor {
                         self.intermediate_states[index].as_mut(),
                     )?
                 };
-                self.record(|p| p.operators[index], Some(output), started);
+                self.record(output, started);
             }
             self.flush = FlushState::Flushing {
                 operator: index,
@@ -401,7 +460,15 @@ impl PipelineExecutor {
                     self.remaining_sink_chunk = true;
                     return Ok(false);
                 }
-                PushResult::NeedMoreInput | PushResult::Finished => {}
+                PushResult::NeedMoreInput => {}
+                PushResult::Finished => {
+                    // What an operator holds is of no use once a later one is finished.
+                    let finished = self.finished_processing_idx.unwrap_or(index);
+                    if finished > index {
+                        index = finished;
+                        again = true;
+                    }
+                }
             }
         }
         self.flush = FlushState::Done;
@@ -414,26 +481,34 @@ impl PipelineExecutor {
         let max_batch_index = base + BATCH_INCREMENT - 1;
         let current = self.partition_info.batch_index;
         let mut partition_data = Vec::new();
-        let next = if !self.chunks[0].is_empty() {
-            let data = self.source()?.partition_data(
-                self.states.source.as_ref(),
-                self.local_source_state.as_ref(),
-                &self.required_partition_info,
-            )?;
-            let next = base + data.batch_index + 1;
-            if next >= max_batch_index {
-                return Err(Error::internal(format!(
-                    "Pipeline batch index - invalid batch index {} returned by source operator",
-                    data.batch_index
-                )));
-            }
-            partition_data = data.partition_data;
-            next
-        } else if have_more_output {
-            current
-        } else {
-            max_batch_index
-        };
+        let next =
+            if self.pipeline.buffered_input.is_some() && (have_more_output || !self.chunks[0].is_empty()) {
+                base + self.buffered_cursor.index
+            } else if !self.chunks[0].is_empty() {
+                let data = self.source()?.partition_data(
+                    self.states.source.as_ref(),
+                    self.local_source_state.as_ref(),
+                    &self.required_partition_info,
+                )?;
+                let next = base + data.batch_index + 1;
+                if next >= max_batch_index {
+                    return Err(Error::internal(format!(
+                        "Pipeline batch index - invalid batch index {} returned by source operator",
+                        data.batch_index
+                    )));
+                }
+                partition_data = data.partition_data;
+                next
+            } else if have_more_output {
+                current
+            } else {
+                max_batch_index
+            };
+        self.move_to_batch(next, partition_data)
+    }
+
+    fn move_to_batch(&mut self, next: u64, partition_data: Vec<roastedduck_types::Value>) -> Result<()> {
+        let current = self.partition_info.batch_index;
         if next == current {
             return Ok(());
         }
@@ -441,6 +516,11 @@ impl PipelineExecutor {
             return Err(Error::internal(format!(
                 "Pipeline batch index - gotten lower batch index {next} (down from previous batch index of {current})"
             )));
+        }
+        // An external reader can sit idle while another worker advances
+        // the minimum. Refresh it before flushing this worker's old batch.
+        if self.pipeline.external_input {
+            self.partition_info.min_batch_index = self.pipeline.minimum_batch_index();
         }
         self.partition_info.batch_index = next;
         self.partition_info.partition_data = partition_data;
@@ -457,6 +537,15 @@ impl PipelineExecutor {
             &self.partition_info,
         )?;
         self.partition_info.min_batch_index = self.pipeline.update_batch_index(current, next)?;
+        if let Some(exchange) = &self.pipeline.buffered_output {
+            exchange.advance(self.partition_info.min_batch_index);
+        }
+        for consumer in &mut self.direct_consumers {
+            if consumer.required_partition_info.batch_index {
+                let relative = next - self.pipeline.base_batch_index;
+                consumer.move_to_batch(consumer.pipeline.base_batch_index + relative, Vec::new())?;
+            }
+        }
         // The sink sees the batch of its input and the minimum (`partition_info` of the
         // local sink state).
         self.ctx.partition_info = self.partition_info.clone();
@@ -486,7 +575,35 @@ impl PipelineExecutor {
             }
             if !self.chunks[final_index].is_empty() {
                 let started = self.start_timer();
-                let sink_result = {
+                if let Some(exchange) = &self.pipeline.buffered_output {
+                    match exchange.send(
+                        &self.chunks[final_index],
+                        self.partition_info.batch_index,
+                        &self.ctx.interrupt_state,
+                    ) {
+                        SinkResult::Blocked => return Ok(PushResult::Blocked),
+                        SinkResult::Finished
+                            if self.direct_consumers.is_empty()
+                                && self.pipeline.materialized_consumers == 0 =>
+                        {
+                            self.pipeline.early_exit();
+                            self.finish_processing(None);
+                            return Ok(PushResult::Finished);
+                        }
+                        _ => {}
+                    }
+                }
+                for consumer in &mut self.direct_consumers {
+                    if consumer.consume(&self.chunks[final_index])? == SinkResult::Blocked {
+                        return Ok(PushResult::Blocked);
+                    }
+                }
+                let sink_result = if (!self.direct_consumers.is_empty()
+                    || self.pipeline.buffered_output.is_some())
+                    && self.pipeline.materialized_consumers == 0
+                {
+                    SinkResult::NeedMoreInput
+                } else {
                     let local = self
                         .local_sink_state
                         .as_mut()
@@ -498,7 +615,7 @@ impl PipelineExecutor {
                         local.as_mut(),
                     )?
                 };
-                self.record(|p| p.sink, None, started);
+                self.record_sink(started);
                 match sink_result {
                     SinkResult::Finished => {
                         self.finish_processing(None);
@@ -558,18 +675,28 @@ impl PipelineExecutor {
             }
             let operator_idx = current_idx - 1;
             let started = self.start_timer();
-            let result = {
+            let continuation = self.caches[operator_idx]
+                .as_mut()
+                .and_then(ChunkCache::take_continuation);
+            let result = if let Some((chunk, result)) = continuation {
+                self.chunks[current_idx] = chunk;
+                result
+            } else {
                 let (before, after) = self.chunks.split_at_mut(current_idx);
                 let operator = role(&self.pipeline.operators[operator_idx], |op| op.as_operator())?;
-                operator.execute(
+                let result = operator.execute(
                     &self.ctx,
                     &before[operator_idx],
                     &mut after[0],
                     self.states.operators[operator_idx].as_ref(),
                     self.intermediate_states[operator_idx].as_mut(),
-                )?
+                )?;
+                match &mut self.caches[operator_idx] {
+                    Some(cache) => cache.apply(&mut after[0], result)?,
+                    None => result,
+                }
             };
-            self.record(|p| p.operators[operator_idx], Some(current_idx), started);
+            self.record(current_idx, started);
             match result {
                 OperatorResult::HaveMoreOutput => self.in_process_operators.push(current_idx),
                 // Unlike DuckDB's operators, ours may emit their last rows together with
@@ -598,50 +725,103 @@ impl PipelineExecutor {
 
     /// Records what the source reports once the thread is done with it: parameters for
     /// `EXPLAIN ANALYZE` and what a table scan read (`FinalizeSourceProfiling`).
-    fn finalize_source_profiling(&self) -> Result<()> {
-        let Some(profiling) = &self.profiling else {
+    fn finalize_source_profiling(&mut self) -> Result<()> {
+        let Some(profiler) = &mut self.profiler else {
             return Ok(());
         };
         let source = role(&self.pipeline.source, |op| op.as_source())?;
         let params =
             source.extra_source_params(self.states.source.as_ref(), self.local_source_state.as_ref())?;
         if !params.is_empty() {
-            profiling.profiler.record_extra_info(profiling.source, params);
+            profiler.record_extra_info(0, params);
         }
-        // Our sources may return their last rows with `Finished`: when an operator
-        // finished the pipeline on those rows, DuckDB would not have asked the source
-        // again, so it does not count as exhausted.
-        let exhausted = self.exhausted_source && !self.is_finished();
-        if let Some(metrics) = source.scan_metrics(
-            self.states.source.as_ref(),
-            self.local_source_state.as_ref(),
-            exhausted,
-        )? {
-            profiling.profiler.record_scan(profiling.source, metrics);
+        if let Some(metrics) =
+            source.scan_metrics(self.states.source.as_ref(), self.local_source_state.as_ref())?
+        {
+            profiler.record_scan(0, metrics);
         }
         Ok(())
     }
 
     /// Fetches the next chunk from the source into `chunks[0]` (`FetchFromSource`).
     fn fetch_from_source(&mut self) -> Result<SourceResult> {
+        // A LIMIT in the reader can close an exchange before a later
+        // UNION arm or another worker of this arm starts pulling rows.
+        if self.direct_consumers.is_empty()
+            && self.pipeline.materialized_consumers == 0
+            && self
+                .pipeline
+                .buffered_output
+                .as_ref()
+                .is_some_and(|exchange| exchange.is_closed())
+        {
+            self.pipeline.early_exit();
+            return Ok(SourceResult::Finished);
+        }
         let started = self.start_timer();
-        let result = role(&self.pipeline.source, |op| op.as_source())?.get_data(
-            &self.ctx,
-            &mut self.chunks[0],
-            self.states.source.as_ref(),
-            self.local_source_state.as_mut(),
-        )?;
-        self.record(|p| p.source, Some(0), started);
+        let result = if let Some((exchange, index)) = &self.pipeline.buffered_input {
+            exchange.receive(
+                *index,
+                &mut self.buffered_cursor,
+                &mut self.chunks[0],
+                &self.ctx.interrupt_state,
+            )?
+        } else {
+            role(&self.pipeline.source, |op| op.as_source())?.get_data(
+                &self.ctx,
+                &mut self.chunks[0],
+                self.states.source.as_ref(),
+                self.local_source_state.as_mut(),
+            )?
+        };
+        self.record(0, started);
+        self.pipeline
+            .sample_progress(&self.states.source, &self.ctx.client, self.chunks[0].len())?;
         Ok(result)
     }
 
     /// Combines the thread's sink state into the global one (`PushFinalize`).
     fn push_finalize(&mut self) -> Result<()> {
+        if !self.exhausted_source && !self.pipeline.external_input {
+            self.pipeline.early_exit();
+        }
+        if self.required_partition_info.batch_index
+            && (self.exhausted_source
+                || self.pipeline.buffered_output.is_some()
+                || self.pipeline.buffered_input.is_some()
+                || !self.direct_consumers.is_empty())
+        {
+            // A source may report Finished together with its last nonempty
+            // chunk, or an early LIMIT may skip the next fetch altogether.
+            // The batches of others would wait for this one forever. With rows
+            // left in the source a worker may still start, at the lowest
+            // batch, so then this one stays where it is.
+            self.move_to_batch(self.pipeline.base_batch_index + BATCH_INCREMENT - 1, Vec::new())?;
+        }
+        if let Some((exchange, index)) = &self.pipeline.buffered_input {
+            exchange.close(*index);
+        }
+        if let Some(exchange) = &self.pipeline.buffered_output {
+            exchange.finish();
+        }
+        for mut consumer in std::mem::take(&mut self.direct_consumers) {
+            while !consumer.try_flush_caching_operators(&mut ExecutionBudget::new(usize::MAX))? {
+                if consumer.remaining_sink_chunk {
+                    return Err(Error::internal(
+                        "Direct CTE consumer did not take its last rows synchronously",
+                    ));
+                }
+            }
+            consumer.push_finalize()?;
+        }
         let local = self.local_sink_state.take().ok_or_else(|| {
             Error::internal("Calling PushFinalize on a pipeline that has been finalized already")
         })?;
         self.sink()?
             .combine(&self.ctx, self.states.sink.as_ref(), local)?;
-        self.finalize_source_profiling()
+        self.finalize_source_profiling()?;
+        // The measurements join the query's before the pipeline completes.
+        self.profiler = None;
+        Ok(())
     }
 }

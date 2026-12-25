@@ -4,18 +4,20 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
-use super::chunk_info::ScanOptions;
-use super::column_data::{ColumnData, ColumnDataType};
-use super::row_group::{DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
+use super::chunk_info::{InsertedScanType, ScanOptions, UpdateScanType};
+use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
+use super::row_group::{
+    ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord,
+};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
 use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFilterInfo, StorageIndex};
 use super::segment_tree::{SegmentNode, SegmentTree};
 use crate::checkpoint::pointers::PersistentCollectionData;
 use crate::data_table::TableIoManager;
-use crate::statistics::{BaseStatistics, DistinctStatistics};
+use crate::statistics::{BaseStatistics, DistinctStatistics, StatsMergeType};
 use crate::transaction::TransactionData;
 use crate::{MAX_ROW_ID, VECTOR_SIZE};
 
@@ -43,8 +45,9 @@ impl RowGroupSegmentTree {
     }
 }
 
-/// Whether appends start a new row group (DuckDB's `RowGroupAppendMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether appends start a new row group (DuckDB's `RowGroupAppendMode`), from the
+/// weakest request to the strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowGroupAppendMode {
     AppendToExisting,
     /// Start a new row group unless that hurts indexes.
@@ -79,6 +82,8 @@ pub struct TableStatistics {
     /// Per column, the distinct statistics, for types that keep them (DuckDB's
     /// `ColumnStatistics::distinct_stats`).
     pub distinct: Vec<Option<DistinctStatistics>>,
+    /// The table sample (`table_sample`), always empty.
+    pub sample: crate::statistics::TableSample,
 }
 
 impl TableStatistics {
@@ -86,6 +91,7 @@ impl TableStatistics {
         Self {
             columns: types.iter().cloned().map(BaseStatistics::create_empty).collect(),
             distinct: types.iter().map(empty_distinct).collect(),
+            sample: crate::statistics::TableSample::default(),
         }
     }
 
@@ -144,10 +150,18 @@ pub struct RowGroupCollection {
     io: Arc<TableIoManager>,
     types: Vec<LogicalType>,
     row_group_size: u64,
+    /// The rows of the row groups, deleted ones included.
     total_rows: AtomicU64,
+    /// The row id the next append gets, relative to the base row id (`next_row_id`). It
+    /// exceeds `total_rows` when checkpoints dropped deleted row groups: from storage
+    /// version v2.0.0 on, the row ids of the rows after them do not move (row-id gaps).
+    next_row_id: AtomicU64,
     /// The bytes of transient segments appends allocated, never reduced
     /// (`allocation_size`).
     allocation_size: AtomicU64,
+    /// Scans keep the tree they started with and walk it by position, so the rows at a
+    /// position never change: whatever drops or merges row groups installs a new tree
+    /// ([`Self::install_row_groups`]).
     row_groups: RwLock<Arc<RowGroupSegmentTree>>,
     stats: Mutex<TableStatistics>,
     append_mode: Mutex<RowGroupAppendMode>,
@@ -185,6 +199,7 @@ impl RowGroupCollection {
             types,
             row_group_size,
             total_rows: AtomicU64::new(0),
+            next_row_id: AtomicU64::new(0),
             allocation_size: AtomicU64::new(0),
             row_groups: RwLock::new(Arc::new(RowGroupSegmentTree::new(base_row_id))),
             stats: Mutex::new(stats),
@@ -205,11 +220,6 @@ impl RowGroupCollection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Sets the row count after a vacuum replaced the row groups.
-    pub fn set_total_rows(&self, total_rows: u64) {
-        self.total_rows.store(total_rows, Ordering::Release);
     }
 
     /// Records where the table data is on disk (`FinalizeCheckpoint`).
@@ -241,6 +251,12 @@ impl RowGroupCollection {
         self.total_rows.load(Ordering::Acquire)
     }
 
+    /// The row id the next append gets, relative to the base row id (`GetNextRowId`); at
+    /// least `total_rows`, more when the table has row-id gaps.
+    pub fn next_row_id(&self) -> u64 {
+        self.next_row_id.load(Ordering::Acquire)
+    }
+
     /// The bytes appends allocated for transient segments (`GetAllocationSize`).
     pub fn allocation_size(&self) -> u64 {
         self.allocation_size.load(Ordering::Acquire)
@@ -248,13 +264,21 @@ impl RowGroupCollection {
 
     /// The current row groups.
     /// Every segment of every column (DuckDB's `RowGroupCollection::GetColumnSegmentInfo`).
-    pub fn column_segment_info(&self) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
+    pub fn column_segment_info(
+        &self,
+        options: crate::table::column_data::ColumnSegmentInfoScanOptions,
+    ) -> Result<Vec<crate::table::column_data::ColumnSegmentInfo>> {
         let mut result = Vec::new();
         for (index, node) in self.row_groups().tree().nodes().iter().enumerate() {
             for column_index in 0..node.node.column_count() {
+                // `RowGroup::GetColumnSegmentInfo`: `loaded_segments_only` skips columns
+                // that are not loaded yet.
+                if options.loaded_segments_only && !node.node.column_object_exists(column_index) {
+                    continue;
+                }
                 let column = node.node.column(column_index)?;
                 let mut path = vec![column_index as u64];
-                column.column_segment_info(index as u64, &mut path, &mut result);
+                column.column_segment_info(index as u64, &mut path, &mut result, options)?;
             }
         }
         Ok(result)
@@ -264,8 +288,35 @@ impl RowGroupCollection {
         Arc::clone(&self.row_groups.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn set_row_groups(&self, row_groups: Arc<RowGroupSegmentTree>) {
-        *self.row_groups.write().unwrap_or_else(PoisonError::into_inner) = row_groups;
+    /// The row groups with the row id after their last row, which a scan starting now ends
+    /// at. Both are read together: the end of one tree would cut a scan of another short.
+    fn row_groups_and_end(&self) -> (Arc<RowGroupSegmentTree>, u64) {
+        let row_groups = self.row_groups.read().unwrap_or_else(PoisonError::into_inner);
+        let end = row_groups.base_row_id + self.next_row_id();
+        (Arc::clone(&row_groups), end)
+    }
+
+    /// Makes the collection consist of `nodes`, holding `total_rows` rows up to the row id
+    /// `next_row_id` relative to the base row id (`SetRowGroups`). Running scans keep the
+    /// row groups they started with. The caller holds off appends.
+    pub(crate) fn install_row_groups(
+        &self,
+        nodes: Vec<SegmentNode<RowGroup>>,
+        total_rows: u64,
+        next_row_id: u64,
+    ) {
+        debug_assert!(next_row_id >= total_rows);
+        let mut row_groups = self.row_groups.write().unwrap_or_else(PoisonError::into_inner);
+        self.total_rows.store(total_rows, Ordering::Release);
+        self.next_row_id.store(next_row_id, Ordering::Release);
+        let installed = RowGroupSegmentTree {
+            base_row_id: row_groups.base_row_id,
+            tree: SegmentTree::from(nodes),
+        };
+        let replaced = std::mem::replace(&mut *row_groups, Arc::new(installed));
+        drop(row_groups);
+        // Dropping the last handle frees every replaced row group: not under the lock.
+        drop(replaced);
     }
 
     pub fn row_group_count(&self) -> usize {
@@ -323,14 +374,18 @@ impl RowGroupCollection {
     }
 
     /// `SetRowGroupAppendMode`: `SuggestNew` becomes `RequireNew` when appends cannot
-    /// go to checkpointed row groups.
+    /// go to checkpointed row groups. A stronger request stays until a new row group
+    /// starts: a checkpoint that finishes suggests one while a commit may already require
+    /// one, and rows appended to a row group the checkpoint wrote would be missing from
+    /// the statistics it installs.
     pub fn set_append_mode(&self, mode: RowGroupAppendMode) {
         let mode = if mode == RowGroupAppendMode::SuggestNew && !self.can_append_to_checkpointed_row_group {
             RowGroupAppendMode::RequireNew
         } else {
             mode
         };
-        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        let mut current = self.append_mode.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = mode.max(*current);
     }
 
     fn append_mode(&self) -> RowGroupAppendMode {
@@ -345,24 +400,69 @@ impl RowGroupCollection {
             data_type_for(start_row),
         ));
         row_groups.tree.push(start_row, Arc::clone(&row_group));
-        self.set_append_mode(RowGroupAppendMode::AppendToExisting);
+        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) =
+            RowGroupAppendMode::AppendToExisting;
         SegmentNode {
             row_start: start_row,
             node: row_group,
         }
     }
 
-    /// Adds an existing row group at the end of the collection.
+    /// Adds an existing row group at the end of the collection, after the last row id.
     pub fn append_existing_row_group(&self, row_group: Arc<RowGroup>) {
+        let start = self.row_groups().base_row_id + self.next_row_id();
+        self.push_existing_row_group(row_group, start);
+    }
+
+    /// Adds an existing row group starting at row id `row_start` at the end of the
+    /// collection (`RowGroupSegmentTree::LoadSegment`, which places a checkpointed row
+    /// group at its stored `row_start`). Row ids between the previous row group and
+    /// `row_start` are a gap: no row has them.
+    pub fn append_existing_row_group_at(&self, row_group: Arc<RowGroup>, row_start: u64) -> Result<()> {
         let row_groups = self.row_groups();
-        let start = row_groups.base_row_id + self.total_rows();
-        self.total_rows.fetch_add(row_group.count(), Ordering::AcqRel);
+        let end = row_groups.base_row_id + self.next_row_id();
+        if row_start < end {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "corrupt database file - row group starting at row {row_start} overlaps the rows before it, \
+                     which end at row {end}"
+                ),
+            ));
+        }
+        self.push_existing_row_group(row_group, row_start);
+        Ok(())
+    }
+
+    fn push_existing_row_group(&self, row_group: Arc<RowGroup>, row_start: u64) {
+        let row_groups = self.row_groups();
+        let count = row_group.count();
+        self.total_rows.fetch_add(count, Ordering::AcqRel);
+        self.next_row_id
+            .store(row_start + count - row_groups.base_row_id, Ordering::Release);
         {
             let mut stats = self.stats();
             // Statistics of a whole row group are merged from its columns.
             let _ = row_group.merge_into_statistics(&mut stats.columns);
         }
-        row_groups.tree.push(start, row_group);
+        row_groups.tree.push(row_start, row_group);
+    }
+
+    /// Sets the row id the next append gets, read with a checkpoint (`next_row_id`): at
+    /// least the end of the last row group.
+    pub fn set_next_row_id(&self, next_row_id: u64) -> Result<()> {
+        let current = self.next_row_id();
+        if next_row_id < current {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "corrupt database file - next row id {next_row_id} is lower than the end of the last row \
+                     group {current}"
+                ),
+            ));
+        }
+        self.next_row_id.store(next_row_id, Ordering::Release);
+        Ok(())
     }
 
     // ----------------------------------------------------------------------------------
@@ -376,9 +476,10 @@ impl RowGroupCollection {
         column_ids: &[StorageIndex],
         filters: &mut ScanFilterInfo,
     ) -> Result<()> {
-        let row_groups = self.row_groups();
-        state.max_row = row_groups.base_row_id + self.total_rows();
+        let (row_groups, end) = self.row_groups_and_end();
+        state.max_row = end;
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         state.row_group = None;
         let mut position = 0;
         while let Some(node) = row_groups.tree.get(position) {
@@ -407,6 +508,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         state.max_row = end_row;
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
+        ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         let (position, node) = row_groups
             .tree
             .find(start_row)
@@ -490,16 +592,19 @@ impl RowGroupCollection {
         &self,
         state: &ParallelCollectionScanState,
         order: Option<(&RowGroupOrderOptions, TransactionData)>,
-    ) {
-        let row_groups = self.row_groups();
+    ) -> Result<()> {
+        let (row_groups, end) = self.row_groups_and_end();
         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.max_row = row_groups.base_row_id + self.total_rows();
+        inner.max_row = end;
         inner.order = order
-            .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction));
+            .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction))
+            .transpose()?;
         inner.row_groups = Some(row_groups);
         inner.next_row_group = 0;
+        inner.vector_index = 0;
         inner.batch_index = 0;
         inner.processed_rows = 0;
+        Ok(())
     }
 
     /// Hands the next row group of a parallel scan to `scan_state`; returns `false` when
@@ -511,8 +616,19 @@ impl RowGroupCollection {
         column_ids: &[StorageIndex],
         filters: &mut ScanFilterInfo,
     ) -> Result<bool> {
+        self.assign_parallel_scan(None, state, scan_state, column_ids, filters)
+    }
+
+    pub(crate) fn assign_parallel_scan(
+        &self,
+        numbering: Option<(TransactionData, &AtomicU64)>,
+        state: &ParallelCollectionScanState,
+        scan_state: &mut CollectionScanState,
+        column_ids: &[StorageIndex],
+        filters: &mut ScanFilterInfo,
+    ) -> Result<bool> {
         loop {
-            let (position, node, max_row, row_groups) = {
+            let (position, node, max_row, row_groups, vector_index) = {
                 let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
                 let Some(row_groups) = inner.row_groups.clone() else {
                     return Ok(false);
@@ -526,25 +642,57 @@ impl RowGroupCollection {
                     return Ok(false);
                 };
                 if node.node.count() == 0 || node.row_start >= inner.max_row {
-                    scan_state.batch_index = inner.batch_index;
-                    return Ok(false);
+                    // Empty, or appended after the scan began. In the order of the statistics
+                    // it can come before row groups that are still to be scanned.
+                    inner.next_row_group += 1;
+                    continue;
                 }
-                inner.next_row_group += 1;
-                inner.processed_rows += node.node.count();
+                let count = node.node.count();
+                let (vector_index, max_row) = if inner.verify_parallelism {
+                    // One vector per assignment.
+                    let vector_index = inner.vector_index;
+                    let end = (VECTOR_SIZE * (vector_index as u64 + 1)).min(count);
+                    inner.vector_index += 1;
+                    if inner.vector_index as u64 * VECTOR_SIZE >= count {
+                        inner.next_row_group += 1;
+                        inner.vector_index = 0;
+                    }
+                    inner.processed_rows += end - VECTOR_SIZE * vector_index as u64;
+                    (vector_index, node.row_start + end)
+                } else {
+                    inner.next_row_group += 1;
+                    inner.processed_rows += count;
+                    (0, node.row_end())
+                };
                 inner.batch_index += 1;
                 scan_state.batch_index = inner.batch_index;
-                let max_row = node.row_end().min(inner.max_row);
-                (position, node, max_row, row_groups)
+                let max_row = max_row.min(inner.max_row);
+                if let Some((transaction, counter)) = numbering {
+                    // Reserve in assignment order while holding the scan lock.
+                    // A worker may finish later than one handed a subsequent batch.
+                    let start = node.row_start + vector_index as u64 * VECTOR_SIZE;
+                    let count = node.node.visible_row_count(
+                        transaction,
+                        vector_index,
+                        max_row.saturating_sub(start),
+                    )?;
+                    scan_state.row_number_base = counter.fetch_add(count, Ordering::Relaxed);
+                }
+                (position, node, max_row, row_groups, vector_index)
             };
             scan_state.max_row = max_row;
             if scan_state.column_scans.is_empty() {
                 scan_state.column_scans =
                     RowGroup::column_scan_states(&self.types, column_ids, scan_state.casts.as_ref())?;
+                ColumnScanState::set_force_fetch_row_all(
+                    &mut scan_state.column_scans,
+                    scan_state.force_fetch_row,
+                );
             }
             scan_state.row_groups = Some(row_groups);
             if node
                 .node
-                .initialize_scan(scan_state, column_ids, filters, node.row_start, 0)?
+                .initialize_scan(scan_state, column_ids, filters, node.row_start, vector_index)?
             {
                 scan_state.row_group = Some((position, node));
                 return Ok(true);
@@ -568,24 +716,73 @@ impl RowGroupCollection {
     ) -> Result<()> {
         let row_groups = self.row_groups();
         let mut count = 0;
-        for &row_id in row_ids {
-            let Some((_, node)) = row_groups
+        // Rows that follow each other in a row group are read together.
+        let mut rows = Vec::with_capacity(row_ids.len().min(STANDARD_VECTOR_SIZE));
+        let mut remaining = row_ids;
+        while let Some(&first) = remaining.first() {
+            let Some(node) = row_groups
                 .tree
-                .index_of(row_id as u64)
-                .and_then(|index| row_groups.tree.get(index).map(|node| (index, node)))
+                .index_of(first as u64)
+                .and_then(|index| row_groups.tree.get(index))
             else {
+                remaining = &remaining[1..];
                 continue;
             };
-            let row = row_id as u64 - node.row_start;
-            if fetch_type == FetchType::Transactional && !node.node.fetch(transaction, row)? {
-                continue;
+            let range = node.row_start..node.row_start + node.node.count();
+            let length = remaining
+                .iter()
+                .take_while(|&&row_id| range.contains(&(row_id as u64)))
+                .count()
+                .max(1);
+            let (group, rest) = remaining.split_at(length);
+            remaining = rest;
+            rows.clear();
+            rows.extend(group.iter().map(|&row_id| row_id as u64 - node.row_start));
+            if fetch_type == FetchType::Transactional {
+                node.node.retain_visible(transaction, &mut rows)?;
             }
             node.node
-                .fetch_row(transaction, column_ids, row, node.row_start, result, count)?;
-            count += 1;
+                .fetch_rows(transaction, column_ids, &rows, node.row_start, result, count)?;
+            count += rows.len();
         }
         result.set_len(count);
         Ok(())
+    }
+
+    /// The rows `row_ids`, deleted or not, if they are a good part of one vector and in order: one
+    /// scan is then faster than a read for each of them.
+    pub(crate) fn fetch_part_of_vector(
+        &self,
+        columns: &[usize],
+        row_ids: &[i64],
+    ) -> Result<Option<DataChunk>> {
+        let (Some(&first), Some(&last)) = (row_ids.first(), row_ids.last()) else {
+            return Ok(None);
+        };
+        if row_ids.len() < STANDARD_VECTOR_SIZE / 8 || !row_ids.is_sorted_by(|row, next| row < next) {
+            return Ok(None);
+        }
+        let row_groups = self.row_groups();
+        let Some(node) = row_groups
+            .tree
+            .index_of(first as u64)
+            .and_then(|index| row_groups.tree.get(index))
+        else {
+            return Ok(None);
+        };
+        let (first, last) = (first as u64 - node.row_start, last as u64 - node.row_start);
+        let vector_index = first / VECTOR_SIZE;
+        if last / VECTOR_SIZE != vector_index || last >= node.node.count() {
+            return Ok(None);
+        }
+        let start = node.row_start + vector_index * VECTOR_SIZE;
+        let rows: Vec<u32> = row_ids.iter().map(|&row| (row as u64 - start) as u32).collect();
+        let rows = SelectionVector::new(rows);
+        let columns = columns
+            .iter()
+            .map(|&column| node.node.select_committed(column, vector_index as usize, &rows))
+            .collect::<Result<_>>()?;
+        Ok(Some(DataChunk::new(columns, row_ids.len())))
     }
 
     /// Positions of committed-deleted rows retained by an index-build snapshot.
@@ -601,7 +798,7 @@ impl RowGroupCollection {
                 .ok_or_else(|| Error::internal("index build row disappeared during delete classification"))?;
             if node
                 .node
-                .version_info()
+                .version_info()?
                 .is_some_and(|versions| versions.is_committed_deleted(row_id as u64 - node.row_start))
             {
                 deleted.push(position as u32);
@@ -631,28 +828,32 @@ impl RowGroupCollection {
         self.initialize_append_with_indexes(transaction, false)
     }
 
-    /// `InitializeAppend` of a table with indexes (`has_indexes`): `SuggestNew` is only
-    /// honored when a vacuum can compact the row groups later, which it cannot for tables
-    /// with indexes.
+    /// `InitializeAppend` of a table whose indexes keep its row ids fixed
+    /// (`indexes_keep_row_ids`, `VacuumIndexStrategy::KEEP_ROW_IDS`): `SuggestNew` is
+    /// only honored when a vacuum can compact the row groups later, which it cannot when
+    /// the indexes can neither be remapped nor rebuilt. The append starts at the next row
+    /// id, after any row-id gap.
     pub fn initialize_append_with_indexes(
         &self,
         transaction: TransactionData,
-        has_indexes: bool,
+        indexes_keep_row_ids: bool,
     ) -> Result<TableAppendState> {
         let row_groups = self.row_groups();
-        let total = self.total_rows();
+        let next_row_id = row_groups.base_row_id + self.next_row_id();
         let needs_new = match row_groups.tree.last() {
             None => true,
+            // A row group that does not end at the next row id cannot take the rows.
+            Some(last) if last.row_end() != next_row_id => true,
             Some(last) => match self.append_mode() {
                 RowGroupAppendMode::RequireNew => true,
-                RowGroupAppendMode::SuggestNew if !has_indexes => true,
+                RowGroupAppendMode::SuggestNew if !indexes_keep_row_ids => true,
                 RowGroupAppendMode::SuggestNew | RowGroupAppendMode::AppendToExisting => {
                     last.node.count() >= self.row_group_size
                 }
             },
         };
         let (position, current) = if needs_new {
-            let node = self.append_row_group(&row_groups, row_groups.base_row_id + total);
+            let node = self.append_row_group(&row_groups, next_row_id);
             (row_groups.tree.len() - 1, node)
         } else {
             let position = row_groups.tree.len() - 1;
@@ -663,7 +864,7 @@ impl RowGroupCollection {
             (position, node)
         };
         let row_group_append = current.node.initialize_append()?;
-        let row_start = row_groups.base_row_id + total;
+        let row_start = next_row_id;
         Ok(TableAppendState {
             row_groups,
             start_row_group: position,
@@ -703,10 +904,11 @@ impl RowGroupCollection {
                     )
                 };
                 let previous_allocation_size = state.current.node.allocation_size();
-                state
-                    .current
-                    .node
-                    .append(&mut state.row_group_append, &piece, append_count)?;
+                let append_stats =
+                    state
+                        .current
+                        .node
+                        .append(&mut state.row_group_append, &piece, append_count)?;
                 self.allocation_size.fetch_add(
                     state
                         .current
@@ -716,7 +918,9 @@ impl RowGroupCollection {
                     Ordering::AcqRel,
                 );
                 let mut stats = self.stats();
-                state.current.node.merge_into_statistics(&mut stats.columns)?;
+                for (column_stats, appended) in stats.columns.iter_mut().zip(&append_stats) {
+                    column_stats.merge(appended);
+                }
             }
             remaining -= append_count;
             offset += append_count;
@@ -731,6 +935,7 @@ impl RowGroupCollection {
             // it initializes the new ones: the full row group's segments are unpinned
             // before the new row group's are allocated.
             state.row_group_append.states.clear();
+            state.current.node.pass_transient_to(&node.node);
             state.row_group_append = node.node.initialize_append()?;
             state.current = node;
         }
@@ -756,7 +961,7 @@ impl RowGroupCollection {
 
     /// Publishes the appended rows with insert versions of the transaction
     /// (`FinalizeAppend`).
-    pub fn finalize_append(&self, transaction: TransactionData, state: &mut TableAppendState) {
+    pub fn finalize_append(&self, transaction: TransactionData, state: &mut TableAppendState) -> Result<()> {
         let mut remaining = state.total_append_count;
         let mut position = state.start_row_group;
         while remaining > 0 {
@@ -765,15 +970,18 @@ impl RowGroupCollection {
             };
             let append_count = remaining.min(self.row_group_size - node.node.count());
             node.node
-                .append_version_info(transaction, append_count, self.row_group_size);
+                .append_version_info(transaction, append_count, self.row_group_size)?;
             remaining -= append_count;
             position += 1;
         }
         self.total_rows
             .fetch_add(state.total_append_count, Ordering::AcqRel);
+        self.next_row_id
+            .fetch_add(state.total_append_count, Ordering::AcqRel);
         state.total_append_count = 0;
         let local = std::mem::take(&mut state.stats);
         self.stats().merge_distinct(&local);
+        Ok(())
     }
 
     /// Marks rows `row_start..row_start + count` as committed (`CommitAppend`).
@@ -813,15 +1021,35 @@ impl RowGroupCollection {
         }
     }
 
+    /// During a failed copy, column segments can extend past the published
+    /// count of the original tail. Later row groups have no published rows.
+    pub(crate) fn revert_failed_append(&self, start: u64) -> Result<()> {
+        let groups = self.row_groups();
+        if let Some(tail) = groups
+            .tree
+            .nodes()
+            .into_iter()
+            .rev()
+            .find(|node| node.row_start < start)
+            && tail.row_end() == start
+        {
+            tail.node.revert_append(tail.node.count())?;
+        }
+        self.revert_append(start)
+    }
+
     /// Removes every row at and after `new_end` (`RevertAppendInternal`).
     pub fn revert_append(&self, new_end: u64) -> Result<()> {
         let row_groups = self.row_groups();
         let nodes = row_groups.tree.nodes();
         let Some(last) = nodes.last() else { return Ok(()) };
-        if last.row_end() <= new_end {
+        // A failed append may leave an empty group starting at new_end.
+        if last.row_end() <= new_end && last.row_start < new_end {
             return Ok(());
         }
-        let reverted = RowGroupSegmentTree::new(row_groups.base_row_id);
+        let old_count = nodes.len();
+        let mut reverted = Vec::with_capacity(old_count);
+        let mut total_rows = 0;
         for node in nodes {
             if node.row_start >= new_end {
                 break;
@@ -829,11 +1057,16 @@ impl RowGroupCollection {
             if node.row_end() > new_end {
                 node.node.revert_append(new_end - node.row_start)?;
             }
-            reverted.tree.push(node.row_start, node.node);
+            total_rows += node.node.count();
+            reverted.push(node);
         }
-        self.set_row_groups(Arc::new(reverted));
-        self.total_rows
-            .store(new_end - row_groups.base_row_id, Ordering::Release);
+        if reverted.len() < old_count {
+            // The previous tail may be checkpointed. In particular, a
+            // shredded VARIANT or GEOMETRY cannot take direct appends.
+            self.set_append_mode(RowGroupAppendMode::SuggestNew);
+        }
+        // The rows before `new_end` stay, row-id gaps included.
+        self.install_row_groups(reverted, total_rows, new_end - row_groups.base_row_id);
         Ok(())
     }
 
@@ -841,7 +1074,8 @@ impl RowGroupCollection {
     /// collection (`MergeStorage`).
     pub fn merge_storage(&self, other: &Self) -> Result<()> {
         let row_groups = self.row_groups();
-        let mut index = row_groups.base_row_id + self.total_rows();
+        // The row groups go after the last row id, row-id gaps included.
+        let mut index = row_groups.base_row_id + self.next_row_id();
         let nodes = other.row_groups().tree.nodes();
         let is_persistent = nodes.last().is_some_and(|node| node.node.is_persistent());
         for node in nodes {
@@ -860,6 +1094,8 @@ impl RowGroupCollection {
             stats.merge_distinct(&other_stats);
         }
         self.total_rows.fetch_add(other.total_rows(), Ordering::AcqRel);
+        self.next_row_id
+            .store(index - row_groups.base_row_id, Ordering::Release);
         // Appends do not change a row group an optimistic write stored.
         if is_persistent {
             self.set_append_mode(RowGroupAppendMode::SuggestNew);
@@ -876,7 +1112,7 @@ impl RowGroupCollection {
         &self,
         other: &Self,
     ) -> Result<Option<(u64, u64, PersistentCollectionData)>> {
-        let start = self.row_groups().base_row_id + self.total_rows();
+        let start = self.row_groups().base_row_id + self.next_row_id();
         let mut index = start;
         let mut data = PersistentCollectionData::default();
         for node in other.row_groups().tree.nodes() {
@@ -956,14 +1192,15 @@ impl RowGroupCollection {
 
     /// Updates rows `ids` of columns `column_ids` to `updates` (`Update`). Appends
     /// undo records even on error, so the caller can register every partial write.
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         ids: &[i64],
         column_ids: &[usize],
         updates: &DataChunk,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         self.update_vectors(
             ids,
             updates,
@@ -978,14 +1215,15 @@ impl RowGroupCollection {
 
     /// Updates the sub-column at `column_path` of rows `ids` to `update`
     /// (`UpdateColumn`, used by WAL replay).
-    pub fn update_column(
+    pub fn update_column<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<crate::transaction::UpdateContext<'a>>,
         ids: &[i64],
         column_path: &[usize],
         update: &Vector,
         records: &mut Vec<UpdateRecord>,
     ) -> Result<()> {
+        let transaction = transaction.into();
         let updates = DataChunk::new(vec![update.clone()], ids.len());
         let top = column_path.first().copied().into_iter().collect::<Vec<_>>();
         self.update_vectors(
@@ -1047,10 +1285,12 @@ impl RowGroupCollection {
             apply(&node, &slice, &ids[start..position], records)?;
             let mut stats = self.stats();
             for &column in column_ids {
+                // The row group's statistics count values the table's already hold: the
+                // bounds widen, the totals become unknown until the next checkpoint.
                 if let (Some(target), Ok(column_stats)) =
                     (stats.columns.get_mut(column), node.node.column_statistics(column))
                 {
-                    target.merge(&column_stats);
+                    target.merge_with(&column_stats, StatsMergeType::ExpandBounds);
                 }
             }
         }
@@ -1058,7 +1298,7 @@ impl RowGroupCollection {
     }
 
     /// Rows whose delete is not committed, summed over row groups.
-    pub fn committed_row_count(&self) -> u64 {
+    pub fn committed_row_count(&self) -> Result<u64> {
         self.row_groups()
             .tree
             .nodes()
@@ -1076,6 +1316,7 @@ impl RowGroupCollection {
         let row_groups = self.row_groups();
         let result = Self::new(Arc::clone(&self.io), types, row_groups.base_row_id);
         result.total_rows.store(self.total_rows(), Ordering::Release);
+        result.next_row_id.store(self.next_row_id(), Ordering::Release);
         *result.stats() = stats;
         let mode = self.append_mode();
         if mode != RowGroupAppendMode::AppendToExisting || result.can_append_to_checkpointed_row_group {
@@ -1092,6 +1333,8 @@ impl RowGroupCollection {
         let mut stats = self.stats().clone();
         stats.columns.push(BaseStatistics::create_empty(ty.clone()));
         stats.distinct.push(empty_distinct(ty));
+        // `InitializeAddColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         let result = self.derived(types, stats);
         let target = result.row_groups();
         let column_index = self.types.len();
@@ -1108,12 +1351,17 @@ impl RowGroupCollection {
             while written < count {
                 let rows = (count - written).min(VECTOR_SIZE) as usize;
                 let values = default(rows)?;
+                // `RowGroup::AddColumn`: `UpdateDistinctStatistics` of the default values.
+                if let Some(Some(distinct)) = result.stats().distinct.get_mut(column_index) {
+                    distinct.update_sample(&values, rows)?;
+                }
                 column.append(&mut append, &values, rows)?;
                 written += rows as u64;
             }
-            let mut columns = node.node.columns()?;
-            columns.push(Arc::clone(&column));
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let mut sources: Vec<ColumnSource> =
+                (0..node.node.column_count()).map(ColumnSource::Kept).collect();
+            sources.push(ColumnSource::New(Arc::clone(&column)));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_added_column());
             if let Some(column_stats) = result.stats().columns.get_mut(column_index) {
                 column.merge_into_statistics(column_stats)?;
@@ -1128,6 +1376,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types.remove(column);
         let mut stats = self.stats().clone();
+        // `InitializeRemoveColumn`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns.remove(column);
         if column < stats.distinct.len() {
             stats.distinct.remove(column);
@@ -1135,9 +1385,11 @@ impl RowGroupCollection {
         let result = self.derived(types, stats);
         let target = result.row_groups();
         for node in self.row_groups().tree.nodes() {
-            let mut columns = node.node.columns()?;
-            columns.remove(column);
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let sources = (0..node.node.column_count())
+                .filter(|&index| index != column)
+                .map(ColumnSource::Kept)
+                .collect();
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().without_column(column));
             target.tree.push(node.row_start, row_group);
         }
@@ -1157,6 +1409,8 @@ impl RowGroupCollection {
         let mut types = self.types.clone();
         types[changed] = target.clone();
         let mut stats = self.stats().clone();
+        // `InitializeAlterType`: the sample is destroyed.
+        stats.sample.destroyed = true;
         stats.columns[changed] = BaseStatistics::create_empty(target.clone());
         if let Some(distinct) = stats.distinct.get_mut(changed) {
             *distinct = empty_distinct(target);
@@ -1207,23 +1461,34 @@ impl RowGroupCollection {
                         break;
                     }
                     let values = cast(&chunk)?;
+                    // `UpdateDistinctStatistics` of the converted values.
+                    if let Some(Some(distinct)) = result.stats().distinct.get_mut(changed) {
+                        distinct.update_sample(&values, chunk.len())?;
+                    }
                     column.append(&mut append, &values, chunk.len())?;
                 }
             }
-            let mut columns = node.node.columns()?;
-            columns[changed] = Arc::clone(&column);
+            let sources = (0..node.node.column_count())
+                .map(|index| {
+                    if index == changed {
+                        ColumnSource::New(Arc::clone(&column))
+                    } else {
+                        ColumnSource::Kept(index)
+                    }
+                })
+                .collect();
             if let Some(column_stats) = result.stats().columns.get_mut(changed) {
                 column.merge_into_statistics(column_stats)?;
             }
-            let row_group = Arc::new(node.node.with_columns(columns));
+            let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_changed_column(changed));
             target_tree.tree.push(node.row_start, row_group);
         }
         Ok(result)
     }
 
-    /// Whether column `column` holds a NULL in any row not permanently deleted
-    /// (`VerifyNewConstraint` for NOT NULL).
+    /// Validate all inserted rows except deletes visible to this rewrite.
+    /// A delete in the altering transaction is visible to it too.
     pub fn column_has_null(&self, transaction: TransactionData, column: usize) -> Result<bool> {
         if self.total_rows() == 0 {
             return Ok(false);
@@ -1236,7 +1501,9 @@ impl RowGroupCollection {
             std::slice::from_ref(&self.types[column]),
             roastedduck_common::STANDARD_VECTOR_SIZE,
         );
-        let options = RowGroup::scan_options(TableScanType::OmitPermanentlyDeleted, transaction);
+        let mut options = ScanOptions::new(transaction);
+        options.insert_type = InsertedScanType::AllRows;
+        options.update_type = UpdateScanType::DisallowUpdates;
         while Self::scan(options, &mut state, &column_ids, &mut filters, &mut chunk)? {
             let vector = chunk.column(0);
             let validity = vector.validity();

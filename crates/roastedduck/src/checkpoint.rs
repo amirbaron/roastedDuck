@@ -34,8 +34,13 @@ fn checkpoint_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBi
             return Err(Error::binder("Database cannot be NULL"));
         }
         let name = name.to_varchar_bytes()?;
-        let attached = context.is_some_and(|context| context.catalog(&name).is_some());
-        if !attached {
+        let catalog = context.and_then(|context| context.catalog(&name));
+        if catalog.is_some_and(|catalog| catalog.attach_info().is_none()) {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Cannot checkpoint database \"{name}\": it does not have storage"
+            )));
+        }
+        if catalog.is_none() {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Database \"{name}\" not found"
             )));

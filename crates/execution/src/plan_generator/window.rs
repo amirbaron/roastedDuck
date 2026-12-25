@@ -14,7 +14,7 @@ use roastedduck_types::LogicalType;
 
 use crate::operator::PhysicalRef;
 use crate::operators::{PhysicalProjection, PhysicalStreamingWindow, PhysicalWindow};
-use crate::window::{partitions_are_equivalent, shared_orders};
+use crate::window::shared_orders;
 
 /// The number of pipeline sources feeding `op` (DuckDB's `PhysicalOperator::GetSources`):
 /// a window can only stream when rows arrive in one ordered stream.
@@ -98,14 +98,16 @@ pub(crate) fn plan_window(
             }
             let window = window_of(&expressions[expr_idx])?;
             let over = window_of(&expressions[over_idx])?;
-            if !partitions_are_equivalent(over, window) {
+            if !over.partitions_are_equivalent(window) {
                 unprocessed.push(expr_idx);
                 continue;
             }
-            // Common subexpression elimination.
-            if let Some(position) = matching
-                .iter()
-                .position(|&match_idx| expressions[expr_idx].equals(&expressions[match_idx]))
+            // Common subexpression elimination, never of volatile functions
+            // (`plan_window.cpp`: `if (!wexpr.IsVolatile())`).
+            if !expressions[expr_idx].is_volatile()
+                && let Some(position) = matching
+                    .iter()
+                    .position(|&match_idx| expressions[expr_idx].equals(&expressions[match_idx]))
             {
                 projection_map.insert(input_width + expr_idx, output_pos + position);
                 continue;
@@ -171,15 +173,15 @@ pub(crate) fn plan_window(
     Ok(plan)
 }
 
-/// `child` with a `ROW_NUMBER() OVER (PARTITION BY <all columns>)` column appended, which
-/// numbers duplicate rows (DuckDB's `CreatePartitionedRowNumExpression`, used by
+/// `child`, with its columns typed as `column_types`, and a `ROW_NUMBER() OVER (PARTITION BY
+/// <all columns>)` column appended, which numbers duplicate rows under the types' collations (DuckDB's `CreatePartitionedRowNumExpression`, used by
 /// `EXCEPT ALL` / `INTERSECT ALL`).
 pub(crate) fn partitioned_row_number(
     client: Option<&roastedduck_planner::ClientContext>,
+    column_types: &[LogicalType],
     child: PhysicalRef,
 ) -> Result<PhysicalRef> {
-    let input_types = child.types().to_vec();
-    let partitions = input_types
+    let partitions = column_types
         .iter()
         .enumerate()
         .map(|(index, ty)| super::collated_reference(client, ty, index))
@@ -188,6 +190,8 @@ pub(crate) fn partitioned_row_number(
         roastedduck_planner::ExpressionType::WindowRowNumber,
         LogicalType::BIGINT,
         ExpressionKind::Window(Box::new(roastedduck_planner::expression::BoundWindowExpression {
+            sql_range: None,
+            partition_stats: Vec::new(),
             aggregate: None,
             bind_info: None,
             children: Vec::new(),
@@ -204,9 +208,10 @@ pub(crate) fn partitioned_row_number(
             offset_expr: None,
             default_expr: None,
             arg_orders: Vec::new(),
+            dropped_arguments: Vec::new(),
         })),
     );
-    let mut types = input_types;
+    let mut types = column_types.to_vec();
     types.push(LogicalType::BIGINT);
     Ok(Arc::new(PhysicalWindow::new(types, vec![row_number], 0, child)?))
 }

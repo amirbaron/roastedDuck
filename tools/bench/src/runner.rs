@@ -14,14 +14,14 @@ use std::time::Duration;
 use crate::data;
 use crate::driver::{Job, Outcome, Phase, RunSettings};
 use crate::engine::EngineKind;
-use crate::format::{BENCHMARK_DIRECTORY, Benchmark, ParseOptions, ResultMode, parse_benchmark, suite_of};
+use crate::format::{BENCHMARK_DIRECTORY, Benchmark, ParseOptions, parse_benchmark, suite_of};
 use crate::measure::{Exit, Measured, Summary, run_measured};
 use crate::record::{BenchmarkRecord, ResultCheck, Status};
 
 /// File locations used by a run.
 #[derive(Clone, Debug)]
 pub struct Paths {
-    /// The DuckDB 1.5.6 source tree (benchmarks, data, answers).
+    /// The DuckDB 2.0.1 source tree (benchmarks, data, answers).
     pub duckdb_src: PathBuf,
     /// The C++ `libduckdb` shared library.
     pub libduckdb: PathBuf,
@@ -143,10 +143,10 @@ impl Harness {
                 "benchmark_runner would read remote data over HTTP".to_owned(),
             ),
             EngineKind::CppRunner => self.run_benchmark_runner(record, &benchmark),
-            _ if matches!(benchmark.result_mode, ResultMode::Arrow { .. }) => failed(
+            _ if benchmark.result_mode.is_arrow() => failed(
                 record,
                 Status::Skipped,
-                "resultmode arrow (Arrow result collector) is not measurable through the driver".to_owned(),
+                "resultmode arrow (Arrow results) is not measurable through the driver".to_owned(),
             ),
             EngineKind::Cpp | EngineKind::Rust => self.run_driver(record, &benchmark),
         }

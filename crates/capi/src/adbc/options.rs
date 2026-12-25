@@ -5,6 +5,8 @@ const SCHEMA: &[u8] = b"adbc.ingest.target_db_schema";
 const CATALOG: &[u8] = b"adbc.ingest.target_catalog";
 const TEMPORARY: &[u8] = b"adbc.ingest.temporary";
 const MODE: &[u8] = b"adbc.ingest.mode";
+const PROGRESS: &[u8] = b"adbc.statement.exec.progress";
+const MAX_PROGRESS: &[u8] = b"adbc.statement.exec.max_progress";
 #[derive(Default)]
 pub(super) struct IngestOptions {
     pub table: Option<ByteString>,
@@ -147,7 +149,33 @@ missing_getters!(AdbcDatabase,database,b"Missing database object";
 missing_getters!(AdbcConnection,connection,b"Connection is not set";
     connection_get_bytes(_out:*mut u8,_length:*mut usize);connection_get_double(_out:*mut f64));
 missing_getters!(AdbcStatement,statement,b"Invalid statement object";
-    statement_get_bytes(_out:*mut u8,_length:*mut usize);statement_get_double(_out:*mut f64));
+    statement_get_bytes(_out:*mut u8,_length:*mut usize));
+pub(super) unsafe extern "C" fn statement_get_double(
+    value: *mut AdbcStatement,
+    key: *const c_char,
+    out: *mut f64,
+    error: *mut AdbcError,
+) -> u8 {
+    // SAFETY: only the shared part of the statement is read, as another thread may execute it.
+    unsafe {
+        let Some(shared) = shared(value) else {
+            return fail(error, INVALID_ARGUMENT, b"Invalid statement object");
+        };
+        let key = opt_bytes(key).unwrap_or(b"(null)");
+        if key != PROGRESS && key != MAX_PROGRESS {
+            return fail(error, NOT_FOUND, byte_format!("Option not found: {key}"));
+        }
+        let Some(out) = out.as_mut() else {
+            return fail(error, INVALID_ARGUMENT, b"Missing value");
+        };
+        *out = if key == MAX_PROGRESS {
+            progress::MAX_PROGRESS
+        } else {
+            shared.progress.read(&shared.connection)
+        };
+        OK
+    }
+}
 macro_rules! unsupported_setters {
     ($handle:ty,$label:literal;$( $name:ident,$operation:literal($($arg:ident:$ty:ty),*) );* $(;)?)=>{$(
         pub(super) unsafe extern "C" fn $name(_value:*mut $handle,_key:*const c_char,$($arg:$ty,)*error:*mut AdbcError)->u8 {

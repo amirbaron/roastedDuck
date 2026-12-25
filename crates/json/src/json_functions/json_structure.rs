@@ -12,6 +12,7 @@ use super::input_types;
 use crate::json_common::{val_to_string, val_type_to_logical_type_id};
 use crate::json_executors::{StrBuilder, unary_execute};
 use crate::json_type;
+use crate::json_reader_options::JsonReaderOptions;
 use crate::yyjson::{Doc, MutVal, ValId, ValType, tag};
 
 /// The types observed at one position (`JSONStructureNode`).
@@ -33,12 +34,93 @@ pub(crate) struct StructureDescription {
     pub(crate) ty: LogicalTypeId,
     /// Key -> index into `children` (objects).
     pub(crate) key_map: HashMap<String, usize>,
+    /// Only the lookup key is folded. Keep the first spelling for column names.
+    case_insensitive: bool,
     /// The element node (arrays) or the key nodes (objects).
     pub(crate) children: Vec<StructureNode>,
     /// Types a VARCHAR may be converted to, tried from the back.
     pub(crate) candidate_types: Vec<LogicalTypeId>,
     /// Whether an unsigned integer above `i64::MAX` was seen.
     pub(crate) has_large_ubigint: bool,
+    /// Whether the timestamp strings seen carry a UTC offset (TIMESTAMPTZ inference).
+    pub(crate) timestamp_offset_state: TimestampOffsetState,
+}
+
+/// Whether the timestamp strings of a position carry a UTC offset (`TimestampOffsetState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TimestampOffsetState {
+    #[default]
+    Unknown,
+    WithOffset,
+    WithoutOffset,
+    /// Both were seen: neither TIMESTAMPTZ nor TIMESTAMP is safe, so VARCHAR.
+    Mixed,
+}
+
+/// `MergeTimestampOffsetState`: one commutative transition for refinement and merges, so
+/// thread scheduling cannot change the detected type. `Unknown` is the identity, `Mixed`
+/// is sticky.
+fn merge_timestamp_offset_state(a: TimestampOffsetState, b: TimestampOffsetState) -> TimestampOffsetState {
+    if a == TimestampOffsetState::Unknown {
+        return b;
+    }
+    if b == TimestampOffsetState::Unknown {
+        return a;
+    }
+    if a != b {
+        return TimestampOffsetState::Mixed;
+    }
+    a
+}
+
+/// `TimestampStringHasUtcOffset`: `Date::TryConvertDate` also reports an offset for the
+/// specials; only `Z` or `±HH[:MM]` after the time is a real one.
+fn timestamp_string_has_utc_offset(text: &[u8]) -> bool {
+    let Some(separator) = text.iter().position(|&c| c == b'T' || c == b' ') else {
+        return false;
+    };
+    let time_start = separator + 1;
+    if time_start >= text.len() {
+        return false;
+    }
+    for (i, &c) in text.iter().enumerate().skip(time_start) {
+        if c == b'Z' {
+            return true;
+        }
+        if c == b'+' || c == b'-' {
+            return roastedduck_types::timestamp::parse_utc_offset(text, i).is_some();
+        }
+    }
+    false
+}
+
+/// `UpdateTimestampOffsetState`: folds the offsets of this vector's timestamp strings into
+/// the sticky state of `description`.
+fn update_timestamp_offset_state(description: &mut StructureDescription, strings: &Vector, count: usize) {
+    let input = crate::json_executors::StrInput::new(strings);
+    for row in 0..count {
+        let Some(text) = input.get(row) else {
+            continue;
+        };
+        let Ok(parsed) = roastedduck_types::Timestamp::parse_parts(text, true) else {
+            continue;
+        };
+        if !parsed.timestamp.is_finite() {
+            continue;
+        }
+        if parsed.has_offset && !timestamp_string_has_utc_offset(text) {
+            continue;
+        }
+        let state = if parsed.has_offset {
+            TimestampOffsetState::WithOffset
+        } else {
+            TimestampOffsetState::WithoutOffset
+        };
+        description.timestamp_offset_state = merge_timestamp_offset_state(description.timestamp_offset_state, state);
+        if description.timestamp_offset_state == TimestampOffsetState::Mixed {
+            return;
+        }
+    }
 }
 
 impl StructureDescription {
@@ -46,9 +128,11 @@ impl StructureDescription {
         Self {
             ty,
             key_map: HashMap::new(),
+            case_insensitive: false,
             children: Vec::new(),
             candidate_types: Vec::new(),
             has_large_ubigint: false,
+            timestamp_offset_state: TimestampOffsetState::Unknown,
         }
     }
 
@@ -61,17 +145,29 @@ impl StructureDescription {
         &mut self.children[last]
     }
 
+    fn lookup_key<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.case_insensitive && key.bytes().any(|c| c.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(key.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(key)
+        }
+    }
+
     /// The node of `key` in an object description.
     pub(crate) fn get_or_create_child(&mut self, key: &str) -> &mut StructureNode {
-        let index = if let Some(&index) = self.key_map.get(key) {
+        let lookup = self.lookup_key(key);
+        let index = if let Some(&index) = self.key_map.get(lookup.as_ref()) {
             index
         } else {
             self.children.push(StructureNode {
                 key: Some(key.to_owned()),
-                ..StructureNode::default()
+                initialized: false,
+                descriptions: Vec::new(),
+                count: 0,
+                null_count: 0,
             });
             let index = self.children.len() - 1;
-            self.key_map.insert(key.to_owned(), index);
+            self.key_map.insert(lookup.into_owned(), index);
             index
         };
         &mut self.children[index]
@@ -146,12 +242,17 @@ impl StructureNode {
     }
 
     /// `InitializeCandidateTypes`.
+    ///
+    /// TIMESTAMPTZ is a candidate only when the user gave no `timestamp_format`; it is tried
+    /// before TIMESTAMP (the candidates are tried from the back).
     pub(crate) fn initialize_candidate_types(
         &mut self,
         max_depth: u64,
         convert_strings_to_integers: bool,
+        user_specified_timestamp_format: bool,
         depth: u64,
     ) {
+        use LogicalTypeId as L;
         if depth >= max_depth {
             return;
         }
@@ -159,27 +260,22 @@ impl StructureNode {
         let [description] = self.descriptions.as_mut_slice() else {
             return;
         };
-        if description.ty == LogicalTypeId::Varchar && !initialized {
-            description.candidate_types = if convert_strings_to_integers {
-                vec![
-                    LogicalTypeId::Uuid,
-                    LogicalTypeId::BigInt,
-                    LogicalTypeId::Timestamp,
-                    LogicalTypeId::Date,
-                    LogicalTypeId::Time,
-                ]
-            } else {
-                vec![
-                    LogicalTypeId::Uuid,
-                    LogicalTypeId::Timestamp,
-                    LogicalTypeId::Date,
-                    LogicalTypeId::Time,
-                ]
+        if description.ty == L::Varchar && !initialized {
+            description.candidate_types = match (convert_strings_to_integers, user_specified_timestamp_format) {
+                (true, true) => vec![L::Uuid, L::BigInt, L::Timestamp, L::Date, L::Time],
+                (true, false) => vec![L::Uuid, L::BigInt, L::Timestamp, L::TimestampTz, L::Date, L::Time],
+                (false, true) => vec![L::Uuid, L::Timestamp, L::Date, L::Time],
+                (false, false) => vec![L::Uuid, L::Timestamp, L::TimestampTz, L::Date, L::Time],
             };
             self.initialized = true;
         } else {
             for child in &mut description.children {
-                child.initialize_candidate_types(max_depth, convert_strings_to_integers, depth + 1);
+                child.initialize_candidate_types(
+                    max_depth,
+                    convert_strings_to_integers,
+                    user_specified_timestamp_format,
+                    depth + 1,
+                );
             }
         }
     }
@@ -219,7 +315,7 @@ impl StructureNode {
                     };
                     for (key, child) in doc.obj_iter(val) {
                         let key = String::from_utf8_lossy(doc.str(key));
-                        if let Some(&index) = description.key_map.get(key.as_ref()) {
+                        if let Some(&index) = description.key_map.get(description.lookup_key(&key).as_ref()) {
                             child_vals[index][i] = Some(child);
                         }
                     }
@@ -233,7 +329,21 @@ impl StructureNode {
                     return Ok(());
                 }
                 let strings = CandidateRefiner::string_vector(doc, vals)?;
-                refiner.eliminate_candidate_types(&mut description.candidate_types, &strings, vals.len())?;
+                // Monotonic across vectors: once mixed, refuse to guess.
+                if !refiner.user_specified_timestamp_format {
+                    update_timestamp_offset_state(description, &strings, vals.len());
+                    if description.timestamp_offset_state == TimestampOffsetState::Mixed {
+                        description.candidate_types.clear();
+                        return Ok(());
+                    }
+                }
+                let offset_state = description.timestamp_offset_state;
+                refiner.eliminate_candidate_types(
+                    &mut description.candidate_types,
+                    &strings,
+                    vals.len(),
+                    offset_state,
+                )?;
             }
             _ => {}
         }
@@ -247,6 +357,8 @@ impl StructureNode {
 pub(crate) struct CandidateRefiner<'a> {
     pub(crate) casts: &'a roastedduck_function::cast::CastFunctionSet,
     pub(crate) date_formats: &'a super::json_transform::DateFormatMap,
+    /// Whether the user gave a `timestamp_format` (TIMESTAMPTZ is then never inferred).
+    pub(crate) user_specified_timestamp_format: bool,
 }
 
 impl CandidateRefiner<'_> {
@@ -269,10 +381,20 @@ impl CandidateRefiner<'_> {
         candidates: &mut Vec<LogicalTypeId>,
         strings: &Vector,
         count: usize,
+        offset_state: TimestampOffsetState,
     ) -> Result<()> {
         use roastedduck_function::cast::{CastParameters, cast_vector};
         while let Some(&ty) = candidates.last() {
-            if let Some(formats) = self.date_formats.formats(ty) {
+            if ty == LogicalTypeId::TimestampTz
+                && (self.user_specified_timestamp_format || offset_state != TimestampOffsetState::WithOffset)
+            {
+                // TIMESTAMPTZ only when every non-null value seen carries an offset or Z.
+                candidates.pop();
+                continue;
+            }
+            if ty != LogicalTypeId::TimestampTz
+                && let Some(formats) = self.date_formats.formats(ty)
+            {
                 if eliminate_candidate_formats(formats, ty, strings, count) {
                     return Ok(());
                 }
@@ -318,13 +440,114 @@ fn eliminate_candidate_formats(
     })
 }
 
-/// `JSONStructure::ExtractStructure`: adds the structure of value `val` to `node`.
+/// How many levels below a dropped [`StructureNode`] its drop takes apart by recursing;
+/// deeper levels wait on a list, so dropping a structure never recurses deeper than this.
+const DROP_RECURSION: usize = 64;
+
+impl Drop for StructureNode {
+    /// A node's drop recurses into the nodes below it, as deep as the document nested. A node
+    /// whose children have no children drops as it is; otherwise its levels are taken apart
+    /// here, bottom up, recursing at most [`DROP_RECURSION`] levels: the rest goes on a list
+    /// that is taken apart the same way.
+    fn drop(&mut self) {
+        if !self.nests() {
+            return;
+        }
+        let mut deeper = Vec::new();
+        self.take_apart(0, &mut deeper);
+        while let Some(mut node) = deeper.pop() {
+            node.take_apart(0, &mut deeper);
+        }
+    }
+}
+
+impl StructureNode {
+    /// Whether a node below this one has nodes below it.
+    fn nests(&self) -> bool {
+        self.descriptions.iter().any(|description| {
+            description
+                .children
+                .iter()
+                .any(|child| child.descriptions.iter().any(|below| !below.children.is_empty()))
+        })
+    }
+
+    /// Drops the nodes below this one, `depth` levels below the node being dropped, bottom
+    /// up: each is emptied before it is dropped, so its own drop has nothing to do. The nodes
+    /// at [`DROP_RECURSION`] levels go to `deeper` instead.
+    fn take_apart(&mut self, depth: usize, deeper: &mut Vec<StructureNode>) {
+        for description in &mut self.descriptions {
+            for child in &mut description.children {
+                if !child.nests() {
+                    continue;
+                }
+                if depth + 1 < DROP_RECURSION {
+                    child.take_apart(depth + 1, deeper);
+                } else {
+                    deeper.push(std::mem::take(child));
+                }
+            }
+            description.children.clear();
+        }
+    }
+}
+
+/// `JSONCommon::MAX_RECURSION_DEPTH`: schema inference reads values nested less deep.
+const MAX_RECURSION_DEPTH: usize = 128;
+
+/// Adds the structure of value `val` to `node`, for `json_structure`. It recurses once per
+/// level of the document, which only its values tell: the levels grow the stack where it
+/// runs low, checked every few levels ([`roastedduck_common::stack::grow_every`]), as do
+/// the other walks of a structure here.
 pub(crate) fn extract_structure(
     doc: &Doc<'_>,
     val: ValId,
     node: &mut StructureNode,
     ignore_errors: bool,
 ) -> Result<()> {
+    extract_structure_at(doc, val, node, ignore_errors, 0, None)
+}
+
+/// `JSONStructure::ExtractStructure` as schema inference runs it (`read_json`): a value
+/// nested [`MAX_RECURSION_DEPTH`] levels deep is an error.
+pub(crate) fn infer_structure(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    reader: &JsonReaderOptions,
+) -> Result<()> {
+    extract_structure_at(doc, val, node, true, 0, Some(reader))
+}
+
+/// One level of [`extract_structure`]: `val` is `depth` levels deep, which is an error from
+/// [`MAX_RECURSION_DEPTH`] during file inference.
+fn extract_structure_at(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+    depth: usize,
+    reader: Option<&JsonReaderOptions>,
+) -> Result<()> {
+    roastedduck_common::stack::grow_every(depth, || {
+        extract_structure_level(doc, val, node, ignore_errors, depth, reader)
+    })
+}
+
+fn extract_structure_level(
+    doc: &Doc<'_>,
+    val: ValId,
+    node: &mut StructureNode,
+    ignore_errors: bool,
+    depth: usize,
+    reader: Option<&JsonReaderOptions>,
+) -> Result<()> {
+    if reader.is_some() && depth >= MAX_RECURSION_DEPTH {
+        return Err(Error::invalid_input(format!(
+            "JSON exceeds maximum recursion depth of {MAX_RECURSION_DEPTH}"
+        )));
+    }
+    let child_depth = depth + 1;
     node.count += 1;
     let value_tag = doc.tag(val);
     if value_tag == tag::NULL {
@@ -335,11 +558,17 @@ pub(crate) fn extract_structure(
             let description = node.get_or_create_description(LogicalTypeId::List);
             let child = description.get_or_create_element();
             for element in doc.arr_iter(val) {
-                extract_structure(doc, element, child, ignore_errors)?;
+                extract_structure_at(doc, element, child, ignore_errors, child_depth, reader)?;
             }
+        }
+        ValType::Obj
+            if reader.is_some_and(|r| r.geojson == Some(true)) && super::geojson::is_geometry(doc, val) =>
+        {
+            node.get_or_create_description(LogicalTypeId::Geometry);
         }
         ValType::Obj => {
             let description = node.get_or_create_description(LogicalTypeId::Struct);
+            description.case_insensitive = reader.is_some_and(|r| r.case_insensitive_keys);
             let mut keys: HashSet<&[u8]> = HashSet::new();
             let mut ci_keys: HashMap<String, String> = HashMap::new();
             for (key, value) in doc.obj_iter(val) {
@@ -363,7 +592,7 @@ pub(crate) fn extract_structure(
                     ci_keys.insert(lower, key_text.clone());
                 }
                 let child = description.get_or_create_child(&key_text);
-                extract_structure(doc, value, child, ignore_errors)?;
+                extract_structure_at(doc, value, child, ignore_errors, child_depth, reader)?;
             }
         }
         _ => {
@@ -399,7 +628,11 @@ pub(crate) fn type_id_name(ty: LogicalTypeId) -> &'static str {
 }
 
 /// `ConvertStructure`: the structure as a JSON value of type names.
-fn convert_structure(node: &StructureNode) -> MutVal {
+fn convert_structure(node: &StructureNode, depth: usize) -> MutVal {
+    roastedduck_common::stack::grow_every(depth, || convert_structure_level(node, depth))
+}
+
+fn convert_structure_level(node: &StructureNode, depth: usize) -> MutVal {
     let [description] = node.descriptions.as_slice() else {
         if node.descriptions.is_empty() {
             return MutVal::Str(b"NULL".to_vec());
@@ -412,7 +645,7 @@ fn convert_structure(node: &StructureNode) -> MutVal {
                 .children
                 .iter()
                 .take(1)
-                .map(convert_structure)
+                .map(|child| convert_structure(child, depth + 1))
                 .collect(),
         ),
         LogicalTypeId::Struct => {
@@ -426,7 +659,7 @@ fn convert_structure(node: &StructureNode) -> MutVal {
                     .map(|child| {
                         (
                             child.key.clone().unwrap_or_default().into_bytes(),
-                            convert_structure(child),
+                            convert_structure(child, depth + 1),
                         )
                     })
                     .collect(),
@@ -439,7 +672,7 @@ fn convert_structure(node: &StructureNode) -> MutVal {
 fn structure_of(doc: &Doc<'_>, val: ValId, out: &mut StrBuilder) -> Result<()> {
     let mut node = StructureNode::default();
     extract_structure(doc, val, &mut node, true)?;
-    let structure = convert_structure(&node);
+    let structure = convert_structure(&node, 0);
     out.push_with(|buf| structure.write(buf));
     Ok(())
 }
@@ -452,12 +685,13 @@ fn structure(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
 pub(crate) fn structure_function() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("json_structure");
     for input in input_types() {
-        set.add(ScalarFunction::new(
-            "json_structure",
-            vec![input],
-            json_type(),
-            structure,
-        ));
+        // Only a VARCHAR input can be malformed JSON (`SetFallible` before the JSON overload).
+        let fallible = !crate::json_functions::is_json_type(&input);
+        let mut function = ScalarFunction::new("json_structure", vec![input], json_type(), structure);
+        if fallible {
+            function.set_fallible();
+        }
+        set.add(function);
     }
     set
 }
@@ -474,6 +708,14 @@ fn merge_node_val(merged: &mut StructureNode, child: &StructureDescription, node
     }
     let was_initialized = merged.initialized;
     let merged_desc = &mut merged.descriptions[0];
+    // The offset state is sticky across parallel auto-detect tasks.
+    merged_desc.timestamp_offset_state =
+        merge_timestamp_offset_state(merged_desc.timestamp_offset_state, child.timestamp_offset_state);
+    if merged_desc.timestamp_offset_state == TimestampOffsetState::Mixed {
+        merged_desc.candidate_types.clear();
+        merged.initialized = true;
+        return;
+    }
     if !was_initialized {
         merged_desc.candidate_types.clone_from(&child.candidate_types);
     } else if merged_desc.candidate_types.is_empty() != child.candidate_types.is_empty()
@@ -487,6 +729,15 @@ fn merge_node_val(merged: &mut StructureNode, child: &StructureDescription, node
 
 /// `JSONStructure::MergeNodes`.
 pub(crate) fn merge_nodes(merged: &mut StructureNode, node: &StructureNode) {
+    merge_nodes_at(merged, node, 0);
+}
+
+/// [`merge_nodes`] of nodes `depth` levels below the merged ones.
+fn merge_nodes_at(merged: &mut StructureNode, node: &StructureNode, depth: usize) {
+    roastedduck_common::stack::grow_every(depth, || merge_nodes_level(merged, node, depth));
+}
+
+fn merge_nodes_level(merged: &mut StructureNode, node: &StructureNode, depth: usize) {
     merged.count += node.count;
     merged.null_count += node.null_count;
     for child_desc in &node.descriptions {
@@ -495,15 +746,16 @@ pub(crate) fn merge_nodes(merged: &mut StructureNode, node: &StructureNode) {
                 let merged_desc = merged.get_or_create_description(LogicalTypeId::List);
                 let merged_child = merged_desc.get_or_create_element();
                 for list_child in &child_desc.children {
-                    merge_nodes(merged_child, list_child);
+                    merge_nodes_at(merged_child, list_child, depth + 1);
                 }
             }
             LogicalTypeId::Struct => {
                 let merged_desc = merged.get_or_create_description(LogicalTypeId::Struct);
+                merged_desc.case_insensitive = child_desc.case_insensitive;
                 for struct_child in &child_desc.children {
                     let key = struct_child.key.clone().unwrap_or_default();
                     let merged_child = merged_desc.get_or_create_child(&key);
-                    merge_nodes(merged_child, struct_child);
+                    merge_nodes_at(merged_child, struct_child, depth + 1);
                 }
             }
             _ => merge_node_val(merged, child_desc, node.initialized),
@@ -655,17 +907,28 @@ fn structure_to_type_object(
     let map_inference = options.map_inference_threshold != u64::MAX;
     if desc.children.is_empty() {
         if map_inference {
-            return LogicalType::map(LogicalType::VARCHAR, null_type.clone());
+            // An empty struct: MAP(VARCHAR, JSON) as a generic container (JSON is safe for
+            // every output format and is not affected by `ExchangeNullType`).
+            return LogicalType::map(LogicalType::VARCHAR, json_type());
         }
         return json_type();
     }
-    if map_inference
-        && is_structure_inconsistent(
-            desc,
-            node.count,
-            node.null_count,
-            options.field_appearance_threshold,
-        )
+    // An empty key can't be a STRUCT member name: such objects can only be a MAP or JSON.
+    let has_empty_key = desc
+        .children
+        .iter()
+        .any(|child| child.key.as_deref().is_some_and(str::is_empty));
+    if has_empty_key && !map_inference {
+        return json_type();
+    }
+    if has_empty_key
+        || (map_inference
+            && is_structure_inconsistent(
+                desc,
+                node.count,
+                node.null_count,
+                options.field_appearance_threshold,
+            ))
     {
         return LogicalType::map(
             LogicalType::VARCHAR,
@@ -714,6 +977,7 @@ pub(crate) fn candidate_logical_type(ty: LogicalTypeId) -> LogicalType {
         LogicalTypeId::Uuid => LogicalType::UUID,
         LogicalTypeId::BigInt => LogicalType::BIGINT,
         LogicalTypeId::Timestamp => LogicalType::TIMESTAMP,
+        LogicalTypeId::TimestampTz => LogicalType::TIMESTAMP_TZ,
         LogicalTypeId::Date => LogicalType::DATE,
         LogicalTypeId::Time => LogicalType::TIME,
         _ => LogicalType::VARCHAR,
@@ -727,13 +991,22 @@ pub(crate) fn structure_to_type(
     depth: u64,
     null_type: &LogicalType,
 ) -> LogicalType {
+    roastedduck_common::stack::grow_every(depth as usize, || {
+        structure_to_type_level(node, options, depth, null_type)
+    })
+}
+
+fn structure_to_type_level(
+    node: &StructureNode,
+    options: InferenceOptions,
+    depth: u64,
+    null_type: &LogicalType,
+) -> LogicalType {
     if depth >= options.max_depth {
         return json_type();
     }
     let [desc] = node.descriptions.as_slice() else {
-        if node.descriptions.is_empty() {
-            return null_type.clone();
-        }
+        // No data observed, or inconsistent types: the generic JSON type.
         return json_type();
     };
     match desc.ty {
@@ -744,6 +1017,7 @@ pub(crate) fn structure_to_type(
             );
             LogicalType::list(child)
         }
+        LogicalTypeId::Geometry => LogicalType::GEOMETRY,
         LogicalTypeId::Struct => structure_to_type_object(node, options, depth, null_type),
         LogicalTypeId::Varchar => desc
             .candidate_types
@@ -756,7 +1030,7 @@ pub(crate) fn structure_to_type(
                 LogicalType::BIGINT
             }
         }
-        LogicalTypeId::SqlNull => null_type.clone(),
+        LogicalTypeId::SqlNull => LogicalType::SQLNULL,
         LogicalTypeId::Boolean => LogicalType::BOOLEAN,
         LogicalTypeId::BigInt => LogicalType::BIGINT,
         LogicalTypeId::HugeInt => LogicalType::HUGEINT,

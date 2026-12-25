@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from join_macos_candidate import REPOSITORY, verify_sources, verify_wheel_names
-from observer_protocol import REQUIRED_JOBS, producer_job_names
+from observer_protocol import MAC_JOBS, REQUIRED_JOBS, producer_job_names
 
 
 class MacComponentsTests(unittest.TestCase):
@@ -51,26 +51,31 @@ class MacComponentsTests(unittest.TestCase):
     def test_missing_or_wrong_abi_rejected(self):
         directory = self.root / 'wheelhouse'
         directory.mkdir()
-        for i in range(5):
-            (directory / f'roastedduck-1.5.6.post2-cp31{i}-cp31{i}-macosx_11_0_arm64.whl').touch()
-        verify_wheel_names(directory, '1.5.6.post2')
-        (directory / 'roastedduck-1.5.6.post2-cp314-cp314-macosx_11_0_arm64.whl').unlink()
+        for wheel in ('cp311-cp311', 'cp312-abi3'):
+            (directory / f'roastedduck-2.0.1-{wheel}-macosx_11_0_arm64.whl').touch()
+        verify_wheel_names(directory, '2.0.1')
+        (directory / 'roastedduck-2.0.1-cp312-abi3-macosx_11_0_arm64.whl').unlink()
         with self.assertRaises(AssertionError):
-            verify_wheel_names(directory, '1.5.6.post2')
-        (directory / 'roastedduck-1.5.6.post2-cp314-cp314-manylinux_2_28_aarch64.whl').touch()
+            verify_wheel_names(directory, '2.0.1')
+        (directory / 'roastedduck-2.0.1-cp312-abi3-manylinux_2_28_aarch64.whl').touch()
         with self.assertRaises(AssertionError):
-            verify_wheel_names(directory, '1.5.6.post2')
+            verify_wheel_names(directory, '2.0.1')
 
     def test_required_jobs_come_from_immutable_source_workflow(self):
         with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  build:\n'):
             self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS)
         with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  mac-native:\n  mac-package:\n'):
             self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS | {'mac-native', 'mac-package'})
+        workflow = 'jobs:\n' + ''.join(f'  {name}:\n' for name in sorted(MAC_JOBS))
+        with patch('observer_protocol.subprocess.check_output', return_value=workflow):
+            self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS | MAC_JOBS)
 
     def test_partial_split_policy_rejected(self):
-        with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  mac-native:\n'):
-            with self.assertRaises(AssertionError):
-                producer_job_names('a' * 40)
+        for jobs in (['mac-native'], ['mac-harnesses', 'mac-native', 'mac-package']):
+            workflow = 'jobs:\n' + ''.join(f'  {name}:\n' for name in jobs)
+            with patch('observer_protocol.subprocess.check_output', return_value=workflow):
+                with self.assertRaises(AssertionError):
+                    producer_job_names('a' * 40)
 
 
 if __name__ == '__main__':

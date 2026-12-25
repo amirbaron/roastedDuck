@@ -1,7 +1,10 @@
 //! `count(x)`, `count()` and `count_star()` (DuckDB's `count.cpp`).
 
-use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
+use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, RunUpdate, States, Typed, WindowAggregate, WindowFrames, WindowPartitionInput,
+    WindowStates,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
 use roastedduck_types::{LogicalType, Sel, Vector, VectorKind};
 
@@ -46,7 +49,7 @@ impl Aggregate for Count {
         Ok(())
     }
 
-    const SELECTION_UPDATE: bool = true;
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_selection(
         &self,
@@ -79,6 +82,16 @@ impl Aggregate for Count {
         Ok(())
     }
 
+    fn combine_repeated(
+        &self,
+        source: &i64,
+        target: &mut i64,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        Some(repeated_count_combine(*source, target, count))
+    }
+
     fn finalize(
         &self,
         state: &mut i64,
@@ -101,6 +114,9 @@ impl Aggregate for Count {
         finalize_counts(states, count, result, offset);
         Ok(())
     }
+
+    // 2.0.1 `GetCountStateType`: the BIGINT count.
+    roastedduck_function::typed_primitive_state!(i64);
 }
 
 /// Writes `count` counts into rows `offset..` of `result`, borrowing its data once
@@ -123,28 +139,20 @@ fn count_valid(input: &Vector, count: usize) -> usize {
         return count;
     }
     match input.sel() {
-        Sel::Identity => match validity.words() {
-            Some(words) => {
-                let full = count / 64;
-                let mut total: usize = words
-                    .iter()
-                    .take(full)
-                    .map(|word| word.count_ones() as usize)
-                    .sum();
-                // Rows past the materialised words are valid.
-                total += 64 * full.saturating_sub(words.len());
-                let rest = count % 64;
-                if rest > 0 {
-                    total += words
-                        .get(full)
-                        .map_or(rest, |word| (word & ((1u64 << rest) - 1)).count_ones() as usize);
-                }
-                total
-            }
-            None => count,
-        },
+        Sel::Identity => validity.count_valid(0..count),
         sel => (0..count).filter(|&row| validity.is_valid(sel.slot(row))).count(),
     }
+}
+
+/// `BaseCountFunction::RepeatedCombine` (`count.cpp`): adds `source * count` to `target`,
+/// raising instead of wrapping when either step overflows.
+fn repeated_count_combine(source: i64, target: &mut i64, count: u64) -> Result<()> {
+    let overflow = || Error::out_of_range("Overflow in repeated aggregate state combine");
+    // `static_cast<STATE>(count)`: a multiplicity is a non-negative BIGINT.
+    let count = i64::try_from(count).map_err(|_| overflow())?;
+    let repeated = source.checked_mul(count).ok_or_else(overflow)?;
+    *target = target.checked_add(repeated).ok_or_else(overflow)?;
+    Ok(())
 }
 
 /// Counts rows (`count_star`, `count()`).
@@ -175,7 +183,7 @@ impl Aggregate for CountStar {
         Ok(())
     }
 
-    const SELECTION_UPDATE: bool = true;
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_selection(
         &self,
@@ -191,6 +199,16 @@ impl Aggregate for CountStar {
     fn combine(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>) -> Result<()> {
         *target += *source;
         Ok(())
+    }
+
+    fn combine_repeated(
+        &self,
+        source: &i64,
+        target: &mut i64,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
+        Some(repeated_count_combine(*source, target, count))
     }
 
     fn finalize(
@@ -215,6 +233,33 @@ impl Aggregate for CountStar {
         finalize_counts(states, count, result, offset);
         Ok(())
     }
+
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        Some(self)
+    }
+
+    // 2.0.1: `NullaryAggregate<int64_t>` exports its primitive state.
+    roastedduck_function::typed_primitive_state!(i64);
+}
+
+impl WindowAggregate for CountStar {
+    /// `CountStarFunction::Window`: the size of the frames, without the rows FILTER drops.
+    fn evaluate(
+        &self,
+        _: AggregateInput<'_>,
+        partition: &WindowPartitionInput<'_>,
+        _: WindowStates<'_>,
+        frames: &WindowFrames,
+        result: &mut Vector,
+    ) -> Result<()> {
+        for (count, frames) in result.values_mut::<i64>().iter_mut().zip(frames.rows()) {
+            let rows = frames
+                .iter()
+                .map(|frame| partition.filter_mask.count_valid(frame.rows()));
+            *count = rows.sum::<usize>() as i64;
+        }
+        Ok(())
+    }
 }
 
 /// `count_star() -> BIGINT` (DuckDB's `CountStarFun::GetFunction`).
@@ -224,11 +269,15 @@ pub fn count_star_function() -> AggregateFunction {
         .order_independent()
 }
 
-/// `count(ANY) -> BIGINT` (DuckDB's `CountFunctionBase::GetFunction`).
+/// `count(ANY) -> BIGINT` (DuckDB's `CountFunctionBase::GetFunction`); `count(DISTINCT x)`
+/// counts the comparison keys of `x` (`PUSH_DISTINCT_COLLATIONS`).
 pub fn count_function() -> AggregateFunction {
-    AggregateFunction::new("count", vec![LogicalType::ANY], LogicalType::BIGINT, Typed(Count))
-        .with_null_handling(NullHandling::Special)
-        .order_independent()
+    let mut function =
+        AggregateFunction::new("count", vec![LogicalType::ANY], LogicalType::BIGINT, Typed(Count))
+            .with_null_handling(NullHandling::Special)
+            .order_independent();
+    function.collation = roastedduck_function::AggregateCollation::PushDistinct;
+    function
 }
 
 /// The `count` set: `count(ANY)` and `count()`, which takes the set's name like every

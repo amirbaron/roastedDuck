@@ -120,7 +120,7 @@ impl Deserialize for TableFilterType {
     }
 }
 
-/// DuckDB's `OrderByStatistics` (`duckdb/storage/table/row_group_reorderer.hpp`).
+/// DuckDB's `OrderByStatistics` (`duckdb/storage/table/row_group_order_options.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum OrderByStatistics {
@@ -180,7 +180,7 @@ impl Deserialize for OrderByStatistics {
     }
 }
 
-/// DuckDB's `OrderByColumnType` (`duckdb/storage/table/row_group_reorderer.hpp`).
+/// DuckDB's `OrderByColumnType` (`duckdb/storage/table/row_group_order_options.hpp`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum OrderByColumnType {

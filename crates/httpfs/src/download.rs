@@ -1,31 +1,11 @@
 //! Statement-scoped full downloads stored in spillable, accounted Rust buffers.
 use std::io::Read;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use roastedduck_buffer::{BlockHandle, BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result};
 
 const CHUNK: usize = 1024 * 1024;
-
-#[derive(Debug, Default)]
-pub(super) struct State(pub Mutex<Option<Arc<Downloaded>>>);
-
-impl State {
-    pub fn current(path: &str) -> Arc<Self> {
-        roastedduck_function::file_system::opener().map_or_else(
-            || Arc::new(Self::default()),
-            |client| {
-                client
-                    .query_cache()
-                    .get_or_insert_with(format!("httpfs.full:{path}"), Self::default)
-            },
-        )
-    }
-
-    pub fn get(&self) -> Option<Arc<Downloaded>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-}
 
 #[derive(Debug)]
 pub(super) struct Downloaded {

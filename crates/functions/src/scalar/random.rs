@@ -3,7 +3,6 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::random::RandomEngine;
@@ -53,7 +52,7 @@ fn local_engine(state: &mut FunctionState) -> Result<&mut RandomEngine> {
         .as_ref()
         .is_none_or(|local| !local.is::<RandomEngine>())
     {
-        let seed = client(state)?.random_engine().next_random_integer64();
+        let seed = client(state)?.random_engine().next_seed();
         state.local = Some(Box::new(RandomEngine::new(seed)));
     }
     state
@@ -103,48 +102,17 @@ pub fn random_functions() -> ScalarFunctionSet {
     })
 }
 
-/// A random version 4 UUID (DuckDB's `UUIDv4::GenerateRandomUUID`, which stores the bytes
-/// without flipping the top bit).
-fn uuid_v4(engine: &mut RandomEngine) -> Uuid {
-    let mut bytes = [0u8; 16];
-    for chunk in bytes.as_chunks_mut::<4>().0 {
-        chunk.copy_from_slice(&engine.next_random_integer().to_le_bytes());
-    }
-    bytes[8] = (bytes[8] & 0xBF) | 0x80;
-    bytes[6] = (bytes[6] & 0x4F) | 0x40;
-    Uuid(i128::from_be_bytes(bytes))
-}
-
-/// A random version 7 UUID with the current time (DuckDB's `UUIDv7::GenerateRandomUUID`).
-#[allow(clippy::cast_possible_truncation, reason = "byte extraction")]
-fn uuid_v7(engine: &mut RandomEngine) -> Uuid {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let mut bytes = [0u8; 16];
-    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
-    let a = engine.next_random_integer().to_be_bytes();
-    let b = engine.next_random_integer().to_be_bytes();
-    let c = engine.next_random_integer().to_be_bytes();
-    bytes[6..10].copy_from_slice(&a);
-    bytes[10..14].copy_from_slice(&b);
-    bytes[14..16].copy_from_slice(&c[..2]);
-    bytes[6] = (bytes[6] & 0x0f) | (7 << 4);
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_u128(u128::from_be_bytes(bytes))
-}
-
 /// `uuid()`/`gen_random_uuid()`/`uuidv4()` (DuckDB's `UUIDv4Fun`).
 pub fn uuid_functions(name: &str) -> ScalarFunctionSet {
     generator(name, LogicalType::UUID, |args, state, result| {
-        generate::<Uuid>(args, state, result, uuid_v4)
+        generate::<Uuid>(args, state, result, RandomEngine::uuid_v4)
     })
 }
 
 /// `uuidv7()` (DuckDB's `UUIDv7Fun`).
 pub fn uuidv7_functions() -> ScalarFunctionSet {
     generator("uuidv7", LogicalType::UUID, |args, state, result| {
-        generate::<Uuid>(args, state, result, uuid_v7)
+        generate::<Uuid>(args, state, result, RandomEngine::uuid_v7)
     })
 }
 
@@ -185,7 +153,7 @@ pub fn setseed_functions() -> ScalarFunctionSet {
     function.stability = Stability::Volatile;
     let mut set = ScalarFunctionSet::new("setseed");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// `uuid_extract_version(uuid)`: the version digit of the text form, as DuckDB computes
@@ -236,7 +204,7 @@ pub fn uuid_extract_timestamp_functions() -> ScalarFunctionSet {
             })
         },
     ));
-    set
+    set.fallible()
 }
 
 #[cfg(test)]
@@ -247,10 +215,10 @@ mod tests {
     fn generated_uuids_have_their_version() {
         let mut engine = RandomEngine::new(1);
         let mut text = Vec::new();
-        uuid_v4(&mut engine).write_to(&mut text);
+        engine.uuid_v4().write_to(&mut text);
         assert_eq!(text[14], b'4');
         text.clear();
-        uuid_v7(&mut engine).write_to(&mut text);
+        engine.uuid_v7().write_to(&mut text);
         assert_eq!(text[14], b'7');
     }
 }

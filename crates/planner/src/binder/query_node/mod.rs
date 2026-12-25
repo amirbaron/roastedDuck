@@ -3,13 +3,17 @@
 
 mod bind_recursive_cte_node;
 mod bind_select_node;
+pub(super) use bind_select_node::bind_select_node;
 pub(crate) mod bind_setop_node;
 mod modifiers;
 mod plan_subquery;
 
 use std::sync::{Arc, Mutex};
 
-use roastedduck_ast::{CommonTableExpressionInfo, CteMaterialize, QueryNode, QueryNodeKind, SampleOptions};
+use roastedduck_ast::{
+    CommonTableExpressionInfo, CteMaterialize, QueryNode, QueryNodeKind, SampleOptions, SqlStatementKind,
+    build,
+};
 use roastedduck_common::Result;
 use roastedduck_types::LogicalType;
 
@@ -20,7 +24,8 @@ use crate::expression_binder::SelectBindState;
 use crate::generated::enums::DistinctType;
 use crate::operator::{BoundLimitNode, GroupingSet, LogicalKind, LogicalOperator};
 
-pub use plan_subquery::{plan_lateral_join, plan_subqueries, recursive_dependent_join_planner};
+pub use plan_subquery::{RecursiveDependentJoinPlanner, plan_lateral_join, plan_subqueries};
+pub(crate) use plan_subquery::{builtin_aggregate, builtin_scalar, plan_lateral_join_with};
 
 /// GROUP BY terms and grouping sets (DuckDB's `BoundGroupByNode`).
 #[derive(Clone, Debug, Default)]
@@ -77,8 +82,11 @@ pub struct BoundSelectNode {
     pub aggregates: Vec<Expression>,
     pub grouping_functions: Vec<Vec<u64>>,
     pub windows: Vec<Expression>,
-    /// UNNESTs by nesting level.
+    /// The select list's UNNESTs by nesting level, planned below the projection.
     pub unnests: std::collections::BTreeMap<u64, BoundUnnestNode>,
+    /// The GROUP BY terms' UNNESTs by nesting level (2.0.1's `BoundUnnests::GroupBy`),
+    /// planned below the aggregate: they expand the rows before they are grouped.
+    pub group_unnests: std::collections::BTreeMap<u64, BoundUnnestNode>,
 }
 
 /// A CTE being bound with the node it is attached to (DuckDB's `BoundCTEData`).
@@ -91,14 +99,21 @@ struct BoundCteData {
 }
 
 /// Binds and plans a query node with its CTEs (DuckDB's `Binder::BindNode(QueryNode &)`).
+///
+/// Every nested query is bound here (subqueries, views, table macros, CTEs, set operation
+/// operands), so binding recursion grows the stack here when it runs low
+/// ([`roastedduck_common::stack::grow`]): what a node expands to is not known before it is
+/// bound.
 pub fn bind_node(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<BoundStatement> {
-    let ctes: Vec<(roastedduck_common::ByteString, CommonTableExpressionInfo)> = node
-        .cte_map
-        .map
-        .iter()
-        .map(|(name, info)| (name.to_owned(), info.clone()))
-        .collect();
-    bind_node_with_ctes(scope, node, &ctes)
+    roastedduck_common::stack::grow(|| {
+        let ctes: Vec<(roastedduck_common::ByteString, CommonTableExpressionInfo)> = node
+            .cte_map
+            .map
+            .iter()
+            .map(|(name, info)| (name.to_owned(), info.clone()))
+            .collect();
+        bind_node_with_ctes(scope, node, &ctes)
+    })
 }
 
 /// Prepares the first CTE in a child binder, binds the rest and the node in it, then
@@ -126,9 +141,45 @@ pub fn bind_statement_with_ctes(
     bind_with_ctes(scope, &ctes, bind_inner)
 }
 
+/// `Binder::BindNode(QueryNode &)`'s check of the `WITH` clause: a data-modifying CTE
+/// (`INSERT`, `UPDATE`, `DELETE`, `MERGE` or `COPY`) runs once for the statement, so it
+/// can only be part of the statement's own `WITH` clause, not of a subquery's (the CTEs a
+/// trigger expansion generates excepted).
+fn check_side_effecting_ctes(
+    scope: &BindScope<'_>,
+    ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
+) -> Result<()> {
+    if scope.outer.is_none() {
+        return Ok(());
+    }
+    for (_, info) in ctes {
+        if is_side_effecting(&info.query_node) && !info.is_trigger_generated {
+            if matches!(info.query_node.kind, QueryNodeKind::Copy(_)) {
+                return Err(roastedduck_common::Error::binder(
+                    "WITH clause containing a COPY statement must be at the top level",
+                ));
+            }
+            return Err(roastedduck_common::Error::binder(
+                "WITH clause containing a data-modifying statement must be at the top level",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepares the first CTE in a child binder, binds the rest and the inner part in it,
-/// then wraps the result in the materialized CTE if it was referenced.
+/// then wraps the result in the materialized CTE if it was referenced, or if it has side
+/// effects (`FinishCTE`).
 fn bind_with_ctes(
+    scope: &mut BindScope<'_>,
+    ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
+    bind_inner: &mut dyn FnMut(&mut BindScope<'_>) -> Result<BoundStatement>,
+) -> Result<BoundStatement> {
+    check_side_effecting_ctes(scope, ctes)?;
+    bind_cte_chain(scope, ctes, bind_inner)
+}
+
+fn bind_cte_chain(
     scope: &mut BindScope<'_>,
     ctes: &[(roastedduck_common::ByteString, CommonTableExpressionInfo)],
     bind_inner: &mut dyn FnMut(&mut BindScope<'_>) -> Result<BoundStatement>,
@@ -155,9 +206,10 @@ fn bind_with_ctes(
             binder: &mut child,
             outer: Some(scope),
         };
-        bind_with_ctes(&mut child_scope, rest, bind_inner)?
+        // One child binder per CTE: a `WITH` of many CTEs recurses as deep as it is long.
+        roastedduck_common::stack::grow(|| bind_cte_chain(&mut child_scope, rest, bind_inner))?
     };
-    Ok(finish_cte(scope, cte, child, child_result))
+    finish_cte(scope, cte, child, child_result)
 }
 
 /// DuckDB's `Binder::PrepareCTE`: the CTE is bound lazily, on first reference.
@@ -172,7 +224,7 @@ fn prepare_cte(
         materialized: info.materialized,
         setop_index,
         bind_state: Arc::new(Mutex::new(CteBindState {
-            definition: (*info.query.node).clone(),
+            definition: (*info.query_node).clone(),
             aliases: info.aliases.clone(),
             bound: None,
             query_binder: None,
@@ -180,13 +232,29 @@ fn prepare_cte(
     }
 }
 
-/// DuckDB's `Binder::FinishCTE`.
+/// DuckDB's `Binder::FinishCTE`. A side-effecting CTE that was not referenced is bound
+/// now: it always runs.
 fn finish_cte(
     scope: &mut BindScope<'_>,
     cte: BoundCteData,
     mut child_binder: super::Binder,
     child: BoundStatement,
-) -> BoundStatement {
+) -> Result<BoundStatement> {
+    let unbound_side_effects = {
+        let state = cte
+            .bind_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.bound.is_none() && is_side_effecting(&state.definition)
+    };
+    if unbound_side_effects {
+        super::tableref::bind_cte_query(
+            &cte.bind_state,
+            cte.setop_index,
+            &BindingAlias::new(&cte.name),
+            Some(scope),
+        )?;
+    }
     let (bound, query_binder) = {
         let mut state = cte
             .bind_state
@@ -197,7 +265,7 @@ fn finish_cte(
     let (Some(bound), Some(mut query_binder)) = (bound, query_binder) else {
         // Never referenced: the CTE is not bound at all.
         scope.binder.move_correlated_expressions(&mut child_binder);
-        return child;
+        return Ok(child);
     };
     child_binder.merge_correlated_columns(&query_binder.correlated_columns.clone());
     scope.binder.move_correlated_expressions(&mut child_binder);
@@ -209,12 +277,13 @@ fn finish_cte(
         column_count,
         materialize: cte.materialized,
         correlated_columns: super::CorrelatedColumns::default(),
+        filter_dependency: None,
     })
     .with_children(vec![bound.plan, child.plan]);
     scope.binder.has_unplanned_dependent_joins = scope.binder.has_unplanned_dependent_joins
         || child_binder.has_unplanned_dependent_joins
         || query_binder.has_unplanned_dependent_joins;
-    BoundStatement::new(plan, child.names, child.types)
+    Ok(BoundStatement::new(plan, child.names, child.types))
 }
 
 /// Binds the node itself (DuckDB's `BindNode` switch).
@@ -223,5 +292,42 @@ fn bind_node_kind(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bou
         QueryNodeKind::Select(_) => bind_select_node::bind_select(scope, node),
         QueryNodeKind::SetOperation(_) => bind_setop_node::bind_set_operation(scope, node),
         QueryNodeKind::RecursiveCte(_) => bind_recursive_cte_node::bind_recursive_cte(scope, node),
+        QueryNodeKind::Insert(_)
+        | QueryNodeKind::Update(_)
+        | QueryNodeKind::Delete(_)
+        | QueryNodeKind::Merge(_)
+        | QueryNodeKind::Copy(_) => bind_dml_node(scope, node),
     }
+}
+
+/// `BindNode` of an `InsertQueryNode`, `UpdateQueryNode`, `DeleteQueryNode`,
+/// `MergeQueryNode` or `CopyQueryNode`: the body of a data-modifying CTE, bound as its
+/// statement (whose own `WITH` clause is the node's CTE map, bound around it already).
+fn bind_dml_node(scope: &mut BindScope<'_>, node: &QueryNode) -> Result<BoundStatement> {
+    use super::statement::{copy, merge_into, modify};
+    if let QueryNodeKind::Copy(copy) = &node.kind {
+        return copy::bind_copy(scope, &mut copy.info.clone());
+    }
+    let node = build::query_node(node.kind.clone());
+    match node.into_dml_statement() {
+        Some(SqlStatementKind::Insert(mut insert)) => modify::bind_insert(scope, &mut insert),
+        Some(SqlStatementKind::Update(mut update)) => modify::bind_update(scope, &mut update),
+        Some(SqlStatementKind::Delete(mut delete)) => modify::bind_delete(scope, &mut delete),
+        Some(SqlStatementKind::MergeInto(mut merge)) => merge_into::bind_merge_into(scope, &mut merge),
+        _ => Err(roastedduck_common::Error::internal(
+            "not a data-modifying query node",
+        )),
+    }
+}
+
+/// Whether `node` is the body of a side-effecting CTE (`IsSideEffectingQueryNode`).
+pub(crate) const fn is_side_effecting(node: &QueryNode) -> bool {
+    matches!(
+        node.kind,
+        QueryNodeKind::Insert(_)
+            | QueryNodeKind::Update(_)
+            | QueryNodeKind::Delete(_)
+            | QueryNodeKind::Merge(_)
+            | QueryNodeKind::Copy(_)
+    )
 }

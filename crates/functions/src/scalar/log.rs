@@ -8,7 +8,7 @@ use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_function::{
-    BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet, Stability,
+    BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet, Stability, Variadic,
 };
 use roastedduck_types::{LogicalType, LogicalTypeId, Value, Vector};
 
@@ -27,23 +27,6 @@ impl FunctionData for WriteLogData {
     fn as_any(&self) -> &dyn Any {
         self
     }
-}
-
-/// `ThrowIfNotConstant` and the constant value of argument `index`.
-fn constant_argument<'a>(input: &'a BindInput<'_>, index: usize) -> Result<&'a Value> {
-    input
-        .constants
-        .get(index)
-        .and_then(Option::as_ref)
-        .ok_or_else(|| {
-            Error::binder(roastedduck_common::byte_format!(
-                "write_log: argument '{}' must be constant",
-                input
-                    .aliases
-                    .get(index)
-                    .map_or(b"".as_slice(), ByteString::as_bytes)
-            ))
-        })
 }
 
 /// `WriteLogBind`: the options are named arguments.
@@ -78,7 +61,7 @@ fn bind_write_log(
         let ty = &input.argument_types[index];
         match alias {
             b"disable_logging" => {
-                let value = constant_argument(input, index)?;
+                let value = input.required_constant("write_log", index, "disable_logging")?;
                 if ty.id() != LogicalTypeId::Boolean {
                     return Err(Error::binder(
                         "write_log: 'disable_logging' argument must be a boolean",
@@ -87,7 +70,7 @@ fn bind_write_log(
                 data.disable_logging = value.as_bool().unwrap_or(false);
             }
             b"scope" | b"level" | b"log_type" => {
-                let value = constant_argument(input, index)?;
+                let value = input.required_constant("write_log", index, &String::from_utf8_lossy(alias))?;
                 if ty.id() != LogicalTypeId::Varchar {
                     return Err(Error::binder(roastedduck_common::byte_format!(
                         "write_log: '{alias}' argument must be a string"
@@ -106,7 +89,7 @@ fn bind_write_log(
             }
             _ => {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "write_log: Unknown argument '{alias}'"
+                    "write_log: Unknown argument \"{alias}\""
                 )));
             }
         }
@@ -158,11 +141,12 @@ fn write_log_functions() -> ScalarFunctionSet {
     )
     .with_bind(bind_write_log);
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = Variadic::Named;
     function.stability = Stability::Volatile;
     function.null_handling = NullHandling::Special;
     let mut set = ScalarFunctionSet::new("write_log");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// The target of `parse_duckdb_log_message` (`ParseLogMessageData`): `None` wraps
@@ -186,22 +170,30 @@ fn bind_parse_log_message(
     if input.argument_types.len() != 2 {
         return Err(Error::binder("structured_log_schema: expects 1 argument"));
     }
-    let Some(log_type) = input.constants[0].as_ref() else {
-        return Err(Error::binder(roastedduck_common::byte_format!(
-            "structured_log_schema: argument '{}' must be constant",
-            input.aliases.first().map_or(b"".as_slice(), ByteString::as_bytes)
-        )));
-    };
+    let log_type = input.required_constant(&function.name, 0, "type")?;
     if input.argument_types[0].id() != LogicalTypeId::Varchar {
         return Err(Error::binder(
             "structured_log_schema: 'log_type' argument must be a string",
         ));
     }
     let name = log_type.to_varchar()?;
-    let found = input
-        .client
-        .logger()
-        .and_then(|logger| logger.lookup_log_type(&name))
+    let lookup = || {
+        input
+            .client
+            .logger()
+            .and_then(|logger| logger.lookup_log_type(&name))
+    };
+    let mut found = lookup();
+    if found.is_none()
+        && roastedduck_function::file_system::autoload_from_entry(
+            input.client,
+            &name,
+            roastedduck_function::extension_entries::EXTENSION_LOG_TYPES,
+        )?
+    {
+        found = lookup();
+    }
+    let found = found
         .ok_or_else(|| Error::invalid_input(format!("structured_log_schema: '{name}' not found")))?;
     function.return_type = match &found.structured_type {
         Some(ty) => ty.clone(),
@@ -246,7 +238,7 @@ fn parse_log_message_functions() -> ScalarFunctionSet {
     .with_bind(bind_parse_log_message);
     let mut set = ScalarFunctionSet::new("parse_duckdb_log_message");
     set.add(function);
-    set
+    set.fallible()
 }
 
 /// The logging scalar functions.

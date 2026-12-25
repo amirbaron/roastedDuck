@@ -5,8 +5,8 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
-import tarfile
 
 from cluster import Cluster, DATABASE, TEMPLATE, PASSWORD
 
@@ -34,6 +34,8 @@ def seed(cluster, source, oracle, directory, dataset_extensions):
         if not line.strip():
             continue
         assert line.lstrip().startswith('COPY '),line
+        # An option of DuckDB that Postgres does not know, as in upstream's create-postgres-tables.sh.
+        line=re.sub(r',\s*allow_quoted_nulls\s+[^,)]+','',line)
         lines.append('\\copy '+line.lstrip()[5:].rstrip().removesuffix(';'))
     cluster.sql('\n'.join(lines)+'\n',database=TEMPLATE,label='seed-copy')
     for filename in ['all_pg_types.sql','decimals.sql','other.sql']:
@@ -45,12 +47,12 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ['slt','shim','oracle','source','extension','dataset-extensions','out']:
         parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--archive',type=Path,help='Pinned source archive (defaults beside the extracted source directory)')
     parser.add_argument('--engine',choices=['cpp','rust','both'],default='cpp')
     parser.add_argument('--file',action='append')
     parser.add_argument('--all',action='store_true')
     parser.add_argument('--slow',action='store_true',help='Enable POSTGRES_TEST_SLOW for an explicitly selected cohort')
-    parser.add_argument('--duckdb-source',type=Path,help='Pinned DuckDB 1.5.6 source for unchanged TPCH/TPCDS expected-result files')
+    parser.add_argument('--locale',default='C',help='Locale of the databases: what is pushed down depends on how they order strings and map case')
+    parser.add_argument('--duckdb-source',type=Path,help='Pinned DuckDB 2.0.1 source for unchanged TPCH/TPCDS expected-result files')
     args=parser.parse_args()
     if args.all and args.file:
         parser.error('--all and --file are mutually exclusive')
@@ -59,15 +61,12 @@ def main():
     files=list(manifest['sql_tests']) if args.all else (args.file or [
         'test/sql/scanner/types.test','test/sql/scanner/arrays.test','test/sql/scanner/ssl.test',
         'test/sql/storage/attach_create_uppercase_names.test'])
-    archive=args.archive or args.source.parent.parent/'postgres_scanner.tar.gz'
-    assert hashlib.sha256(archive.read_bytes()).hexdigest()==manifest['archive_sha256']
-    fixture_hashes={}
-    with tarfile.open(archive,'r:gz') as packed:
-        for name in ['test/all_pg_types.sql','test/decimals.sql','test/other.sql']:
-            member=next(m for m in packed if m.name.endswith('/'+name))
-            data=packed.extractfile(member).read()
-            assert data==(args.source/name).read_bytes(),name
-            fixture_hashes[name]=hashlib.sha256(data).hexdigest()
+    def git(*command):
+        return subprocess.run(['git','-C',str(args.source),*command],capture_output=True,text=True,check=True).stdout.strip()
+    assert git('rev-parse','HEAD')==manifest['commit'],'--source is not at the pinned commit'
+    assert not git('status','--porcelain','--untracked-files=no'),'--source has local changes'
+    fixture_hashes={name:hashlib.sha256((args.source/name).read_bytes()).hexdigest()
+                    for name in ['test/all_pg_types.sql','test/decimals.sql','test/other.sql']}
     reference=out/'reference'
     needs_duckdb_source=False
     for name in files:
@@ -94,10 +93,11 @@ def main():
     report={}
     explicit_uri_fixture='test/sql/storage/attach_secret.test' in files
     with Cluster(out/'cluster',fixed_port=5432 if explicit_uri_fixture else None,
-                 password='postgres' if explicit_uri_fixture else PASSWORD,
+                 password='postgres' if explicit_uri_fixture else PASSWORD,locale=args.locale,
                  checkpoint_role='test/sql/storage/attach_checkpoint.test' in files) as cluster:
         seed(cluster,args.source,args.oracle,out,args.dataset_extensions)
         env=dict(cluster.environment,POSTGRES_TEST_DATABASE_AVAILABLE='1',
+                 POSTGRES_CONNECTION_IS_DIRECT='1',POSTGRES_TEST_SERVER_ON_HOST='1',
                  SLT_ORACLE_EXTENSION_DIRECTORY=str(extensions),TMPDIR=str(cluster.tmp))
         env.pop('LOCAL_EXTENSION_REPO',None)
         if args.all or args.slow:
@@ -106,7 +106,7 @@ def main():
         # Keep extension caches on the fixture volume, away from the user's home.
         probe=subprocess.run([str(args.oracle.resolve()),'-batch','-init','/dev/null','-csv','-noheader',':memory:','-c','SELECT version(); PRAGMA platform;'],env=cluster.environment,text=True,capture_output=True,check=True)
         version,platform=probe.stdout.strip().splitlines()
-        assert version=='v1.5.6',version
+        assert version=='v'+manifest['duckdb_version'],version
         for engine in ['cpp','rust']:
             installed=out/'installed-extensions'/engine/version/platform
             installed.mkdir(parents=True)

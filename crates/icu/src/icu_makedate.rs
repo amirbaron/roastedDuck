@@ -8,15 +8,16 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::executor::{RowError, addressable, cast_rows};
 use roastedduck_function::cast::numeric::{CastNumber, TryCastTo};
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet, Stability};
 use roastedduck_functions::scalar::executor::{str_at, unary};
-use roastedduck_types::{DataChunk, Date, LogicalType, StringT, Timestamp, Vector, VectorKind};
-
-use crate::icu_datefunc::{
-    self, BindData, CalendarPtr, MICROS_PER_MSEC, extract_field, get_time, set_time, set_time_zone,
+use roastedduck_types::{
+    DataChunk, Date, Interval, LogicalType, LogicalTypeId, StringT, Timestamp, Vector, VectorKind,
 };
-use crate::icu_timezone::type_id_name;
-use crate::icu4c::calendar::{Calendar, field};
+
+use crate::datetime::{Calendar, field};
+use crate::icu_datefunc::{
+    self, BindData, CalendarCache, CalendarPtr, MICROS_PER_MSEC, extract_field, get_time, set_time,
+};
 
 /// `ICUMakeDate::Operation`: the local date of `instant` in the calendar's time zone.
 pub(crate) fn make_date(calendar: &mut Calendar, instant: Timestamp) -> Result<Date> {
@@ -36,14 +37,14 @@ pub(crate) fn make_date(calendar: &mut Calendar, instant: Timestamp) -> Result<D
 
 /// `ICUMakeDate::ToDate`: the local date of `instant` in the session's time zone.
 pub(crate) fn to_date(client: &roastedduck_function::FunctionClient, instant: Timestamp) -> Result<Date> {
-    let mut data = BindData::from_client(client);
+    let mut data = BindData::from_client(client)?;
     make_date(&mut data.calendar, instant)
 }
 
 /// `ICUMakeDate::BindCastToDate`.
 fn bind_cast_to_date(
     casts: &CastFunctionSet,
-    _source: &LogicalType,
+    source: &LogicalType,
     _target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
     let Some(client) = casts.client() else {
@@ -60,7 +61,24 @@ fn bind_cast_to_date(
              \"AT TIME ZONE ...\"",
         ));
     }
-    let info = BindData::from_client(client);
+    let info = BindData::from_client(client)?;
+    if source.id() == LogicalTypeId::TimestampTzNs {
+        // `ICUMakeDate::CastNsToDate`: the date only needs the microsecond instant; the
+        // nanoseconds are floored so no instant moves past midnight.
+        return Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
+            let mut calendar: CalendarPtr = info.calendar.clone();
+            let source = addressable(source, count);
+            let values = source.values::<i64>();
+            cast_rows::<Date>(&source, result, count, params, |slot| {
+                let nanos = values[slot];
+                if !Timestamp::is_finite_raw(nanos) {
+                    return Ok(Timestamp(nanos).to_date());
+                }
+                let micros = Timestamp(nanos.div_euclid(Interval::NANOS_PER_MICRO));
+                make_date(&mut calendar, micros).map_err(RowError::Fatal)
+            })
+        })));
+    }
     Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
         let source = addressable(source, count);
@@ -75,6 +93,12 @@ fn bind_cast_to_date(
 pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
     casts.register_bind_function(
         LogicalType::TIMESTAMP_TZ,
+        LogicalType::DATE,
+        Arc::new(bind_cast_to_date),
+        -1,
+    );
+    casts.register_bind_function(
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::DATE,
         Arc::new(bind_cast_to_date),
         -1,
@@ -144,7 +168,7 @@ fn prepared(vector: &Vector, count: usize) -> Cow<'_, Vector> {
 /// `ICUMakeTimestampTZFunc::Execute` (the `SenaryExecutor` / `SeptenaryExecutor` loops).
 fn make_timestamp_tz_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let info: &BindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
-    let mut calendar: CalendarPtr = info.calendar.clone();
+    let cache = CalendarCache::of_call(&mut state.local, &info.calendar)?;
     let count = args.len();
     let columns: Vec<Cow<'_, Vector>> = args
         .columns()
@@ -153,6 +177,7 @@ fn make_timestamp_tz_rows(args: &DataChunk, state: &mut FunctionState, result: &
         .collect();
 
     // Three cases: no TZ, constant TZ, variable TZ
+    let mut constant_tz = None;
     let mut variable_tz = false;
     if columns.len() == 7 {
         let tz_vec = &columns[6];
@@ -161,7 +186,8 @@ fn make_timestamp_tz_rows(args: &DataChunk, state: &mut FunctionState, result: &
                 *result = Vector::constant_null(LogicalType::TIMESTAMP_TZ);
                 return Ok(());
             };
-            set_time_zone(&mut calendar, &String::from_utf8_lossy(tz_id))?;
+            cache.calendar(tz_id)?;
+            constant_tz = Some(tz_id);
         } else {
             variable_tz = true;
         }
@@ -185,22 +211,19 @@ fn make_timestamp_tz_rows(args: &DataChunk, state: &mut FunctionState, result: &
                 nulls.push(row);
                 continue;
             };
-            if let Some(zones) = &zones {
-                let Some(tz_id) = zones.get(row) else {
-                    nulls.push(row);
-                    continue;
-                };
-                let tz_id = String::from_utf8_lossy(columns[6].string_value(&tz_id)).into_owned();
-                set_time_zone(&mut calendar, &tz_id)?;
-            }
+            let calendar = match (&zones, constant_tz) {
+                (Some(zones), _) => {
+                    let Some(tz_id) = zones.get(row) else {
+                        nulls.push(row);
+                        continue;
+                    };
+                    cache.calendar(columns[6].string_value(&tz_id))?
+                }
+                (None, Some(tz_id)) => cache.calendar(tz_id)?,
+                (None, None) => cache.base_calendar(),
+            };
             *out = make_timestamp_tz(
-                &mut calendar,
-                values[0],
-                values[1],
-                values[2],
-                values[3],
-                values[4],
-                ss,
+                calendar, values[0], values[1], values[2], values[3], values[4], ss,
             )?;
         }
     }
@@ -253,17 +276,13 @@ pub(crate) fn make_timestamptz_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
+    // The parts are read in the session's calendar and time zone; the microseconds are not.
+    let mut set = set.with_stability(Stability::ConsistentWithinQuery);
     set.add(ScalarFunction::new(
         "make_timestamptz",
         vec![LogicalType::BIGINT],
         LogicalType::TIMESTAMP_TZ,
         from_micros,
     ));
-    set
-}
-
-/// The name of a cast's source type, for errors.
-#[allow(dead_code)]
-fn source_name(ty: &LogicalType) -> &'static str {
-    type_id_name(ty.id())
+    set.fallible()
 }

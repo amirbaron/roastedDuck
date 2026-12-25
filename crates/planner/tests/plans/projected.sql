@@ -1,0 +1,4 @@
+SELECT column_name FROM (DESCRIBE SELECT 42 AS a, 84 AS b)
+SELECT column_type FROM (DESCRIBE SELECT 1 AS i, 'str' AS s)
+SELECT "null", column_name FROM (DESCRIBE SELECT 1 AS i, 2 AS j)
+SELECT 1 FROM (DESCRIBE SELECT true AS x, false AS y)

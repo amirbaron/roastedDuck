@@ -38,7 +38,7 @@ def main():
     def save():
         (out / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
 
-    setup = (f"SET extension_directory={quote(out / 'extensions')};\n"
+    setup = (f"SET extension_directories=[{quote(out / 'extensions')}];\n"
              "SET custom_extension_repository='http://127.0.0.1:1';\n"
              "SET autoinstall_known_extensions=false;\n")
 
@@ -65,7 +65,7 @@ def main():
             path = ROOT / 'extensions' / name / 'extension.toml'
             manifest = tomllib.loads(path.read_text())
             assert manifest['name'] == name and manifest['distribution'] == 'statically_linked'
-            assert manifest['duckdb_version'] == '1.5.6'
+            assert manifest['duckdb_version'] == '2.0.1'
             assert manifest['upstream_commit'] in (ROOT / manifest['specification']).read_text()
             for key in ('integration', 'algorithm_crate', 'specification', 'example'):
                 assert (ROOT / manifest[key]).exists(), (name, key)

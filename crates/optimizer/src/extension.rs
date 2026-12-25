@@ -107,10 +107,12 @@ impl OptimizerRuleRegistry {
     reason = "test assertions inspect required plan structure"
 )]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, Weak};
 
     use roastedduck_catalog::{Catalog, Transaction};
+    use roastedduck_common::profiling::{MetricName, QueryMetrics};
     use roastedduck_function::{FunctionClient, cast::CastFunctionSet};
     use roastedduck_planner::{Expression, ExpressionEvaluator, ExpressionKind, LogicalKind, PlannerConfig};
     use roastedduck_types::Value;
@@ -201,6 +203,15 @@ mod tests {
         }
     }
 
+    /// Runs `work` as part of a profiled query; returns the passes it timed.
+    fn profiled<T>(work: impl FnOnce() -> T) -> (T, BTreeSet<MetricName>) {
+        let metrics = Arc::new(QueryMetrics::default());
+        metrics.reset(true);
+        let _active = roastedduck_common::profiling::activate(Some(&metrics));
+        let result = work();
+        (result, metrics.timings().into_keys().collect())
+    }
+
     fn add_rule(
         registry: &OptimizerRuleRegistry,
         name: &'static str,
@@ -223,7 +234,8 @@ mod tests {
         optimizer.reserve_table_indexes(100);
         let before = plan();
         let bindings = before.column_bindings();
-        let after = optimizer.optimize(before)?;
+        let (after, timings) = profiled(|| optimizer.optimize(before));
+        let after = after?;
         assert!(!has_filter(&after));
         assert_eq!(after.column_bindings(), bindings);
         let ExpressionKind::Constant(result) = &after.expressions[0].kind else {
@@ -242,21 +254,8 @@ mod tests {
         );
         assert!(observations.bindings.iter().all(|&index| index >= 100));
         assert!(observations.bindings.windows(2).all(|pair| pair[0] < pair[1]));
-        let timings = optimizer.timings();
-        assert_eq!(
-            timings
-                .iter()
-                .filter(|(kind, _)| *kind == OptimizerType::Extension)
-                .count(),
-            4
-        );
-        assert_eq!(timings.first().unwrap().0, OptimizerType::Extension);
-        assert_eq!(timings.last().unwrap().0, OptimizerType::Extension);
-        assert!(
-            timings
-                .iter()
-                .any(|(kind, _)| *kind == OptimizerType::FilterPushdown)
-        );
+        assert!(timings.contains("optimizer.extension"));
+        assert!(timings.contains("optimizer.filter_pushdown"));
         Ok(())
     }
 
@@ -269,15 +268,10 @@ mod tests {
         config.disabled.insert(OptimizerType::Extension);
         let mut optimizer = Optimizer::new(context()?, config).with_rules(registry.snapshot());
         let filtered = LogicalOperator::filter(Expression::constant(Value::boolean(true)), plan());
-        let optimized = optimizer.optimize(filtered)?;
-        assert!(!has_filter(&optimized));
+        let (optimized, timings) = profiled(|| optimizer.optimize(filtered));
+        assert!(!has_filter(&optimized?));
         assert_eq!(observations.lock().unwrap().calls, [] as [(&str, &str); 0]);
-        assert!(
-            !optimizer
-                .timings()
-                .iter()
-                .any(|(kind, _)| *kind == OptimizerType::Extension)
-        );
+        assert!(!timings.is_empty() && !timings.contains("optimizer.extension"));
 
         let mut optimizer = Optimizer::new(
             context()?,
@@ -288,9 +282,10 @@ mod tests {
         )
         .with_rules(registry.snapshot());
         let filtered = LogicalOperator::filter(Expression::constant(Value::boolean(true)), plan());
-        assert!(has_filter(&optimizer.optimize(filtered)?));
+        let (optimized, timings) = profiled(|| optimizer.optimize(filtered));
+        assert!(has_filter(&optimized?));
         assert_eq!(observations.lock().unwrap().calls, [] as [(&str, &str); 0]);
-        assert_eq!(optimizer.timings(), []);
+        assert!(timings.is_empty());
         Ok(())
     }
 
@@ -443,11 +438,13 @@ mod tests {
         add_rule(&registry, "unreached", &observations)?;
         let mut optimizer =
             Optimizer::new(context()?, OptimizerConfig::default()).with_rules(registry.snapshot());
-        let error = optimizer.optimize(plan()).unwrap_err();
-        assert_eq!(error.raw_message(), "internal rule failure sentinel");
+        let (result, timings) = profiled(|| optimizer.optimize(plan()));
+        assert_eq!(
+            result.unwrap_err().raw_message(),
+            "internal rule failure sentinel"
+        );
         assert_eq!(observations.lock().unwrap().calls, [] as [(&str, &str); 0]);
-        assert_eq!(optimizer.timings().len(), 1);
-        assert_eq!(optimizer.timings()[0].0, OptimizerType::Extension);
+        assert!(timings.iter().eq(["optimizer.extension"]));
         Ok(())
     }
 }

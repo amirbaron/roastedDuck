@@ -1,0 +1,74 @@
+# name: conformance/regressions/replace_database.test
+# description: ATTACH OR REPLACE keeps a database it replaces by itself and opens no file twice
+# group: [regressions]
+
+require skip_reload
+
+foreach type DUCKDB duckdb
+
+statement ok
+ATTACH ':memory:' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 1 AS i
+
+statement ok
+ATTACH OR REPLACE ':memory:' AS e (TYPE ${type})
+
+query I
+FROM e.t
+----
+1
+
+statement ok
+ATTACH OR REPLACE '' AS e
+
+statement error
+FROM e.t
+----
+Table with name t does not exist
+
+statement ok
+DETACH e
+
+endloop
+
+statement ok
+ATTACH '__TEST_DIR__/replace_database.db' AS z
+
+statement ok
+CREATE TABLE z.t(i INTEGER)
+
+statement ok writer
+BEGIN
+
+statement ok writer
+INSERT INTO z.t VALUES (100)
+
+statement ok
+ATTACH OR REPLACE '__TEST_DIR__/replace_database.db' AS z (TYPE duckdb)
+
+query I
+SELECT count(*) FROM z.t
+----
+0
+
+statement ok
+ATTACH OR REPLACE '__TEST_DIR__/replace_database_2.db' AS z
+
+# the transaction still writes to the file
+statement error
+ATTACH OR REPLACE '__TEST_DIR__/replace_database.db' AS z
+----
+Unique file handle conflict
+
+statement ok writer
+COMMIT
+
+statement ok
+ATTACH OR REPLACE '__TEST_DIR__/replace_database.db' AS z
+
+query I
+FROM z.t
+----
+100

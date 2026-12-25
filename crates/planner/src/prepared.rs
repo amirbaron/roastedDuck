@@ -7,21 +7,12 @@ use roastedduck_ast::{SqlStatement, StatementType};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
+pub use roastedduck_function::StatementReturnType;
+
 use crate::expression::{
     BoundParameterData, BoundParameterExpression, Expression, ExpressionKind, SharedParameterData,
 };
-
-/// What kind of result a statement returns (DuckDB's `StatementReturnType`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatementReturnType {
-    /// A query result with rows.
-    #[default]
-    QueryResult,
-    /// The number of changed rows.
-    ChangedRows,
-    /// Nothing.
-    Nothing,
-}
+use crate::kept_binds::{KeptBind, KeptBinds};
 
 /// Properties of a bound statement (DuckDB's `StatementProperties`).
 // Mirrors DuckDB's `StatementProperties` field for field, flags included.
@@ -30,8 +21,6 @@ pub enum StatementReturnType {
 pub struct StatementProperties {
     /// Whether the statement must run inside a valid (not aborted) transaction.
     pub requires_valid_transaction: bool,
-    /// Whether the result can be streamed.
-    pub allow_stream_result: bool,
     /// Whether every parameter's type could be resolved.
     pub bound_all_parameters: bool,
     /// Whether re-executing requires binding again (volatile catalog state, ...).
@@ -42,18 +31,34 @@ pub struct StatementProperties {
     /// The databases that functions in the statement write to, in the order their
     /// calls were bound (`RegisterDBModify` by a function's `get_modified_databases`).
     pub modified_databases: Vec<roastedduck_common::ByteString>,
+    /// Whether the statement reads an entry of a database: a table, a view, a sequence or a
+    /// macro the user made (a `read_databases` that is not empty).
+    pub reads_database: bool,
+}
+
+impl StatementProperties {
+    /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
+    pub fn check_parameter_count(&self, count: usize) -> Result<()> {
+        let required = self.parameter_count;
+        if count != required {
+            return Err(Error::binder(format!(
+                "Parameter/argument count mismatch for prepared statement. Expected {required}, got {count}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for StatementProperties {
     fn default() -> Self {
         Self {
             requires_valid_transaction: true,
-            allow_stream_result: false,
             bound_all_parameters: true,
             always_require_rebind: false,
             return_type: StatementReturnType::QueryResult,
             parameter_count: 0,
             modified_databases: Vec::new(),
+            reads_database: false,
         }
     }
 }
@@ -61,6 +66,8 @@ impl Default for StatementProperties {
 /// A statement prepared with `PREPARE` (DuckDB's `PreparedStatementData`).
 #[derive(Clone, Debug)]
 pub struct PreparedStatementData {
+    /// Default used by the bound comparisons in a reusable prepared plan.
+    pub default_collation: Option<String>,
     pub statement_type: StatementType,
     /// The statement as parsed, bound again for each execution.
     pub unbound_statement: SqlStatement,
@@ -72,18 +79,43 @@ pub struct PreparedStatementData {
     /// Bound plan awaiting physical-preparation metadata checks. Consumed when the
     /// client prepares it; execution still binds against current catalog state.
     pub preparation_plan: Option<crate::LogicalOperator>,
+    /// What binding the statement already ran.
+    pub kept_binds: Vec<KeptBind>,
 }
 
 impl PreparedStatementData {
+    /// Rust rebuilds the plan at execution to see current catalog entries.
+    /// Preserve the comparisons bound at PREPARE without changing the
+    /// session default for other statements.
+    pub fn binding_context(&self, mut context: Arc<crate::ClientContext>) -> Arc<crate::ClientContext> {
+        if let Some(collation) = &self.default_collation
+            && context.config.default_collation != *collation
+        {
+            Arc::make_mut(&mut context)
+                .config
+                .default_collation
+                .clone_from(collation);
+        }
+        context
+    }
+
+    /// `PreparedStatementData::RequireRebind`, but for changes in the catalog: whether DuckDB
+    /// binds the statement again to run it with `values`, as constants, or runs the plan it
+    /// prepared.
+    pub fn requires_rebind(
+        &self,
+        values: &CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+    ) -> bool {
+        self.properties.always_require_rebind
+            || !self.properties.bound_all_parameters
+            || values
+                .iter()
+                .any(|(name, data)| self.parameter_type(name).as_ref() != Some(data.value.logical_type()))
+    }
+
     /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
     pub fn check_parameter_count(&self, count: usize) -> Result<()> {
-        let required = self.properties.parameter_count;
-        if count != required {
-            return Err(Error::binder(format!(
-                "Parameter/argument count mismatch for prepared statement. Expected {required}, got {count}"
-            )));
-        }
-        Ok(())
+        self.properties.check_parameter_count(count)
     }
 
     /// The type a parameter was resolved to, if any.
@@ -106,6 +138,10 @@ pub struct BoundParameterMap {
     pub parameters: CaseInsensitiveMap<SharedParameterData, roastedduck_common::ByteString>,
     /// Whether the statement must be bound again once all types are known.
     pub rebind: bool,
+    /// Whether DuckDB would run the plan it prepared with these values, where they are
+    /// parameters and not constants ([`PreparedStatementData::requires_rebind`]).
+    pub reuses_plan: bool,
+    pub(crate) kept_binds: KeptBinds,
 }
 
 impl BoundParameterMap {
@@ -116,6 +152,8 @@ impl BoundParameterMap {
             parameter_data,
             parameters: CaseInsensitiveMap::default(),
             rebind: false,
+            reuses_plan: false,
+            kept_binds: KeptBinds::default(),
         }
     }
 

@@ -177,8 +177,12 @@ mod tests {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 collect_patterns(&path, patterns);
-            } else if path.extension().is_some_and(|e| e == "test" || e == "test_slow") {
-                let text = std::fs::read_to_string(&path).unwrap();
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "test" || e == "test_slow" || e == "test_coverage")
+            {
+                // Some parser fixtures deliberately contain invalid UTF-8.
+                let text = crate::text::decode_lossless(&std::fs::read(&path).unwrap());
                 for field in text.lines().flat_map(|line| line.split('\t')) {
                     if let Some(body) = field
                         .strip_prefix("<REGEX>:")

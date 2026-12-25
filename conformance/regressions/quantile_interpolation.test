@@ -1,0 +1,22 @@
+# name: conformance/regressions/quantile_interpolation.test
+# description: DECIMAL and FLOAT quantiles truncate the interpolated sum, not the displacement
+# group: [regressions]
+
+query IIII
+SELECT quantile_cont(v::DECIMAL(4,1), 0.3), quantile_cont(v::DECIMAL(9,3), 0.3), quantile_cont(v::DECIMAL(18,3), 0.3), quantile_cont(v::DECIMAL(38,3), 0.3)
+FROM (VALUES (12.4), (12.6), (13.0), (13.1)) t(v)
+----
+12.5	12.580	12.580	12.579
+
+query I
+SELECT quantile_cont(-v::DECIMAL(18,3), [0.1, 0.37, 0.9])
+FROM (VALUES (12.4), (12.6), (13.0), (13.1)) t(v)
+----
+[-13.070, -12.956, -12.460]
+
+query I
+SELECT quantile_cont(v::DECIMAL(18,3), 0.3) OVER ()
+FROM (VALUES (12.4), (12.6), (13.0), (13.1)) t(v)
+LIMIT 1
+----
+12.580

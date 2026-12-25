@@ -1,0 +1,33 @@
+# name: conformance/regressions/schema_name_nul_json.test
+# description: A JSON string ends at its first NUL, as DuckDB reads it (JsonDeserializer::ReadString
+#              builds the string from yyjson's C string): a serialized statement whose schema is
+#              "a\u0000b" reads schema a, never a path (M3 part 1 review, backlog 2). Expectations
+#              are C++ DuckDB 2.0.1's; run on both engines by scripts/regressions.sh.
+# group: [regressions]
+
+require json
+
+statement ok
+CREATE SCHEMA a;
+
+statement ok
+CREATE SCHEMA a.b;
+
+statement ok
+CREATE TABLE a.b.t(i INTEGER);
+
+statement ok
+INSERT INTO a.b.t VALUES (42);
+
+query I
+SELECT * FROM json_execute_serialized_sql(replace(json_serialize_sql('SELECT * FROM a.b.t'), '"a"', '"a\u0000b"'))
+----
+42
+
+statement ok
+CREATE SCHEMA x;
+
+statement error
+SELECT * FROM json_execute_serialized_sql(replace(json_serialize_sql('SELECT * FROM x.t'), '"x"', '"a\u0000b"'))
+----
+Catalog Error: Table with name t does not exist!

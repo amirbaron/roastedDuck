@@ -1,4 +1,4 @@
-//! Frozen C++ pivot/UNPIVOT and native value rendering/error regression cases.
+//! C++ 1.5.6 pivot/UNPIVOT wire records and 2.0.1 native value rendering/errors.
 #[path = "../examples/support/table_names.rs"]
 mod table_names;
 #[test]

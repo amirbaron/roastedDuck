@@ -18,8 +18,8 @@ use roastedduck_planner::operator::{JoinCondition, LogicalComparisonJoin};
 use roastedduck_planner::{Expression, ExpressionKind, LogicalOperator};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
+use super::comparison_join::remap_references;
 use super::PlanGenerator;
-use super::comparison_join::estimate_cardinality;
 use crate::operator::PhysicalRef;
 use crate::operators::{
     PhysicalAsOfJoin, PhysicalHashAggregate, PhysicalNestedLoopJoin, PhysicalProjection,
@@ -46,16 +46,6 @@ const fn flip_comparison(comparison: ExpressionType) -> ExpressionType {
         ExpressionType::CompareGreaterthanorequalto => ExpressionType::CompareLessthanorequalto,
         other => other,
     }
-}
-
-/// Maps the column references of `expression` through `map`.
-fn remap_references(expression: &mut Expression, map: &[u64]) {
-    if let ExpressionKind::Reference(reference) = &mut expression.kind
-        && let Some(&index) = map.get(reference.index as usize)
-    {
-        reference.index = index;
-    }
-    expression.for_each_child_mut(|child| remap_references(child, map));
 }
 
 /// The overload of `functions` for `arguments`, bound (`BindFunction` +
@@ -105,6 +95,9 @@ fn bind_arg_min_max(
             &BindInput {
                 argument_types: arguments,
                 constants: &constants,
+                expression_types: &[],
+                constant_errors: &[],
+                locations: &[],
                 aliases: &names,
                 names: &names,
                 client: &client,
@@ -131,6 +124,7 @@ fn aggregate(
         aggr_type: AggregateType::NonDistinct,
         filter: None,
         order_bys: None,
+        dropped_arguments: Vec::new(),
     }
 }
 
@@ -173,12 +167,14 @@ impl PlanGenerator {
             return Ok(Arc::new(PhysicalProjection::new(types, select_list, plan)));
         }
         let mut children = children.into_iter();
-        let (Some(left), Some(right)) = (children.next(), children.next()) else {
+        let (Some(mut left), Some(mut right)) = (children.next(), children.next()) else {
             return Err(Error::internal("ASOF join must have two inputs"));
         };
+        let left_is_small = left.estimated_cardinality.is_some()
+            && left.estimate_cardinality() < self.join_settings().asof_loop_join_threshold;
         let cardinalities = [
-            estimate_cardinality(&left) as usize,
-            estimate_cardinality(&right) as usize,
+            left.estimate_cardinality() as usize,
+            right.estimate_cardinality() as usize,
         ];
         let left_types = left.types.clone();
         let right_types = right.types.clone();
@@ -198,14 +194,15 @@ impl PlanGenerator {
         if inequalities != 1 {
             return Err(Error::internal("Invalid ASOF JOIN comparison"));
         }
-        let threshold = self.join_settings().asof_loop_join_threshold;
-        if (join.predicate.is_some() || (cardinalities[0] as u64) < threshold)
+        if (join.predicate.is_some() || left_is_small)
             && let Some(plan) = plan_asof_loop_join(&join, &types, &left_types, &right_types, &left, &right)?
         {
             return Ok(plan);
         }
         if join.predicate.is_some() {
-            return Err(Error::not_implemented("ASOF join with an arbitrary predicate"));
+            return Err(Error::not_implemented(
+                "Unsupported ASOF JOIN: the join predicate cannot be evaluated together with these join conditions",
+            ));
         }
         Ok(Arc::new(PhysicalAsOfJoin::new(
             types,
@@ -264,7 +261,8 @@ fn plan_asof_loop_join(
             }
             ExpressionType::CompareEqual
             | ExpressionType::CompareNotequal
-            | ExpressionType::CompareDistinctFrom => {}
+            | ExpressionType::CompareDistinctFrom
+            | ExpressionType::CompareNotDistinctFrom => {}
             _ => return Ok(None),
         }
     }
@@ -295,6 +293,8 @@ fn plan_asof_loop_join(
         ExpressionType::WindowRowNumber,
         LogicalType::BIGINT,
         ExpressionKind::Window(Box::new(BoundWindowExpression {
+            sql_range: None,
+            partition_stats: Vec::new(),
             aggregate: None,
             bind_info: None,
             children: Vec::new(),
@@ -311,6 +311,7 @@ fn plan_asof_loop_join(
             offset_expr: None,
             default_expr: None,
             arg_orders: Vec::new(),
+            dropped_arguments: Vec::new(),
         })),
     );
     let mut window_types = probe_types.to_vec();

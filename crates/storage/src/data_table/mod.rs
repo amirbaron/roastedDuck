@@ -1,18 +1,21 @@
 //! The storage of one table (DuckDB's `DataTable` and `DataTableInfo`).
 
+mod index_build;
 mod indexes;
 mod optimistic;
 
-pub use indexes::{BoundForeignKey, ForeignKeyKind};
-pub use optimistic::OptimisticCollection;
+pub use indexes::{BoundForeignKey, ForeignKeyKind, IndexRemap, RemappedRows, VacuumIndexStrategy};
+pub use optimistic::{OptimisticCollection, PartialBlocks};
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_buffer::{BlockManager, BufferManager};
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::FunctionScheduler;
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::checkpoint::pointers::PersistentCollectionData;
@@ -27,18 +30,25 @@ use crate::table::{
     ScanOptions, StorageIndex, TableAppendState, TableScanState,
 };
 use crate::table_filter::TableFilterSet;
-use crate::transaction::{LocalStorage, LocalTableStorage, Transaction, TransactionData};
+use crate::transaction::{
+    DatabaseId, LocalStorage, LocalTableStorage, Transaction, TransactionData, UpdateContext,
+};
 use crate::{DEFAULT_ROW_GROUP_SIZE, MAX_ROW_ID};
 
 /// Where a table's blocks live (DuckDB's `TableIOManager`).
 #[derive(Debug)]
 pub struct TableIoManager {
+    /// The database the tables belong to.
+    database: std::sync::OnceLock<DatabaseId>,
+    /// Only the connection's private catalog, distinct from a normal
+    /// in-memory attachment.
+    pub(crate) temporary: bool,
     buffer_manager: BufferManager,
     block_manager: Arc<dyn BlockManager>,
     row_group_size: u64,
-    /// The serialization version of the database (`StorageManager::GetStorageVersion`);
+    /// The storage version of the database (`StorageManager::GetStorageVersion`);
     /// in-memory databases use the latest.
-    storage_version: u64,
+    storage_version: roastedduck_serde::StorageVersion,
     /// The block manager of the database file; `None` for in-memory databases and
     /// temporary tables (`StorageManager::InMemory`, `DataTable::IsTemporary`).
     file: Option<Arc<SingleFileBlockManager>>,
@@ -56,6 +66,8 @@ pub struct TableIoManager {
     /// The database's vacuum lock (`DuckTransactionManager::vacuum_lock`), which index
     /// scans hold shared while a vacuum may rebuild indexes.
     vacuum_lock: std::sync::OnceLock<Arc<CheckpointLock>>,
+    /// The threads of the database, which checkpoints work on (`TaskScheduler::GetScheduler`).
+    scheduler: std::sync::OnceLock<Arc<dyn FunctionScheduler>>,
 }
 
 impl TableIoManager {
@@ -69,17 +81,44 @@ impl TableIoManager {
         row_group_size: u64,
     ) -> Self {
         Self {
+            database: std::sync::OnceLock::new(),
+            temporary: false,
             buffer_manager,
             block_manager,
             row_group_size,
-            storage_version: roastedduck_serde::SerializationCompatibility::latest().serialization_version,
+            storage_version: roastedduck_serde::StorageVersion::LATEST,
             file: None,
             optimistic_write: Mutex::default(),
             variant_shredding: Mutex::default(),
             active_checkpoint: AtomicU64::new(u64::MAX),
             vacuum_rebuild_index_threshold: AtomicU64::new(0),
             vacuum_lock: std::sync::OnceLock::new(),
+            scheduler: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The database the tables belong to: a transaction sees them as of its start there.
+    pub fn database(&self) -> DatabaseId {
+        *self.database.get_or_init(DatabaseId::unique)
+    }
+
+    /// Sets the database the tables belong to, before any of them is used.
+    pub fn set_database(&self, database: DatabaseId) -> Result<()> {
+        if *self.database.get_or_init(|| database) == database {
+            Ok(())
+        } else {
+            Err(Error::internal("the tables belong to another database"))
+        }
+    }
+
+    /// The threads checkpoints work on, if set.
+    pub(crate) fn scheduler(&self) -> Option<&Arc<dyn FunctionScheduler>> {
+        self.scheduler.get()
+    }
+
+    /// Makes checkpoints work on the threads of `scheduler`, for good.
+    pub fn set_scheduler(&self, scheduler: Arc<dyn FunctionScheduler>) {
+        self.scheduler.get_or_init(|| scheduler);
     }
 
     /// `vacuum_rebuild_indexes` of the database.
@@ -96,12 +135,19 @@ impl TableIoManager {
 
     /// Held by an index scan while it uses the row ids it found: with
     /// `vacuum_rebuild_indexes` set, a vacuum moves row ids and rebuilds the indexes, and
-    /// waits for the scan (`TableScanState::vacuum_lock`). `None` when no vacuum can.
+    /// from storage version v2.0.0 on it moves them and remaps the indexes; it waits for
+    /// the scan (`TableScanState::vacuum_lock`). `None` when no vacuum can.
     pub fn index_scan_vacuum_guard(&self) -> Option<crate::checkpoint_lock::SharedCheckpointGuard> {
-        if self.vacuum_rebuild_index_threshold() == 0 {
+        if self.vacuum_rebuild_index_threshold() == 0 && !self.can_persist_row_id_gaps() {
             return None;
         }
         self.vacuum_lock.get().map(CheckpointLock::shared)
+    }
+
+    /// Whether the storage version keeps row-id gaps (`CanPersistRowIdGaps`, v2.0.0): a
+    /// checkpoint drops deleted row groups without moving the row ids after them.
+    pub fn can_persist_row_id_gaps(&self) -> bool {
+        self.storage_version >= roastedduck_serde::StorageVersion::V2_0_0
     }
 
     /// The I/O manager of the tables of the database file of `block_manager`.
@@ -117,8 +163,8 @@ impl TableIoManager {
         result
     }
 
-    /// The serialization version of the database (`StorageManager::GetStorageVersion`).
-    pub fn storage_version(&self) -> u64 {
+    /// The storage version of the database (`StorageManager::GetStorageVersion`).
+    pub fn storage_version(&self) -> roastedduck_serde::StorageVersion {
         self.storage_version
     }
 
@@ -190,8 +236,12 @@ impl TableIoManager {
 #[derive(Debug)]
 pub struct DataTableInfo {
     io: Arc<TableIoManager>,
-    schema: RwLock<roastedduck_common::ByteString>,
+    /// The key of the table's schema (its whole path in a nested schema).
+    schema: RwLock<roastedduck_ast::SchemaKey>,
     table: RwLock<roastedduck_common::ByteString>,
+    /// Metadata-only ALTERs can replace a catalog entry while keeping the
+    /// same storage. Track the writer or commit timestamp for DML conflict checks.
+    catalog_version: AtomicU64,
     /// The indexes, shared by every version of the table.
     indexes: TableIndexList,
     /// The storage versions recorded with the indexes read from the database file, until
@@ -209,18 +259,24 @@ pub struct DataTableInfo {
 impl DataTableInfo {
     pub fn new(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
     ) -> Self {
         Self {
             io,
-            schema: RwLock::new(schema.into()),
+            schema: RwLock::new(schema),
             table: RwLock::new(table.into()),
+            catalog_version: AtomicU64::new(0),
             indexes: TableIndexList::default(),
             stored_index_versions: Mutex::default(),
             checkpoint_lock: Arc::default(),
             checkpoint_row_groups: Mutex::default(),
         }
+    }
+
+    /// Return the old stamp so a catalog rollback can restore it.
+    pub fn replace_catalog_version(&self, timestamp: u64) -> u64 {
+        self.catalog_version.swap(timestamp, Ordering::AcqRel)
     }
 
     /// The lock a checkpoint holds exclusively while it writes the table.
@@ -299,7 +355,8 @@ impl DataTableInfo {
         &self.io
     }
 
-    pub fn schema_name(&self) -> roastedduck_common::ByteString {
+    /// The key of the table's schema.
+    pub fn schema_name(&self) -> roastedduck_ast::SchemaKey {
         self.schema.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
@@ -372,18 +429,22 @@ pub struct TableConstraints {
 
 /// Whether a table is still the current version (DuckDB's `DataTableVersion`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 enum TableVersion {
-    MainTable = 0,
-    Altered = 1,
-    Dropped = 2,
+    MainTable,
+    Altered(u64),
+    Dropped,
 }
+
+// Transaction IDs start at TRANSACTION_ID_START, leaving both sentinels
+// available. Keep the version and its owner in a single atomic word.
+const MAIN_TABLE: u64 = 0;
+const DROPPED_TABLE: u64 = 1;
 
 impl TableVersion {
     fn describe(self) -> &'static str {
         match self {
             Self::MainTable => "no changes",
-            Self::Altered => "altered",
+            Self::Altered(_) => "altered",
             Self::Dropped => "dropped",
         }
     }
@@ -405,7 +466,7 @@ pub struct DataTable {
     columns: Vec<ColumnDefinition>,
     row_groups: Arc<RowGroupCollection>,
     append_lock: Mutex<()>,
-    version: AtomicU8,
+    version: AtomicU64,
 }
 
 pub(crate) fn constraint_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -416,7 +477,7 @@ impl DataTable {
     /// An empty table.
     pub fn new(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
         columns: Vec<ColumnDefinition>,
     ) -> Arc<Self> {
@@ -427,14 +488,14 @@ impl DataTable {
             columns,
             row_groups,
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
     /// A table over existing row groups (read from a checkpoint).
     pub fn from_collection(
         io: Arc<TableIoManager>,
-        schema: impl Into<roastedduck_common::ByteString>,
+        schema: roastedduck_ast::SchemaKey,
         table: impl Into<roastedduck_common::ByteString>,
         columns: Vec<ColumnDefinition>,
         row_groups: RowGroupCollection,
@@ -444,12 +505,17 @@ impl DataTable {
             columns,
             row_groups: Arc::new(row_groups),
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
     pub fn info(&self) -> &Arc<DataTableInfo> {
         &self.info
+    }
+
+    /// The database the table belongs to.
+    pub fn database(&self) -> DatabaseId {
+        self.info.io.database()
     }
 
     pub fn io(&self) -> &Arc<TableIoManager> {
@@ -464,6 +530,22 @@ impl DataTable {
         self.columns.iter().map(|column| column.ty.clone()).collect()
     }
 
+    /// The stack that the table's nested columns add to work over its rows: appending,
+    /// scanning, serializing and reading a value of a STRUCT, LIST or ARRAY column recurse
+    /// once per level of its type, and a table stores types as deep as
+    /// `max_expression_depth` lets a statement write them. A commit logging the rows and
+    /// a WAL replay appending them, which no plan measures, run on that much more
+    /// ([`roastedduck_common::stack::grow_to`]).
+    pub fn stack_size(&self) -> usize {
+        /// The stack one level of a nested value takes in those paths, with room to spare.
+        const LEVEL_STACK: usize = 4 * 1024;
+        self.columns
+            .iter()
+            .map(|column| roastedduck_ast::visit::type_depth(&column.ty))
+            .max()
+            .map_or(0, |levels| usize::try_from(levels).unwrap_or(usize::MAX).saturating_mul(LEVEL_STACK))
+    }
+
     pub fn name(&self) -> roastedduck_common::ByteString {
         self.info.table_name()
     }
@@ -472,17 +554,42 @@ impl DataTable {
         &self.row_groups
     }
 
-    /// Committed and uncommitted rows of the base table (deleted ones included).
-    /// How many threads can usefully scan the table: one per row group
-    /// (`DataTable::MaxThreads`).
+    /// How many threads can usefully scan the rows of the base table: one per row group.
     pub fn max_threads(&self) -> usize {
-        let vector_size = roastedduck_common::STANDARD_VECTOR_SIZE as u64;
-        let parallel_scan_tuple_count = (self.row_groups.row_group_size() / vector_size).max(1) * vector_size;
-        usize::try_from(self.total_rows() / parallel_scan_tuple_count + 1).unwrap_or(usize::MAX)
+        self.threads_for(self.total_rows(), false)
     }
 
+    /// How many threads can usefully scan the table in `transaction`, whose own rows are
+    /// scanned in parallel as well (`DataTable::MaxThreads`); with `verify_parallelism` a
+    /// thread per vector.
+    pub fn max_scan_threads(self: &Arc<Self>, transaction: &Transaction, verify_parallelism: bool) -> usize {
+        let local_rows = transaction
+            .local_storage()
+            .storage(self)
+            .map_or(0, |local| local.collection().total_rows());
+        self.threads_for(self.total_rows() + local_rows, verify_parallelism)
+    }
+
+    fn threads_for(&self, rows: u64, verify_parallelism: bool) -> usize {
+        let vector_size = roastedduck_common::STANDARD_VECTOR_SIZE as u64;
+        let parallel_scan_vector_count = if verify_parallelism {
+            1
+        } else {
+            (self.row_groups.row_group_size() / vector_size).max(1)
+        };
+        let parallel_scan_tuple_count = parallel_scan_vector_count * vector_size;
+        usize::try_from(rows / parallel_scan_tuple_count + 1).unwrap_or(usize::MAX)
+    }
+
+    /// Committed and uncommitted rows of the base table (deleted ones included).
     pub fn total_rows(&self) -> u64 {
         self.row_groups.total_rows()
+    }
+
+    /// The row id the next append gets (`GetNextRowId`): every row id is below it, and
+    /// with row-id gaps it exceeds the row count.
+    pub fn next_row_id(&self) -> u64 {
+        self.row_groups.next_row_id()
     }
 
     pub fn row_group_count(&self) -> usize {
@@ -501,9 +608,9 @@ impl DataTable {
 
     fn version(&self) -> TableVersion {
         match self.version.load(Ordering::Acquire) {
-            1 => TableVersion::Altered,
-            2 => TableVersion::Dropped,
-            _ => TableVersion::MainTable,
+            MAIN_TABLE => TableVersion::MainTable,
+            DROPPED_TABLE => TableVersion::Dropped,
+            owner => TableVersion::Altered(owner),
         }
     }
 
@@ -512,20 +619,20 @@ impl DataTable {
         self.version() == TableVersion::MainTable
     }
 
-    /// Marks the table as replaced by an altered version.
-    pub fn set_as_altered(&self) {
-        self.version.store(TableVersion::Altered as u8, Ordering::Release);
+    /// Record which transaction superseded this version. Earlier deletes
+    /// and updates by that same transaction still have to commit.
+    fn set_as_altered(&self, transaction: &Transaction) {
+        self.version.store(transaction.transaction_id, Ordering::Release);
     }
 
     /// Marks the table as dropped.
     pub fn set_as_dropped(&self) {
-        self.version.store(TableVersion::Dropped as u8, Ordering::Release);
+        self.version.store(DROPPED_TABLE, Ordering::Release);
     }
 
-    /// Reverts [`DataTable::set_as_altered`] / [`DataTable::set_as_dropped`].
+    /// Restore the live version after an aborted change.
     pub fn set_as_main_table(&self) {
-        self.version
-            .store(TableVersion::MainTable as u8, Ordering::Release);
+        self.version.store(MAIN_TABLE, Ordering::Release);
     }
 
     /// Fails if another transaction altered or dropped the table.
@@ -544,9 +651,31 @@ impl DataTable {
         ))
     }
 
-    pub(crate) fn check_main_table_for_commit(&self) -> Result<()> {
-        let version = self.version();
+    /// Reject a competing rewrite before it can replace the owner's
+    /// transaction ID. Report the same conflict as catalog publication.
+    fn check_alter_version(&self) -> Result<()> {
+        if self.is_main_table() {
+            return Ok(());
+        }
+        Err(Error::new_bytes(
+            ErrorKind::Transaction,
+            roastedduck_common::byte_format!(
+                "Catalog write-write conflict on alter with \"{}\"",
+                self.name()
+            ),
+        ))
+    }
+
+    pub(crate) fn check_main_table_for_commit(&self, transaction: TransactionData) -> Result<()> {
+        let mut version = self.version();
         if version == TableVersion::MainTable {
+            let stamp = self.info.catalog_version.load(Ordering::Acquire);
+            if stamp < transaction.start_time {
+                return Ok(());
+            }
+            version = TableVersion::Altered(stamp);
+        }
+        if version == TableVersion::Altered(transaction.transaction_id) {
             return Ok(());
         }
         Err(Error::new_bytes(
@@ -575,9 +704,20 @@ impl DataTable {
         column_ids: Vec<StorageIndex>,
         filters: Option<&TableFilterSet>,
     ) -> Result<()> {
-        state.initialize(column_ids, filters);
+        self.initialize_local_scan(transaction, state, column_ids, filters)?;
         self.row_groups
-            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)?;
+            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)
+    }
+
+    /// Starts a scan of only the transaction's local rows.
+    pub fn initialize_local_scan(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        state: &mut TableScanState,
+        column_ids: Vec<StorageIndex>,
+        filters: Option<&TableFilterSet>,
+    ) -> Result<()> {
+        state.initialize(column_ids, filters);
         state.local_state = CollectionScanState::default();
         if let Some(local) = transaction.local_storage().storage(self) {
             let collection = local.collection();
@@ -597,7 +737,7 @@ impl DataTable {
         state: &mut TableScanState,
     ) -> Result<()> {
         Self::prepare_chunk(result, &state.column_ids, &self.row_groups);
-        let options = ScanOptions::new(transaction.data());
+        let options = ScanOptions::new(transaction.snapshot(self.database()));
         if RowGroupCollection::scan(
             options,
             &mut state.table_state,
@@ -626,7 +766,7 @@ impl DataTable {
         let types: Vec<LogicalType> = column_ids
             .iter()
             .map(|column| {
-                if column.is_row_id() {
+                if column.is_virtual() {
                     LogicalType::BIGINT
                 } else if column.pushdown_extract {
                     // The extracted field.
@@ -650,16 +790,16 @@ impl DataTable {
         self: &Arc<Self>,
         transaction: &Transaction,
         order: Option<&RowGroupOrderOptions>,
-    ) -> ParallelTableScanState {
+    ) -> Result<ParallelTableScanState> {
         let state = ParallelTableScanState::default();
-        let order = order.map(|options| (options, transaction.data()));
-        self.row_groups.initialize_parallel_scan(&state.scan_state, order);
+        let order = order.map(|options| (options, transaction.snapshot(self.database())));
+        self.row_groups.initialize_parallel_scan(&state.scan_state, order)?;
         if let Some(local) = transaction.local_storage().storage(self) {
             local
                 .collection()
-                .initialize_parallel_scan(&state.local_state, order);
+                .initialize_parallel_scan(&state.local_state, order)?;
         }
-        state
+        Ok(state)
     }
 
     /// Prepares a parallel scan of only the transaction's local rows (the local phase of
@@ -667,14 +807,14 @@ impl DataTable {
     pub fn initialize_local_parallel_scan(
         self: &Arc<Self>,
         transaction: &Transaction,
-    ) -> ParallelTableScanState {
+    ) -> Result<ParallelTableScanState> {
         let state = ParallelTableScanState::default();
         if let Some(local) = transaction.local_storage().storage(self) {
             local
                 .collection()
-                .initialize_parallel_scan(&state.local_state, None);
+                .initialize_parallel_scan(&state.local_state, None)?;
         }
-        state
+        Ok(state)
     }
 
     /// Hands the next morsel (row group) to `state`; returns `false` when there is none
@@ -685,7 +825,11 @@ impl DataTable {
         parallel: &ParallelTableScanState,
         state: &mut TableScanState,
     ) -> Result<bool> {
-        if self.row_groups.next_parallel_scan(
+        let numbering = state
+            .numbered
+            .then(|| (transaction.snapshot(self.database()), &parallel.visible_rows));
+        if self.row_groups.assign_parallel_scan(
+            numbering,
             &parallel.scan_state,
             &mut state.table_state,
             &state.column_ids,
@@ -702,7 +846,8 @@ impl DataTable {
             ..CollectionScanState::default()
         };
         if let Some(local) = transaction.local_storage().storage(self) {
-            return local.collection().next_parallel_scan(
+            return local.collection().assign_parallel_scan(
+                numbering,
                 &parallel.local_state,
                 &mut state.local_state,
                 &state.column_ids,
@@ -721,7 +866,7 @@ impl DataTable {
         state: &mut TableScanState,
     ) -> Result<bool> {
         Self::prepare_chunk(result, &state.column_ids, &self.row_groups);
-        let options = ScanOptions::new(transaction.data());
+        let options = ScanOptions::new(transaction.snapshot(self.database()));
         let collection_state = if state.table_state.row_group.is_some() {
             &mut state.table_state
         } else {
@@ -748,7 +893,7 @@ impl DataTable {
         let (local_ids, table_ids): (Vec<i64>, Vec<i64>) =
             row_ids.iter().partition(|&&id| id as u64 >= MAX_ROW_ID);
         self.row_groups.fetch(
-            transaction.data(),
+            transaction.snapshot(self.database()),
             result,
             column_ids,
             &table_ids,
@@ -760,7 +905,7 @@ impl DataTable {
             let mut local_chunk = DataChunk::default();
             Self::prepare_chunk(&mut local_chunk, column_ids, &self.row_groups);
             local.collection().fetch(
-                transaction.data(),
+                transaction.snapshot(self.database()),
                 &mut local_chunk,
                 column_ids,
                 &local_ids,
@@ -836,6 +981,21 @@ impl DataTable {
         self.row_groups.column_statistics(column)
     }
 
+    /// Statistics for all rows a scan can read, including inserts and
+    /// updates in the current transaction. Missing local statistics
+    /// cannot establish a bound or a NOT NULL guarantee.
+    pub fn visible_column_statistics(
+        self: &Arc<Self>,
+        local_storage: &LocalStorage,
+        column: usize,
+    ) -> Option<BaseStatistics> {
+        let mut stats = self.column_statistics(column)?;
+        if let Some(local) = local_storage.storage(self) {
+            stats.merge(&local.collection().column_statistics(column)?);
+        }
+        Some(stats)
+    }
+
     /// Replaces the distinct statistics of `column`, as `ANALYZE` computed them
     /// (`DataTable::SetDistinct`).
     pub fn set_distinct(&self, column: usize, distinct: Option<crate::statistics::DistinctStatistics>) {
@@ -854,7 +1014,9 @@ impl DataTable {
     ) -> Result<LocalAppendState> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        let append = storage.collection().initialize_append(transaction.data())?;
+        let append = storage
+            .collection()
+            .initialize_append(transaction.snapshot(self.database()))?;
         Ok(LocalAppendState {
             storage,
             local_storage: transaction.local_storage_arc(),
@@ -863,9 +1025,36 @@ impl DataTable {
         })
     }
 
-    /// Verifies NOT NULL and CHECK constraints of rows about to be inserted
-    /// (`VerifyAppendConstraints`).
-    pub fn verify_append_constraints(&self, constraints: &TableConstraints, chunk: &DataChunk) -> Result<()> {
+    /// Verifies every constraint for rows that a thread of a parallel insert appends to a
+    /// collection of its own. Unique keys are compared with the committed rows; those of the
+    /// transaction follow when the collection joins the local storage.
+    pub fn verify_append(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        constraints: &TableConstraints,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        let local_storage = transaction.local_storage();
+        let storage = if self.has_unique_indexes() {
+            local_storage.storage(self)
+        } else {
+            None
+        };
+        self.verify_append_constraints(local_storage, storage.as_deref(), constraints, chunk)
+    }
+
+    /// Verifies the unique indexes and the NOT NULL, CHECK and foreign key constraints of
+    /// rows about to be inserted (`VerifyAppendConstraints`).
+    fn verify_append_constraints(
+        &self,
+        local_storage: &LocalStorage,
+        storage: Option<&LocalTableStorage>,
+        constraints: &TableConstraints,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        if self.has_unique_indexes() {
+            self.verify_unique_indexes(storage, chunk)?;
+        }
         for &column in &constraints.not_null {
             if has_null(chunk.column(column), chunk.len()) {
                 return Err(self.not_null_error(column, &constraints.column_names));
@@ -874,7 +1063,7 @@ impl DataTable {
         if let Some(verifier) = &constraints.verifier {
             verifier.verify_append(chunk)?;
         }
-        Ok(())
+        Self::verify_append_foreign_keys(local_storage, constraints, chunk)
     }
 
     /// "NOT NULL constraint failed: t.c", naming the column by `names` if given.
@@ -915,11 +1104,7 @@ impl DataTable {
         }
         self.check_main_table("insert into")?;
         if verify_constraints {
-            if self.has_unique_indexes() {
-                self.verify_unique_indexes(Some(&state.storage), chunk)?;
-            }
-            self.verify_append_constraints(&state.constraints, chunk)?;
-            Self::verify_append_foreign_keys(
+            self.verify_append_constraints(
                 &state.local_storage,
                 Some(&state.storage),
                 &state.constraints,
@@ -943,12 +1128,12 @@ impl DataTable {
     }
 
     /// Publishes the appended rows to the transaction (`FinalizeLocalAppend`).
-    pub fn finalize_local_append(&self, mut state: LocalAppendState) {
+    pub fn finalize_local_append(&self, mut state: LocalAppendState) -> Result<()> {
         let transaction = state.append.transaction;
         state
             .storage
             .collection()
-            .finalize_append(transaction, &mut state.append);
+            .finalize_append(transaction, &mut state.append)
     }
 
     /// Appends `chunk` in one go (`DataTable::LocalAppend` with its own state).
@@ -960,8 +1145,7 @@ impl DataTable {
     ) -> Result<()> {
         let mut state = self.initialize_local_append(transaction, constraints)?;
         let result = self.local_append(&mut state, chunk);
-        self.finalize_local_append(state);
-        result
+        result.and(self.finalize_local_append(state))
     }
 
     /// Replays committed rows without rechecking global constraints. An index
@@ -972,8 +1156,7 @@ impl DataTable {
         state
             .storage
             .set_index_append_mode(crate::index::IndexAppendMode::InsertDuplicates);
-        self.finalize_local_append(state);
-        result
+        result.and(self.finalize_local_append(state))
     }
 
     /// Adds the row groups a `ROW_GROUP_DATA` WAL entry logged to the end of the table and
@@ -981,7 +1164,7 @@ impl DataTable {
     /// completes (`WriteAheadLogDeserializer::ReplayRowGroupData`).
     pub fn replay_row_group_data(&self, data: PersistentCollectionData) -> Result<()> {
         let _lock = self.append_lock();
-        let base_row = self.total_rows();
+        let base_row = self.next_row_id();
         let collection =
             RowGroupCollection::from_persistent_data(Arc::clone(self.io()), self.types(), base_row, data)?;
         if self.has_indexes() {
@@ -1064,13 +1247,10 @@ impl DataTable {
             .foreign_keys
             .iter()
             .any(|fk| fk.kind == ForeignKeyKind::Delete);
-        let storage = if self.has_unique_indexes() {
+        if self.has_unique_indexes() {
             let storage = transaction.local_storage().get_or_create(self)?;
             self.append_to_delete_indexes(&storage, row_ids)?;
-            Some(storage)
-        } else {
-            transaction.local_storage().storage(self)
-        };
+        }
         let all_columns: Vec<StorageIndex> = (0..self.columns.len()).map(StorageIndex::from).collect();
         let mut deleted = 0;
         let mut position = 0;
@@ -1086,7 +1266,6 @@ impl DataTable {
                 self.fetch(transaction, &mut rows, &all_columns, ids)?;
                 Self::verify_delete_foreign_keys(
                     transaction.local_storage(),
-                    storage.as_deref(),
                     constraints,
                     &rows,
                 )?;
@@ -1095,7 +1274,9 @@ impl DataTable {
                 deleted += transaction.local_storage().delete(self, ids)?;
             } else {
                 let mut records = Vec::new();
-                let result = self.row_groups.delete(transaction.data(), ids, &mut records);
+                let result = self
+                    .row_groups
+                    .delete(transaction.snapshot(self.database()), ids, &mut records);
                 // A failed explicit transaction retains these writes until ROLLBACK.
                 transaction.push_deletes(self, records);
                 deleted += result?;
@@ -1146,9 +1327,13 @@ impl DataTable {
                 slice(&global)
             };
             let mut records = Vec::new();
-            let result = self
-                .row_groups
-                .update(transaction.data(), &ids, column_ids, &chunk, &mut records);
+            let result = self.row_groups.update(
+                UpdateContext::of(transaction, self.database()),
+                &ids,
+                column_ids,
+                &chunk,
+                &mut records,
+            );
             transaction.push_updates(self, records);
             result?;
         }
@@ -1170,16 +1355,20 @@ impl DataTable {
         self.check_main_table("update")?;
         if row_ids
             .iter()
-            .any(|&id| id < 0 || id as u64 >= self.row_groups.total_rows())
+            .any(|&id| id < 0 || id as u64 >= self.row_groups.next_row_id())
         {
             return Err(Error::internal(
                 "Corrupt WAL: update of a row that does not exist",
             ));
         }
         let mut records = Vec::new();
-        let result =
-            self.row_groups
-                .update_column(transaction.data(), row_ids, column_path, values, &mut records);
+        let result = self.row_groups.update_column(
+            UpdateContext::of(transaction, self.database()),
+            row_ids,
+            column_path,
+            values,
+            &mut records,
+        );
         transaction.push_updates(self, records);
         result
     }
@@ -1218,7 +1407,7 @@ impl DataTable {
             columns,
             row_groups,
             append_lock: Mutex::new(()),
-            version: AtomicU8::new(TableVersion::MainTable as u8),
+            version: AtomicU64::new(MAIN_TABLE),
         })
     }
 
@@ -1232,6 +1421,7 @@ impl DataTable {
         default: &dyn Fn(usize) -> Result<Vector>,
     ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         let row_groups = Arc::new(self.row_groups.add_column(&column.ty, default)?);
         let mut columns = self.columns.clone();
         columns.push(column.clone());
@@ -1239,7 +1429,7 @@ impl DataTable {
         transaction.local_storage().alter(self, &table, |collection| {
             collection.add_column(&column.ty, default)
         })?;
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 
@@ -1247,6 +1437,7 @@ impl DataTable {
     /// removed_column)`).
     pub fn remove_column(self: &Arc<Self>, transaction: &Transaction, column: usize) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         self.verify_remove_column(column)?;
         let row_groups = Arc::new(self.row_groups.remove_column(column)?);
         let mut columns = self.columns.clone();
@@ -1255,7 +1446,7 @@ impl DataTable {
         transaction
             .local_storage()
             .alter(self, &table, |collection| collection.remove_column(column))?;
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 
@@ -1306,32 +1497,48 @@ impl DataTable {
         bound_columns: &[StorageIndex],
         cast: &dyn Fn(&DataChunk) -> Result<Vector>,
     ) -> Result<Arc<Self>> {
-        let _lock = self.append_lock();
-        self.verify_alter_type(column)?;
-        let row_groups =
-            Arc::new(
-                self.row_groups
-                    .alter_type(transaction.data(), column, target, bound_columns, cast)?,
-            );
-        let mut columns = self.columns.clone();
-        columns[column].ty = target.clone();
-        let table = Self::derived(self, columns, row_groups);
-        transaction.local_storage().alter(self, &table, |collection| {
-            collection.alter_type(TransactionData::local(), column, target, bound_columns, cast)
-        })?;
-        self.set_as_altered();
-        Ok(table)
+        self.alter_type_checked(transaction, column, target, bound_columns, cast, None)
     }
 
-    /// `ALTER TABLE ADD PRIMARY KEY`: the new version of the table, whose index the
-    /// caller adds (`DataTable(parent, constraint)` with a UNIQUE constraint, which is
-    /// verified by building the index).
-    pub fn add_unique_constraint(self: &Arc<Self>, transaction: &Transaction) -> Arc<Self> {
+    /// Recheck NOT NULL on the rewritten values, including local rows,
+    /// before making either replacement visible.
+    pub fn alter_type_checked(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        column: usize,
+        target: &LogicalType,
+        bound_columns: &[StorageIndex],
+        cast: &dyn Fn(&DataChunk) -> Result<Vector>,
+        required: Option<&[roastedduck_common::ByteString]>,
+    ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
-        let table = Self::derived(self, self.columns.clone(), Arc::clone(&self.row_groups));
-        transaction.local_storage().move_storage(self, &table);
-        self.set_as_altered();
-        table
+        self.check_alter_version()?;
+        self.verify_alter_type(column)?;
+        self.set_as_altered(transaction);
+        let result = (|| {
+            let visibility = transaction.rewrite_snapshot();
+            let rewrite = |groups: &RowGroupCollection, snapshot| {
+                let rewritten = groups.alter_type(snapshot, column, target, bound_columns, cast)?;
+                if let Some(names) = required
+                    && rewritten.column_has_null(visibility, column)?
+                {
+                    return Err(self.not_null_error(column, names));
+                }
+                Ok(rewritten)
+            };
+            let groups = rewrite(&self.row_groups, visibility)?;
+            let mut columns = self.columns.clone();
+            columns[column].ty = target.clone();
+            let table = Self::derived(self, columns, Arc::new(groups));
+            transaction.local_storage().alter(self, &table, |groups| {
+                rewrite(groups, TransactionData::local())
+            })?;
+            Ok(table)
+        })();
+        if result.is_err() {
+            self.set_as_main_table();
+        }
+        result
     }
 
     /// `ALTER TABLE ALTER COLUMN SET NOT NULL`: verifies that column `column` holds no
@@ -1352,18 +1559,34 @@ impl DataTable {
         column: usize,
         names: &[roastedduck_common::ByteString],
     ) -> Result<Arc<Self>> {
+        self.add_constraint(transaction, &[column], names)
+    }
+
+    /// Publish a new version after validating the required columns under
+    /// the append lock. An earlier index build cannot see transaction-local
+    /// rows or rows committed during the build. UNIQUE alone allows NULLs.
+    pub fn add_constraint(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        required: &[usize],
+        names: &[roastedduck_common::ByteString],
+    ) -> Result<Arc<Self>> {
         let _lock = self.append_lock();
+        self.check_alter_version()?;
         let local = transaction.local_storage().storage(self);
-        let local_has_null = match &local {
-            Some(storage) => storage.collection().column_has_null(transaction.data(), column)?,
-            None => false,
-        };
-        if local_has_null || self.row_groups.column_has_null(transaction.data(), column)? {
-            return Err(self.not_null_error(column, names));
+        let visibility = transaction.rewrite_snapshot();
+        for &column in required {
+            let local_has_null = match &local {
+                Some(storage) => storage.collection().column_has_null(visibility, column)?,
+                None => false,
+            };
+            if local_has_null || self.row_groups.column_has_null(visibility, column)? {
+                return Err(self.not_null_error(column, names));
+            }
         }
         let table = Self::derived(self, self.columns.clone(), Arc::clone(&self.row_groups));
         transaction.local_storage().move_storage(self, &table);
-        self.set_as_altered();
+        self.set_as_altered(transaction);
         Ok(table)
     }
 }
@@ -1390,9 +1613,7 @@ fn append_rows(target: &mut DataChunk, source: &DataChunk) -> Result<()> {
         if vector.row_capacity() < total {
             vector.resize(total);
         }
-        for row in 0..source.len() {
-            vector.set_value(base + row, &source.column(index).get_value(row))?;
-        }
+        copy_rows(source.column(index), 0, source.len(), vector, base)?;
     }
     target.set_len(total);
     Ok(())

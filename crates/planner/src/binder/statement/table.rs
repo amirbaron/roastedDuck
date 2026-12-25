@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_ast::{Constraint, ParsedExpression, ParsedExpressionKind};
 use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind, TableEntry};
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, VIRTUAL_COLUMN_START, Value};
 
 use super::super::expression::expand_star_expression;
 use super::super::{BindScope, Binder, Binding, BindingAlias, BindingKind, BoundStatement};
@@ -27,7 +27,7 @@ pub fn table_of(entry: &CatalogEntry) -> Result<&TableEntry> {
 /// A table looked up for INSERT/UPDATE/DELETE, with the schema it was found in.
 pub struct FoundTable {
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: roastedduck_ast::SchemaKey,
     pub entry: Arc<CatalogEntry>,
 }
 
@@ -35,11 +35,10 @@ pub struct FoundTable {
 pub fn find_table(
     scope: &BindScope<'_>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     name: impl AsRef<[u8]>,
 ) -> Result<FoundTable> {
     let name = name.as_ref();
-    let schema = schema.as_ref();
     let catalog = catalog.as_ref();
 
     let (catalog, schema) = bind_schema_or_catalog(scope, catalog, schema)?;
@@ -64,9 +63,8 @@ pub fn find_table(
 pub fn bind_schema_or_catalog(
     scope: &BindScope<'_>,
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
-) -> Result<(roastedduck_common::ByteString, roastedduck_common::ByteString)> {
-    let schema = schema.as_ref();
+    schema: &roastedduck_ast::SchemaKey,
+) -> Result<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)> {
     let catalog = catalog.as_ref();
 
     scope.context.bind_schema_or_catalog(catalog, schema)
@@ -217,15 +215,7 @@ pub fn unique_keys(
             )));
         };
         if column.generated.is_some() {
-            return Err(Error::new_bytes(
-                roastedduck_common::ErrorKind::Binder,
-                [
-                    "cannot create a PRIMARY KEY on a generated column: ".as_bytes(),
-                    column.name.as_bytes(),
-                    "".as_bytes(),
-                ]
-                .concat(),
-            ));
+            return Err(generated_key_error(unique.is_primary_key, &column.name));
         }
         let physical = table
             .logical_to_physical(logical)
@@ -238,6 +228,18 @@ pub fn unique_keys(
         keys.push(physical);
     }
     Ok(keys)
+}
+
+pub(super) fn generated_key_error(primary: bool, name: &[u8]) -> Error {
+    let kind = if primary {
+        "PRIMARY KEY"
+    } else {
+        "UNIQUE constraint"
+    };
+    Error::binder(roastedduck_common::byte_format!(
+        "cannot create a {kind} on a generated column: {}",
+        roastedduck_ast::keyword::write_optionally_quoted_bytes(name)
+    ))
 }
 
 /// Binds the default value of every stored column (DuckDB's `BindDefaultValues`); columns
@@ -260,7 +262,7 @@ pub fn bind_default_values(scope: &mut BindScope<'_>, table: &TableEntry) -> Res
 pub fn table_catalog_schema(
     scope: &BindScope<'_>,
     table: &TableEntry,
-) -> Option<(roastedduck_common::ByteString, roastedduck_common::ByteString)> {
+) -> Option<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)> {
     let storage = table.storage.as_ref()?;
     let catalog = scope
         .context
@@ -288,7 +290,7 @@ pub fn bind_default_value_in(
     scope: &mut BindScope<'_>,
     default: Option<&ParsedExpression>,
     ty: &LogicalType,
-    path: Option<&(roastedduck_common::ByteString, roastedduck_common::ByteString)>,
+    path: Option<&(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
 ) -> Result<Expression> {
     let Some(default) = default else {
         return Ok(Expression::constant(Value::null(ty.clone())));
@@ -346,7 +348,7 @@ pub fn bind_returning(
 }
 
 /// `VerifyNotExcluded`: `excluded.column` (of `ON CONFLICT`) cannot be returned.
-fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
+pub(crate) fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
     if let ParsedExpressionKind::ColumnRef(column) = &expression.kind {
         let names = &column.column_names;
         let table_name = match names.len() {
@@ -355,7 +357,7 @@ fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
             4 => Some(&names[2]),
             _ => None,
         };
-        if table_name.is_some_and(|name| name == "excluded") {
+        if table_name.is_some_and(|name| name.eq_ignore_ascii_case("excluded")) {
             return Err(Error::not_implemented(
                 "'excluded' qualified columns are not supported in the RETURNING clause yet",
             ));
@@ -364,10 +366,6 @@ fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<()> {
     }
     crate::expression_binder::for_each_child(expression, &mut verify_not_excluded)
 }
-
-/// The virtual `merge_action` column of `MERGE INTO ... RETURNING` (DuckDB's
-/// `VIRTUAL_COLUMN_START`).
-pub const VIRTUAL_COLUMN_START: u64 = 1 << 63;
 
 /// [`bind_returning`] with an extra virtual column `(name, type)` that the child outputs
 /// after the table's columns.

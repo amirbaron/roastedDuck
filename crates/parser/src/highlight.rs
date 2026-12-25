@@ -1,7 +1,7 @@
 //! Token classes for syntax highlighting of queries and error messages (DuckDB's
 //! `Parser::Tokenize` and `Parser::TokenizeError`, used by the shell).
 
-use roastedduck_pg_parser::{SimplifiedTokenType, tokenize};
+use crate::{SimplifiedToken, SimplifiedTokenType, classified_tokens, tokenize};
 
 /// The highlighting class of a token (DuckDB's `SimplifiedTokenType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,20 +30,38 @@ pub struct HighlightToken {
 
 /// `Parser::Tokenize`: the tokens of a query.
 pub fn tokenize_query(query: &str) -> Vec<HighlightToken> {
-    tokenize(query)
-        .into_iter()
-        .map(|token| HighlightToken {
-            kind: match token.kind {
-                SimplifiedTokenType::Identifier => HighlightTokenType::Identifier,
-                SimplifiedTokenType::NumericConstant => HighlightTokenType::NumericConstant,
-                SimplifiedTokenType::StringConstant => HighlightTokenType::StringConstant,
-                SimplifiedTokenType::Operator => HighlightTokenType::Operator,
-                SimplifiedTokenType::Keyword => HighlightTokenType::Keyword,
-                SimplifiedTokenType::Comment => HighlightTokenType::Comment,
-            },
-            start: token.start,
+    tokenize(query).into_iter().map(HighlightToken::from).collect()
+}
+
+/// The tokens of a query being typed (`GetParseTokens` of the shell's line editor): an
+/// open quote or comment is an error.
+pub fn tokenize_input(query: &str) -> Vec<HighlightToken> {
+    classified_tokens(query)
+        .map(|(simplified, unterminated)| {
+            if unterminated {
+                token(HighlightTokenType::Error, simplified.start)
+            } else {
+                simplified.into()
+            }
         })
         .collect()
+}
+
+impl From<SimplifiedToken> for HighlightToken {
+    fn from(token: SimplifiedToken) -> Self {
+        let kind = match token.kind {
+            SimplifiedTokenType::Identifier => HighlightTokenType::Identifier,
+            SimplifiedTokenType::NumericConstant => HighlightTokenType::NumericConstant,
+            SimplifiedTokenType::StringConstant => HighlightTokenType::StringConstant,
+            SimplifiedTokenType::Operator => HighlightTokenType::Operator,
+            SimplifiedTokenType::Keyword => HighlightTokenType::Keyword,
+            SimplifiedTokenType::Comment => HighlightTokenType::Comment,
+        };
+        Self {
+            kind,
+            start: token.start,
+        }
+    }
 }
 
 fn token(kind: HighlightTokenType, start: usize) -> HighlightToken {
@@ -150,5 +168,10 @@ mod tests {
         assert_eq!(tokens[2], token(HighlightTokenType::ErrorSuggestion, 39));
         assert!(tokens.contains(&token(HighlightTokenType::ErrorEmphasis, 45)));
         assert_eq!(tokenize_query("SELECT 1")[0].kind, HighlightTokenType::Keyword);
+        assert_eq!(
+            tokenize_query("SELECT 'data")[1].kind,
+            HighlightTokenType::StringConstant
+        );
+        assert_eq!(tokenize_input("SELECT 'data")[1].kind, HighlightTokenType::Error);
     }
 }

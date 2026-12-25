@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{CollationHandling, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::LogicalType;
+use roastedduck_types::{DataChunk, LogicalType};
 
-use crate::scalar::executor::{Str, StrOut, binary, ternary, unary};
+use crate::scalar::executor::{
+    MAX_STRING_SIZE, Str, StrOut, append_repeated, binary, str_at, ternary, unary,
+};
 use crate::scalar::string::contains::find;
 use crate::scalar::string::substring::{substring_grapheme, substring_unicode};
 use crate::scalar::string::utf8::{char_count, decode_first, grapheme_count, push_char};
@@ -77,10 +79,10 @@ fn left_right_set(
 /// `left`, `right`, `left_grapheme` and `right_grapheme`.
 pub fn left_right_functions() -> Vec<ScalarFunctionSet> {
     vec![
-        left_right_set("left", left, UNICODE),
-        left_right_set("left_grapheme", left, GRAPHEME),
-        left_right_set("right", right, UNICODE),
-        left_right_set("right_grapheme", right, GRAPHEME),
+        left_right_set("left", left, UNICODE).fallible(),
+        left_right_set("left_grapheme", left, GRAPHEME).fallible(),
+        left_right_set("right", right, UNICODE).fallible(),
+        left_right_set("right_grapheme", right, GRAPHEME).fallible(),
     ]
 }
 
@@ -110,31 +112,35 @@ fn pad_count_chars(len: usize, input: &[u8]) -> (usize, usize) {
     (bytes, chars)
 }
 
-/// DuckDB's `InsertPadding`: `len` characters of `pad`, repeated.
-fn insert_padding(len: usize, pad: &[u8], out: &mut Vec<u8>) -> bool {
-    if len > 0 && pad.is_empty() {
-        return false;
+/// The bytes `len` characters of `pad`, repeated, take (`PaddingByteCount`).
+fn padding_size(len: usize, pad: &[u8]) -> usize {
+    if len == 0 || pad.is_empty() {
+        return 0;
     }
-    let characters: Vec<&[u8]> = code_points(pad).map(|(_, bytes)| bytes).collect();
-    for index in 0..len {
-        out.extend_from_slice(characters[index % characters.len()]);
-    }
-    true
+    let (_, characters) = pad_count_chars(usize::MAX, pad);
+    let (rest, _) = pad_count_chars(len % characters, pad);
+    (len / characters) * pad.len() + rest
 }
 
 fn pad(input: &[u8], len: i32, padding: &[u8], left: bool, out: &mut Vec<u8>) -> Result<()> {
+    let name = if left { "LPAD" } else { "RPAD" };
     let len = usize::try_from(len.max(0)).unwrap_or(0);
     let (bytes, chars) = pad_count_chars(len, input);
+    let padding_size = padding_size(len - chars, padding);
+    let size = bytes + padding_size;
+    if size as u64 > MAX_STRING_SIZE {
+        return Err(Error::out_of_range(format!(
+            "Cannot create a string of size: '{size}' in {name}, the maximum supported string size is: '{MAX_STRING_SIZE}'"
+        )));
+    }
+    if len > chars && padding.is_empty() {
+        return Err(Error::invalid_input(format!("Insufficient padding in {name}.")));
+    }
+    out.reserve(size);
     if !left {
         out.extend_from_slice(&input[..bytes]);
     }
-    if !insert_padding(len - chars, padding, out) {
-        return Err(Error::invalid_input(if left {
-            "Insufficient padding in LPAD."
-        } else {
-            "Insufficient padding in RPAD."
-        }));
-    }
+    append_repeated(out, padding, padding_size);
     if left {
         out.extend_from_slice(&input[..bytes]);
     }
@@ -159,7 +165,10 @@ fn pad_set(name: &str, left: bool) -> ScalarFunctionSet {
 
 /// `lpad` and `rpad`.
 pub fn pad_functions() -> Vec<ScalarFunctionSet> {
-    vec![pad_set("lpad", true), pad_set("rpad", false)]
+    vec![
+        pad_set("lpad", true).fallible(),
+        pad_set("rpad", false).fallible(),
+    ]
 }
 
 /// Whether a code point is in Unicode category Zs (space separator).
@@ -181,20 +190,71 @@ fn trim(input: &[u8], left: bool, right: bool, trimmed: impl Fn(i64) -> bool) ->
             begin += bytes.len();
         }
     }
-    let end = if right {
-        let mut end = begin;
-        let mut next = begin;
-        for (code, bytes) in code_points(&input[begin..]) {
-            next += bytes.len();
-            if !trimmed(code) {
-                end = next;
+    let input = &input[begin..];
+    let mut end = input.len();
+    while right && end > 0 {
+        let Some((code, length)) = last_code_point(&input[..end]) else {
+            // No valid UTF-8, whose bytes can only be told apart from the start.
+            return trim_end_forward(input, trimmed);
+        };
+        if !trimmed(code) {
+            break;
+        }
+        end -= length;
+    }
+    &input[..end]
+}
+
+/// The last code point of `input` and its length; `None` if it is no valid UTF-8.
+fn last_code_point(input: &[u8]) -> Option<(i64, usize)> {
+    let last = *input.last()?;
+    if last.is_ascii() {
+        return Some((i64::from(last), 1));
+    }
+    let length = 1 + input.iter().rev().take(4).position(|byte| byte & 0xC0 != 0x80)?;
+    let (c, decoded) = decode_first(&input[input.len() - length..])?;
+    (decoded == length).then(|| (i64::from(u32::from(c)), length))
+}
+
+fn trim_end_forward(input: &[u8], trimmed: impl Fn(i64) -> bool) -> &[u8] {
+    let mut end = 0;
+    let mut next = 0;
+    for (code, bytes) in code_points(input) {
+        next += bytes.len();
+        if !trimmed(code) {
+            end = next;
+        }
+    }
+    &input[..end]
+}
+
+/// The code points `trim` removes (`GetIgnoredCodepoints`).
+#[derive(Default)]
+struct TrimmedCharacters {
+    ascii: u128,
+    others: HashSet<i64>,
+}
+
+impl TrimmedCharacters {
+    fn new(characters: &[u8]) -> Self {
+        let mut set = Self::default();
+        for (code, _) in code_points(characters) {
+            if (0..128).contains(&code) {
+                set.ascii |= 1 << code;
+            } else {
+                set.others.insert(code);
             }
         }
-        end
-    } else {
-        input.len()
-    };
-    &input[begin..end]
+        set
+    }
+
+    fn contains(&self, code: i64) -> bool {
+        if (0..128).contains(&code) {
+            self.ascii >> code & 1 != 0
+        } else {
+            self.others.contains(&code)
+        }
+    }
 }
 
 fn trim_set(name: &str, left: bool, right: bool) -> ScalarFunctionSet {
@@ -215,9 +275,19 @@ fn trim_set(name: &str, left: bool, right: bool) -> ScalarFunctionSet {
         vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
         LogicalType::VARCHAR,
         move |args, _, result| {
+            if args.column(1).is_constant()
+                && let Some(characters) = str_at(args.column(1), 0)
+            {
+                let trimmed = TrimmedCharacters::new(characters);
+                let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
+                return unary::<Str, StrOut>(&strings, result, |input, out| {
+                    out.extend_from_slice(trim(input, left, right, |code| trimmed.contains(code)));
+                    Ok(true)
+                });
+            }
             binary::<Str, Str, StrOut>(args, result, |input, characters, out| {
-                let ignored: HashSet<i64> = code_points(characters).map(|(code, _)| code).collect();
-                out.extend_from_slice(trim(input, left, right, |code| ignored.contains(&code)));
+                let trimmed = TrimmedCharacters::new(characters);
+                out.extend_from_slice(trim(input, left, right, |code| trimmed.contains(code)));
                 Ok(true)
             })
         },
@@ -254,26 +324,74 @@ pub fn instr_functions() -> ScalarFunctionSet {
     set
 }
 
-/// DuckDB's `TranslateScalarFunction`.
-fn translate(input: &[u8], from: &[u8], to: &[u8], out: &mut Vec<u8>) {
-    let from: Vec<i64> = code_points(from).map(|(code, _)| code).collect();
-    let to: Vec<i64> = code_points(to).map(|(code, _)| code).collect();
-    let mut replace: HashMap<i64, i64> = HashMap::new();
-    for (&source, &target) in from.iter().zip(&to) {
-        replace.entry(source).or_insert(target);
-    }
-    let delete: HashSet<i64> = from[to.len().min(from.len())..]
-        .iter()
-        .copied()
-        .filter(|code| !replace.contains_key(code))
-        .collect();
-    for (code, bytes) in code_points(input) {
-        if let Some(&target) = replace.get(&code) {
-            if let Some(c) = u32::try_from(target).ok().and_then(char::from_u32) {
-                push_char(out, c);
+/// What `translate` does with a character.
+#[derive(Clone, Copy)]
+enum Translated {
+    Keep,
+    Delete,
+    Replace(char),
+}
+
+/// The characters `translate` replaces or deletes (DuckDB's `TranslateScalarFunction`).
+struct Translation {
+    from: Vec<u8>,
+    to: Vec<u8>,
+    ascii: [Translated; 128],
+    others: HashMap<i64, Translated>,
+}
+
+impl Translation {
+    fn new(from: &[u8], to: &[u8]) -> Self {
+        let mut translation = Self {
+            from: from.to_vec(),
+            to: to.to_vec(),
+            ascii: [Translated::Keep; 128],
+            others: HashMap::new(),
+        };
+        let mut targets = code_points(to);
+        let mut seen = HashSet::new();
+        for (source, _) in code_points(from) {
+            let target = targets.next();
+            if !seen.insert(source) {
+                continue; // The first occurrence counts.
             }
-        } else if !delete.contains(&code) {
-            out.extend_from_slice(bytes);
+            let translated = target
+                .and_then(|(target, _)| u32::try_from(target).ok())
+                .and_then(char::from_u32)
+                .map_or(Translated::Delete, Translated::Replace);
+            match usize::try_from(source)
+                .ok()
+                .and_then(|source| translation.ascii.get_mut(source))
+            {
+                Some(slot) => *slot = translated,
+                None => {
+                    translation.others.insert(source, translated);
+                }
+            }
+        }
+        translation
+    }
+
+    fn translate(&self, input: &[u8], out: &mut Vec<u8>) {
+        let mut rest = input;
+        while let Some(&first) = rest.first() {
+            let (translated, length) = if first.is_ascii() {
+                (self.ascii[first as usize], 1)
+            } else {
+                let (code, length) =
+                    decode_first(rest).map_or((-1, 1), |(c, length)| (i64::from(u32::from(c)), length));
+                (
+                    self.others.get(&code).copied().unwrap_or(Translated::Keep),
+                    length,
+                )
+            };
+            let (character, tail) = rest.split_at(length);
+            rest = tail;
+            match translated {
+                Translated::Keep => out.extend_from_slice(character),
+                Translated::Delete => {}
+                Translated::Replace(c) => push_char(out, c),
+            }
         }
     }
 }
@@ -286,11 +404,17 @@ pub fn translate_functions() -> ScalarFunctionSet {
         vec![LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR],
         LogicalType::VARCHAR,
         |args, _, result| {
+            // Most calls translate every row in the same way.
+            let mut last: Option<Translation> = None;
             ternary::<Str, Str, Str, StrOut>(args, result, |input, from, to, out| {
-                translate(input, from, to, out);
+                let translation = match &mut last {
+                    Some(last) if last.from == from && last.to == to => last,
+                    last => last.insert(Translation::new(from, to)),
+                };
+                translation.translate(input, out);
                 Ok(true)
             })
         },
     ));
-    set
+    set.fallible()
 }

@@ -12,6 +12,7 @@
 //! the arrays follow the C data interface and have the type they are read as.
 
 use std::collections::{HashMap, HashSet};
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
@@ -131,6 +132,16 @@ fn effective_offset(
     (array.offset + parent_offset) as usize + chunk_offset
 }
 
+/// Where the children of a struct or a sparse union start below a list: they share its
+/// slots, so its own offset counts too (`GetChildNestedOffset`).
+fn child_nested_offset(array: &ArrowArray, nested_offset: i64) -> i64 {
+    if nested_offset == -1 {
+        -1
+    } else {
+        nested_offset + array.offset
+    }
+}
+
 /// The validity of `size` rows of an Arrow array, or `None` when it has no NULLs, is of
 /// the `null` type or has no validity buffer (`GetValidityMask`).
 ///
@@ -151,12 +162,17 @@ unsafe fn arrow_validity(
     // SAFETY: checked non-null above.
     let bitmap = unsafe { buffer::<u8>(array, 0) };
     let mut words = vec![u64::MAX; size.div_ceil(64)];
-    for row in 0..size {
-        let bit = bit_offset + row;
-        // SAFETY: the bitmap covers the array's rows.
-        if unsafe { read(bitmap, bit / 8) } >> (bit % 8) & 1 == 0 {
-            words[row / 64] &= !(1 << (row % 64));
+    for row in (0..size).step_by(8) {
+        let (bit, count) = (bit_offset + row, (size - row).min(8));
+        let (index, shift) = (bit / 8, bit % 8);
+        // SAFETY: the bitmap covers the array's rows, and the second byte is read only for them.
+        let mut valid = u64::from(unsafe { read(bitmap, index) } >> shift);
+        if shift + count > 8 {
+            // SAFETY: as above.
+            valid |= u64::from(unsafe { read(bitmap, index + 1) }) << (8 - shift) & 0xFF;
         }
+        let rows = 0xFF >> (8 - count);
+        words[row / 64] &= !((!valid & rows) << (row % 64));
     }
     Some(ValidityMask::from_words(words))
 }
@@ -190,11 +206,8 @@ fn apply_parent_mask(vector: &mut Vector, parent_mask: Option<&ValidityMask>, si
     let Some(parent_mask) = parent_mask.filter(|mask| !mask.is_all_valid()) else {
         return;
     };
-    for row in 0..size {
-        if !parent_mask.is_valid(row) {
-            vector.validity_mut().set_invalid(row, size);
-        }
-    }
+    let nulls = (0..size).filter(|&row| !parent_mask.is_valid(row));
+    vector.validity_mut().set_all_invalid(nulls, size);
 }
 
 /// The child rows of a list chunk: how many there are and where they start.
@@ -258,30 +271,28 @@ unsafe fn convert_list_view_offsets<O: Copy + Into<u64>>(
     let offset_at = |index: usize| -> usize { unsafe { read(offsets, index) }.into() as usize };
     // SAFETY: as above.
     let size_at = |index: usize| -> usize { unsafe { read(sizes, index) }.into() as usize };
-    let mut list_size = 0;
-    let mut lowest_offset = if size > 0 { offset_at(0) } else { 0 };
     let entries = vector.values_mut::<ListEntry>();
+    // The child rows that the lists span, without what lies before the first of them.
+    let mut span: Option<(usize, usize)> = None;
     for (row, entry) in entries.iter_mut().enumerate().take(size) {
-        *entry = ListEntry::new(offset_at(row), size_at(row));
-        list_size += size_at(row);
-        if size_at(row) != 0 {
-            lowest_offset = lowest_offset.min(offset_at(row));
+        let (start, length) = (offset_at(row), size_at(row));
+        *entry = ListEntry::new(start, length);
+        if length != 0 {
+            let end = start + length;
+            span = Some(span.map_or((start, end), |(first, last)| (first.min(start), last.max(end))));
         }
     }
-    // The child data is scanned from the lowest offset on.
-    if lowest_offset != 0 {
-        for entry in entries.iter_mut().take(size) {
-            let offset = entry.offset as usize;
-            entry.offset = if offset <= lowest_offset {
-                0
-            } else {
-                (offset - lowest_offset) as u64
-            };
-        }
+    let (start_offset, end_offset) = span.unwrap_or_default();
+    for entry in entries.iter_mut().take(size) {
+        entry.offset = if entry.length == 0 {
+            0
+        } else {
+            entry.offset - start_offset as u64
+        };
     }
     ArrowListOffsetData {
-        list_size,
-        start_offset: lowest_offset,
+        list_size: end_offset - start_offset,
+        start_offset,
     }
 }
 
@@ -374,13 +385,13 @@ unsafe fn arrow_to_duckdb_list(
     Ok(())
 }
 
-/// Converts the child of a nested array by its physical layout; dictionary results are
-/// flattened, as nested vectors hold flat children.
+/// Converts an array by its physical layout, whose validity the caller set if it is neither
+/// dictionary nor run-end encoded.
 ///
 /// # Safety
 /// `array` must follow the C data interface and be of `arrow_type`.
 #[allow(clippy::too_many_arguments, reason = "DuckDB's conversion signature")]
-unsafe fn convert_nested_child(
+unsafe fn convert_by_layout(
     vector: &mut Vector,
     array: &ArrowArray,
     chunk_offset: usize,
@@ -394,21 +405,17 @@ unsafe fn convert_nested_child(
     // SAFETY: guaranteed by the caller.
     unsafe {
         match arrow_type.physical_type() {
-            ArrowArrayPhysicalType::DictionaryEncoded => {
-                column_arrow_to_duckdb_dictionary(
-                    vector,
-                    array,
-                    chunk_offset,
-                    array_state,
-                    size,
-                    arrow_type,
-                    nested_offset,
-                    parent_mask,
-                    parent_offset,
-                )?;
-                vector.flatten(size);
-                Ok(())
-            }
+            ArrowArrayPhysicalType::DictionaryEncoded => column_arrow_to_duckdb_dictionary(
+                vector,
+                array,
+                chunk_offset,
+                array_state,
+                size,
+                arrow_type,
+                nested_offset,
+                parent_mask,
+                parent_offset,
+            ),
             ArrowArrayPhysicalType::RunEndEncoded => column_arrow_to_duckdb_run_end_encoded(
                 vector,
                 array,
@@ -433,6 +440,43 @@ unsafe fn convert_nested_child(
             ),
         }
     }
+}
+
+/// Converts the child of a nested array by its physical layout; dictionary results are
+/// flattened, as nested vectors hold flat children.
+///
+/// # Safety
+/// `array` must follow the C data interface and be of `arrow_type`.
+#[allow(clippy::too_many_arguments, reason = "DuckDB's conversion signature")]
+unsafe fn convert_nested_child(
+    vector: &mut Vector,
+    array: &ArrowArray,
+    chunk_offset: usize,
+    array_state: &mut ArrowArrayScanState,
+    size: usize,
+    arrow_type: &ArrowType,
+    nested_offset: i64,
+    parent_mask: Option<&ValidityMask>,
+    parent_offset: u64,
+) -> Result<()> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        convert_by_layout(
+            vector,
+            array,
+            chunk_offset,
+            array_state,
+            size,
+            arrow_type,
+            nested_offset,
+            parent_mask,
+            parent_offset,
+        )
+    }?;
+    if arrow_type.physical_type() == ArrowArrayPhysicalType::DictionaryEncoded {
+        vector.flatten(size);
+    }
+    Ok(())
 }
 
 /// Converts a fixed-size list array (`ArrowToDuckDBArray`).
@@ -494,39 +538,25 @@ unsafe fn arrow_to_duckdb_array(
             }
         }
     }
+    // A nested list or array reads its validity again, so it needs the NULLs of its parent.
+    let child_parent_mask = (!array_mask.is_all_valid()).then(|| child_vector.validity().clone());
     // SAFETY: as above.
     unsafe {
-        if child_count == 0 && child_offset == 0 {
-            // Without child rows there is nothing to convert.
-            Ok(())
-        } else if child.dictionary.is_null() {
-            column_arrow_to_duckdb(
-                child_vector,
-                child,
-                chunk_offset,
-                child_state,
-                child_count,
-                child_type,
-                child_offset as i64,
-                None,
-                0,
-                false,
-            )
-        } else {
-            column_arrow_to_duckdb_dictionary(
-                child_vector,
-                child,
-                chunk_offset,
-                child_state,
-                child_count,
-                child_type,
-                child_offset as i64,
-                None,
-                0,
-            )?;
-            child_vector.flatten(child_count);
-            Ok(())
-        }
+        convert_nested_child(
+            child_vector,
+            child,
+            chunk_offset,
+            child_state,
+            child_count,
+            child_type,
+            if child_count == 0 && child_offset == 0 {
+                -1
+            } else {
+                child_offset as i64
+            },
+            child_parent_mask.as_ref(),
+            0,
+        )
     }
 }
 
@@ -578,7 +608,10 @@ unsafe fn set_vector_string<O: Copy + Into<u64>>(
         }
         // SAFETY: guaranteed by the caller.
         let (start, end) = unsafe { (read(offsets, row).into(), read(offsets, row + 1).into()) };
-        let length = end.wrapping_sub(start);
+        if end < start {
+            return Err(Error::conversion("Arrow string offsets must be non-decreasing"));
+        }
+        let length = end - start;
         if length > u64::from(u32::MAX) {
             return Err(Error::conversion("DuckDB does not support Strings over 4GB"));
         }
@@ -630,14 +663,16 @@ unsafe fn set_vector_string_view(vector: &mut Vector, size: usize, array: &Arrow
     }
 }
 
-/// Copies `size` values of `width` bytes, from row `offset` of the Arrow data buffer
-/// (DuckDB's `DirectConversion`, which points the vector at it).
+/// Points the vector at `size` values of `width` bytes, from row `offset` of the Arrow data
+/// buffer (`DirectConversion`). Values that are not aligned, or whose array nothing keeps
+/// alive, are copied.
 ///
 /// # Safety
 /// `array`'s second buffer must hold `offset + size` values of `width` bytes.
 unsafe fn direct_conversion(
     vector: &mut Vector,
     array: &ArrowArray,
+    array_state: &ArrowArrayScanState,
     offset: usize,
     size: usize,
     width: usize,
@@ -646,12 +681,20 @@ unsafe fn direct_conversion(
     if bytes == 0 {
         return;
     }
-    let target = vector.data_bytes_mut();
-    // SAFETY: guaranteed by the caller; the vector has room for `size` rows.
-    unsafe {
-        let source = buffer::<u8>(array, 1).add(offset * width);
-        std::ptr::copy_nonoverlapping(source, target.as_mut_ptr(), bytes);
+    // SAFETY: guaranteed by the caller.
+    let source = unsafe { buffer::<u8>(array, 1).add(offset * width) };
+    if let Some(owner) = &array_state.owned_data
+        && let Some(values) = NonNull::new(source.cast_mut())
+        && source.align_offset(width) == 0
+        && vector.capacity() == size
+    {
+        // SAFETY: guaranteed by the caller; every bit pattern is a value of these types.
+        unsafe { vector.borrow_values(values, Arc::clone(owner) as Arc<dyn std::any::Any + Send + Sync>) };
+        return;
     }
+    let target = vector.data_bytes_mut();
+    // SAFETY: as above; the vector has room for `size` rows.
+    unsafe { std::ptr::copy_nonoverlapping(source, target.as_mut_ptr(), bytes) };
 }
 
 /// Converts `size` values of type `S` from row `offset` of the Arrow data buffer with
@@ -798,7 +841,14 @@ unsafe fn column_arrow_to_duckdb(
             | LogicalTypeId::TimestampMs
             | LogicalTypeId::TimestampNs
             | LogicalTypeId::TimeTz => {
-                direct_conversion(vector, array, offset, size, ty.physical_type().size());
+                direct_conversion(
+                    vector,
+                    array,
+                    array_state,
+                    offset,
+                    size,
+                    ty.physical_type().size(),
+                );
             }
             // Arrow UUIDs are big-endian bytes; DuckDB flips the top bit (`UUIDConversion`).
             LogicalTypeId::Uuid => convert_values(vector, array, offset, size, true, |bytes: [u8; 16]| {
@@ -845,7 +895,7 @@ unsafe fn column_arrow_to_duckdb(
                 }
             }
             LogicalTypeId::Date => match arrow_type.date_time_info()? {
-                ArrowDateTimeType::Days => direct_conversion(vector, array, offset, size, 4),
+                ArrowDateTimeType::Days => direct_conversion(vector, array, array_state, offset, size, 4),
                 ArrowDateTimeType::Milliseconds => {
                     convert_values(vector, array, offset, size, false, |millis: u64| {
                         Ok(roastedduck_types::Date(
@@ -917,7 +967,9 @@ unsafe fn column_arrow_to_duckdb(
                             Ok(to_timestamp(multiply(v, 1000, MESSAGE)?))
                         })?;
                     }
-                    ArrowDateTimeType::Microseconds => direct_conversion(vector, array, offset, size, 8),
+                    ArrowDateTimeType::Microseconds => {
+                        direct_conversion(vector, array, array_state, offset, size, 8);
+                    }
                     ArrowDateTimeType::Nanoseconds => {
                         convert_values(vector, array, offset, size, false, |v: i64| {
                             Ok(to_timestamp(v / 1000))
@@ -926,6 +978,27 @@ unsafe fn column_arrow_to_duckdb(
                     _ => {
                         return Err(Error::not_implemented(
                             "Unsupported precision for TimestampTZ Type ",
+                        ));
+                    }
+                }
+            }
+            LogicalTypeId::TimestampTzNs => {
+                const MESSAGE: &str = "Could not convert TimestampTZ to Microsecond";
+                let mut to_nanos = |factor: i64| {
+                    convert_values(vector, array, offset, size, true, |v: i64| {
+                        multiply(v, factor, MESSAGE)
+                    })
+                };
+                match arrow_type.date_time_info()? {
+                    ArrowDateTimeType::Seconds => to_nanos(1_000_000_000)?,
+                    ArrowDateTimeType::Milliseconds => to_nanos(1_000_000)?,
+                    ArrowDateTimeType::Microseconds => to_nanos(1000)?,
+                    ArrowDateTimeType::Nanoseconds => {
+                        direct_conversion(vector, array, array_state, offset, size, 8);
+                    }
+                    _ => {
+                        return Err(Error::not_implemented(
+                            "Unsupported precision for TimestampTZ(ns) Type ",
                         ));
                     }
                 }
@@ -1022,6 +1095,8 @@ unsafe fn column_arrow_to_duckdb(
             }
             LogicalTypeId::Struct => {
                 let children = arrow_type.struct_children()?;
+                let child_offset = parent_offset + array.offset as u64;
+                let child_nested_offset = child_nested_offset(array, nested_offset);
                 let struct_mask = vector.validity().clone();
                 let child_vectors = vector
                     .struct_children_mut()
@@ -1035,8 +1110,8 @@ unsafe fn column_arrow_to_duckdb(
                         child,
                         chunk_offset,
                         size,
-                        array.offset,
-                        nested_offset,
+                        child_offset as i64,
+                        child_nested_offset,
                         false,
                     );
                     apply_parent_mask(child_vector, Some(&struct_mask), size);
@@ -1047,9 +1122,9 @@ unsafe fn column_arrow_to_duckdb(
                         child_state,
                         size,
                         child_type,
-                        nested_offset,
+                        child_nested_offset,
                         Some(&struct_mask),
-                        array.offset as u64,
+                        child_offset,
                     )?;
                 }
             }
@@ -1060,6 +1135,9 @@ unsafe fn column_arrow_to_duckdb(
                 let members = ty.union_members().unwrap_or_default().to_vec();
                 let union_mask = vector.validity().clone();
                 let member_types = arrow_type.struct_children()?;
+                // The members of a sparse union are as long as the union: read at its rows.
+                let member_offset = parent_offset + array.offset as u64;
+                let member_nested_offset = child_nested_offset(array, nested_offset);
                 let mut children = Vec::with_capacity(member_types.len());
                 for (index, ((_, member_type), child_type)) in members.iter().zip(member_types).enumerate() {
                     let mut child_vector = Vector::flat(member_type.clone(), size);
@@ -1070,45 +1148,21 @@ unsafe fn column_arrow_to_duckdb(
                         child,
                         chunk_offset,
                         size,
-                        parent,
-                        nested_offset,
+                        member_offset as i64,
+                        member_nested_offset,
                         false,
                     );
-                    match child_type.physical_type() {
-                        ArrowArrayPhysicalType::DictionaryEncoded => column_arrow_to_duckdb_dictionary(
-                            &mut child_vector,
-                            child,
-                            chunk_offset,
-                            child_state,
-                            size,
-                            child_type,
-                            -1,
-                            None,
-                            0,
-                        )?,
-                        ArrowArrayPhysicalType::RunEndEncoded => column_arrow_to_duckdb_run_end_encoded(
-                            &mut child_vector,
-                            child,
-                            chunk_offset,
-                            child_state,
-                            size,
-                            child_type,
-                            -1,
-                            0,
-                        )?,
-                        ArrowArrayPhysicalType::Default => column_arrow_to_duckdb(
-                            &mut child_vector,
-                            child,
-                            chunk_offset,
-                            child_state,
-                            size,
-                            child_type,
-                            nested_offset,
-                            Some(&union_mask),
-                            0,
-                            false,
-                        )?,
-                    }
+                    convert_nested_child(
+                        &mut child_vector,
+                        child,
+                        chunk_offset,
+                        child_state,
+                        size,
+                        child_type,
+                        member_nested_offset,
+                        Some(&union_mask),
+                        member_offset,
+                    )?;
                     children.push(child_vector);
                 }
                 for row in 0..size {
@@ -1199,7 +1253,7 @@ unsafe fn column_arrow_to_duckdb_run_end_encoded(
     let (run_ends_array, values_array) = unsafe { (child_array(array, 0), child_array(array, 1)) };
     let compressed_size = run_ends_array.length as usize;
     if array_state.run_end_encoding.run_ends.is_none() {
-        // The run ends and values have not been converted for this chunk yet.
+        // They are converted in full: the offsets of the scan count decoded rows.
         let mut run_ends = Vector::flat(run_ends_type.duck_type(false), compressed_size);
         let mut values = Vector::flat(values_type.duck_type(false), compressed_size);
         // SAFETY: the children follow the C data interface.
@@ -1207,7 +1261,7 @@ unsafe fn column_arrow_to_duckdb_run_end_encoded(
             column_arrow_to_duckdb(
                 &mut run_ends,
                 run_ends_array,
-                chunk_offset,
+                0,
                 array_state,
                 compressed_size,
                 run_ends_type,
@@ -1216,19 +1270,11 @@ unsafe fn column_arrow_to_duckdb_run_end_encoded(
                 0,
                 false,
             )?;
-            set_validity_mask(
-                &mut values,
-                values_array,
-                chunk_offset,
-                compressed_size,
-                parent_offset as i64,
-                nested_offset,
-                false,
-            );
+            set_validity_mask(&mut values, values_array, 0, compressed_size, 0, -1, false);
             column_arrow_to_duckdb(
                 &mut values,
                 values_array,
-                chunk_offset,
+                0,
                 array_state,
                 compressed_size,
                 values_type,
@@ -1398,20 +1444,17 @@ unsafe fn column_arrow_to_duckdb_dictionary(
             set_validity_mask(
                 &mut base_vector,
                 dictionary,
-                chunk_offset,
+                0,
                 dictionary_length,
                 0,
                 0,
                 has_nulls,
             );
-            base_vector
-                .validity_mut()
-                .set_invalid(dictionary_length, dictionary_length + 1);
             match dictionary_type.physical_type() {
                 ArrowArrayPhysicalType::DictionaryEncoded => column_arrow_to_duckdb_dictionary(
                     &mut base_vector,
                     dictionary,
-                    chunk_offset,
+                    0,
                     array_state,
                     dictionary_length,
                     dictionary_type,
@@ -1422,7 +1465,7 @@ unsafe fn column_arrow_to_duckdb_dictionary(
                 ArrowArrayPhysicalType::RunEndEncoded => column_arrow_to_duckdb_run_end_encoded(
                     &mut base_vector,
                     dictionary,
-                    chunk_offset,
+                    0,
                     array_state,
                     dictionary_length,
                     dictionary_type,
@@ -1432,7 +1475,7 @@ unsafe fn column_arrow_to_duckdb_dictionary(
                 ArrowArrayPhysicalType::Default => column_arrow_to_duckdb(
                     &mut base_vector,
                     dictionary,
-                    chunk_offset,
+                    0,
                     array_state,
                     dictionary_length,
                     dictionary_type,
@@ -1443,6 +1486,10 @@ unsafe fn column_arrow_to_duckdb_dictionary(
                 )?,
             }
         }
+        // Set last: the conversion may replace the vector's validity.
+        base_vector
+            .validity_mut()
+            .set_invalid(dictionary_length, dictionary_length + 1);
         array_state.add_dictionary(base_vector, array.dictionary);
     }
     let index_type = arrow_type.duck_type(false);
@@ -1452,12 +1499,10 @@ unsafe fn column_arrow_to_duckdb_dictionary(
     let sel = if has_nulls {
         // SAFETY: the array follows the C data interface.
         let mut indices_validity =
-            unsafe { arrow_validity(array, chunk_offset, size, parent_offset as i64, -1) }
+            unsafe { arrow_validity(array, chunk_offset, size, parent_offset as i64, nested_offset) }
                 .unwrap_or_default();
         if let Some(parent_mask) = parent_mask.filter(|mask| !mask.is_all_valid()) {
-            for row in (0..size).filter(|&row| !parent_mask.is_valid(row)) {
-                indices_validity.set_invalid(row, size);
-            }
+            indices_validity.set_all_invalid((0..size).filter(|&row| !parent_mask.is_valid(row)), size);
         }
         // SAFETY: the indices hold `size` values of the index type.
         unsafe {
@@ -1498,50 +1543,67 @@ pub(crate) unsafe fn convert_column(
 ) -> Result<()> {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        match arrow_type.physical_type() {
-            ArrowArrayPhysicalType::DictionaryEncoded => column_arrow_to_duckdb_dictionary(
-                vector,
-                array,
-                chunk_offset,
-                array_state,
-                size,
-                arrow_type,
-                -1,
-                None,
-                0,
-            ),
-            ArrowArrayPhysicalType::RunEndEncoded => column_arrow_to_duckdb_run_end_encoded(
-                vector,
-                array,
-                chunk_offset,
-                array_state,
-                size,
-                arrow_type,
-                -1,
-                0,
-            ),
-            ArrowArrayPhysicalType::Default => {
-                set_validity_mask(vector, array, chunk_offset, size, parent_offset, -1, false);
-                column_arrow_to_duckdb(
-                    vector,
-                    array,
-                    chunk_offset,
-                    array_state,
-                    size,
-                    arrow_type,
-                    -1,
-                    None,
-                    0,
-                    false,
-                )
-            }
+        if arrow_type.physical_type() == ArrowArrayPhysicalType::Default {
+            set_validity_mask(vector, array, chunk_offset, size, parent_offset, -1, false);
         }
+        convert_by_layout(
+            vector,
+            array,
+            chunk_offset,
+            array_state,
+            size,
+            arrow_type,
+            -1,
+            None,
+            0,
+        )
     }
 }
 
+/// Converts `size` rows of a column from row `position` of it on; the rows that are NULL in
+/// `row_validity`, the validity of the batch itself, are NULL.
+///
+/// # Safety
+/// `array` must follow the C data interface and be of `arrow_type`.
+pub(crate) unsafe fn convert_batch_column(
+    vector: &mut Vector,
+    array: &ArrowArray,
+    position: usize,
+    array_state: &mut ArrowArrayScanState,
+    size: usize,
+    arrow_type: &ArrowType,
+    row_validity: Option<&ValidityMask>,
+) -> Result<()> {
+    if arrow_type.physical_type() == ArrowArrayPhysicalType::Default {
+        // SAFETY: guaranteed by the caller.
+        unsafe { set_validity_mask(vector, array, position, size, 0, -1, false) };
+        // Before the conversion, so that a struct or union passes the NULL rows to its children.
+        apply_parent_mask(vector, row_validity, size);
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        convert_by_layout(
+            vector,
+            array,
+            position,
+            array_state,
+            size,
+            arrow_type,
+            -1,
+            row_validity,
+            0,
+        )
+    }?;
+    if arrow_type.physical_type() != ArrowArrayPhysicalType::DictionaryEncoded {
+        // Again after it: a list sets its validity from its own buffers.
+        apply_parent_mask(vector, row_validity, size);
+    }
+    Ok(())
+}
+
 /// Converts an Arrow struct array of the columns of `arrow_table` into a data chunk,
-/// taking ownership of the array, which the chunk keeps alive where its strings point
-/// into it (the conversion of DuckDB's `duckdb_data_chunk_from_arrow`).
+/// taking ownership only after validating the array shape. Each column retains
+/// the producer independently (`duckdb_data_chunk_from_arrow`).
 ///
 /// # Safety
 /// `arrow_array` must be a struct array of the C data interface whose children are of
@@ -1550,7 +1612,33 @@ pub unsafe fn data_chunk_from_arrow(
     arrow_array: &mut ArrowArray,
     arrow_table: &ArrowTableSchema,
 ) -> Result<DataChunk> {
-    let size = usize::try_from(arrow_array.length).unwrap_or(0);
+    // ValidateArrowArrayShape runs before taking ownership or reading any
+    // buffers. On a shape error the caller still owns the complete array.
+    let count = arrow_table.columns().len();
+    if usize::try_from(arrow_array.n_children) != Ok(count) {
+        return Err(Error::invalid_input(
+            "Arrow array child count does not match the schema's column count",
+        ));
+    }
+    if count > 0 && arrow_array.children.is_null() {
+        return Err(Error::invalid_input("Arrow array has null children"));
+    }
+    for i in 0..count {
+        // SAFETY: the C data interface guarantees n_children pointer slots.
+        let child = unsafe { (*arrow_array.children.add(i)).as_ref() };
+        let Some(child) = child.filter(|child| child.release.is_some()) else {
+            return Err(Error::invalid_input(
+                "Arrow array child is null or already released",
+            ));
+        };
+        if child.length != arrow_array.length {
+            return Err(Error::invalid_input(
+                "Arrow array child length does not match the array length",
+            ));
+        }
+    }
+    let size = usize::try_from(arrow_array.length)
+        .map_err(|_| Error::invalid_input("Invalid Arrow array length"))?;
     // The chunk owns the array from here on; the caller's copy is marked released.
     // SAFETY: the array is a plain C struct; only the copy keeps the release callback.
     let owned_data = Arc::new(ArrowArrayWrapper {
@@ -1558,11 +1646,6 @@ pub unsafe fn data_chunk_from_arrow(
     });
     arrow_array.release = None;
     let parent_array = &owned_data.arrow_array;
-    if parent_array.n_children < arrow_table.columns().len() as i64 {
-        return Err(Error::invalid_input(
-            "Arrow array has fewer columns than its schema",
-        ));
-    }
     let mut columns = Vec::with_capacity(arrow_table.columns().len());
     for (index, (arrow_type, ty)) in arrow_table.columns().iter().zip(arrow_table.types()).enumerate() {
         let mut array_state = ArrowArrayScanState {
@@ -1582,6 +1665,7 @@ pub unsafe fn data_chunk_from_arrow(
                 parent_array.offset,
             )
         }?;
+        vector.retain_import_owner(owned_data.clone());
         columns.push(vector);
     }
     Ok(DataChunk::new(columns, size))

@@ -2,23 +2,25 @@
 //! each unless disabled through `disabled_optimizers`.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use roastedduck_catalog::EntryKind;
 use roastedduck_common::string_util::candidates_error_message;
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, profiling, stack};
 use roastedduck_planner::function_binder::FunctionBinder;
-use roastedduck_planner::{ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
+use roastedduck_planner::{
+    ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType, PlanDepth,
+};
 
+use crate::aggregate_rewrite::{self, Phase};
 use crate::build_probe_side::optimize_build_probe_side;
 use crate::column_lifetime_analyzer::analyze_column_lifetime;
 use crate::expression_rewriter::ExpressionRewriter;
 use crate::extension::{OptimizerRuleRegistry, OptimizerRules};
 use crate::filter_pullup::FilterPullup;
 use crate::filter_pushdown::FilterPushdown;
-use crate::join_order::JoinOrderOptimizer;
+use crate::join_order::{JoinOrderOptimizer, JoinOrderSettings};
 use crate::remove_unused_columns::remove_unused_columns;
 use crate::statistics_propagator::StatisticsPropagator;
 
@@ -38,6 +40,17 @@ macro_rules! optimizer_types {
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
+                }
+            }
+
+            /// The metric of the time spent in the pass (`Optimizer::StartProfiler`).
+            const fn metric(self) -> &'static str {
+                // Named after the enum value rather than the `disabled_optimizers` name.
+                if matches!(self, Self::RowNumberRewriter) {
+                    return "optimizer.row_number_rewriter";
+                }
+                match self {
+                    $(Self::$variant => concat!("optimizer.", $name),)*
                 }
             }
         }
@@ -72,12 +85,26 @@ optimizer_types! {
     JoinFilterPushdown => "join_filter_pushdown",
     Extension => "extension",
     MaterializedCte => "materialized_cte",
-    SumRewriter => "sum_rewriter",
+    AggregateFunctionRewriter => "aggregate_function_rewriter",
     LateMaterialization => "late_materialization",
     CteInlining => "cte_inlining",
     CommonSubplan => "common_subplan",
     JoinElimination => "join_elimination",
     WindowSelfJoin => "window_self_join",
+    ProjectionPullup => "projection_pullup",
+    OuterJoinSimplification => "outer_join_simplification",
+    RowNumberRewriter => "window_rewriter",
+    PartitionedExecution => "partitioned_execution",
+    PartialAggregatePushdown => "partial_aggregate_pushdown",
+    RemotePushdown => "remote_pushdown",
+    GroupingSets => "grouping_sets",
+    TypePushdown => "type_pushdown",
+    ScalarFnPushdown => "scalar_fn_pushdown",
+    DistinctAggregateRewrite => "distinct_aggregate_rewrite",
+    AggregateReuse => "aggregate_reuse",
+    ProjectionPlacement => "projection_placement",
+    RedundantOrderKeys => "redundant_order_keys",
+    SelfJoinAggregate => "self_join_aggregate",
 }
 
 impl OptimizerType {
@@ -125,9 +152,21 @@ pub struct OptimizerConfig {
     pub prefer_range_joins: bool,
     /// `preserve_insertion_order`.
     pub preserve_insertion_order: bool,
+    /// `approximate_join_order_threshold`: from this many relations on, the join order is
+    /// searched greedily.
+    pub approximate_join_order_threshold: u64,
     /// `late_materialization_max_rows`: the largest LIMIT/SAMPLE late materialization
     /// rewrites.
     pub late_materialization_max_rows: u64,
+    /// `debug_verify_column_bindings`: the plan's column bindings are verified after every
+    /// pass (`Optimizer::Verify`) and at the end (`Planner::VerifyPlan`).
+    pub verify_column_bindings: bool,
+    /// `debug_verification_projection`: the column lifetime analysis reads the inputs of
+    /// joins, filters and ORDER BYs through shuffling projections.
+    pub verification_projection: bool,
+    /// `debug_verify_stats`: expressions carry the statistics propagation derived for them,
+    /// which the executor checks every result against.
+    pub verify_stats: bool,
 }
 
 impl Default for OptimizerConfig {
@@ -138,7 +177,11 @@ impl Default for OptimizerConfig {
             force_no_cross_product: false,
             prefer_range_joins: false,
             preserve_insertion_order: true,
+            approximate_join_order_threshold: 12,
             late_materialization_max_rows: 50,
+            verify_column_bindings: false,
+            verification_projection: false,
+            verify_stats: false,
         }
     }
 }
@@ -161,6 +204,12 @@ impl OptimizerConfig {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(default)
         };
+        let count = |name: &str, default: u64| {
+            setting(name, &roastedduck_types::LogicalType::UBIGINT)
+                .and_then(|value| value.as_i128())
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(default)
+        };
         Self {
             enabled: boolean("enable_optimizer", defaults.enabled),
             disabled: setting("disabled_optimizers", &roastedduck_types::LogicalType::VARCHAR)
@@ -170,13 +219,17 @@ impl OptimizerConfig {
             force_no_cross_product: boolean("debug_force_no_cross_product", defaults.force_no_cross_product),
             prefer_range_joins: boolean("prefer_range_joins", defaults.prefer_range_joins),
             preserve_insertion_order: boolean("preserve_insertion_order", defaults.preserve_insertion_order),
-            late_materialization_max_rows: setting(
+            approximate_join_order_threshold: count(
+                "approximate_join_order_threshold",
+                defaults.approximate_join_order_threshold,
+            ),
+            late_materialization_max_rows: count(
                 "late_materialization_max_rows",
-                &roastedduck_types::LogicalType::UBIGINT,
-            )
-            .and_then(|value| value.as_i128())
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(defaults.late_materialization_max_rows),
+                defaults.late_materialization_max_rows,
+            ),
+            verify_column_bindings: boolean("debug_verify_column_bindings", defaults.verify_column_bindings),
+            verification_projection: boolean("debug_verification_projection", defaults.verification_projection),
+            verify_stats: boolean("debug_verify_stats", defaults.verify_stats),
         }
     }
 }
@@ -188,15 +241,39 @@ pub struct Optimizer {
     pub(crate) config: OptimizerConfig,
     /// The next unused table index (DuckDB's `Binder::GenerateTableIndex`).
     next_table_index: Cell<u64>,
-    /// The time each pass took, in the order they ran (the optimizer phases DuckDB's
-    /// `RunOptimizer` reports to the query profiler).
-    timings: Vec<(OptimizerType, Duration)>,
+    /// The stack the plan's operators need. The caller measured the bound plan; a pass can
+    /// make it much deeper (grouping sets become a chain of CTEs).
+    stack: usize,
     /// Compiled-in callbacks captured for this optimizer, in registration order.
     rules: OptimizerRules,
 }
 
 /// Fixes the columns of every scan: the binder shares them with its table bindings
 /// while binding; from here on the optimizer owns them.
+/// Whether `op` has an `INSERT`, `UPDATE`, `DELETE` or `MERGE INTO` (DuckDB's `ContainsDML`).
+fn contains_dml(op: &LogicalOperator) -> bool {
+    matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalInsert
+            | LogicalOperatorType::LogicalUpdate
+            | LogicalOperatorType::LogicalDelete
+            | LogicalOperatorType::LogicalMergeInto
+    ) || op.children.iter().any(contains_dml)
+}
+
+/// Whether a CTE definition in `op` modifies data (DuckDB's `CTEContainsDML`). A top-level
+/// DML statement is not flagged; `COPY ... TO` does not change table statistics.
+fn cte_contains_dml(op: &LogicalOperator) -> bool {
+    if matches!(
+        op.operator_type(),
+        LogicalOperatorType::LogicalMaterializedCte | LogicalOperatorType::LogicalRecursiveCte
+    ) && op.children.first().is_some_and(contains_dml)
+    {
+        return true;
+    }
+    op.children.iter().any(cte_contains_dml)
+}
+
 fn finalize_column_ids(op: &mut LogicalOperator) {
     if let LogicalKind::Get(get) = &mut op.kind {
         get.sync_column_ids();
@@ -233,6 +310,18 @@ fn max_table_index(op: &LogicalOperator) -> u64 {
         .fold(own.max(kind_index), u64::max)
 }
 
+/// Pruning renumbers column bindings. A stale positional map can refer
+/// to a different column under its new number. Column lifetime analysis
+/// builds fresh maps after this pass.
+fn clear_projection_maps(op: &mut LogicalOperator) {
+    for i in 0..op.children.len() {
+        if let Some(map) = roastedduck_planner::binding_rewrite::projection_map_mut(op, i) {
+            map.clear();
+        }
+        roastedduck_common::stack::grow(|| clear_projection_maps(&mut op.children[i]));
+    }
+}
+
 impl Optimizer {
     /// An optimizer for plans bound in `context`.
     pub fn new(context: Arc<ClientContext>, config: OptimizerConfig) -> Self {
@@ -241,7 +330,7 @@ impl Optimizer {
             context,
             config,
             next_table_index: Cell::new(0),
-            timings: Vec::new(),
+            stack: 0,
             rules,
         }
     }
@@ -255,16 +344,18 @@ impl Optimizer {
         self
     }
 
-    /// The time each pass took, in the order they ran.
-    pub fn timings(&self) -> &[(OptimizerType, Duration)] {
-        &self.timings
-    }
-
     /// Continues the table indexes after the `count` the binder generated (DuckDB's
     /// optimizer generates them with the plan's binder); by default they follow the
     /// largest one the plan uses.
     pub fn reserve_table_indexes(&self, count: u64) {
         self.next_table_index.set(self.next_table_index.get().max(count));
+    }
+
+    /// Analyze a temporary plan with its own allocation of table indexes.
+    pub(crate) fn for_column_analysis(&self) -> Self {
+        let scratch = Self::new(Arc::clone(&self.context), self.config.clone());
+        scratch.reserve_table_indexes(self.next_table_index.get());
+        scratch
     }
 
     /// A fresh table index (DuckDB's `Binder::GenerateTableIndex`).
@@ -275,7 +366,7 @@ impl Optimizer {
     }
 
     /// The client context the plan was bound in.
-    pub fn context(&self) -> &ClientContext {
+    pub fn context(&self) -> &Arc<ClientContext> {
         &self.context
     }
 
@@ -287,16 +378,32 @@ impl Optimizer {
     /// Optimizes `plan` (DuckDB's `ClientContext` check of `enable_optimizer` and
     /// `RequireOptimizer`, then `Optimizer::Optimize`).
     pub fn optimize(&mut self, plan: LogicalOperator) -> Result<LogicalOperator> {
-        if !self.config.enabled || matches!(plan.kind, LogicalKind::Prepare { .. }) {
+        if matches!(plan.kind, LogicalKind::Prepare { .. }) {
+            let mut plan = plan;
+            crate::cte_filter_pusher::clear_dependencies(&mut plan);
             return Ok(plan);
         }
         let next = self.next_table_index.get().max(max_table_index(&plan) + 1);
         self.next_table_index.set(next);
         let mut plan = plan;
         finalize_column_ids(&mut plan);
+        if !self.config.enabled {
+            crate::cte_filter_pusher::clear_dependencies(&mut plan);
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::FrequencyGroups)?;
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::Frequency)?;
+            return Ok(plan);
+        }
+        // Before anything is pushed into a secure view (2.0.1's optimizer runs this first).
+        roastedduck_planner::operator::LogicalSecureView::analyze_statistics(&mut plan);
         let plan = self.run_extension_rules(plan, true)?;
         let plan = self.run_built_in_optimizers(plan)?;
-        self.run_extension_rules(plan, false)
+        let mut plan = self.run_extension_rules(plan, false)?;
+        // `Planner::VerifyPlan` of the optimized plan.
+        stack::grow_to(self.stack, || {
+            roastedduck_planner::logical_plan_verifier::verify(&mut plan, self.config.verify_column_bindings)?;
+            roastedduck_planner::plan_serialization::verify_serialization(self.context(), &mut plan, None)?;
+            Ok(plan)
+        })
     }
 
     /// DuckDB runs all pre callbacks, all built-ins, then all post callbacks.
@@ -326,9 +433,25 @@ impl Optimizer {
         if self.optimizer_disabled(ty) {
             return Ok(plan);
         }
-        let start = Instant::now();
-        let result = pass(self, plan);
-        self.timings.push((ty, start.elapsed()));
+        let mut timer = profiling::start_timer(ty.metric());
+        let mut result = stack::grow_to(self.stack, || pass(self, plan));
+        timer.end();
+        if let Ok(plan) = &result {
+            self.stack = self.stack.max(PlanDepth::of_operators(plan).stack_size());
+        }
+        // `Optimizer::Verify` after every pass.
+        if self.config.verify_column_bindings
+            && let Ok(plan) = &mut result
+        {
+            stack::grow_to(self.stack, || {
+                roastedduck_planner::logical_plan_verifier::verify(plan, true)
+            })?;
+        }
+        if roastedduck_planner::operator::debug_plan_enabled()
+            && let Ok(plan) = &result
+        {
+            eprintln!("--- after {ty:?}\n{}", roastedduck_planner::operator::debug_plan(plan));
+        }
         result
     }
 
@@ -348,30 +471,55 @@ impl Optimizer {
         {
             return Ok(plan);
         }
-        // Expression rewrites simplify the expression trees without changing the plan.
+        // Simplify expressions, then discharge proven non-null checks before CTE inlining.
         let plan = self.run(OptimizerType::ExpressionRewriter, plan, |optimizer, mut plan| {
             ExpressionRewriter::new(optimizer).visit_operator(&mut plan)?;
-            Ok(plan)
+            crate::constant_or_null_simplification::optimize(optimizer.context(), plan)
         })?;
         // Try to inline CTEs instead of materializing them.
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;
-        // SUM(x + C) as SUM(x) + C * COUNT(x).
-        let plan = self.run(OptimizerType::SumRewriter, plan, |optimizer, mut plan| {
-            crate::sum_rewriter::rewrite_sums(optimizer, &mut plan)?;
+        // Check self-join predicates before filter pushdown moves them into scans.
+        let plan = self.run(OptimizerType::SelfJoinAggregate, plan, |optimizer, mut plan| {
+            aggregate_rewrite::self_join::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
+        // Rewrite AVG, shifted SUM and ordered LIST in independent passes.
+        let plan = self.run(OptimizerType::AggregateFunctionRewriter, plan, |optimizer, mut plan| {
+            crate::sum_rewriter::rewrite_functions(optimizer, &mut plan)?;
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::FilterPullup, plan, |_, plan| {
             FilterPullup::default().rewrite(plan)
         })?;
-        let plan = self.run(OptimizerType::FilterPushdown, plan, |optimizer, mut plan| {
-            FilterPushdown::check_mark_to_semi(&mut plan, &mut BTreeSet::new());
+        let push_filters = |optimizer: &mut Self, mut plan: LogicalOperator| {
+            FilterPushdown::check_mark_to_semi(&mut plan, &BTreeSet::new());
             FilterPushdown::new(optimizer, true).rewrite(plan)
-        })?;
+        };
+        let mut plan = self.run(OptimizerType::FilterPushdown, plan, push_filters)?;
+        if crate::statistics_propagator::needs_filter_statistics(&plan) && !cte_contains_dml(&plan) {
+            let mut changed = false;
+            plan = self.run(
+                OptimizerType::StatisticsPropagation,
+                plan,
+                |optimizer, mut plan| {
+                    changed = StatisticsPropagator::new(optimizer, &mut plan)?.simplify_filters(&mut plan)?;
+                    Ok(plan)
+                },
+            )?;
+            if changed {
+                plan = self.run(OptimizerType::FilterPushdown, plan, push_filters)?;
+            }
+        }
         // Filters on every reference of a materialized CTE also filter its definition.
-        let plan = self.run(OptimizerType::CteFilterPusher, plan, |optimizer, plan| {
+        let mut plan = self.run(OptimizerType::CteFilterPusher, plan, |optimizer, plan| {
             crate::cte_filter_pusher::push_cte_filters(optimizer, plan)
+        })?;
+        crate::cte_filter_pusher::clear_dependencies(&mut plan);
+        let plan = self.run(OptimizerType::RegexRange, plan, |_, mut plan| {
+            crate::regex_range_filter::add_range_filters(&mut plan);
+            Ok(plan)
         })?;
         // IN lists as comparisons or MARK joins.
         let plan = self.run(OptimizerType::InClause, plan, |optimizer, mut plan| {
@@ -379,10 +527,24 @@ impl Optimizer {
             Ok(plan)
         })?;
         // Redundant joins with duplicate-eliminated scans.
-        let plan = self.run(OptimizerType::Deliminator, plan, |_, mut plan| {
-            crate::deliminator::deliminate(&mut plan);
+        let plan = self.run(OptimizerType::Deliminator, plan, |optimizer, mut plan| {
+            crate::deliminator::deliminate_with_context(&mut plan, Some(optimizer.context()));
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::GroupingSets, plan, |optimizer, mut plan| {
+            aggregate_rewrite::rewrite(optimizer, &mut plan, Phase::GroupingSets)?;
+            Ok(plan)
+        })?;
+        // Frequency aggregates require their own execution stages even
+        // when the optional DISTINCT or grouping-set strategies are disabled.
+        let mut plan = plan;
+        if self.optimizer_disabled(OptimizerType::GroupingSets) {
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::FrequencyGroups)?;
+        }
+        aggregate_rewrite::rewrite(self, &mut plan, Phase::Frequency)?;
+        if !self.optimizer_disabled(OptimizerType::DistinctAggregateRewrite) {
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::Distinct)?;
+        }
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;
@@ -394,31 +556,55 @@ impl Optimizer {
             crate::window_self_join::optimize_window_self_joins(optimizer, &mut plan)?;
             Ok(plan)
         })?;
+        // Remove redundant projection boundaries before enumerating joins.
+        let plan = self.run(OptimizerType::ProjectionPullup, plan, |optimizer, mut plan| {
+            crate::projection_pullup::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
+        let plan = self.run(OptimizerType::OuterJoinSimplification, plan, |_, mut plan| {
+            crate::outer_join_simplification::simplify(&mut plan);
+            Ok(plan)
+        })?;
         // Join ordering also turns cross products with filters into joins and sets the
         // estimated cardinalities.
         let plan = self.run(OptimizerType::JoinOrder, plan, |optimizer, plan| {
-            JoinOrderOptimizer::new(
-                optimizer.context(),
-                optimizer.config.force_no_cross_product,
-                optimizer.context().config.max_expression_depth,
-            )
-            .optimize(plan, None)
+            let settings = JoinOrderSettings {
+                approximate_threshold: optimizer.config.approximate_join_order_threshold,
+                force_no_cross_product: optimizer.config.force_no_cross_product,
+            };
+            JoinOrderOptimizer::new(optimizer.context(), settings).optimize(plan)
         })?;
+        let plan = self.run(OptimizerType::AggregateReuse, plan, |optimizer, mut plan| {
+            aggregate_rewrite::reuse::optimize(optimizer, &mut plan)?;
+            Ok(plan)
+        })?;
+        let plan = self.run(
+            OptimizerType::PartialAggregatePushdown,
+            plan,
+            |optimizer, mut plan| {
+                aggregate_rewrite::partial::optimize(optimizer, &mut plan)?;
+                Ok(plan)
+            },
+        )?;
         let plan = self.run(OptimizerType::JoinElimination, plan, |_, mut plan| {
             crate::join_elimination::eliminate_joins(&mut plan);
             Ok(plan)
         })?;
+        let plan = self.run(OptimizerType::RedundantOrderKeys, plan, |_, mut plan| {
+            crate::redundant_order_keys::remove_redundant_keys(&mut plan);
+            Ok(plan)
+        })?;
         // A lateral UNNEST runs on the outer rows instead of through a delim join.
-        let plan = self.run(OptimizerType::UnnestRewriter, plan, |_, mut plan| {
-            crate::unnest_rewriter::rewrite_unnests(&mut plan)?;
+        let plan = self.run(OptimizerType::UnnestRewriter, plan, |optimizer, mut plan| {
+            crate::unnest_rewriter::rewrite_unnests(&optimizer.context, &mut plan)?;
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::UnusedColumns, plan, |optimizer, mut plan| {
             remove_unused_columns(optimizer, &mut plan)?;
             Ok(plan)
         })?;
-        let plan = self.run(OptimizerType::DuplicateGroups, plan, |_, mut plan| {
-            crate::remove_duplicate_groups::remove_duplicate_groups(&mut plan);
+        let plan = self.run(OptimizerType::DuplicateGroups, plan, |optimizer, mut plan| {
+            crate::remove_duplicate_groups::remove_duplicate_groups(optimizer, &mut plan);
             Ok(plan)
         })?;
         // Repeated subexpressions are computed once.
@@ -432,7 +618,7 @@ impl Optimizer {
         )?;
         // Projection maps drop columns as soon as they are no longer needed.
         let plan = self.run(OptimizerType::ColumnLifetime, plan, |optimizer, mut plan| {
-            analyze_column_lifetime(&mut plan, optimizer.config.prefer_range_joins)?;
+            analyze_column_lifetime(&mut plan, optimizer)?;
             Ok(plan)
         })?;
         // With the column lifetimes known, the cheaper side of each join is built.
@@ -440,11 +626,16 @@ impl Optimizer {
             optimize_build_probe_side(&mut plan, optimizer.config.prefer_range_joins)?;
             Ok(plan)
         })?;
-        // Identical subplans are computed once, as a CTE.
-        let plan = self.run(OptimizerType::CommonSubplan, plan, |optimizer, mut plan| {
-            crate::common_subplan::optimize_common_subplans(optimizer, &mut plan)?;
-            Ok(plan)
-        })?;
+        // Identical subplans are computed once, as a CTE; not with a data-modifying CTE,
+        // whose writes the rest of the statement sees.
+        let plan = if cte_contains_dml(&plan) {
+            plan
+        } else {
+            self.run(OptimizerType::CommonSubplan, plan, |optimizer, mut plan| {
+                crate::common_subplan::optimize_common_subplans(optimizer, &mut plan)?;
+                Ok(plan)
+            })?
+        };
         // LIMIT below projections.
         let plan = self.run(OptimizerType::LimitPushdown, plan, |_, plan| {
             Ok(crate::limit_pushdown::optimize(plan))
@@ -452,16 +643,16 @@ impl Optimizer {
         // ORDER BY ... LIMIT over a table scan reads the row groups in the order's
         // direction, leaving out those that cannot reach the result.
         let plan = self.run(OptimizerType::RowGroupPruner, plan, |optimizer, plan| {
-            Ok(crate::row_group_pruner::optimize(optimizer, plan))
+            crate::row_group_pruner::optimize(optimizer, plan)
         })?;
-        // SYSTEM samples of table scans skip vectors in the scan.
-        let plan = self.run(OptimizerType::SamplingPushdown, plan, |_, mut plan| {
-            crate::sampling_pushdown::push_down_sampling(&mut plan);
+        // Unfiltered table scans implement SYSTEM sampling directly.
+        let plan = self.run(OptimizerType::SamplingPushdown, plan, |optimizer, mut plan| {
+            crate::sampling_pushdown::push_down_sampling(optimizer, &mut plan)?;
             Ok(plan)
         })?;
         // ORDER BY + LIMIT becomes a Top-N.
-        let plan = self.run(OptimizerType::TopN, plan, |_, plan| {
-            Ok(crate::topn::optimize(plan))
+        let plan = self.run(OptimizerType::TopN, plan, |optimizer, plan| {
+            Ok(crate::topn::optimize(plan, &optimizer.context().casts))
         })?;
         // Top-N / LIMIT / SAMPLE pick their rows on few columns, then fetch the rest by
         // row id.
@@ -469,27 +660,40 @@ impl Optimizer {
             crate::late_materialization::late_materialize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
-        let mut statistics_map = HashMap::new();
-        let plan = self.run(
-            OptimizerType::StatisticsPropagation,
-            plan,
-            |optimizer, mut plan| {
-                let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
-                propagator.propagate_statistics(&mut plan)?;
-                statistics_map = propagator.into_statistics_map();
+        // The tables' statistics do not describe what a data-modifying CTE leaves for the
+        // rest of the statement to read.
+        let mut prune_again = false;
+        let mut statistics = None;
+        let plan = if cte_contains_dml(&plan) {
+            plan
+        } else {
+            self.run(
+                OptimizerType::StatisticsPropagation,
+                plan,
+                |optimizer, mut plan| {
+                    let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
+                    propagator.propagate_statistics(&mut plan)?;
+                    prune_again = propagator.removed_expressions;
+                    statistics = Some(propagator.into_statistics_map());
+                    Ok(plan)
+                },
+            )?
+        };
+        // Expressions move above joins that remove rows, or below joins that add some.
+        let plan = if let Some(mut statistics) = statistics {
+            self.run(OptimizerType::ProjectionPlacement, plan, |optimizer, mut plan| {
+                crate::projection_placement::place_projections(optimizer, &mut statistics, &mut plan)?;
                 Ok(plan)
-            },
-        )?;
+            })?
+        } else {
+            plan
+        };
         // `row_number()` windows filtered to the first rows become grouped aggregates.
         let plan = self.run(
             OptimizerType::TopNWindowElimination,
             plan,
             |optimizer, mut plan| {
-                crate::topn_window_elimination::eliminate_topn_windows(
-                    optimizer,
-                    &mut plan,
-                    &statistics_map,
-                )?;
+                prune_again |= crate::topn_window_elimination::eliminate_topn_windows(optimizer, &mut plan)?;
                 Ok(plan)
             },
         )?;
@@ -497,8 +701,19 @@ impl Optimizer {
             crate::common_aggregate::extract_common_aggregates(&mut plan);
             Ok(plan)
         })?;
+        // Count normalization and redundant predicates can leave unused
+        // scan columns. Late Top-N may also move payload to a second scan.
+        let plan = if prune_again {
+            self.run(OptimizerType::UnusedColumns, plan, |optimizer, mut plan| {
+                clear_projection_maps(&mut plan);
+                remove_unused_columns(optimizer, &mut plan)?;
+                Ok(plan)
+            })?
+        } else {
+            plan
+        };
         let plan = self.run(OptimizerType::ColumnLifetime, plan, |optimizer, mut plan| {
-            analyze_column_lifetime(&mut plan, optimizer.config.prefer_range_joins)?;
+            analyze_column_lifetime(&mut plan, optimizer)?;
             Ok(plan)
         })?;
         // Cheap predicates first.
@@ -506,12 +721,28 @@ impl Optimizer {
             crate::expression_heuristics::reorder_filters(&mut plan);
             Ok(plan)
         })?;
-        // Hash joins filter their probe side scans by the range of their build keys.
-        let plan = self.run(OptimizerType::JoinFilterPushdown, plan, |_, mut plan| {
-            crate::join_filter_pushdown::push_join_filters(&mut plan);
+        // Large aggregates, sorts and windows work through ranges of a column in turn.
+        let plan = self.run(OptimizerType::PartitionedExecution, plan, |optimizer, mut plan| {
+            crate::partitioned_execution::optimize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
-        Ok(plan)
+        // Hash joins filter their probe side scans by the range of their build keys.
+        let plan = self.run(OptimizerType::JoinFilterPushdown, plan, |optimizer, mut plan| {
+            crate::join_filter_pushdown::push_join_filters(&mut plan, optimizer.context())?;
+            Ok(plan)
+        })?;
+        let plan = self.run(OptimizerType::RowNumberRewriter, plan, |_, mut plan| {
+            crate::row_number_rewriter::rewrite(&mut plan);
+            Ok(plan)
+        })?;
+        let plan = self.run(OptimizerType::TypePushdown, plan, |_, mut plan| {
+            crate::scalar_fn_pushdown::optimize(&mut plan, crate::scalar_fn_pushdown::Mode::Cast)?;
+            Ok(plan)
+        })?;
+        self.run(OptimizerType::ScalarFnPushdown, plan, |_, mut plan| {
+            crate::scalar_fn_pushdown::optimize(&mut plan, crate::scalar_fn_pushdown::Mode::Scalar)?;
+            Ok(plan)
+        })
     }
 
     /// Binds a call to a built-in scalar function; failures are internal errors (DuckDB's
@@ -523,6 +754,11 @@ impl Optimizer {
                 error.raw_message()
             ))
         })
+    }
+
+    /// Binds a call to a built-in aggregate function, without DISTINCT, filter or ordering.
+    pub fn bind_aggregate_function(&self, name: &str, children: Vec<Expression>) -> Result<Expression> {
+        bind_aggregate_function(&self.context, name, children)
     }
 }
 
@@ -538,7 +774,7 @@ pub(crate) fn bind_scalar_function(
     let entry = context
         .get_entry(
             "system",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::ScalarFunction,
             name,
             true,
@@ -562,7 +798,7 @@ pub(crate) fn bind_aggregate_function(
     let entry = context
         .get_entry(
             "system",
-            "main",
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::AggregateFunction,
             name,
             true,

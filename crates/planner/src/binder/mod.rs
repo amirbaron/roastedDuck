@@ -218,6 +218,8 @@ pub enum BindingMode {
     ExtractNames,
     /// Binding only to find the tables the statement uses, by qualified name.
     ExtractQualifiedNames,
+    /// Binding a `PREPARE`d statement: parameters stay parameters (no user variables).
+    Prepare,
 }
 
 impl BindingMode {
@@ -232,13 +234,35 @@ impl BindingMode {
 #[derive(Debug, Default)]
 pub struct GlobalBinderState {
     bound_tables: AtomicU64,
-    /// Optional relation-only capture, shared with CTE and scalar-subquery binders.
-    external_replacements: Mutex<Option<Vec<roastedduck_ast::TableRef>>>,
     properties: Mutex<StatementProperties>,
     parameters: Mutex<Option<BoundParameterMap>>,
     mode: Mutex<BindingMode>,
+    /// The parameters the statement itself has (`statement_parameters`).
+    statement_parameters: Mutex<Vec<roastedduck_common::ByteString>>,
     /// The tables found when extracting names (`table_names`).
     table_names: Mutex<BTreeSet<roastedduck_common::ByteString>>,
+    /// The triggers of the statement: what their expansion and validation share.
+    triggers: Mutex<TriggerBindState>,
+    /// The correlated columns of the CTEs decorrelation has seen, by CTE table index
+    /// (DuckDB's `Binder::recursive_ctes`, which points at the CTE operators; the
+    /// operators here are owned by the plan, so their correlated columns are kept and
+    /// updated where DuckDB would read them through the pointer).
+    recursive_ctes: Mutex<std::collections::HashMap<u64, CorrelatedColumns>>,
+}
+
+/// The trigger state of `GlobalBinderState`.
+#[derive(Debug, Default)]
+pub(crate) struct TriggerBindState {
+    /// The tables whose triggers are being expanded (`trigger_expanded_tables`), by object
+    /// id: a statement on one of them in its own trigger chain does not fire them again.
+    pub expanded_tables: Vec<u64>,
+    /// The table and the name of the trigger whose body `CREATE TRIGGER` validates
+    /// (`trigger_creation_table`, `trigger_creation_name`), to detect trigger cycles.
+    pub creation: Option<(u64, roastedduck_common::ByteString)>,
+    /// The `UPDATE`s of trigger expansions that capture the rows' old values
+    /// (`trigger_old_capture`, `trigger_old_capture_cte_names`): the updated table's object
+    /// id and the names the old values of its physical columns are returned under.
+    pub old_capture: Vec<(u64, Vec<roastedduck_common::ByteString>)>,
 }
 
 /// The binder of one query level (DuckDB's `Binder` members).
@@ -264,36 +288,16 @@ pub struct Binder {
     /// The views being bound by this binder and its parents (DuckDB's `bound_views` up
     /// the parent chain), to detect a view that references itself.
     pub(crate) bound_views: Vec<Arc<roastedduck_catalog::CatalogEntry>>,
+    /// The table macros being expanded by this binder and its parents (DuckDB's
+    /// `bound_table_macros` up the parent chain), to detect a macro that expands itself.
+    pub(crate) bound_table_macros: Vec<Arc<roastedduck_catalog::CatalogEntry>>,
 }
 
 impl Binder {
-    pub(crate) fn capture_external_replacements(&self) {
-        *self
-            .global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
-    }
-
-    pub(crate) fn retain_external_replacement(&self, table: &roastedduck_ast::TableRef) {
-        if let Some(replacements) = self
-            .global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            replacements.push(table.clone());
-        }
-    }
-
-    pub(crate) fn take_external_replacements(&self) -> Vec<roastedduck_ast::TableRef> {
-        self.global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default()
+    /// DuckDB 2.0.1 preserves SQLNULL by default. When legacy mode is
+    /// requested, only a binder that explicitly allows NULL can retain it.
+    pub fn can_contain_nulls(&self) -> bool {
+        !self.context.config.legacy_disable_null_type || self.can_contain_nulls
     }
 
     /// The binder of a new statement (DuckDB's `Binder::CreateBinder` without parent).
@@ -312,6 +316,7 @@ impl Binder {
             unnamed_subquery_index: 1,
             depth: 1,
             bound_views: Vec::new(),
+            bound_table_macros: Vec::new(),
         };
         binder.increase_depth()?;
         Ok(binder)
@@ -338,6 +343,7 @@ impl Binder {
             unnamed_subquery_index: 1,
             depth: self.depth,
             bound_views: self.bound_views.clone(),
+            bound_table_macros: self.bound_table_macros.clone(),
         };
         binder.increase_depth()?;
         Ok(binder)
@@ -356,6 +362,26 @@ impl Binder {
         Ok(())
     }
 
+    /// Records that this binder expands `table_macro`; fails if a parent binder is already
+    /// expanding it (`Binder::AddBoundTableMacro`).
+    pub(crate) fn add_bound_table_macro(
+        &mut self,
+        table_macro: &Arc<roastedduck_catalog::CatalogEntry>,
+    ) -> Result<()> {
+        if self
+            .bound_table_macros
+            .iter()
+            .any(|bound| Arc::ptr_eq(bound, table_macro))
+        {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "infinite recursion detected: attempting to recursively expand table macro \"{}\"",
+                table_macro.name()
+            )));
+        }
+        self.bound_table_macros.push(Arc::clone(table_macro));
+        Ok(())
+    }
+
     pub(crate) fn increase_depth(&mut self) -> Result<()> {
         self.depth += 1;
         let max = self.context.config.max_expression_depth;
@@ -366,6 +392,41 @@ impl Binder {
             )));
         }
         Ok(())
+    }
+
+    /// Registers the correlated columns of the CTE with table index `table_index`
+    /// (DuckDB's `binder.recursive_ctes[table_index] = &cte`).
+    pub fn register_recursive_cte(&self, table_index: u64, correlated_columns: CorrelatedColumns) {
+        self.global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(table_index, correlated_columns);
+    }
+
+    /// The correlated columns of a registered CTE (DuckDB's
+    /// `binder.recursive_ctes.find(cte_index)->second->Cast<LogicalCTE>().correlated_columns`).
+    pub fn recursive_cte(&self, table_index: u64) -> Option<CorrelatedColumns> {
+        self.global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&table_index)
+            .cloned()
+    }
+
+    /// Updates a registered CTE's correlated columns after its bindings were rewritten;
+    /// unregistered CTEs are left alone.
+    pub fn update_recursive_cte(&self, table_index: u64, correlated_columns: &CorrelatedColumns) {
+        if let Some(entry) = self
+            .global
+            .recursive_ctes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&table_index)
+        {
+            entry.clone_from(correlated_columns);
+        }
     }
 
     /// An unused table index (DuckDB's `GenerateTableIndex`).
@@ -379,6 +440,11 @@ impl Binder {
     }
 
     /// The statement's properties.
+    /// Runs `f` on the statement's trigger state.
+    pub(crate) fn with_triggers<T>(&self, f: impl FnOnce(&mut TriggerBindState) -> T) -> T {
+        f(&mut self.global.triggers.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     pub fn with_properties<T>(&self, f: impl FnOnce(&mut StatementProperties) -> T) -> T {
         f(&mut self
             .global
@@ -395,6 +461,25 @@ impl Binder {
     /// What the statement is bound for (`GetBindingMode`).
     pub fn binding_mode(&self) -> BindingMode {
         *self.global.mode.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the parameters found in the statement (`SetStatementParameters`).
+    pub fn set_statement_parameters(&self, names: Vec<roastedduck_common::ByteString>) {
+        *self
+            .global
+            .statement_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    /// `StatementHasParameter`.
+    pub fn statement_has_parameter(&self, name: &[u8]) -> bool {
+        self.global
+            .statement_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|parameter| parameter.eq_ignore_ascii_case(name))
     }
 
     /// Records a table the statement uses (`AddTableName`).
@@ -453,6 +538,11 @@ impl Binder {
     /// Requires binding again before every execution (DuckDB's `SetAlwaysRequireRebind`).
     pub fn set_always_require_rebind(&self) {
         self.with_properties(|properties| properties.always_require_rebind = true);
+    }
+
+    /// Records that the statement reads an entry of a database (DuckDB's `RegisterDBRead`).
+    pub fn register_database_read(&self) {
+        self.with_properties(|properties| properties.reads_database = true);
     }
 
     /// The next name for an unnamed subquery (`unnamed_subquery`, `unnamed_subquery2`, ...).

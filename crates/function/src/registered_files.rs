@@ -1,5 +1,7 @@
 //! Database-local filesystem callbacks. File contents remain streamed, never cached here.
 use crate::ObjectCache;
+use crate::external_file_cache::Freshness;
+use roastedduck_common::file_lock::{self, FileLock};
 use roastedduck_common::{ByteString, Error, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,6 +20,11 @@ pub struct OpenFlags {
 }
 pub trait FileHandle: std::fmt::Debug + Send + Sync {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize>;
+    /// Measured request latency in seconds and transfer rate in bytes per second.
+    /// Remote files can time the response separately from its body.
+    fn network_throughput(&self) -> Option<(f64, f64)> {
+        None
+    }
     /// Optional forward-only input, without retaining file contents. Consumers
     /// that need seeking continue to use `read_at` through `Cursor`.
     fn read_stream(&self) -> Result<Option<Box<dyn Read + Send>>> {
@@ -31,10 +38,20 @@ pub trait FileHandle: std::fmt::Debug + Send + Sync {
     fn version_tag(&self) -> Result<String> {
         Ok(String::new())
     }
+    /// How long data read so far may be used again (`GetCacheValidUntil`); `None` when the
+    /// file system does not say. Reads can only shorten it.
+    fn freshness(&self) -> Option<Freshness> {
+        None
+    }
     fn flush(&self) -> Result<()>;
     /// Explicit successful writer finalization. Remote filesystems can complete an
     /// upload here and propagate failures; ordinary flushes remain non-finalizing.
     fn close(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Gives up what was written: a remote file that is not closed yet will not appear.
+    /// Dropping the handle does the same, but keeps quiet about a failure.
+    fn abort_write(&self) -> Result<()> {
         Ok(())
     }
     fn sync(&self) -> Result<()> {
@@ -72,6 +89,12 @@ pub trait FileSystem: std::fmt::Debug + Send + Sync {
                 "Registered filesystem does not support the requested file open flags",
             ))
         }
+    }
+    /// The file at `path`, if there is one. Any other failure than its absence is an error.
+    fn open_if_exists(&self, path: &[u8], flags: OpenFlags) -> Result<Option<Arc<dyn FileHandle>>> {
+        self.open_with_flags(path, flags)
+            .map(Some)
+            .or_else(|error| if self.is_file(path)? { Err(error) } else { Ok(None) })
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>>;
     /// Optional incremental expansion for scanners that can defer later pages.
@@ -211,6 +234,17 @@ impl Seek for Cursor {
         Ok(self.position)
     }
 }
+/// What [`Output::open`] does with a file that exists already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingFile {
+    /// `FILE_FLAGS_FILE_CREATE_NEW`: it is emptied.
+    Truncate,
+    /// `FILE_FLAGS_FILE_CREATE`: its start is overwritten.
+    Overwrite,
+    /// `FILE_FLAGS_APPEND`: it is written at its end.
+    Append,
+}
+
 /// A local or callback-backed output stream; buffering stays with native writers.
 #[derive(Debug)]
 pub enum Output {
@@ -224,22 +258,70 @@ impl Output {
             Self::Registered(cursor) => cursor.handle.close().map_err(std::io::Error::other),
         }
     }
-    pub fn create(path: &[u8]) -> Result<Self> {
+    /// Creates the file at `path`, or empties the one that is there. A local one is locked with `lock`.
+    pub fn create(path: &[u8], lock: Option<FileLock>) -> Result<Self> {
         crate::file_system::verify_can_write(path)?;
+        crate::debug_fs::delay()?;
         if let Some(fs) = lookup(path) {
             return fs.open(path, true).map(|h| Self::Registered(Cursor::new(h)));
         }
-        std::fs::File::create(crate::file_system::native_path(path)?)
-            .map(Self::Local)
-            .map_err(|e| Error::new(roastedduck_common::ErrorKind::Io, e.to_string()))
+        file_lock::create(crate::file_system::native_path(path)?, path, lock).map(Self::Local)
+    }
+
+    /// `FileSystem::OpenFile` for writing on the file system of the thread's opener: the
+    /// file access settings apply to `path` when it is opened.
+    pub fn open(path: &[u8], existing: ExistingFile) -> Result<Self> {
+        crate::file_system::verify_can_access_file(path)?;
+        crate::file_system::verify_can_write(path)?;
+        crate::debug_fs::delay()?;
+        if let Some(fs) = lookup(path) {
+            let flags = OpenFlags {
+                read: false,
+                write: true,
+                create: true,
+                truncate: existing == ExistingFile::Truncate || !fs.is_file(path)?,
+            };
+            let mut cursor = Cursor::new(fs.open_with_flags(path, flags)?);
+            if existing == ExistingFile::Append {
+                cursor.position = cursor.handle.size()?;
+            }
+            return Ok(Self::Registered(cursor));
+        }
+        let append = existing == ExistingFile::Append;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .append(append)
+            .create(true)
+            .truncate(existing == ExistingFile::Truncate)
+            .open(crate::file_system::local_reader_path(path)?)
+            .map_err(|error| {
+                Error::new_bytes(
+                    roastedduck_common::ErrorKind::Io,
+                    roastedduck_common::byte_format!(
+                        "Cannot open file \"{path}\": {}",
+                        roastedduck_common::os_error_text(&error)
+                    ),
+                )
+            })?;
+        // The logs, which are never emptied, are the ones DuckDB writes with a
+        // `BufferedFileWriter`, which locks its file.
+        if existing != ExistingFile::Truncate {
+            file_lock::lock_file(&file, path, FileLock::Write)?;
+        }
+        Ok(Self::Local(file))
     }
 }
 impl Write for Output {
+    /// The running query counts the write (`FileHandle::Write`).
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
+        let started = std::time::Instant::now();
+        crate::debug_fs::delay().map_err(std::io::Error::other)?;
+        let written = match self {
             Self::Local(file) => file.write(bytes),
             Self::Registered(file) => file.write(bytes),
-        }
+        }?;
+        roastedduck_common::profiling::track_write(written as u64, started.elapsed());
+        Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {

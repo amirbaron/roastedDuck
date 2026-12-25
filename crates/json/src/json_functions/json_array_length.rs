@@ -56,5 +56,5 @@ pub(crate) fn array_length_function() -> ScalarFunctionSet {
             .with_bind(read_many_bind),
         );
     }
-    set
+    crate::json_functions::fallible_unless_json_without_path(set)
 }

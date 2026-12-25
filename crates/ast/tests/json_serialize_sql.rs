@@ -1,7 +1,8 @@
-//! `json_serialize_sql` output of DuckDB 1.5.6 for statements covering most parse-tree
+//! `json_serialize_sql` output of DuckDB 2.0.1 for statements covering most parse-tree
 //! node kinds (`tests/fixtures/json_serialize_sql.jsonl`): reading it and writing it back
 //! must reproduce DuckDB's text exactly, with every option set, and so must a trip
-//! through the binary format.
+//! through the binary format. The output of DuckDB 1.5.6 for the same statements
+//! (`json_serialize_sql_1.5.6.jsonl`) must still read (`json_deserialize_sql`).
 
 #![cfg(test)]
 
@@ -9,7 +10,7 @@ use roastedduck_ast::SelectStatement;
 use roastedduck_ast::json::{JsonSerializeOptions, deserialize_statements, serialize_statements};
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 use roastedduck_serde::json::{JsonOptions, JsonValue, parse_json};
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions};
+use roastedduck_serde::{SerializationOptions, StorageCompatibility};
 
 struct Fixture {
     sql: String,
@@ -25,8 +26,7 @@ fn string_field(row: &JsonValue, key: &str) -> Option<String> {
     }
 }
 
-fn fixtures() -> Vec<Fixture> {
-    let text = include_str!("fixtures/json_serialize_sql.jsonl");
+fn fixtures(text: &str) -> Vec<Fixture> {
     text.lines()
         .map(|line| {
             let row = parse_json(line).expect("fixture line is JSON");
@@ -40,9 +40,15 @@ fn fixtures() -> Vec<Fixture> {
         .collect()
 }
 
+/// The options the frozen output was produced with: `json_serialize_sql`'s defaults
+/// (DuckDB 2.0.1's default storage version, v2.0.0).
+fn fixture_options() -> JsonSerializeOptions {
+    JsonSerializeOptions::default()
+}
+
 fn binary_round_trip(
     statements: &[SelectStatement],
-    compatibility: SerializationCompatibility,
+    compatibility: StorageCompatibility,
 ) -> Vec<SelectStatement> {
     let options = SerializationOptions {
         compatibility,
@@ -65,17 +71,16 @@ fn reproduces_duckdb_json_exactly() {
             skip_empty: true,
             skip_default: true,
         },
-        ..JsonSerializeOptions::default()
+        ..fixture_options()
     };
     let pretty = JsonSerializeOptions {
         format: true,
-        ..JsonSerializeOptions::default()
+        ..fixture_options()
     };
-    for fixture in fixtures() {
+    for fixture in fixtures(include_str!("fixtures/json_serialize_sql.jsonl")) {
         let statements =
             deserialize_statements(&fixture.json).unwrap_or_else(|e| panic!("{}: {e}", fixture.sql));
-        let default =
-            serialize_statements(&statements, &JsonSerializeOptions::default()).expect("serializes");
+        let default = serialize_statements(&statements, &fixture_options()).expect("serializes");
         assert_eq!(default, fixture.json, "{}", fixture.sql);
         let reduced = serialize_statements(&statements, &skip).expect("serializes");
         assert_eq!(reduced, fixture.json_skip, "{}", fixture.sql);
@@ -83,14 +88,34 @@ fn reproduces_duckdb_json_exactly() {
             let formatted = serialize_statements(&statements, &pretty).expect("serializes");
             assert_eq!(&formatted, expected, "{}", fixture.sql);
         }
-        for compatibility in [
-            SerializationCompatibility::default(),
-            SerializationCompatibility::latest(),
-        ] {
+        for compatibility in [StorageCompatibility::default(), StorageCompatibility::latest()] {
             let read = binary_round_trip(&statements, compatibility);
-            let again = serialize_statements(&read, &JsonSerializeOptions::default()).expect("serializes");
+            let again = serialize_statements(&read, &fixture_options()).expect("serializes");
             assert_eq!(again, fixture.json, "binary round trip of {}", fixture.sql);
         }
+    }
+}
+
+/// DuckDB 1.5.6's output reads into the same statements DuckDB 2.0.1 parses, up to what
+/// the 1.5 format does not keep (literal text, query location lengths, ...): writing what
+/// was read at v1.5.0 and reading that again is stable.
+#[test]
+fn reads_duckdb_1_5_json() {
+    let legacy = JsonSerializeOptions {
+        compatibility: StorageCompatibility::from_version_name("v1.5.0").expect("v1.5.0 is a known version"),
+        ..JsonSerializeOptions::default()
+    };
+    for fixture in fixtures(include_str!("fixtures/json_serialize_sql_1.5.6.jsonl")) {
+        let statements =
+            deserialize_statements(&fixture.json).unwrap_or_else(|e| panic!("{}: {e}", fixture.sql));
+        let written = serialize_statements(&statements, &legacy).expect("serializes");
+        let again = deserialize_statements(&written).unwrap_or_else(|e| panic!("{}: {e}", fixture.sql));
+        assert_eq!(
+            serialize_statements(&again, &legacy).expect("serializes"),
+            written,
+            "{}",
+            fixture.sql
+        );
     }
 }
 

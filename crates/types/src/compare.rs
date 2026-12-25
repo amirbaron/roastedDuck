@@ -7,6 +7,7 @@
 use roastedduck_common::{Error, Result};
 
 use crate::kernels::binary;
+use crate::row_order::row_order;
 use crate::{
     Interval, LogicalType, NativeType, PhysicalType, Sel, StringT, Vector, VectorKind, partition_rows,
 };
@@ -106,18 +107,6 @@ impl SqlOrd for Interval {
     }
 }
 
-#[inline]
-fn apply_bytes(op: CompareOp, left: &[u8], right: &[u8]) -> bool {
-    match op {
-        CompareOp::Equal => left == right,
-        CompareOp::NotEqual => left != right,
-        CompareOp::GreaterThan => left > right,
-        CompareOp::LessThan => left < right,
-        CompareOp::GreaterThanOrEqual => left >= right,
-        CompareOp::LessThanOrEqual => left <= right,
-    }
-}
-
 fn compare_native<T: SqlOrd>(
     op: CompareOp,
     left: &Vector,
@@ -151,42 +140,82 @@ fn compare_strings(op: CompareOp, left: &Vector, right: &Vector, count: usize, r
             });
         }
         _ => binary::<StringT, StringT, bool>(left, right, count, result, |l, r| {
-            apply_bytes(op, left.string_value(&l), right.string_value(&r))
+            let order = l
+                .quick_cmp(&r)
+                .unwrap_or_else(|| left.string_value(&l).cmp(right.string_value(&r)));
+            match op {
+                CompareOp::GreaterThan => order.is_gt(),
+                CompareOp::LessThan => order.is_lt(),
+                CompareOp::GreaterThanOrEqual => order.is_ge(),
+                CompareOp::LessThanOrEqual => order.is_le(),
+                CompareOp::Equal => order.is_eq(),
+                CompareOp::NotEqual => order.is_ne(),
+            }
         }),
     }
 }
 
+/// A non-NULL UNION can still produce an unknown comparison. Its tag
+/// decides the result first. For matching tags only the active member
+/// contributes validity, including when it is another UNION.
+pub fn union_comparison_unknown(left: &Vector, l: usize, right: &Vector, r: usize) -> bool {
+    fn member(vector: &Vector, row: usize) -> Option<(u8, &Vector, usize)> {
+        let slot = vector.sel().slot(row);
+        let children = vector.struct_children()?;
+        let tag = children.first()?.unified::<u8>().get(slot)?;
+        Some((tag, children.get(usize::from(tag) + 1)?, slot))
+    }
+    let (Some((lt, lv, li)), Some((rt, rv, ri))) = (member(left, l), member(right, r)) else {
+        return true;
+    };
+    lt == rt
+        && (lv.is_null(li)
+            || rv.is_null(ri)
+            || (lv.logical_type().id() == crate::LogicalTypeId::Union
+                && union_comparison_unknown(lv, li, rv, ri)))
+}
+
 /// LIST/STRUCT/ARRAY comparisons: NULL at the top level gives NULL; inside, values
 /// compare element-wise with NULLs last and a shorter list before a longer one sharing
-/// its prefix (DuckDB's nested `PositionComparator`). Row by row through `Value`s.
-fn compare_nested(
+/// its prefix (DuckDB's nested `PositionComparator`).
+fn nested_test<'a>(
     op: CompareOp,
-    left: &Vector,
-    right: &Vector,
-    count: usize,
-    result: &mut Vector,
-) -> Result<()> {
-    let mut out = Vector::flat(LogicalType::BOOLEAN, count);
-    for row in 0..count {
-        if left.is_null(row) || right.is_null(row) {
-            out.validity_mut().set_invalid(row, count);
-            continue;
+    left: &'a Vector,
+    right: &'a Vector,
+) -> Result<impl Fn(usize) -> Option<bool> + 'a> {
+    let order = row_order(left, right)?;
+    let is_union = left.logical_type().id() == crate::LogicalTypeId::Union;
+    Ok(move |row| {
+        if left.is_null(row)
+            || right.is_null(row)
+            || (is_union && union_comparison_unknown(left, row, right, row))
+        {
+            return None;
         }
-        let ordering = left
-            .get_value(row)
-            .compare_not_distinct(&right.get_value(row))
-            .ok_or_else(|| Error::internal("comparison of differently stored nested values"))?;
-        out.values_mut::<bool>()[row] = match op {
+        let ordering = order(row, row);
+        Some(match op {
             CompareOp::Equal => ordering.is_eq(),
             CompareOp::NotEqual => ordering.is_ne(),
             CompareOp::LessThan => ordering.is_lt(),
             CompareOp::LessThanOrEqual => ordering.is_le(),
             CompareOp::GreaterThan => ordering.is_gt(),
             CompareOp::GreaterThanOrEqual => ordering.is_ge(),
-        };
+        })
+    })
+}
+
+fn compare_nested(op: CompareOp, left: &Vector, right: &Vector, count: usize) -> Result<Vector> {
+    let test = nested_test(op, left, right)?;
+    let mut out = Vector::flat(LogicalType::BOOLEAN, count);
+    let mut nulls = Vec::new();
+    for (row, value) in out.values_mut::<bool>()[..count].iter_mut().enumerate() {
+        match test(row) {
+            Some(result) => *value = result,
+            None => nulls.push(row),
+        }
     }
-    *result = out;
-    Ok(())
+    out.validity_mut().set_all_invalid(nulls, count);
+    Ok(out)
 }
 
 /// Computes `left <op> right` into a BOOLEAN vector; NULL inputs give NULL.
@@ -222,7 +251,7 @@ pub fn compare(
         PhysicalType::Interval => compare_native::<Interval>(op, left, right, count, result),
         PhysicalType::Varchar => compare_strings(op, left, right, count, result),
         PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => {
-            compare_nested(op, left, right, count, result)?;
+            *result = compare_nested(op, left, right, count)?;
         }
         other => {
             return Err(Error::not_implemented(format!(
@@ -275,13 +304,12 @@ pub fn select(
         PhysicalType::Float => select_native::<f32>(op, args),
         PhysicalType::Double => select_native::<f64>(op, args),
         PhysicalType::Interval => select_native::<Interval>(op, args),
+        PhysicalType::Varchar => select_strings(op, args),
         _ => {
             let (left, right, count, positions, true_sel, false_sel) = args;
-            let mut result = Vector::flat(LogicalType::BOOLEAN, 0);
-            compare(op, left, right, count, &mut result)?;
-            let values = result.unified::<bool>();
+            let test = nested_test(op, left, right)?;
             partition_rows(count, positions, true_sel, false_sel, |row| {
-                values.get(row) == Some(true)
+                test(row) == Some(true)
             })
         }
     })
@@ -306,6 +334,26 @@ fn select_native<T: SqlOrd>(op: CompareOp, args: SelectArgs<'_, '_>) -> usize {
         CompareOp::LessThan => select_loop::<T>(args, |l, r| r.sql_gt(l)),
         CompareOp::GreaterThanOrEqual => select_loop::<T>(args, |l, r| !r.sql_gt(l)),
         CompareOp::LessThanOrEqual => select_loop::<T>(args, |l, r| !l.sql_gt(r)),
+    }
+}
+
+fn select_strings(op: CompareOp, args: SelectArgs<'_, '_>) -> usize {
+    let (left, right) = (args.0, args.1);
+    let equal = |l: StringT, r: StringT| {
+        l.quick_eq(&r)
+            .unwrap_or_else(|| left.string_value(&l) == right.string_value(&r))
+    };
+    let order = |l: StringT, r: StringT| {
+        l.quick_cmp(&r)
+            .unwrap_or_else(|| left.string_value(&l).cmp(right.string_value(&r)))
+    };
+    match op {
+        CompareOp::Equal => select_loop(args, equal),
+        CompareOp::NotEqual => select_loop(args, |l, r| !equal(l, r)),
+        CompareOp::GreaterThan => select_loop(args, |l, r| order(l, r).is_gt()),
+        CompareOp::LessThan => select_loop(args, |l, r| order(l, r).is_lt()),
+        CompareOp::GreaterThanOrEqual => select_loop(args, |l, r| order(l, r).is_ge()),
+        CompareOp::LessThanOrEqual => select_loop(args, |l, r| order(l, r).is_le()),
     }
 }
 
@@ -427,5 +475,21 @@ mod tests {
         assert_eq!(bools(&result, 3), [Some(true), Some(false), Some(false)]);
         compare(CompareOp::Equal, &left, &right, 3, &mut result).unwrap();
         assert_eq!(bools(&result, 3), [Some(false), Some(true), Some(false)]);
+        for op in [
+            CompareOp::Equal,
+            CompareOp::NotEqual,
+            CompareOp::GreaterThan,
+            CompareOp::LessThan,
+            CompareOp::GreaterThanOrEqual,
+            CompareOp::LessThanOrEqual,
+        ] {
+            compare(op, &left, &right, 3, &mut result).unwrap();
+            let expected: Vec<u32> = (0..3)
+                .filter(|&row| result.get_value(row as usize).as_bool() == Some(true))
+                .collect();
+            let mut selected = Vec::new();
+            select(op, &left, &right, 3, None, Some(&mut selected), None).unwrap();
+            assert_eq!(selected, expected, "{op:?}");
+        }
     }
 }

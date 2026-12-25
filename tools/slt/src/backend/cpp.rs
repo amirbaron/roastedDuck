@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use libloading::Library;
 
-use super::{ColumnClass, Engine, ExtensionLoad, QueryResult, RequireSetting};
+use super::{ColumnClass, Engine, ExtensionLoad, QueryResult, RequireSetting, UserVariable};
 
 /// The ABI version this runner speaks (`SLT_ORACLE_ABI_VERSION`).
-const ABI_VERSION: i32 = 1;
+const ABI_VERSION: i32 = 3;
 
 macro_rules! opaque {
     ($($name:ident),*) => {$(
@@ -71,16 +71,20 @@ shim_api! {
     config_set_storage_version: fn(*mut RawConfig, *const c_char, usize, ErrorOut) -> bool;
     config_inherit_storage_version: fn(*mut RawConfig, *const RawDb);
     config_setting: fn(*const RawConfig, i32) -> u64;
-    db_open: fn(*const c_char, usize, *const RawConfig, ErrorOut) -> *mut RawDb;
+    db_open: fn(*const c_char, usize, *mut RawConfig, ErrorOut) -> *mut RawDb;
+    db_configure_default_temp_directory: fn(*mut RawDb, *const c_char, usize, *const c_char, usize, ErrorOut) -> bool;
     db_free: fn(*mut RawDb);
     db_load_extension: fn(*mut RawDb, *const c_char, usize, ErrorOut) -> i32;
     conn_new: fn(*mut RawDb, ErrorOut) -> *mut RawConn;
     conn_free: fn(*mut RawConn);
     conn_set_test_client_options: fn(*mut RawConn);
+    conn_refresh_search_path: fn(*mut RawConn);
+    conn_get_variable: fn(*mut RawConn, *const c_char, usize, bool, *mut *mut RawResult, ErrorOut) -> i32;
     session_save: fn(*mut RawConn, *mut RawConfig) -> *mut RawSession;
     session_restore: fn(*mut RawConn, *const RawSession, ErrorOut) -> bool;
     session_free: fn(*mut RawSession);
-    query: fn(*mut RawConn, *const c_char, usize) -> *mut RawResult;
+    query: fn(*mut RawConn, *const c_char, usize, f64, *mut bool) -> *mut RawResult;
+    query_closing_early: fn(*mut RawConn, *const c_char, usize, u64) -> *mut RawResult;
     result_free: fn(*mut RawResult);
     result_error: fn(*const RawResult) -> *const c_char;
     result_column_count: fn(*const RawResult) -> u64;
@@ -127,7 +131,7 @@ unsafe fn borrowed_str(text: *const c_char) -> String {
         return String::new();
     }
     // SAFETY: guaranteed by the caller.
-    unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned()
+    crate::text::decode_lossless(unsafe { CStr::from_ptr(text) }.to_bytes())
 }
 
 macro_rules! handle {
@@ -267,13 +271,13 @@ impl CppResult {
                 let data = unsafe { (self.api.result_value)(self.raw.as_ptr(), index, &raw mut len) };
                 // SAFETY: as above.
                 let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
-                String::from_utf8_lossy(bytes).into_owned()
+                crate::text::decode_lossless(bytes)
             })
             .collect()
     }
 }
 
-/// The C++ DuckDB 1.5.6 engine behind the oracle shim.
+/// The C++ DuckDB 2.0.1 engine behind the oracle shim.
 #[derive(Debug)]
 pub struct CppEngine {
     api: Arc<Api>,
@@ -395,9 +399,10 @@ impl Engine for CppEngine {
         unsafe { (self.api.config_setting)(config.raw.as_ptr(), id) }
     }
 
-    fn open(&self, path: &str, config: &CppConfig) -> Result<CppDatabase, String> {
+    fn open(&self, path: &str, config: &mut CppConfig) -> Result<CppDatabase, String> {
         let mut error = ptr::null_mut();
-        // SAFETY: the path is only read during the call; the configuration is copied by DuckDB.
+        // SAFETY: the path is only read during the call; the configuration is copied by DuckDB
+        // (the shim restores the extension directories it changes for the open).
         let raw = unsafe {
             (self.api.db_open)(
                 path.as_ptr().cast(),
@@ -408,6 +413,32 @@ impl Engine for CppEngine {
         };
         let (raw, api) = self.wrap(raw, error, "opening the database")?;
         Ok(CppDatabase { raw, api })
+    }
+
+    fn configure_default_temp_directory(
+        &self,
+        database: &CppDatabase,
+        _config: &CppConfig,
+        path: &str,
+        temp_directory: &str,
+    ) -> Result<(), String> {
+        let mut error = ptr::null_mut();
+        // SAFETY: the strings are only read during the call; the database handle is live.
+        let ok = unsafe {
+            (self.api.db_configure_default_temp_directory)(
+                database.raw.as_ptr(),
+                path.as_ptr().cast(),
+                path.len(),
+                temp_directory.as_ptr().cast(),
+                temp_directory.len(),
+                &raw mut error,
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(self.api.take_error(error, "configuring the temporary directory failed"))
+        }
     }
 
     fn load_extension(&self, database: &CppDatabase, name: &str) -> Result<ExtensionLoad, String> {
@@ -446,9 +477,77 @@ impl Engine for CppEngine {
         unsafe { (self.api.conn_set_test_client_options)(connection.raw.as_ptr()) };
     }
 
+    fn refresh_search_path(&self, connection: &mut CppConnection) {
+        // SAFETY: exclusive access to a live connection.
+        unsafe { (self.api.conn_refresh_search_path)(connection.raw.as_ptr()) };
+    }
+
+    fn user_variable(
+        &self,
+        connection: &mut CppConnection,
+        name: &str,
+        as_list: bool,
+    ) -> Result<UserVariable, String> {
+        let mut error = ptr::null_mut();
+        let mut values: *mut RawResult = ptr::null_mut();
+        // SAFETY: exclusive access to a live connection; the name is only read during the call and
+        // `values` receives an owned result (freed by `CppResult`) when the variable is defined.
+        let code = unsafe {
+            (self.api.conn_get_variable)(
+                connection.raw.as_ptr(),
+                name.as_ptr().cast(),
+                name.len(),
+                as_list,
+                &raw mut values,
+                &raw mut error,
+            )
+        };
+        match code {
+            0 => Ok(UserVariable::Undefined),
+            2 => Ok(UserVariable::Null),
+            1 => {
+                let raw = NonNull::new(values).ok_or("the oracle shim returned no variable values")?;
+                Ok(UserVariable::Values(CppResult::new(raw, Arc::clone(&self.api)).values()))
+            }
+            _ => Err(self.api.take_error(error, "reading the variable failed")),
+        }
+    }
+
     fn query(&self, connection: &mut CppConnection, sql: &str) -> CppResult {
+        self.query_with_timeout(connection, sql, 0.0).0
+    }
+
+    fn query_with_timeout(
+        &self,
+        connection: &mut CppConnection,
+        sql: &str,
+        timeout_seconds: f64,
+    ) -> (CppResult, bool) {
+        let mut timed_out = false;
+        // The raw bytes of the test file, invalid UTF-8 included.
+        let sql = crate::text::encode_lossless(sql);
+        // SAFETY: exclusive access to a live connection; the SQL is only read during the call. The
+        // shim's watchdog thread interrupts the connection only while the call runs.
+        let raw = unsafe {
+            (self.api.query)(
+                connection.raw.as_ptr(),
+                sql.as_ptr().cast(),
+                sql.len(),
+                timeout_seconds,
+                &raw mut timed_out,
+            )
+        };
+        // The shim reports query errors inside the result; NULL only means it ran out of memory.
+        let raw = NonNull::new(raw).unwrap_or_else(|| std::process::abort());
+        (CppResult::new(raw, Arc::clone(&self.api)), timed_out)
+    }
+
+    fn query_closing_early(&self, connection: &mut CppConnection, sql: &str, chunks: u64) -> CppResult {
+        let sql = crate::text::encode_lossless(sql);
         // SAFETY: exclusive access to a live connection; the SQL is only read during the call.
-        let raw = unsafe { (self.api.query)(connection.raw.as_ptr(), sql.as_ptr().cast(), sql.len()) };
+        let raw = unsafe {
+            (self.api.query_closing_early)(connection.raw.as_ptr(), sql.as_ptr().cast(), sql.len(), chunks)
+        };
         // The shim reports query errors inside the result; NULL only means it ran out of memory.
         let raw = NonNull::new(raw).unwrap_or_else(|| std::process::abort());
         CppResult::new(raw, Arc::clone(&self.api))

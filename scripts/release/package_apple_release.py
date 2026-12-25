@@ -73,7 +73,7 @@ metadata = {"version": release["version"], "compatibility_version": release["com
             "physical_device_verified": False, "profile": "repository release profile",
             "source_equivalence_scope": "Engine, dependency lockfile, toolchain pin, build configuration, Swift C header and Swift sources; source identity is not a claim about the checkout commit or byte-reproducibility. See recovered invocation evidence."}
 (package / "apple-release.json").write_text(json.dumps(metadata, indent=2) + "\n")
-(package / "README.md").write_text("# roastedDuck Apple SDK\n\nDuckDB 1.5.6 compatibility, security revision " + release["version"] + ".\n\n"
+(package / "README.md").write_text("# roastedDuck Apple SDK\n\nDuckDB " + release["compatibility_version"] + " compatibility, release " + release["version"] + ".\n\n"
     "Use the Swift package in `DuckDBRust`. The archive includes macOS arm64, iOS arm64, and iOS Simulator arm64 slices. "
     "Mac and simulator runtime evidence is in `evidence`; physical iOS execution remains unverified. "
     "The development signature is self-signed and is not Apple notarization.\n\n"

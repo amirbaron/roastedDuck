@@ -1,0 +1,125 @@
+# name: conformance/regressions/log_and_profile_file_access.test
+# description: Log files, profiles and attached databases go through the client's file system.
+# group: [regressions]
+
+statement ok
+ATTACH '{TEST_DIR}/lpfa_attached.db' AS attached;
+
+statement ok
+CREATE TABLE attached.t AS SELECT 42 AS i;
+
+statement ok
+CALL enable_logging('QueryLog', storage='file', storage_path='{TEST_DIR}/lpfa_allowed/deep/log.csv');
+
+query I
+SELECT 'logged';
+----
+logged
+
+query I
+SELECT message FROM duckdb_logs WHERE message LIKE 'SELECT ''logged%';
+----
+SELECT 'logged';
+
+# Only the header remains.
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'SELECT ''logged%';
+----
+0
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+CALL disable_logging();
+
+# The file ends without a newline after the last row.
+query II
+SELECT content LIKE 'context_id,scope,connection_id,transaction_id,query_id,thread_id,timestamp,type,log_level,message' || chr(10) || '%',
+    content LIKE '%' || chr(10)
+FROM read_text('{TEST_DIR}/lpfa_allowed/deep/log.csv');
+----
+true	false
+
+# The files of attached databases and the temporary directory stay accessible.
+statement ok
+SET temp_directory = '{TEST_DIR}/lpfa_temp';
+
+statement ok
+SET allowed_directories = ['{TEST_DIR}/lpfa_allowed'];
+
+statement ok
+SET enable_external_access = false;
+
+query I
+SELECT count(*) FROM (SELECT unnest(current_setting('allowed_paths')) AS path) WHERE path LIKE '%lpfa_attached.db%';
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT unnest(current_setting('allowed_directories')) AS path) WHERE path LIKE '%lpfa_temp%';
+----
+1
+
+statement ok
+DETACH attached;
+
+statement ok
+ATTACH '{TEST_DIR}/lpfa_attached.db' AS attached;
+
+query I
+FROM attached.t;
+----
+42
+
+statement error
+ATTACH '{TEST_DIR}/lpfa_other.db' AS other;
+----
+lpfa_other.db" - file system operations are disabled by configuration
+
+statement ok
+CALL enable_logging('QueryLog', storage='file', storage_path='{TEST_DIR}/lpfa_allowed/log.csv');
+
+query I
+SELECT 'allowed';
+----
+allowed
+
+query I
+SELECT message FROM duckdb_logs WHERE message LIKE 'SELECT ''allowed%';
+----
+SELECT 'allowed';
+
+statement ok
+CALL enable_logging('QueryLog', storage='memory');
+
+statement ok
+CALL disable_logging();
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET profiling_output = '{TEST_DIR}/lpfa_profile.json';
+
+statement error
+SELECT 1;
+----
+lpfa_profile.json" - file system operations are disabled by configuration
+
+statement ok
+SET profiling_output = '{TEST_DIR}/lpfa_temp/profile.json';
+
+statement error
+SELECT 1;
+----
+Cannot open file
+
+statement ok
+SET profiling_output = '';
+
+statement ok
+PRAGMA disable_profiling;

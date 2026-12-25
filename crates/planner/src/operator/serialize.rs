@@ -2,13 +2,13 @@
 //! property structs generated from `logical_operator.json`, as `json_serialize_plan`
 //! prints them.
 
-use std::sync::Arc;
 
 use roastedduck_ast::{CatalogType, CreateInfo, DropInfo, OnConflictAction, OnEntryNotFound, ParseInfo};
 use roastedduck_catalog::{CatalogEntry, EntryKind};
 use roastedduck_common::{Error, PhysicalIndex, Result};
-use roastedduck_function::named_parameters_in_map_order;
+use roastedduck_function::{FunctionData, named_parameters_in_map_order};
 use roastedduck_serde::{SerializeObject, Serializer};
+use roastedduck_types::Value;
 
 use super::{
     BoundLimitNode, BoundMergeIntoAction, BoundPivotInfo, CopyFunctionReturnType, CopyOverwriteMode,
@@ -19,9 +19,19 @@ use crate::generated::{logical_operator as properties, nodes};
 use crate::{LimitNodeType, LogicalOperatorType};
 
 impl LogicalOperator {
-    /// Whether DuckDB can serialize the operator (`SupportSerialization`): EXPLAIN,
-    /// PREPARE, EXECUTE, PRAGMA and CREATE SECRET cannot.
+    /// Eligibility for automatic plan verification and JSON plan export
+    /// (`LogicalOperator::SupportSerialization`).
     pub fn supports_serialization(&self) -> bool {
+        if let LogicalKind::Get(get) = &self.kind {
+            // Without callbacks a plan holds the call's arguments: enough to bind the call
+            // again if its binding only depends on them.
+            return get.function.verify_serialization
+                && (get.function.serialize.is_some()
+                    || get
+                        .bind_data
+                        .as_deref()
+                        .is_none_or(FunctionData::supports_statement_cache));
+        }
         !matches!(
             self.kind,
             LogicalKind::Explain { .. }
@@ -86,9 +96,14 @@ impl SerializeObject for LogicalOperator {
                 expressions,
             }
             .serialize_fields(serializer),
-            LogicalKind::Limit { limit, offset } => properties::LogicalLimit {
+            LogicalKind::Limit {
+                limit,
+                offset,
+                unpruned_offset,
+            } => properties::LogicalLimit {
                 limit_val: limit,
                 offset_val: offset,
+                unpruned_offset: *unpruned_offset,
             }
             .serialize_fields(serializer),
             LogicalKind::Order {
@@ -103,11 +118,13 @@ impl SerializeObject for LogicalOperator {
                 orders,
                 limit,
                 offset,
+                unpruned_offset,
                 ..
             } => properties::LogicalTopN {
                 orders,
                 limit: *limit,
                 offset: *offset,
+                unpruned_offset: *unpruned_offset,
             }
             .serialize_fields(serializer),
             LogicalKind::Distinct {
@@ -135,18 +152,20 @@ impl SerializeObject for LogicalOperator {
             LogicalKind::ChunkGet {
                 table_index,
                 chunk_types,
+                column_ids,
                 collection,
             } => {
                 let collection = roastedduck_types::ColumnDataCollection::from_shared(
                     chunk_types.clone(),
-                    Arc::clone(collection),
+                    collection.clone(),
                 );
-                properties::LogicalColumnDataGet {
-                    table_index: *table_index,
-                    chunk_types,
-                    collection: Some(&collection),
-                }
-                .serialize_fields(serializer)
+                // LogicalColumnDataGet uses identity column IDs by default.
+                serializer.write_property_with_default(200, "table_index", table_index)?;
+                serializer.write_property_with_default(201, "chunk_types", chunk_types)?;
+                serializer.write_property_with_default(202, "collection", &Some(&collection))?;
+                let identity: Vec<_> = (0..chunk_types.len() as u64).collect();
+                serializer.write_property_with_explicit_default(203, "column_ids", column_ids, &identity)?;
+                Ok(())
             }
             LogicalKind::DelimGet {
                 table_index,
@@ -195,11 +214,17 @@ impl SerializeObject for LogicalOperator {
             .serialize_fields(serializer),
             LogicalKind::ComparisonJoin(join) => serialize_comparison_join(join, serializer),
             LogicalKind::DependentJoin(dependent) => serialize_comparison_join(&dependent.join, serializer),
-            LogicalKind::AnyJoin { join_type, condition } => properties::LogicalAnyJoin {
+            LogicalKind::AnyJoin {
+                join_type,
+                condition,
+                mark_index,
+                left_projection_map,
+                right_projection_map,
+            } => properties::LogicalAnyJoin {
                 join_type: *join_type,
-                mark_index: 0,
-                left_projection_map: &[],
-                right_projection_map: &[],
+                mark_index: *mark_index,
+                left_projection_map,
+                right_projection_map,
                 condition,
             }
             .serialize_fields(serializer),
@@ -223,6 +248,7 @@ impl SerializeObject for LogicalOperator {
                 column_count,
                 union_all,
                 key_targets,
+                payload_aggregates,
                 ref_recurring,
                 ..
             } => properties::LogicalRecursiveCte {
@@ -232,6 +258,8 @@ impl SerializeObject for LogicalOperator {
                 column_count: *column_count,
                 key_targets,
                 ref_recurring: *ref_recurring,
+                payload_aggregates,
+                internal_types: &self.child_types(0),
             }
             .serialize_fields(serializer),
             LogicalKind::MaterializedCte {
@@ -256,7 +284,11 @@ impl SerializeObject for LogicalOperator {
             LogicalKind::Reset { name, scope } => {
                 properties::LogicalReset { name, scope: *scope }.serialize_fields(serializer)
             }
+            LogicalKind::Connect(info) => serialize_simple(&ParseInfo::Connect((**info).clone()), serializer),
+            LogicalKind::Disconnect => serialize_simple(&ParseInfo::Disconnect, serializer),
             LogicalKind::Attach(info) => serialize_simple(&ParseInfo::Attach(info.clone()), serializer),
+            // `LogicalExternalResource::Serialize`.
+            LogicalKind::ExternalResource(data) => serializer.write_property(200, "data", data.as_ref()),
             LogicalKind::Detach(info) => serialize_simple(&ParseInfo::Detach(info.clone()), serializer),
             LogicalKind::Load(info) => serialize_simple(&ParseInfo::Load(info.clone()), serializer),
             LogicalKind::UpdateExtensions(info) => {
@@ -273,12 +305,13 @@ impl SerializeObject for LogicalOperator {
                 let info = DropInfo {
                     catalog_type: CatalogType::PreparedStatement,
                     catalog: roastedduck_common::ByteString::new(),
-                    schema: roastedduck_common::ByteString::new(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     name: name.clone(),
                     if_not_found: OnEntryNotFound::ThrowException,
                     cascade: false,
                     allow_drop_internal: false,
                     extra_drop_info: None,
+                    qualified_name: roastedduck_ast::QualifiedName::default(),
                 };
                 serialize_simple(&ParseInfo::Drop(Box::new(info)), serializer)
             }
@@ -334,6 +367,7 @@ impl SerializeObject for LogicalOperator {
                     table_info: &table_info,
                     table_index: delete.table_index,
                     return_chunk: delete.return_chunk,
+                    return_columns: &delete.return_columns,
                     expressions,
                 }
                 .serialize_fields(serializer)
@@ -345,6 +379,8 @@ impl SerializeObject for LogicalOperator {
                     table_info: &table_info,
                     table_index: update.table_index,
                     return_chunk: update.return_chunk,
+                    capture_old_rows: update.capture_old_rows,
+                    old_row_columns: &[],
                     expressions,
                     columns: &columns,
                     bound_defaults: &update.bound_defaults,
@@ -362,6 +398,7 @@ impl SerializeObject for LogicalOperator {
                     source_marker: merge.source_marker.map(|marker| marker as u64),
                     actions: &merge.actions,
                     return_chunk: merge.return_chunk,
+                    delete_return_columns: &merge.delete_return_columns,
                 }
                 .serialize_fields(serializer)
             }
@@ -387,10 +424,12 @@ impl SerializeObject for LogicalOperator {
                 }
                 .serialize_fields(serializer)
             }
+            LogicalKind::SecureView(view) => serialize_secure_view(view, serializer),
             LogicalKind::Explain { .. }
             | LogicalKind::Prepare { .. }
             | LogicalKind::Execute { .. }
             | LogicalKind::Pragma { .. }
+            | LogicalKind::Trigger(_)
             | LogicalKind::CreateSecret(_) => Err(Error::invalid_input(format!(
                 "Operator '{}' does not support serialization",
                 self.operator_type().name()
@@ -401,29 +440,77 @@ impl SerializeObject for LogicalOperator {
 
 roastedduck_serde::impl_pointee_serialize!(LogicalOperator, BoundMergeIntoAction);
 
-/// `LogicalSimple::Serialize`.
+/// A secure view retains its public source across both serialization
+/// stages. Source expressions never refer to the private child's columns.
+fn serialize_secure_view(view: &super::LogicalSecureView, s: &mut dyn Serializer) -> Result<()> {
+    let source = view.source.as_ref();
+    let empty = roastedduck_ast::QualifiedName::default();
+    let name = source.map_or(&empty, |src| &src.name);
+    let types = source.map_or(&[][..], |src| src.types.as_slice());
+    let filters = source.map_or(&[][..], |src| src.filters.as_slice());
+    let (bindings, expressions): (Vec<_>, Vec<_>) = source
+        .into_iter()
+        .flat_map(|src| src.outputs.iter().map(|(key, expr)| (*key, expr)))
+        .unzip();
+    s.write_property_with_default(200, "view_name", &view.view_name)?;
+    s.write_property_with_default(201, "pushed_filters", &view.pushed_filters)?;
+    s.write_property_with_default(202, "has_source", &source.is_some())?;
+    s.write_property_with_explicit_default(203, "source_name", name, &empty)?;
+    s.write_property_with_default(204, "source_types", types)?;
+    // Local catalogs reject AT during binding.
+    s.write_property_with_default(205, "has_at_clause", &false)?;
+    s.write_property_with_default(206, "at_unit", &roastedduck_common::ByteString::new())?;
+    s.write_property_with_explicit_default(207, "at_value", &Value::default(), &Value::default())?;
+    s.write_property_with_default(208, "output_bindings", &bindings)?;
+    s.write_property_with_default(209, "output_expressions", &expressions)?;
+    s.write_property_with_default(210, "source_filters", filters)
+}
+
+/// The typed DDL operators all write their `ParseInfo` pointer at property 200.
 fn serialize_simple(info: &ParseInfo, serializer: &mut dyn Serializer) -> Result<()> {
-    properties::LogicalSimple { info }.serialize_fields(serializer)
+    serializer.write_property(200, "info", info)
 }
 
 /// `LogicalComparisonJoin::Serialize`.
 fn serialize_comparison_join(join: &LogicalComparisonJoin, serializer: &mut dyn Serializer) -> Result<()> {
+    // 2.0 stores an arbitrary predicate as a condition with no RHS.
+    // The old standalone predicate property (208) was deleted.
+    let mut conditions: Vec<_> = join
+        .conditions
+        .iter()
+        .map(|condition| nodes::JoinCondition {
+            left: &condition.left,
+            right: Some(&condition.right),
+            comparison: condition.comparison,
+        })
+        .collect();
+    if let Some(predicate) = &join.predicate {
+        conditions.push(nodes::JoinCondition {
+            left: predicate,
+            right: None,
+            comparison: crate::ExpressionType::Invalid,
+        });
+    }
     properties::LogicalComparisonJoin {
         join_type: join.join_type,
         mark_index: join.mark_index,
         left_projection_map: &join.left_projection_map,
         right_projection_map: &join.right_projection_map,
-        conditions: &join.conditions,
+        conditions: &conditions,
         mark_types: &join.mark_types,
         duplicate_eliminated_columns: &join.duplicate_eliminated_columns,
         delim_flipped: join.delim_flipped,
-        predicate: join.predicate.as_ref(),
     }
     .serialize_fields(serializer)
 }
 
 /// `LogicalGet::Serialize`.
 fn serialize_get(get: &LogicalGet, serializer: &mut dyn Serializer) -> Result<()> {
+    if get.process_local {
+        return Err(Error::not_implemented(
+            "Cannot serialize a table function with process-local bind input",
+        ));
+    }
     serializer.write_property(200, "table_index", &get.table_index)?;
     serializer.write_property(201, "returned_types", &get.returned_types)?;
     serializer.write_property(202, "names", &get.names)?;
@@ -462,11 +549,13 @@ fn serialize_get(get: &LogicalGet, serializer: &mut dyn Serializer) -> Result<()
         total_files: get.file_filters.total_files,
         filtered_files: get.file_filters.filtered_files,
         sample_options: get.sample_options.as_deref(),
+        file_filter_expressions: get.file_filters.expressions.as_deref(),
     };
     let default_extra_info = extra_info.file_filters.is_empty()
         && extra_info.total_files.is_none()
         && extra_info.filtered_files.is_none()
-        && extra_info.sample_options.is_none();
+        && extra_info.sample_options.is_none()
+        && extra_info.file_filter_expressions.is_none();
     serializer.write_optional_with(212, "extra_info", default_extra_info, |serializer| {
         serializer.write_object(&extra_info)
     })?;
@@ -492,6 +581,13 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
         CopyFunctionReturnType::ChangedRows => ReturnType::ChangedRows,
         CopyFunctionReturnType::ChangedRowsAndFileList => ReturnType::ChangedRowsAndFileList,
         CopyFunctionReturnType::WrittenFileStatistics => ReturnType::WrittenFileStatistics,
+        CopyFunctionReturnType::ChangedRowsAndColumnTypes => ReturnType::ChangedRowsAndColumnTypes,
+        CopyFunctionReturnType::ChangedRowsAndFileListAndColumnTypes => {
+            ReturnType::ChangedRowsAndFileListAndColumnTypes
+        }
+        CopyFunctionReturnType::WrittenFileStatisticsAndColumnTypes => {
+            ReturnType::WrittenFileStatisticsAndColumnTypes
+        }
     };
     let preserve_order = match copy.preserve_order {
         None => PreserveOrderType::Automatic,
@@ -547,29 +643,60 @@ fn serialize_copy_to_file(copy: &LogicalCopyToFile, serializer: &mut dyn Seriali
         "file_size_bytes",
         &roastedduck_serde::OptionalIdx(copy.file_size_bytes),
         &roastedduck_serde::OptionalIdx(None),
-    )
+    )?;
+    serializer.write_property_with_explicit_default(
+        221,
+        "batch_size",
+        &roastedduck_serde::OptionalIdx(copy.batch_size),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_explicit_default(
+        222,
+        "batch_size_bytes",
+        &roastedduck_serde::OptionalIdx(copy.batch_size_bytes),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_explicit_default(
+        223,
+        "batches_per_file",
+        &roastedduck_serde::OptionalIdx(copy.batches_per_file),
+        &roastedduck_serde::OptionalIdx(None),
+    )?;
+    serializer.write_property_with_default(224, "order_columns", &copy.order_columns)?;
+    serializer.write_property_with_explicit_default(225, "table_index", &copy.table_index, &0u64)?;
+    serializer.write_property_with_default(226, "partition_path_expression", &copy.partition_path_expression)?;
+    serializer.write_property_with_default(227, "query_names", &copy.query_names)?;
+    serializer.write_property_with_default(228, "query_types", &copy.query_types)
 }
 
 /// `TableScanSerialize`: the scanned table.
 fn serialize_table_scan_bind_data(
     serializer: &mut dyn Serializer,
-    catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
-    table: impl AsRef<[u8]>,
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+    table: &[u8],
     is_create_index: bool,
 ) -> Result<()> {
+    // The catalog, schema and table are the innermost qualification only; property 106
+    // carries the whole (possibly nested) schema path.
     serializer.on_property_begin(100, "catalog");
-    serializer.write_string_bytes(catalog.as_ref());
+    serializer.write_string_bytes(catalog);
     serializer.on_property_end();
     serializer.on_property_begin(101, "schema");
-    serializer.write_string_bytes(schema.as_ref());
+    serializer.write_string_bytes(&schema.leaf());
     serializer.on_property_end();
     serializer.on_property_begin(102, "table");
-    serializer.write_string_bytes(table.as_ref());
+    serializer.write_string_bytes(table);
     serializer.on_property_end();
     serializer.write_property(103, "is_index_scan", &false)?;
     serializer.write_property(104, "is_create_index", &is_create_index)?;
-    serializer.write_property_with_default(105, "result_ids", &Vec::<i64>::new())
+    serializer.write_property_with_default(105, "result_ids", &Vec::<i64>::new())?;
+    serializer.write_property_with_explicit_default(
+        106,
+        "qualified_name",
+        &roastedduck_ast::QualifiedName::from_parts(catalog, schema, table),
+        &roastedduck_ast::QualifiedName::default(),
+    )
 }
 
 /// A `named_parameter_map_t` (an unordered map) in its iteration order.
@@ -616,7 +743,7 @@ impl roastedduck_serde::Serialize for IndexMap<'_> {
 /// `TableCatalogEntry::GetInfo` of the modified table.
 fn table_info(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &roastedduck_ast::SchemaKey,
     entry: &CatalogEntry,
 ) -> Result<CreateInfo> {
     match &entry.kind {
@@ -665,11 +792,17 @@ impl roastedduck_serde::Serialize for BoundLimitNode {
     }
 }
 
+impl roastedduck_serde::Serialize for nodes::JoinCondition<'_> {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_object(self)
+    }
+}
+
 impl roastedduck_serde::Serialize for JoinCondition {
     fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_object(&nodes::JoinCondition {
             left: &self.left,
-            right: &self.right,
+            right: Some(&self.right),
             comparison: self.comparison,
         })
     }

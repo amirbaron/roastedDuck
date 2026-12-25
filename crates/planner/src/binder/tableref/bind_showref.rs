@@ -179,11 +179,7 @@ fn bind_show_query(scope: &mut BindScope<'_>, query: &mut QueryNode) -> Result<B
         names.clone(),
         types.clone(),
     )?;
-    let plan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index,
-        chunk_types: types.clone(),
-        collection: chunks.into(),
-    });
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), chunks);
     Ok(BoundStatement::new(plan, names, types))
 }
 
@@ -198,11 +194,11 @@ pub const SHOW_TABLES_EXPANDED: &str = "\n\tSELECT\n\t\tt.database_name AS datab
                                      name,\n\t\tLIST(c.column_name order by c.column_index) AS column_names,\n\t\tLIST(c.data_type \
                                      order by c.column_index) AS column_types,\n\t\tFIRST(t.temporary) AS temporary,\n\tFROM \
                                      duckdb_tables t\n\tJOIN duckdb_columns c\n\tUSING (table_oid)\n\tGROUP BY database, schema, \
-                                     name\n\n\tUNION ALL\n\n\tSELECT\n\t\tv.database_name AS database,\n\t\tv.schema_name AS \
+                                     name, t.table_oid\n\n\tUNION ALL\n\n\tSELECT\n\t\tv.database_name AS database,\n\t\tv.schema_name AS \
                                      schema,\n\t\tv.view_name AS name,\n\t\tLIST(c.column_name order by c.column_index) AS \
                                      column_names,\n\t\tLIST(c.data_type order by c.column_index) AS column_types,\n\t\t\
                                      FIRST(v.temporary) AS temporary,\n\tFROM duckdb_views v\n\tJOIN duckdb_columns c\n\tON \
-                                     (v.view_oid=c.table_oid)\n\tGROUP BY database, schema, name\n\n\tORDER BY database, \
+                                     (v.view_oid=c.table_oid)\n\tGROUP BY database, schema, name, v.view_oid\n\n\tORDER BY database, \
                                      schema, name\n\t";
 
 // C++ reparses SHOW's generated filter as a VARCHAR literal. Keep the catalog
@@ -215,81 +211,131 @@ fn show_filter_literal(bytes: &[u8]) -> Result<String> {
     Ok(sql_string(text))
 }
 
-/// DuckDB's `PragmaShowTables(database, schema)`.
-fn pragma_show_tables(database: &[u8], schema: &[u8]) -> Result<String> {
-    let mut conditions = Vec::new();
-    if !database.is_empty() {
-        conditions.push(format!(
-            "lower(database_name) = lower({})",
-            show_filter_literal(database)?
-        ));
-    }
-    if !schema.is_empty() {
-        conditions.push(format!(
-            "lower(schema_name) = lower({})",
-            show_filter_literal(schema)?
-        ));
-    }
-    if conditions.is_empty() {
-        conditions.push("in_search_path(database_name, schema_name)".to_owned());
-    }
-    let where_clause = format!("WHERE {}", conditions.join(" AND "));
-    Ok(format!(
+/// DuckDB's `PragmaShowTables(filter)`: the tables and views the filter selects.
+fn pragma_show_tables(filter: &str) -> String {
+    let where_clause = format!("WHERE {filter}");
+    format!(
         "\n\twith \"tables\" as\n\t(\n\t\tSELECT table_name as \"name\"\n\t\tFROM duckdb_tables\n\t\t{where_clause}\n\t), \
          \"views\" as\n\t(\n\t\tSELECT view_name as \"name\"\n\t\tFROM duckdb_views\n\t\t{where_clause}\n\t), db_objects \
          as\n\t(\n\t\tSELECT \"name\" FROM \"tables\"\n\t\tUNION ALL\n\t\tSELECT \"name\" FROM \"views\"\n\t)\n\tSELECT \
          \"name\"\n\tFROM db_objects\n\tORDER BY \"name\";"
-    ))
+    )
 }
 
-/// `SHOW TABLES`, `SHOW <table>` and friends (DuckDB's `Binder::BindShowTable`).
+/// The schema with key `schema` of `catalog` (`Catalog::GetSchema` with a schema path), if
+/// it exists.
+fn find_schema(
+    scope: &BindScope<'_>,
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+) -> Result<Option<(ByteString, Arc<roastedduck_catalog::CatalogEntry>)>> {
+    let Some(found) = scope.context.catalog(catalog) else {
+        return Ok(None);
+    };
+    let entry = if schema.is_nested() {
+        found.schema(&scope.context.transaction, schema)
+    } else {
+        found.lookup_schema(&scope.context.function_client, &scope.context.transaction, schema)?
+    };
+    Ok(entry.map(|entry| (ByteString::from(found.name().as_ref()), entry)))
+}
+
+/// `SHOW TABLES`, `SHOW <table>` and friends (DuckDB's `Binder::BindDescribeTable`).
 fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
-    let lname = show.table_name.to_ascii_lowercase();
+    let lname = show.table_name().clone().to_ascii_lowercase();
     let sql = match lname.as_bytes() {
-        b"\"databases\"" => "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;".to_owned(),
-        b"\"schemas\"" => "SELECT  schema.database_name,  schema.schema_name,  ((select current_schema() = \
-                          schema.schema_name)   and (select current_database() = schema.database_name)) \"current\" \
-                          FROM duckdb_schemas() schema JOIN duckdb_databases dbs USING (database_oid) WHERE \
-                          dbs.internal = false ORDER BY all;"
-            .to_owned(),
-        b"\"tables\"" => pragma_show_tables(b"", b"")?,
+        b"\"databases\"" => {
+            "SELECT database_name FROM duckdb_databases() WHERE NOT internal ORDER BY database_name;"
+                .to_owned()
+        }
+        b"\"schemas\"" => {
+            // The current schema by its object ids, as nested schemas share names.
+            scope.binder.set_always_require_rebind();
+            let catalog = scope.context.default_catalog();
+            let schema = scope.context.default_schema();
+            let current = match find_schema(scope, &catalog, &schema)? {
+                Some((_, entry)) => {
+                    let database_oid = scope.context.catalog(&catalog).map_or(0, |catalog| catalog.oid());
+                    format!("(schema.oid = {} AND schema.database_oid = {database_oid})", entry.oid)
+                }
+                None => "false".to_owned(),
+            };
+            format!(
+                "SELECT schema.database_name, schema.schema_name, {current} \"current\" FROM duckdb_schemas() schema \
+                 JOIN duckdb_databases dbs USING (database_oid) WHERE dbs.internal = false ORDER BY all;"
+            )
+        }
+        b"\"tables\"" => {
+            // The schemas of the search path, by their object ids.
+            scope.binder.set_always_require_rebind();
+            let mut schemas = Vec::new();
+            for (catalog, schema) in scope.context.full_search_path() {
+                if let Some((catalog_name, entry)) = find_schema(scope, &catalog, &schema)? {
+                    schemas.push(format!(
+                        "(database_name = {} AND schema_oid = {})",
+                        show_filter_literal(&catalog_name)?,
+                        entry.oid
+                    ));
+                }
+            }
+            pragma_show_tables(&if schemas.is_empty() {
+                "false".to_owned()
+            } else {
+                schemas.join(" OR ")
+            })
+        }
         _ if show.show_type == ShowType::ShowFrom => {
-            let (mut catalog, mut schema): (ByteString, ByteString) = (show.catalog_name.clone(), show.schema_name.clone());
-            if catalog.is_empty() && !schema.is_empty() && scope.context.catalog(&schema).is_some() {
-                catalog = std::mem::take(&mut schema);
-            }
-            if !schema.is_empty() {
-                if catalog.is_empty() {
-                    // The catalog of the default search path entry, which is empty
-                    // without a `USE` or `SET search_path`.
-                    catalog = scope
-                        .context
-                        .search_path
-                        .first()
-                        .map(|(catalog, _)| catalog.clone())
-                        .unwrap_or_default();
-                }
-                let lookup = if catalog.is_empty() {
-                    &scope.context.default_catalog()
-                } else {
-                    &catalog
-                };
-                let exists = scope
+            scope.binder.set_always_require_rebind();
+            // `SHOW TABLES FROM [catalog.][schema path]`: a lone name is a catalog or a schema
+            // (`BindSchemaOrCatalog`); of several, the first is the catalog when it names one.
+            let mut schema_path: Vec<ByteString> =
+                show.qualified_name.path[..show.qualified_name.path.len().saturating_sub(1)].to_vec();
+            let mut catalog = ByteString::new();
+            if schema_path.len() == 1 {
+                let (bound_catalog, bound_schema) = scope
                     .context
-                    .catalog(lookup)
-                    .and_then(|entry| entry.schema(&scope.context.transaction, &schema))
-                    .is_some();
-                if !exists {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "SHOW TABLES FROM: No catalog + schema named \"{catalog}.{schema}\" found."
-                    )));
+                    .bind_schema_or_catalog(b"", &roastedduck_ast::SchemaKey::new(&schema_path[0]))?;
+                catalog = bound_catalog;
+                if bound_schema.is_empty() {
+                    schema_path.clear();
                 }
+            } else if schema_path.len() > 1 && scope.context.catalog(&schema_path[0]).is_some() {
+                catalog = schema_path.remove(0);
             }
-            pragma_show_tables(&catalog, &schema)?
+            let mut schema_oid = None;
+            if !schema_path.is_empty() {
+                if catalog.is_empty() {
+                    catalog = scope.context.catalog_of_schema(&schema_path[0]);
+                }
+                let key = roastedduck_ast::SchemaKey::from_path(&schema_path);
+                let Some((catalog_name, entry)) = find_schema(scope, &catalog, &key)? else {
+                    let mut name = show.qualified_name.parent();
+                    if name.path.len() == 1 {
+                        name.path.insert(0, catalog.clone());
+                    }
+                    return Err(Error::catalog(roastedduck_common::byte_format!(
+                        "SHOW TABLES FROM: No catalog + schema named \"{}\" found.",
+                        name.to_sql(roastedduck_ast::QualifiedNameToStringMode::Default)
+                    )));
+                };
+                catalog = catalog_name;
+                schema_oid = Some(entry.oid);
+            }
+            let mut filters = Vec::new();
+            if !catalog.is_empty() {
+                filters.push(format!(
+                    "lower(database_name) = lower({})",
+                    show_filter_literal(&catalog)?
+                ));
+            }
+            if let Some(oid) = schema_oid {
+                filters.push(format!("schema_oid = {oid}"));
+            }
+            pragma_show_tables(&filters.join(" AND "))
         }
         b"\"variables\"" => "SELECT * FROM duckdb_variables() ORDER BY name".to_owned(),
         b"__show_tables_expanded" => SHOW_TABLES_EXPANDED.to_owned(),
-        _ => format!("SELECT * FROM pragma_show({});", show_filter_literal(&show.table_name)?),
+        _ => format!("SELECT * FROM pragma_show({});", show_filter_literal(&show.table_name().clone())?),
     };
     let mut statements = roastedduck_parser::parse(&sql)?;
     let Some(statement) = statements.pop() else {
@@ -319,14 +365,7 @@ fn summarize_cast(
     child: roastedduck_ast::ParsedExpression,
     ty: LogicalType,
 ) -> roastedduck_ast::ParsedExpression {
-    roastedduck_ast::ParsedExpression::new(
-        roastedduck_ast::ExpressionType::OperatorCast,
-        roastedduck_ast::ParsedExpressionKind::Cast(roastedduck_ast::CastExpression {
-            child: Box::new(child),
-            cast_type: ty,
-            try_cast: false,
-        }),
-    )
+    roastedduck_ast::ParsedExpression::cast(child, ty)
 }
 
 /// `SummarizeCreateAggregate`: `CAST(aggregate(column[, modifier]) AS VARCHAR)`.
@@ -393,36 +432,48 @@ fn is_temporal(ty: &LogicalType) -> bool {
             | L::Timestamp
             | L::TimeTz
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampSec
             | L::TimestampMs
             | L::TimestampNs
     )
 }
 
-/// `SUMMARIZE query` (DuckDB's `Binder::BindSummarize`): the query is bound once for its
-/// columns, then summarized by one aggregate query whose lists are unnested into a row
-/// per column.
+/// `SUMMARIZE query`: bind the input exactly once. Its plan owns any buffers
+/// the sniffer already consumed from a pipe or another one-shot source.
 fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
-    use roastedduck_ast::{ParsedExpression, TableRef, TableRefKind};
-    let query = show
-        .query
-        .as_deref()
-        .cloned()
-        .ok_or_else(|| Error::internal("SUMMARIZE without a query"))?;
-    let (names, types) = {
-        let mut binder = scope.binder.child()?;
-        let mut child_scope = BindScope {
-            binder: &mut binder,
-            outer: Some(&mut *scope),
-        };
-        let mut copy = query.clone();
-        let bound = bind_node(&mut child_scope, &mut copy)?;
-        (bound.names, bound.types)
+    use crate::binder::query_node::bind_select_node;
+    use roastedduck_ast::build;
+    use roastedduck_ast::ParsedExpression;
+
+    let query = show.query.clone().ok_or_else(|| Error::internal("SUMMARIZE without a query"))?;
+    let mut source = SubqueryRef {
+        subquery: Box::new(roastedduck_ast::SelectStatement {
+            node: query,
+            named_param_map: Default::default(),
+        }),
+        column_name_alias: Vec::new(),
     };
+    let mut binder = scope.binder.child()?;
+    binder.can_contain_nulls = true;
+    let mut child_scope = BindScope {
+        binder: &mut binder,
+        outer: Some(&mut *scope),
+    };
+    let input = bind_subquery_ref(&mut child_scope, &mut source, b"summarize_tbl")?;
+    let names = &input.names;
+    let types = &input.types;
     let mut lists: [Vec<ParsedExpression>; 12] = Default::default();
-    for (name, ty) in names.iter().zip(&types) {
+    for (name, ty) in names.iter().zip(types) {
         let null = || ParsedExpression::constant(Value::null(LogicalType::SQLNULL));
-        let numeric_or_temporal = ty.is_numeric() || is_temporal(ty);
+        // TIME_NS and TIMESTAMPTZ_NS have no avg or approx_quantile overload in SUMMARIZE (2.0.1).
+        let numeric_or_temporal = ty.is_numeric()
+            || (is_temporal(ty)
+                && !matches!(
+                    ty.id(),
+                    roastedduck_types::LogicalTypeId::TimeNs
+                        | roastedduck_types::LogicalTypeId::TimestampTzNs
+                ));
         lists[0].push(ParsedExpression::constant(Value::try_varchar(name.as_bytes())?));
         lists[1].push(ParsedExpression::constant(Value::try_varchar(
             ty.to_bytes().as_bytes(),
@@ -467,47 +518,14 @@ fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStat
         "count",
         "null_percentage",
     ];
-    let select_list = lists
+    let mut select = build::select_node();
+    select.select_list = lists
         .into_iter()
         .zip(aliases)
         .map(|(children, alias)| summarize_unnest(children, alias))
         .collect();
-    let from_table = TableRef {
-        external_dependency: roastedduck_ast::ExternalDependency::default(),
-        alias: "summarize_tbl".into(),
-        sample: None,
-        query_location: None,
-        kind: TableRefKind::Subquery(SubqueryRef {
-            subquery: Box::new(roastedduck_ast::SelectStatement {
-                node: Box::new(query),
-                named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-            }),
-            column_name_alias: names,
-        }),
-    };
-    let node = QueryNode {
-        modifiers: Vec::new(),
-        cte_map: roastedduck_ast::CommonTableExpressionMap::default(),
-        kind: roastedduck_ast::QueryNodeKind::Select(Box::new(roastedduck_ast::SelectNode {
-            select_list,
-            from_table: Box::new(from_table),
-            where_clause: None,
-            group_expressions: Vec::new(),
-            group_sets: Vec::new(),
-            aggregate_handling: roastedduck_ast::AggregateHandling::StandardHandling,
-            having: None,
-            sample: None,
-            qualify: None,
-        })),
-    };
-    let mut subquery = SubqueryRef {
-        subquery: Box::new(roastedduck_ast::SelectStatement {
-            node: Box::new(node),
-            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-        }),
-        column_name_alias: Vec::new(),
-    };
-    bind_subquery_ref(scope, &mut subquery, b"")
+    let result = bind_select_node(&mut child_scope, &mut select, Vec::new(), input)?;
+    super::finish_subquery(scope, &mut binder, result, b"", &[])
 }
 
 /// DuckDB's `Binder::Bind(ShowRef &)`.
@@ -515,8 +533,108 @@ pub fn bind_show(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundS
     if show.show_type == ShowType::Summary {
         return bind_summarize(scope, show);
     }
+    if show.show_type == ShowType::Show {
+        return bind_show_name(scope, show);
+    }
+    bind_describe(scope, show)
+}
+
+/// `Binder::BindDescribe`.
+fn bind_describe(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundStatement> {
     match &mut show.query {
         Some(query) => bind_show_query(scope, query),
         None => bind_show_table(scope, show),
     }
+}
+
+/// `Binder::BindShow`: `SHOW name` shows a setting or describes a table, as `show_behavior`
+/// says (`auto`: the table if there is one, else the setting); `SHOW (query)` describes the
+/// query.
+fn bind_show_name(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<BoundStatement> {
+    if show.table_name().is_empty() {
+        if show.query.is_none() {
+            return Err(Error::binder("SHOW requires a setting name, a table name or a query"));
+        }
+        scope.context.log_warning(
+            "Using \"SHOW (query)\" to describe a query is deprecated and will be removed in a future release, \
+             use \"DESCRIBE (query)\" instead.",
+        )?;
+        return bind_describe(scope, show);
+    }
+    let settings = scope.context.function_client.settings();
+    let behavior = settings
+        .and_then(|settings| settings.current_setting("show_behavior").ok())
+        .and_then(|value| value.to_varchar().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = show
+        .qualified_name
+        .to_sql(roastedduck_ast::QualifiedNameToStringMode::Default);
+    // A qualified name cannot be a setting.
+    let can_be_setting = show.qualified_name.path.len() <= 1;
+    match behavior.as_str() {
+        "setting" => {
+            if can_be_setting && let Some(result) = try_bind_show_setting(scope, show)? {
+                return Ok(result);
+            }
+            Err(Error::catalog(roastedduck_common::byte_format!(
+                "Setting with name \"{name}\" does not exist"
+            )))
+        }
+        "table" => {
+            let result = bind_describe(scope, show)?;
+            warn_show_describes_table(&scope.context, &name)?;
+            Ok(result)
+        }
+        _ => match bind_describe(scope, show) {
+            Err(error) if can_be_setting && error.kind() == roastedduck_common::ErrorKind::Catalog => {
+                match try_bind_show_setting(scope, show)? {
+                    Some(result) => Ok(result),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+            Ok(result) => {
+                warn_show_describes_table(&scope.context, &name)?;
+                Ok(result)
+            }
+        },
+    }
+}
+
+/// `WarnShowDescribesTable`: `SHOW name` described the table `name`.
+fn warn_show_describes_table(context: &crate::ClientContext, name: impl AsRef<[u8]>) -> Result<()> {
+    let name = name.as_ref();
+    context.log_warning(roastedduck_common::byte_format!(
+        "\"SHOW {name}\" resolved to a table. Describing a table with SHOW is deprecated and will be removed in \
+         a future release - use \"DESCRIBE {name}\" instead, or \"SET show_behavior='setting'\" to make SHOW \
+         resolve settings only."
+    ))
+}
+
+/// `Binder::TryBindShowSetting`: the setting's current value as one row, its column named
+/// as written.
+fn try_bind_show_setting(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<Option<BoundStatement>> {
+    let name = show.table_name().clone();
+    let Ok(text) = std::str::from_utf8(name.as_bytes()) else {
+        return Ok(None);
+    };
+    let Some(Ok(value)) = scope
+        .context
+        .function_client
+        .settings()
+        .map(|settings| settings.current_setting(text))
+    else {
+        return Ok(None);
+    };
+    let types = vec![value.logical_type().clone()];
+    let names = vec![name];
+    let chunk = roastedduck_types::DataChunk::new(vec![roastedduck_types::Vector::constant(&value)?], 1);
+    let table_index = scope.binder.generate_table_index();
+    scope
+        .binder
+        .bind_context
+        .add_generic_binding(table_index, "__show_setting", names.clone(), types.clone())?;
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), Arc::from(vec![chunk]));
+    Ok(Some(BoundStatement::new(plan, names, types)))
 }

@@ -66,6 +66,22 @@ pub fn deserialize_meta_block_pointer(deserializer: &mut dyn Deserializer) -> Re
     Ok(MetaBlockPointer::new(block_pointer, offset))
 }
 
+impl roastedduck_serde::SerializeObject for MetaBlockPointer {
+    /// `MetaBlockPointer::Serialize`.
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serialize_meta_block_pointer(serializer, *self)
+    }
+}
+
+impl roastedduck_serde::DeserializeObject for MetaBlockPointer {
+    /// `MetaBlockPointer::Deserialize`.
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        deserialize_meta_block_pointer(deserializer)
+    }
+}
+
+roastedduck_serde::impl_object_serde!(MetaBlockPointer);
+
 /// Writes a list of `MetaBlockPointer`s as property `field_id`.
 pub fn write_meta_pointer_list(
     serializer: &mut dyn Serializer,
@@ -127,12 +143,14 @@ pub struct DataPointer {
     /// The overflow string blocks of an uncompressed string segment (DuckDB's
     /// `SerializedStringSegmentState`).
     pub overflow_blocks: Vec<BlockId>,
+    /// The size of the segment's data in its block (`byte_size`, written since v2.0.0).
+    pub byte_size: Option<u32>,
 }
 
 impl DataPointer {
     /// `DataPointer::Serialize`.
     pub fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        if !serializer.should_serialize(7) {
+        if !serializer.should_serialize(roastedduck_serde::StorageVersion::V1_5_0) {
             serializer.write_optional(100, "row_start", self.row_start == 0, &self.row_start)?;
         }
         serializer.write_optional(101, "tuple_count", self.tuple_count == 0, &self.tuple_count)?;
@@ -156,7 +174,17 @@ impl DataPointer {
             s.on_object_end();
             s.on_nullable_end();
             Ok(())
-        })
+        })?;
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
+            // An `optional<uint32_t>` written with its default (absent).
+            serializer.write_optional_with(106, "byte_size", self.byte_size.is_none(), |s| {
+                s.on_nullable_begin(true);
+                s.write_u32(self.byte_size.unwrap_or_default());
+                s.on_nullable_end();
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// `DataPointer::Deserialize` for a segment of type `ty`.
@@ -194,6 +222,14 @@ impl DataPointer {
             deserializer.on_nullable_end()?;
             deserializer.on_optional_property_end(true)?;
         }
+        let mut byte_size = None;
+        if deserializer.on_optional_property_begin(106, "byte_size")? {
+            if deserializer.on_nullable_begin()? {
+                byte_size = Some(deserializer.read_u32()?);
+            }
+            deserializer.on_nullable_end()?;
+            deserializer.on_optional_property_end(true)?;
+        }
         Ok(Self {
             row_start: row_start.unwrap_or(0),
             tuple_count,
@@ -201,6 +237,7 @@ impl DataPointer {
             compression,
             statistics,
             overflow_blocks,
+            byte_size,
         })
     }
 }
@@ -648,7 +685,9 @@ impl RowGroupPointer {
         serializer.write_property(101, "tuple_count", &self.tuple_count)?;
         write_meta_pointer_list(serializer, 102, "data_pointers", &self.data_pointers)?;
         write_meta_pointer_list(serializer, 103, "delete_pointers", &self.deletes_pointers)?;
-        if serializer.should_serialize(6) && !supports_per_column_writes {
+        if serializer.should_serialize(roastedduck_serde::StorageVersion::V1_4_0)
+            && !supports_per_column_writes
+        {
             serializer.write_property(104, "has_metadata_blocks", &self.has_metadata_blocks)?;
             write_u64_list(
                 serializer,
@@ -846,7 +885,36 @@ pub fn serialize_index_storage_info(
         })?;
     }
     if !info.options.is_empty() {
-        serializer.write_property(103, "options", &info.options)?;
+        serializer.write_property(103, "options", &LibcxxOrderedOptions(&info.options))?;
     }
     Ok(())
+}
+
+/// Index storage options as DuckDB writes its `case_insensitive_map_t<Value>`: in the
+/// iteration order of libc++'s hash table, which got the options by insertions in the
+/// order the map holds them (the writer's, or the stored order of options read back).
+struct LibcxxOrderedOptions<'a>(&'a roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value>);
+
+impl roastedduck_serde::Serialize for LibcxxOrderedOptions<'_> {
+    fn serialize(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        let entries: Vec<_> = self.0.iter_keys().collect();
+        let mut table = roastedduck_common::libcxx::UnorderedOrder::default();
+        for (index, (key, _)) in entries.iter().enumerate() {
+            table.insert(
+                roastedduck_common::libcxx::ci_hash(key.as_bytes()),
+                index,
+                |a, b| a == b,
+            );
+        }
+        serializer.on_list_begin(entries.len());
+        for slot in table.order() {
+            let (key, value) = entries[table.keys()[slot]];
+            serializer.on_object_begin();
+            serializer.write_property(0, "key", key)?;
+            serializer.write_property(1, "value", value)?;
+            serializer.on_object_end();
+        }
+        serializer.on_list_end();
+        Ok(())
+    }
 }

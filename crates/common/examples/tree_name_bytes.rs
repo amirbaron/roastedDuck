@@ -1,6 +1,8 @@
 //! Compare native renderer outputs with frozen C++ reference TSV records.
 use roastedduck_common::ByteString;
-use roastedduck_common::tree_renderer::{RenderParams, RenderTree, RenderTreeNode, RendererKind, render};
+use roastedduck_common::tree_renderer::{
+    RenderParams, RenderTree, RenderTreeNode, RendererKind, TextTreeRendererConfig, render,
+};
 fn unhex(text: &str) -> Result<Vec<u8>, &'static str> {
     fn digit(byte: u8) -> Result<u8, &'static str> {
         match byte {
@@ -67,7 +69,7 @@ fn verify(input: &str) -> Result<usize, Box<dyn std::error::Error>> {
             tree.set_node(1, 1, RenderTreeNode::new("RIGHT", right));
         }
         tree.set_node(0, 0, root);
-        let (status, actual): (&str, ByteString) = match render(formats[format], tree) {
+        let (status, actual): (&str, ByteString) = match render(formats[format], tree, &TextTreeRendererConfig::default()) {
             Ok(bytes) => ("ok", bytes),
             Err(error) => ("error", error.raw_message_bytes().into()),
         };

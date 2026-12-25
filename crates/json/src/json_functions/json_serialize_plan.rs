@@ -4,15 +4,16 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use roastedduck_common::stack::grow_to;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::{
     BindInput, FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet,
 };
 use roastedduck_optimizer::{Optimizer, OptimizerConfig};
-use roastedduck_planner::{ClientContext, ColumnBindingResolver, Planner};
+use roastedduck_planner::{ClientContext, ColumnBindingResolver, LogicalOperator, PlanDepth, Planner};
 use roastedduck_serde::SerializationOptions;
 use roastedduck_serde::json::{JsonOptions, JsonSerializer, JsonValue, write_json};
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::json_executors::{ColumnBuilder, StrBuilder, StrInput, addressable, all_constant};
 use crate::json_type;
@@ -51,16 +52,11 @@ fn serialize_plan_bind(
     let mut format = false;
     let mut optimize = false;
     for i in 1..input.argument_types.len() {
-        if input.argument_types[i].id() == LogicalTypeId::Unknown {
-            return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(i) else {
-            return Err(Error::binder("json_serialize_plan: arguments must be constant"));
-        };
         let alias = input
             .aliases
             .get(i)
             .map_or(b"".as_slice(), roastedduck_common::ByteString::as_bytes);
+        let value = input.required_constant("json_serialize_plan", i, &String::from_utf8_lossy(alias))?;
         let flag = |name: &[u8]| -> Result<bool> {
             if input.argument_types[i].id() != LogicalTypeId::Boolean {
                 return Err(Error::binder(roastedduck_common::byte_format!(
@@ -77,7 +73,7 @@ fn serialize_plan_bind(
             b"optimize" => optimize = flag(alias)?,
             _ => {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "json_serialize_plan: Unknown argument '{alias}'"
+                    "json_serialize_plan: Unknown argument \"{alias}\""
                 )));
             }
         }
@@ -103,7 +99,7 @@ fn serialize_plans(sql: &str, data: &SerializePlanBindData) -> Result<Vec<JsonVa
         let planned = Planner::new(Arc::clone(&context)).create_plan(statement)?;
         let mut plan = planned
             .plan
-            .ok_or_else(|| Error::invalid_input("json_serialize_plan: not all parameters were bound"))?;
+            .ok_or_else(|| Error::invalid_input("json_serialize_plan: statement cannot be planned, parameters need to have a known value to serialize the plan"))?;
         if data.optimize {
             // `Optimizer::Optimize`, which runs whether or not `enable_optimizer` is set.
             let mut config = data
@@ -115,23 +111,25 @@ fn serialize_plans(sql: &str, data: &SerializePlanBindData) -> Result<Vec<JsonVa
             config.enabled = true;
             let mut optimizer = Optimizer::new(Arc::clone(&context), config);
             optimizer.reserve_table_indexes(planned.table_index_count);
-            plan = optimizer.optimize(plan)?;
+            let stack = PlanDepth::of(&mut plan).stack_size();
+            plan = grow_to(stack, || optimizer.optimize(plan))?;
         }
-        ColumnBindingResolver::resolve(&mut plan)?;
-        plan.resolve_operator_types()?;
-        if let Some(operator) = plan.unserializable_operator() {
-            return Err(Error::invalid_input(format!(
-                "Operator '{}' does not support serialization",
-                operator.name()
-            )));
-        }
-        plans.push(JsonSerializer::serialize(
-            &plan,
-            data.json,
-            SerializationOptions::default(),
-        )?);
+        let stack = PlanDepth::of(&mut plan).stack_size();
+        plans.push(grow_to(stack, || serialize_plan(plan, data.json))?);
     }
     Ok(plans)
+}
+
+fn serialize_plan(mut plan: LogicalOperator, options: JsonOptions) -> Result<JsonValue> {
+    ColumnBindingResolver::resolve(&mut plan)?;
+    plan.resolve_operator_types()?;
+    if let Some(operator) = plan.unserializable_operator() {
+        return Err(Error::invalid_input(format!(
+            "Operator '{}' does not support serialization",
+            operator.name()
+        )));
+    }
+    JsonSerializer::serialize(&plan, options, SerializationOptions::default())
 }
 
 /// `{"error":false,"plans":[...]}`, or the error as `{"error":true,...}`.
@@ -193,16 +191,15 @@ fn serialize_plan_rows(args: &DataChunk, state: &mut FunctionState, result: &mut
     Ok(())
 }
 
-/// `JSONFunctions::GetSerializePlanFunction`: the SQL and up to four BOOLEAN options.
+/// `JSONFunctions::GetSerializePlanFunction`: the SQL and five BOOLEAN options.
 pub(crate) fn serialize_plan_function() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("json_serialize_plan");
-    for options in 0..=4 {
-        let mut arguments = vec![LogicalType::VARCHAR];
-        arguments.extend(std::iter::repeat_n(LogicalType::BOOLEAN, options));
-        set.add(
-            ScalarFunction::new("json_serialize_plan", arguments, json_type(), serialize_plan_rows)
-                .with_bind(serialize_plan_bind),
-        );
-    }
+    let mut arguments = vec![LogicalType::VARCHAR];
+    arguments.resize(1 + 5, LogicalType::BOOLEAN);
+    let mut function =
+        ScalarFunction::new("json_serialize_plan", arguments, json_type(), serialize_plan_rows)
+            .with_bind(serialize_plan_bind);
+    function.trailing_defaults = vec![Value::boolean(false); 5];
+    set.add(function);
     set
 }

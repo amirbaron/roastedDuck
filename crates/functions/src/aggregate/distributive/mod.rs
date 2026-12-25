@@ -7,6 +7,7 @@ pub mod bitagg;
 pub mod bitstring_agg;
 pub mod bool;
 pub mod count;
+pub mod decimal_avg;
 pub mod first_last_any;
 pub mod minmax;
 pub mod moments;

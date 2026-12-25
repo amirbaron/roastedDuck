@@ -4,6 +4,7 @@
 mod asof_join;
 mod blockwise_nl_join;
 mod bloom_filter;
+mod prefix_range_filter;
 mod hash_join;
 mod iejoin;
 mod join_filter;
@@ -18,6 +19,7 @@ mod range_join;
 pub use asof_join::{AsOfGlobalSinkState, AsOfLocalSinkState, AsOfSourceState, PhysicalAsOfJoin};
 pub use blockwise_nl_join::{BlockwiseNLJoinGlobalState, BlockwiseNLJoinState, PhysicalBlockwiseNLJoin};
 pub use bloom_filter::{BloomFilter, BloomTableFilter};
+pub(crate) use prefix_range_filter::PrefixRangeFilter;
 pub use hash_join::{
     HashJoinGlobalSinkState, HashJoinGlobalSourceState, HashJoinLocalSinkState, HashJoinLocalSourceState,
     HashJoinProbeState, PhysicalHashJoin,
@@ -165,26 +167,32 @@ pub(crate) fn construct_semi_or_anti_join_result(
 }
 
 /// `left` with a boolean mark column: NULL where a join key is NULL, otherwise whether a
-/// match was found, and NULL instead of false when the right side has NULLs
-/// (`PhysicalJoin::ConstructMarkJoinResult`).
+/// match was found, and NULL instead of false when the right side has NULLs.
+/// A per-probe unknown mask supersedes both key validity and the global
+/// NULL flag (`PhysicalJoin::ConstructMarkJoinResult`).
 pub(crate) fn construct_mark_join_result(
     join_keys: &DataChunk,
     left: &DataChunk,
     result: &mut DataChunk,
     found_match: Option<&[bool]>,
+    found_unknown: Option<&[bool]>,
     has_null: bool,
 ) {
     let count = left.len();
     let mut mark = Vector::flat(LogicalType::BOOLEAN, count.max(1));
     let mut validity = roastedduck_types::ValidityMask::all_valid();
-    for column in join_keys.columns() {
-        let keys = column.validity();
-        if keys.is_all_valid() {
-            continue;
-        }
-        let sel = column.sel();
-        for row in 0..join_keys.len() {
-            validity.set(row, keys.is_valid(sel.slot(row)), count);
+    if found_unknown.is_none() {
+        for column in join_keys.columns() {
+            let keys = column.validity();
+            if keys.is_all_valid() {
+                continue;
+            }
+            let sel = column.sel();
+            for row in 0..join_keys.len() {
+                if !keys.is_valid(sel.slot(row)) {
+                    validity.set_invalid(row, count);
+                }
+            }
         }
     }
     {
@@ -193,9 +201,9 @@ pub(crate) fn construct_mark_join_result(
             Some(found) => values[..count].copy_from_slice(&found[..count]),
             None => values[..count].fill(false),
         }
-        if has_null {
+        if has_null || found_unknown.is_some() {
             for (row, &matched) in values[..count].iter().enumerate() {
-                if !matched {
+                if !matched && found_unknown.map_or(has_null, |unknown| unknown[row]) {
                     validity.set_invalid(row, count);
                 }
             }
@@ -205,6 +213,21 @@ pub(crate) fn construct_mark_join_result(
     let mut columns = left.columns().to_vec();
     columns.push(mark);
     result.set_columns(columns, count);
+}
+
+fn comparison_join_params_with_predicate(
+    join_type: JoinType,
+    conditions: &[JoinCondition],
+    predicate: Option<&roastedduck_planner::Expression>,
+    estimated_cardinality: u64,
+) -> RenderParams {
+    let mut params = comparison_join_params(join_type, conditions, estimated_cardinality);
+    if let Some(residual) = predicate
+        && let Some(text) = params.get_mut("Conditions")
+    {
+        *text = roastedduck_common::byte_format!("{}\n{}", text, residual.to_bytes());
+    }
+    params
 }
 
 /// The `EXPLAIN` lines of a comparison join (DuckDB's `PhysicalComparisonJoin::ParamsToString`).

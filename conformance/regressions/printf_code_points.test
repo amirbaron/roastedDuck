@@ -1,0 +1,24 @@
+# name: conformance/regressions/printf_code_points.test
+# description: Widths and precisions of strings in printf and format count code points
+# group: [regressions]
+
+query TTTT
+SELECT printf('%.2s|', '日本語'), printf('%.0s|', 'né'), printf('%.9s|', 'né'), printf('%6.3s|', 'éàüö')
+----
+日本|	|	né|	   éàü|
+
+query TTT
+SELECT printf('%6s|', 'né'), printf('%-6s|', 'né'), printf('%2s|', '日本語')
+----
+    né|	né    |	日本語|
+
+query TTTT
+SELECT format('{:.2}|', '日本語'), format('{:>6}|', 'né'), format('{:*^7}|', '日本'), format('{:_<4.1}|', '日本')
+----
+日本|	    né|	**日本***|	日___|
+
+# a combining mark is a code point of its own
+query II
+SELECT format('{:_>4}|', 'e' || chr(769)) = '__e' || chr(769) || '|', format('{:.1}|', 'e' || chr(769)) = 'e|'
+----
+true	true

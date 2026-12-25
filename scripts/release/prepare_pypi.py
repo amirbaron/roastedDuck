@@ -19,6 +19,7 @@ from archive_native_sdk import verify_archive
 from verify_apple_release import verify as verify_apple, sha
 from qualify_swift_package import verify_archive as verify_swift_archive
 from observer_protocol import verify_observer_chain
+from wheel_matrix import WHEEL_COUNT
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--tag", required=True)
@@ -85,8 +86,8 @@ qualified = verify_qualification(qualification_inputs, manifest, current)
 assert set(acceptance["gates"]["python_15_cells"]["native_image_sha256"]) == set(qualified["python_images"].values())
 for gate in ["crypto_interoperability", "capi_adbc", "go", "swift"]:
     assert set(acceptance["gates"][gate]["native_image_sha256"]) == set(qualified["native_images"].values()), "Incomplete image coverage: " + gate
-assert len(manifest["distributions"]) == 16
-assert len([r for r in manifest["distributions"] if r["filename"].endswith(".whl")]) == 15
+assert len(manifest["distributions"]) == WHEEL_COUNT + 1
+assert len([r for r in manifest["distributions"] if r["filename"].endswith(".whl")]) == WHEEL_COUNT
 checksums = {}
 for line in (args.receipts / "SHA256SUMS").read_text().splitlines():
     digest, name = line.split(maxsplit=1)
@@ -166,4 +167,4 @@ for record in manifest["distributions"]:
     with (args.out / name).open("rb") as stream:
         assert hashlib.file_digest(stream, "sha256").hexdigest() == record["sha256"], name
 subprocess.run(["python", "-m", "twine", "check", "--strict", *map(str, sorted(args.out.iterdir()))], check=True)
-print("Verified 16 accepted distributions for PyPI", version)
+print("Verified", len(manifest["distributions"]), "accepted distributions for PyPI", version)

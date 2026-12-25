@@ -1,6 +1,43 @@
 //! Development acceptance of the Rust wire backend against an owned PostgreSQL cluster.
-use roastedduck_postgres::{BinaryParameter, Driver, config::Parameters};
+use roastedduck_common::Result as EngineResult;
+use roastedduck_postgres::{Driver, Format, Parameter, RowStream, Session, config::Parameters};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type Rows = Vec<Vec<Option<Vec<u8>>>>;
+
+/// The rows of a stream with `columns` columns.
+fn all_rows(mut stream: RowStream, columns: usize) -> EngineResult<Rows> {
+    let mut rows = Vec::new();
+    loop {
+        let count = stream.next_batch(columns, 1, None, |batch| {
+            for row in 0..batch.rows() {
+                rows.push(
+                    (0..columns)
+                        .map(|column| batch.get(row, column).map(<[u8]>::to_vec))
+                        .collect(),
+                );
+            }
+            Ok(())
+        })?;
+        if count == 0 {
+            return Ok(rows);
+        }
+    }
+}
+
+fn binary(session: &Session, sql: &str, parameters: &[Parameter], columns: usize) -> EngineResult<Rows> {
+    all_rows(session.rows(sql, parameters, Format::Binary, None)?, columns)
+}
+
+/// A parameter of type INTEGER with these bytes.
+fn integer(bytes: &[u8]) -> Parameter {
+    Parameter {
+        oid: 23,
+        bytes: Some(bytes.to_vec()),
+        text: false,
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let parameters = Parameters::parse("dbname=postgresscanner")?;
@@ -16,9 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut options = parameters.clone();
         options.set("sslmode", mode);
         let connected = driver.connect(&options)?;
-        let mut rows = connected.stream("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", &[])?;
+        let rows = binary(
+            &connected,
+            "SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()",
+            &[],
+            1,
+        )?;
         let expected = u8::from(!matches!(mode, "disable" | "allow"));
-        if rows.next_batch(1)? != vec![vec![Some(vec![expected])]] {
+        if rows != vec![vec![Some(vec![expected])]] {
             return Err(format!("wrong TLS mode behavior: {mode}").into());
         }
     }
@@ -26,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.set("host", "wrong.invalid");
     host.set("hostaddr", "127.0.0.1");
     host.set("sslmode", "verify-ca");
-    driver.connect(&host)?.batch("SELECT 1")?;
+    driver.connect(&host)?.queries("SELECT 1", None)?;
     host.set("sslmode", "verify-full");
     if driver.connect(&host).is_ok() {
         return Err("verify-full accepted the wrong hostname".into());
@@ -40,8 +82,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("wrong-password control failed".into());
     }
     let session = Arc::new(driver.connect(&parameters)?);
-    let mut security=session.stream("SELECT current_user::text,current_setting('is_superuser'),ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()",&[])?;
-    if security.next_batch(1)?
+    let security = binary(
+        &session,
+        "SELECT current_user::text,current_setting('is_superuser'),ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()",
+        &[],
+        3,
+    )?;
+    if security
         != vec![vec![
             Some(b"postgres".to_vec()),
             Some(b"off".to_vec()),
@@ -50,31 +97,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("TLS or test-role privilege mismatch".into());
     }
-    let columns =
-        session.describe("SELECT 42::int4 AS value, NULL::text AS missing, 12.34::numeric(8,2) AS amount")?;
-    if columns.len() != 3 || columns[0].data_type.oid() != 23 || columns[2].type_modifier < 0 {
+    let sql = "SELECT 42::int4 AS value, NULL::text AS missing, 12.34::numeric(8,2) AS amount";
+    let columns = session.prepare("probe", sql, None)?.columns;
+    session.close_statement("probe")?;
+    if columns.len() != 3 || columns[0].oid != 23 || columns[2].modifier < 0 {
         return Err("column description mismatch".into());
     }
-    let mut rows = session.stream(
+    let rows = binary(
+        &session,
         "SELECT $1::int4, NULL::text",
-        &[BinaryParameter(Some(42i32.to_be_bytes().to_vec()))],
+        &[integer(&42i32.to_be_bytes())],
+        2,
     )?;
-    let batch = rows.next_batch(8)?;
-    if batch != vec![vec![Some(42i32.to_be_bytes().to_vec()), None]] {
+    if rows != vec![vec![Some(42i32.to_be_bytes().to_vec()), None]] {
         return Err("binary row mismatch".into());
     }
-    let mismatch = session.stream(
-        "SELECT $1::int4",
-        &[BinaryParameter(Some(42i64.to_be_bytes().to_vec()))],
-    );
-    let rejected = match mismatch {
-        Err(e) => e.to_string().contains("binary data"),
-        Ok(mut rows) => rows.next_batch(1).is_err(),
-    };
-    if !rejected {
+    if !binary(&session, "SELECT $1::int4", &[integer(&42i64.to_be_bytes())], 1)
+        .is_err_and(|error| error.to_string().contains("binary data"))
+    {
         return Err("server did not reject mismatched binary parameter".into());
     }
-    session.batch("BEGIN; CREATE TEMP TABLE wire_probe(value INTEGER, label TEXT);")?;
+    session.queries(
+        "BEGIN; CREATE TEMP TABLE wire_probe(value INTEGER, label TEXT);",
+        None,
+    )?;
     let mut bytes = b"PGCOPY\n\xff\r\n\0".to_vec();
     bytes.extend_from_slice(&[0; 8]);
     for (number, label) in [(1, "first"), (2, "second")] {
@@ -85,45 +131,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bytes.extend_from_slice(label.as_bytes());
     }
     bytes.extend_from_slice(&(-1i16).to_be_bytes());
-    let expected = bytes.clone();
-    let mut copy = session.copy_in("COPY wire_probe FROM STDIN (FORMAT binary)")?;
-    copy.write(bytes.into())?;
-    if copy.finish()? != 2 {
+    let mut copy = session.copy_in("COPY wire_probe FROM STDIN (FORMAT binary)", None)?;
+    copy.write(&bytes, None)?;
+    if copy.finish(None)? != 2 {
         return Err("COPY row count mismatch".into());
     }
-    let mut copied = session
-        .copy_out("COPY (SELECT value,label FROM wire_probe ORDER BY value) TO STDOUT (FORMAT binary)")?;
-    let mut output = Vec::new();
-    while let Some(chunk) = copied.next_chunk()? {
-        output.extend_from_slice(&chunk);
+    let sql = "COPY (SELECT value,label FROM wire_probe ORDER BY value) TO STDOUT (FORMAT binary)";
+    let copied = all_rows(session.copy_out(sql, None)?, 2)?;
+    let expected = [(1i32, "first"), (2, "second")]
+        .map(|(number, label)| vec![Some(number.to_be_bytes().to_vec()), Some(label.into())]);
+    if copied != expected {
+        return Err("COPY output mismatch".into());
     }
-    if copied.next_chunk()?.is_some() || copied.next_chunk()?.is_some() {
-        return Err("COPY stream resumed after EOF".into());
-    }
-    if output != expected {
-        return Err("COPY output bytes mismatch".into());
-    }
-    session.batch("ROLLBACK")?;
-    let mut result = session.stream("SELECT to_regclass('pg_temp.wire_probe')", &[])?;
-    if result.next_batch(1)? != vec![vec![None]] {
+    session.queries("ROLLBACK", None)?;
+    if binary(&session, "SELECT to_regclass('pg_temp.wire_probe')", &[], 1)? != vec![vec![None]] {
         return Err("rollback failed".into());
     }
     let active = session.clone();
-    let worker = std::thread::spawn(move || active.batch("SELECT pg_sleep(20)"));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = interrupted.clone();
+    let worker = std::thread::spawn(move || active.queries("SELECT pg_sleep(20)", Some(&flag)));
     std::thread::sleep(std::time::Duration::from_millis(150));
-    session.cancel()?;
+    interrupted.store(true, Ordering::Relaxed);
     let canceled = worker.join().map_err(|_| "query thread panicked")?;
-    if !canceled.is_err_and(|e| e.to_string().contains("canceling statement")) {
+    if !canceled.is_err_and(|e| e.kind() == roastedduck_common::ErrorKind::Interrupt) {
         return Err("cancel failed".into());
+    }
+    if session.query("SELECT 42", None)?.get(0, 0) != Some("42") {
+        return Err("the session is of no use after a cancelled query".into());
     }
     let outside = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    outside.block_on(async { session.batch("SELECT 1") })?;
+    outside.block_on(async { session.queries("SELECT 1", None) })?;
     outside.block_on(async {
         let nested = Driver::new()?;
         let client = nested.connect(&parameters)?;
-        client.batch("SELECT 1")?;
+        client.queries("SELECT 1", None)?;
         drop(client);
         drop(nested);
         Ok::<_, roastedduck_common::Error>(())

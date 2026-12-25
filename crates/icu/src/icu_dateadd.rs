@@ -7,15 +7,16 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{
-    BindInput, FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet,
+    BindInput, FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, Stability,
 };
 use roastedduck_functions::scalar::executor::{binary, unary};
+use roastedduck_types::timestamp::combine_units;
 use roastedduck_types::{DataChunk, Date, Interval, LogicalType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, field};
 use crate::icu_datefunc::{self, BindData, MICROS_PER_MSEC, TzCalendar, get_time, set_time, subtract_field};
 use crate::icu_datetrunc::current_midnight;
 use crate::icu_helpers::{TimestampComponents, get_components};
-use crate::icu4c::calendar::{Status, field};
 
 /// The bind data of the interval functions: the calendar, and the connection whose
 /// transaction start `age(x)` reads.
@@ -43,7 +44,7 @@ fn bind_interval_months(
     _function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let data = BindData::from_client(input.client);
+    let data = BindData::from_client(input.client)?;
     let calendar = TzCalendar::new(&data.calendar, &data.cal_setting);
     if !calendar.supports_intervals {
         return Err(Error::not_implemented(
@@ -57,22 +58,18 @@ fn bind_interval_months(
 }
 
 /// `CalendarAddHour`: adds hours in steps that fit `int32_t`.
-fn calendar_add_hour(
-    calendar: &mut crate::icu4c::calendar::Calendar,
-    interval_hour: i64,
-    status: &mut Status,
-) {
+fn calendar_add_hour(calendar: &mut Calendar, interval_hour: i64) {
     let mut interval_hour = interval_hour;
     if interval_hour >= 0 {
         while interval_hour > 0 {
             let amount = interval_hour.min(i64::from(i32::MAX)) as i32;
-            calendar.add(field::HOUR, amount, status);
+            calendar.add(field::HOUR, amount);
             interval_hour -= i64::from(i32::MAX);
         }
     } else {
         while interval_hour < 0 {
             let amount = interval_hour.max(i64::from(i32::MIN)) as i32;
-            calendar.add(field::HOUR, amount, status);
+            calendar.add(field::HOUR, amount);
             interval_hour -= i64::from(i32::MIN);
         }
     }
@@ -102,20 +99,8 @@ pub(crate) fn add(
         millis -= 1;
     }
 
-    // Make sure the value is still in range
-    let us = millis.checked_mul(MICROS_PER_MSEC).ok_or_else(|| {
-        Error::out_of_range(format!(
-            "Overflow in multiplication of INT64 ({millis} * {MICROS_PER_MSEC})!"
-        ))
-    })?;
-    let date = Timestamp(us).to_date();
-    if i64::from(date.0).checked_mul(Interval::MICROS_PER_DAY).is_none() {
-        return Err(Error::conversion("Date out of range in timestamp conversion"));
-    }
-
     // Now use the calendar to add the other parts
-    let mut status = Status::ok();
-    calendar.set_time_in_millis(millis as f64, &mut status);
+    calendar.set_time(millis);
 
     // Break units apart to avoid overflow
     let mut interval_h = interval.micros / MICROS_PER_MSEC;
@@ -131,24 +116,24 @@ pub(crate) fn add(
 
     if interval.months < 0 || interval.days < 0 || interval.micros < 0 {
         // Add interval fields from lowest to highest (non-ragged to ragged)
-        calendar.add(field::MILLISECOND, interval_ms, &mut status);
-        calendar.add(field::SECOND, interval_s, &mut status);
-        calendar.add(field::MINUTE, interval_m, &mut status);
-        calendar_add_hour(calendar, interval_h, &mut status);
+        calendar.add(field::MILLISECOND, interval_ms);
+        calendar.add(field::SECOND, interval_s);
+        calendar.add(field::MINUTE, interval_m);
+        calendar_add_hour(calendar, interval_h);
 
         // PG Adds months before days
-        calendar.add(field::MONTH, interval.months, &mut status);
-        calendar.add(field::DATE, interval.days, &mut status);
+        calendar.add(field::MONTH, interval.months);
+        calendar.add(field::DATE, interval.days);
     } else {
         // PG Adds months before days
-        calendar.add(field::MONTH, interval.months, &mut status);
-        calendar.add(field::DATE, interval.days, &mut status);
+        calendar.add(field::MONTH, interval.months);
+        calendar.add(field::DATE, interval.days);
 
         // Add interval fields from highest to lowest (ragged to non-ragged)
-        calendar_add_hour(calendar, interval_h, &mut status);
-        calendar.add(field::MINUTE, interval_m, &mut status);
-        calendar.add(field::SECOND, interval_s, &mut status);
-        calendar.add(field::MILLISECOND, interval_ms, &mut status);
+        calendar_add_hour(calendar, interval_h);
+        calendar.add(field::MINUTE, interval_m);
+        calendar.add(field::SECOND, interval_s);
+        calendar.add(field::MILLISECOND, interval_ms);
     }
 
     get_time(calendar, micros as u64)
@@ -160,12 +145,17 @@ pub(crate) fn sub_interval(
     timestamp: Timestamp,
     interval: Interval,
 ) -> Result<Timestamp> {
-    let negated = Interval::new(
+    // 2.0.1 `ICUCalendarSub` negates with `Interval::Invert`, which refuses a minimum field.
+    add(calendar, timestamp, interval.try_invert()?)
+}
+
+/// The difference of two instants given in the opposite order.
+fn negate(interval: Interval) -> Interval {
+    Interval::new(
         interval.months.wrapping_neg(),
         interval.days.wrapping_neg(),
         interval.micros.wrapping_neg(),
-    );
-    add(calendar, timestamp, negated)
+    )
 }
 
 /// The borrow of `ICUCalendarSub` / `ICUCalendarAge`: sets the calendar to `start_date`
@@ -214,7 +204,7 @@ pub(crate) fn sub_timestamps(
     }
     if start_date > end_date {
         let negated = sub_timestamps(calendar, start_date, end_date)?;
-        return Ok(negated.invert());
+        return Ok(negate(negated));
     }
     let (end_date, start_micros, end_micros) = set_start(calendar, start_date, end_date);
 
@@ -314,7 +304,7 @@ fn age(calendar: &mut TzCalendar, end_date: Timestamp, start_date: Timestamp) ->
     // fallback for non-gregorian calendars, since Interval::GetAge does not handle them
     if start_date > end_date {
         let negated = age(calendar, start_date, end_date)?;
-        return Ok(negated.invert());
+        return Ok(negate(negated));
     }
     let (end_date, start_micros, end_micros) = set_start(calendar, start_date, end_date);
 
@@ -369,6 +359,46 @@ fn sub_timestamp_interval(args: &DataChunk, state: &mut FunctionState, result: &
     })
 }
 
+/// `ICUCalendarAdd::Operation<timestamp_tz_ns_t, interval_t>`: the microsecond part
+/// (`Timestamp::SplitTime`, a floor division) is moved by the interval, then the nanoseconds are
+/// put back (`Timestamp::TryCombineUnits`).
+fn add_ns(calendar: &mut TzCalendar, ns: i64, interval: Interval) -> Result<i64> {
+    if !Timestamp::is_finite_raw(ns) {
+        return Ok(ns);
+    }
+    let precision = Interval::NANOS_PER_MICRO;
+    let us = Timestamp(ns.div_euclid(precision));
+    let nanos = ns.rem_euclid(precision);
+    let us = add(calendar, us, interval)?;
+    combine_units(us.0, nanos, precision)
+        .ok_or_else(|| Error::out_of_range("Cannot add interval to timestamp_tz_ns"))
+}
+
+fn add_ns_interval(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<i64, Interval, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, left, right)?;
+        Ok(true)
+    })
+}
+
+fn add_interval_ns(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<Interval, i64, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, right, left)?;
+        Ok(true)
+    })
+}
+
+/// `ICUCalendarSub::Operation<timestamp_tz_ns_t, interval_t>`: adds the inverted interval.
+fn sub_ns_interval(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (mut calendar, _) = tz_calendar(state)?;
+    binary::<i64, Interval, i64>(args, result, |left, right, out| {
+        *out = add_ns(&mut calendar, left, right.try_invert()?)?;
+        Ok(true)
+    })
+}
+
 fn sub_timestamp_timestamp(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let (mut calendar, _) = tz_calendar(state)?;
     binary::<Timestamp, Timestamp, Interval>(args, result, |left, right, out| {
@@ -415,6 +445,21 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         tstz(),
         add_interval_timestamp,
     ));
+    let tstz_ns = || LogicalType::TIMESTAMP_TZ_NS;
+    plus.add(binary_function(
+        "+",
+        tstz_ns(),
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        add_ns_interval,
+    ));
+    plus.add(binary_function(
+        "+",
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        tstz_ns(),
+        add_interval_ns,
+    ));
 
     let mut minus = ScalarFunctionSet::new("-");
     minus.add(binary_function(
@@ -423,6 +468,13 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         LogicalType::INTERVAL,
         tstz(),
         sub_timestamp_interval,
+    ));
+    minus.add(binary_function(
+        "-",
+        tstz_ns(),
+        LogicalType::INTERVAL,
+        tstz_ns(),
+        sub_ns_interval,
     ));
     minus.add(binary_function(
         "-",
@@ -444,5 +496,8 @@ pub(crate) fn date_add_functions() -> Vec<ScalarFunctionSet> {
         ScalarFunction::new("age", vec![tstz()], LogicalType::INTERVAL, age_unary)
             .with_bind(bind_interval_months),
     );
-    vec![plus, minus, age_set]
+    [plus, minus, age_set]
+        .into_iter()
+        .map(|set| set.fallible().with_stability(Stability::ConsistentWithinQuery))
+        .collect()
 }

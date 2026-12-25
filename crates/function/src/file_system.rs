@@ -21,17 +21,21 @@ pub const EXTENSION_LOADER_KEY: &str = "roastedduck.filesystem_extension_loader"
 #[derive(Debug)]
 pub struct ExtensionLoader(pub Arc<dyn FileSystemExtensionLoader>);
 
-/// `Catalog::AutoloadExtensionByConfigName` without its error: loads the bundled
-/// extension that owns the setting `name` when known extensions may be autoloaded.
-/// Returns whether an extension was loaded.
-pub fn autoload_extension_by_setting(client: &FunctionClient, name: &str) -> roastedduck_common::Result<bool> {
-    use crate::extension_entries::{EXTENSION_SETTINGS, can_autoload_extension, find_extension};
+/// `ExtensionHelper::TryAutoloadFromEntry`: loads the bundled extension of `name` in the
+/// table `entries` when known extensions may be autoloaded. Returns whether an extension
+/// was loaded.
+pub fn autoload_from_entry(
+    client: &FunctionClient,
+    name: &str,
+    entries: &[(&str, &'static str)],
+) -> roastedduck_common::Result<bool> {
+    use crate::extension_entries::{can_autoload_extension, find_extension};
     let autoload = client
         .settings()
         .and_then(|settings| settings.current_setting("autoload_known_extensions").ok())
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let Some(extension) = find_extension(name, EXTENSION_SETTINGS)
+    let Some(extension) = find_extension(name, entries)
         .filter(|extension| autoload && can_autoload_extension(extension))
     else {
         return Ok(false);
@@ -100,11 +104,13 @@ pub fn home_directory_bytes() -> roastedduck_common::ByteString {
         .filter(|value| !value.is_null())
         .and_then(|value| value.to_varchar_bytes().ok())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME").map_or_else(roastedduck_common::ByteString::new, |path| {
-                path.as_encoded_bytes().into()
-            })
-        })
+        .unwrap_or_else(process_home)
+}
+
+fn process_home() -> roastedduck_common::ByteString {
+    std::env::var_os("HOME").map_or_else(roastedduck_common::ByteString::new, |path| {
+        path.as_encoded_bytes().into()
+    })
 }
 
 fn file_url_offset_bytes(path: &[u8]) -> usize {
@@ -122,18 +128,32 @@ fn file_url_offset_bytes(path: &[u8]) -> usize {
     }
     0
 }
+/// The local path a `file:/`, `file:///` or `file://localhost/` url names, as the local file
+/// system reads it (`GetFileUrlOffset`); other paths as they are.
+pub fn strip_file_url(path: &[u8]) -> &[u8] {
+    &path[file_url_offset_bytes(path)..]
+}
 pub fn expand_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     if let Some(rest) = path.strip_prefix(b"~") {
         return roastedduck_common::byte_format!("{}{rest}", home_directory_bytes());
     }
     path[file_url_offset_bytes(path)..].into()
 }
+/// Resolve a local reader path against the same opener used for permission
+/// checks. The reader keeps the original name for diagnostics and output.
+pub fn local_reader_path(path: &[u8]) -> roastedduck_common::Result<std::path::PathBuf> {
+    if path.starts_with(b"~") {
+        native_path(&expand_path_bytes(path))
+    } else {
+        native_path(strip_file_url(path))
+    }
+}
+
+/// `FileSystem::CanonicalizePath`: remote paths stay as they are.
 pub fn canonicalize_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     use roastedduck_common::ByteString;
-    if REMOTE_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix.as_bytes()))
-    {
+    use roastedduck_common::path::Path;
+    if is_remote_file(path) || Path::from_string(path).is_ok_and(|path| !path.is_local()) {
         return path.into();
     }
     // StringUtil::Split(string,string) falls back to the whole input when every
@@ -217,6 +237,79 @@ pub fn sanitize_allowed_path_bytes(path: &[u8]) -> roastedduck_common::ByteStrin
         canonicalize_local_path_bytes(path)
     }
 }
+/// The database allowlist is global. Resolve it once at assignment
+/// without an opener, independently of any connection's `home_directory`.
+pub fn configured_access_paths(
+    value: &roastedduck_types::Value,
+    directory: bool,
+) -> roastedduck_common::Result<roastedduck_types::Value> {
+    use roastedduck_types::{LogicalType, Value};
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in value.children().unwrap_or_default() {
+        let raw = entry.to_varchar_bytes()?;
+        let mut path = if let Some(rest) = raw.strip_prefix(b"~") {
+            sanitize_allowed_path_bytes(&roastedduck_common::byte_format!("{}{rest}", process_home()))
+        } else {
+            sanitize_allowed_path_bytes(&raw)
+        };
+        if directory && !path.ends_with(b"/") {
+            path.push(b'/');
+        }
+        if seen.insert(path.clone()) {
+            paths.push(Value::bytes(LogicalType::VARCHAR, &path));
+        }
+    }
+    paths.reverse();
+    Ok(Value::list(LogicalType::VARCHAR, paths))
+}
+
+/// Match DuckDB's restricted remote path check on bytes. Decode only
+/// separators and dots, once. HTTP query and fragment data are not paths.
+fn has_remote_parent(path: &[u8]) -> bool {
+    let Some(scheme) = path.windows(3).position(|part| part == b"://") else {
+        return false;
+    };
+    if file_url_offset_bytes(path) != 0
+        || !path[..scheme]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let mut tail = &path[scheme + 3..];
+    if path[..scheme].eq_ignore_ascii_case(b"http") || path[..scheme].eq_ignore_ascii_case(b"https") {
+        tail = tail
+            .split(|c| matches!(c, b'?' | b'#'))
+            .next()
+            .unwrap_or_default();
+    }
+    let Some(start) = tail.iter().position(|c| matches!(c, b'/' | b'\\')) else {
+        return false;
+    };
+    let mut segment = &tail[start..];
+    let mut dots = 0;
+    while let Some((&byte, rest)) = segment.split_first() {
+        let (ch, rest) = match (byte, rest) {
+            (b'%', [b'2', b'e' | b'E', rest @ ..]) => (b'.', rest),
+            (b'%', [b'2', b'f' | b'F', rest @ ..] | [b'5', b'c' | b'C', rest @ ..]) => (b'/', rest),
+            _ => (byte, rest),
+        };
+        match ch {
+            b'/' | b'\\' => {
+                if dots == 2 {
+                    return true;
+                }
+                dots = 0;
+            }
+            b'.' if dots < 2 => dots += 1,
+            _ => dots = 3,
+        }
+        segment = rest;
+    }
+    dots == 2
+}
+
 fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], directory: bool) -> bool {
     if settings
         .current_setting("enable_external_access")
@@ -225,6 +318,9 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
         .unwrap_or(true)
     {
         return true;
+    }
+    if has_remote_parent(path) {
+        return false;
     }
     let paths = |name| {
         settings
@@ -241,17 +337,13 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
             .unwrap_or_default()
     };
     let mut path = sanitize_allowed_path_bytes(path);
-    if paths("allowed_paths")
-        .iter()
-        .any(|allowed| sanitize_allowed_path_bytes(allowed) == path)
-    {
+    if paths("allowed_paths").contains(&path) {
         return true;
     }
     if directory && !path.ends_with(b"/") {
         path.push(b'/');
     }
-    paths("allowed_directories").iter().any(|allowed| {
-        let mut allowed = sanitize_allowed_path_bytes(allowed);
+    paths("allowed_directories").into_iter().any(|mut allowed| {
         if !allowed.ends_with(b"/") {
             allowed.push(b'/');
         }
@@ -259,17 +351,17 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
     })
 }
 
-/// Path prefixes of files other file systems serve (`EXTENSION_FILE_PREFIXES`).
-const REMOTE_PREFIXES: [&str; 13] = [
-    "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://",
-    "abfss://", "abfs://", "hf://",
-];
-
 /// `FileSystem::IsRemoteFile`.
 pub fn is_remote_file(path: impl AsRef<[u8]>) -> bool {
-    REMOTE_PREFIXES
+    remote_file_extension(path.as_ref()).is_some()
+}
+
+/// The extension whose file system serves `path`.
+fn remote_file_extension(path: &[u8]) -> Option<&'static str> {
+    crate::extension_entries::EXTENSION_FILE_PREFIXES
         .iter()
-        .any(|prefix| path.as_ref().starts_with(prefix.as_bytes()))
+        .find(|(prefix, _)| path.starts_with(prefix.as_bytes()))
+        .map(|&(_, extension)| extension)
 }
 
 /// `FileSystem::GetHomeDirectory`: the `home_directory` setting if set, else `$HOME`.
@@ -395,11 +487,10 @@ pub fn external_access_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
-    let Some(client) = opener() else {
-        return Ok(());
-    };
-    if let Some(settings) = client.settings()
+/// The file access settings' verdict on `path` (`DBConfig::CanAccessFile`), with the error of
+/// `VerifyCanAccessFile` / `VerifyCanAccessDirectory`; not whether its file system is loaded.
+pub fn verify_access_settings(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
+    if let Some(settings) = opener().and_then(|client| client.settings())
         && !can_access_bytes(settings.as_ref(), path, directory)
     {
         return Err(roastedduck_common::Error::new_bytes(
@@ -410,20 +501,21 @@ fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result
             ),
         ));
     }
-    let registered = crate::registered_files::lookup(path);
-    let name = registered
-        .as_ref()
-        .map_or_else(|| file_system_name(path), |fs| fs.name());
-    if client
-        .object_cache()
-        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
-        .is_some_and(|disabled| disabled.contains(name))
-    {
-        return Err(roastedduck_common::Error::new(
-            roastedduck_common::ErrorKind::Permission,
-            format!("File system {name} has been disabled by configuration"),
-        ));
+    Ok(())
+}
+
+fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result<()> {
+    let Some(client) = opener() else {
+        return Ok(());
+    };
+    let access = verify_access_settings(path, directory);
+    // `DBConfig::CanAccessFile` compares the path with the allowed ones through its file
+    // system, so a disabled one is reported first, but not for a remote parent segment.
+    if access.is_ok() || !has_remote_parent(path) {
+        verify_file_system_enabled(path)?;
     }
+    access?;
+    let registered = crate::registered_files::lookup(path);
     if registered.is_some() {
         Ok(())
     } else {
@@ -431,32 +523,28 @@ fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result
     }
 }
 
-/// Path prefixes of the file systems extensions register, with the extension
-/// (`EXTENSION_FILE_PREFIXES`).
-const EXTENSION_FILE_PREFIXES: [(&str, &str); 13] = [
-    ("http://", "httpfs"),
-    ("https://", "httpfs"),
-    ("s3://", "httpfs"),
-    ("s3a://", "httpfs"),
-    ("s3n://", "httpfs"),
-    ("gcs://", "httpfs"),
-    ("gs://", "httpfs"),
-    ("r2://", "httpfs"),
-    ("azure://", "azure"),
-    ("az://", "azure"),
-    ("abfss://", "azure"),
-    ("abfs://", "azure"),
-    ("hf://", "httpfs"),
-];
+/// The check of `VirtualFileSystem::FindFileSystem` that the file system of `path` is not
+/// disabled.
+pub fn verify_file_system_enabled(path: &[u8]) -> roastedduck_common::Result<()> {
+    let Some(disabled) = opener()
+        .and_then(|client| client.object_cache())
+        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
+    else {
+        return Ok(());
+    };
+    let registered = crate::registered_files::lookup(path);
+    disabled.verify_enabled(
+        registered
+            .as_ref()
+            .map_or_else(|| file_system_name(path), |fs| fs.name()),
+    )
+}
 
 /// `VirtualFileSystem::FindFileSystem`: a path of a file system an extension registers
 /// needs that extension. Compiled-in providers can be loaded through the engine
 /// bridge when the connection enables autoloading.
 fn verify_file_system_loaded(client: &crate::FunctionClient, path: &[u8]) -> roastedduck_common::Result<()> {
-    let Some((_, extension)) = EXTENSION_FILE_PREFIXES
-        .iter()
-        .find(|(prefix, _)| path.starts_with(prefix.as_bytes()))
-    else {
+    let Some(extension) = remote_file_extension(path) else {
         return Ok(());
     };
     let autoload = client
@@ -584,11 +672,28 @@ impl DisabledFileSystems {
     }
 }
 
-/// `OpenerFileSystem::VerifyCanAccessExtension`: files ending with `.duckdb_extension`
-/// are only written by `INSTALL`.
+/// `OpenerFileSystem::IsDuckDBExtensionName`: the files of DuckDB's extension trust domain,
+/// the loadable binary and every file that decides whether it may be loaded (install
+/// provenance, trusted repositories): a file name, compared case-insensitively, ending with
+/// `.duckdb_extension` or holding a `.duckdb_extension.` segment.
+pub fn is_duckdb_extension_name(path: &[u8]) -> bool {
+    let name = path
+        .rsplit(|byte| *byte == b'/' || (cfg!(windows) && *byte == b'\\'))
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    name.ends_with(b".duckdb_extension")
+        || name
+            .windows(b".duckdb_extension.".len())
+            .any(|window| window == b".duckdb_extension.")
+}
+
+/// `OpenerFileSystem::VerifyCanAccessExtension`: the files of the extension trust domain
+/// ([`is_duckdb_extension_name`]) are only written by `INSTALL` and `CREATE EXTENSION
+/// REPOSITORY`.
 pub fn verify_can_write(path: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
     let path = path.as_ref();
-    if path.ends_with(b".duckdb_extension") {
+    if is_duckdb_extension_name(path) {
         return Err(roastedduck_common::Error::new_bytes(
             roastedduck_common::ErrorKind::Permission,
             roastedduck_common::byte_format!(
@@ -615,9 +720,114 @@ pub fn verify_can_access_file(path: impl AsRef<[u8]>) -> roastedduck_common::Res
     verify_can_access(path.as_ref(), false)
 }
 
+/// `DBConfig::CanAccessFile`: whether the configuration allows accessing the file `path`.
+pub fn can_access_file(path: impl AsRef<[u8]>) -> bool {
+    verify_access_settings(path.as_ref(), false).is_ok()
+}
+
 /// `OpenerFileSystem::VerifyCanAccessDirectory`.
 pub fn verify_can_access_directory(path: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
     verify_can_access(path.as_ref(), true)
+}
+
+/// `FileSystem::DirectoryExists` on the file system of the thread's opener.
+fn directory_exists(path: &[u8]) -> roastedduck_common::Result<bool> {
+    verify_can_access_directory(path)?;
+    match crate::registered_files::lookup(path) {
+        Some(fs) => fs.is_dir(path),
+        None => Ok(local_reader_path(path)?.is_dir()),
+    }
+}
+
+/// `FileSystem::CreateDirectory` on the file system of the thread's opener; a directory that
+/// exists is no error.
+fn create_directory(path: &[u8]) -> roastedduck_common::Result<()> {
+    verify_can_access_directory(path)?;
+    if let Some(fs) = crate::registered_files::lookup(path) {
+        return fs.mkdir(path);
+    }
+    let directory = local_reader_path(path)?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    match builder.create(&directory) {
+        Err(error) if !(error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir()) => {
+            Err(roastedduck_common::Error::new_bytes(
+                roastedduck_common::ErrorKind::Io,
+                roastedduck_common::byte_format!(
+                    "Failed to create directory \"{path}\": {}",
+                    roastedduck_common::os_error_text(&error)
+                ),
+            )
+            .with_extra_info("errno", error.raw_os_error().unwrap_or_default().to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `FileSystem::CreateDirectoriesRecursive` on the file system of the thread's opener: the
+/// directory and its missing parents.
+pub fn create_directories(path: &[u8]) -> roastedduck_common::Result<()> {
+    // `Path::FromString`: what precedes the segments (a url's scheme and host, the root) stays.
+    let separator_after = |start: usize| {
+        path[start..]
+            .iter()
+            .position(|byte| *byte == b'/')
+            .map_or(path.len(), |position| start + position + 1)
+    };
+    let base = match path.windows(3).position(|part| part == b"://") {
+        _ if file_url_offset_bytes(path) > 0 => file_url_offset_bytes(path) + 1,
+        Some(scheme) => separator_after(scheme + 3),
+        None => usize::from(path.starts_with(b"/")),
+    };
+    let (base, rest) = path.split_at(base);
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in rest.split(|byte| *byte == b'/') {
+        match segment {
+            b"" | b"." => {}
+            b".." if segments.last().is_some_and(|last| *last != b"..") => {
+                segments.pop();
+            }
+            b".." if !base.is_empty() => {}
+            segment => segments.push(segment),
+        }
+    }
+    let mut missing = Vec::new();
+    for count in (0..=segments.len()).rev() {
+        let mut directory = roastedduck_common::ByteString::from(base);
+        directory.push_bytes(roastedduck_common::ByteString::join(&segments[..count], b"/"));
+        if directory.is_empty() {
+            directory.push(b'.');
+        }
+        if directory_exists(&directory)? {
+            break;
+        }
+        missing.push(directory);
+    }
+    missing
+        .iter()
+        .rev()
+        .try_for_each(|directory| create_directory(directory))
+}
+
+/// `HTTPUtil::Request`'s central check, for a request that does not go through a file system:
+/// an http request reaches an external resource, which the file access settings must allow.
+pub fn verify_can_request(url: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
+    let url = url.as_ref();
+    if let Some(settings) = opener().and_then(|client| client.settings())
+        && !can_access_bytes(settings.as_ref(), url, false)
+    {
+        return Err(roastedduck_common::Error::new_bytes(
+            roastedduck_common::ErrorKind::Permission,
+            roastedduck_common::byte_format!(
+                "Cannot access \"{url}\" - file system operations are disabled by configuration"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -631,5 +841,24 @@ mod tests {
         assert_eq!(expand_path("file://localhost/a/b.csv"), "/a/b.csv");
         assert_eq!(expand_path("file://host/a/b.csv"), "file://host/a/b.csv");
         assert_eq!(expand_path("data/b.csv"), "data/b.csv");
+    }
+
+    #[test]
+    fn directories_are_created_with_their_parents() {
+        let root = std::env::temp_dir().join(format!("roastedduck_directories_{}", std::process::id()));
+        let path = |suffix: &str| format!("{}/{suffix}", root.display()).into_bytes();
+        create_directories(&path("a/../b/./c")).unwrap();
+        create_directories(&path("b/c")).unwrap();
+        create_directories(&[b"file://".as_slice(), &path("d/e")].concat()).unwrap();
+        assert!(root.join("b/c").is_dir() && root.join("d/e").is_dir() && !root.join("a").exists());
+        std::fs::write(root.join("file"), "").unwrap();
+        assert_eq!(
+            create_directories(&path("file/x")).unwrap_err().to_string(),
+            format!(
+                "IO Error: Failed to create directory \"{}/file\": File exists",
+                root.display()
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

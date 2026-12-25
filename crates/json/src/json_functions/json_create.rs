@@ -7,6 +7,9 @@
 //! first converted to the types JSON can hold (casting dates, decimals, ... like
 //! `CreateValues`), then every row is serialized by walking the converted vectors.
 
+pub(crate) mod feature;
+pub(crate) mod formats;
+
 use std::any::Any;
 use std::sync::Arc;
 
@@ -63,9 +66,10 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
         | L::Float
         | L::Double
         | L::Bit
+        | L::Geometry
         | L::Blob
         | L::Varchar
-        | L::AggregateState
+        | L::LegacyAggregateState
         | L::Enum
         | L::Date
         | L::Interval
@@ -73,6 +77,7 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec
@@ -95,8 +100,16 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
                 })
                 .collect::<Result<_>>()?,
         ),
+        // A TUPLE is an unnamed struct: it is a JSON array (as Python serializes tuples).
+        L::Tuple => LogicalType::tuple(
+            ty.struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, child)| get_json_type(child))
+                .collect::<Result<_>>()?,
+        ),
         L::Map => match ty.map_key_value() {
-            Some((_, value)) => LogicalType::map(LogicalType::VARCHAR, get_json_type(value)?),
+            Some((key, value)) => LogicalType::map(key.clone(), get_json_type(value)?),
             None => ty.clone(),
         },
         L::Union => LogicalType::union_type(
@@ -109,6 +122,8 @@ pub(crate) fn get_json_type(ty: &LogicalType) -> Result<LogicalType> {
                 })
                 .collect::<Result<_>>()?,
         ),
+        // 2.0.1: a VARIANT is cast to its JSON form.
+        L::Variant => crate::json_type(),
         _ => LogicalType::VARCHAR,
     })
 }
@@ -172,12 +187,38 @@ enum Node {
     /// JSON text, parsed and written minified.
     Json(Vector),
     Struct(Vector, Vec<(Vec<u8>, Node)>),
+    /// A TUPLE: a JSON array of its members.
+    Tuple(Vector, Vec<Node>),
     List(Vector, Box<Node>),
     Array(Vector, u32, Box<Node>),
     /// Map entries whose keys are VARCHAR.
     Map(Vector, Box<Node>, Box<Node>),
     /// Union tags and members.
     Union(Vector, Vec<(Vec<u8>, Node)>),
+}
+
+/// `CreateRawDecimalValues`: a DECIMAL(w, s) with w == s has no digits before the point,
+/// so its VARCHAR form (`.5`, `-.5`) gets the leading zero JSON requires.
+fn leading_zero_decimals(strings: &Vector, count: usize) -> Result<Vector> {
+    let input = crate::json_executors::StrInput::new(strings);
+    let mut builder = StrBuilder::default();
+    for row in 0..count {
+        let Some(text) = input.get(row) else {
+            builder.push_null();
+            continue;
+        };
+        let point = usize::from(text.first() == Some(&b'-'));
+        if text.get(point) == Some(&b'.') {
+            builder.push_with(|buf| {
+                buf.extend_from_slice(&text[..point]);
+                buf.push(b'0');
+                buf.extend_from_slice(&text[point..]);
+            });
+        } else {
+            builder.push(text);
+        }
+    }
+    builder.finish(&LogicalType::VARCHAR)
 }
 
 /// A JSON object key (`"name":`), escaped.
@@ -208,7 +249,13 @@ fn flat_parent(vector: Vector, count: usize) -> Vector {
 }
 
 /// `CreateValues`: converts `vector` (first `count` rows).
-fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Node> {
+fn convert(
+    casts: &CastFunctionSet,
+    vector: &Vector,
+    count: usize,
+    geojson: bool,
+    formats: Option<&formats::Formats>,
+) -> Result<Node> {
     use LogicalTypeId as L;
     let ty = vector.logical_type().clone();
     let vector = if vector.kind() == VectorKind::Sequence {
@@ -218,6 +265,11 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
     };
     if is_json_type(&ty) {
         return Ok(Node::Json(vector));
+    }
+    if let Some(formats) = formats
+        && let Some(text) = formats.apply(casts, &vector, count)?
+    {
+        return Ok(Node::Str(text));
     }
     Ok(match ty.id() {
         L::SqlNull => Node::Null,
@@ -230,13 +282,19 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
         }
         L::Float | L::Double => Node::Double(cast(casts, &vector, &LogicalType::DOUBLE, count)?),
         L::Varchar => Node::Str(vector),
+        L::Geometry if geojson || super::geojson::write_geojson() => Node::Raw(super::geojson::as_geojson(&vector, count)?),
         L::HugeInt | L::UHugeInt | L::Bignum => {
             Node::Raw(cast(casts, &vector, &LogicalType::VARCHAR, count)?)
         }
         L::Decimal => {
-            let width = ty.decimal_properties().map_or(18, |(width, _)| width);
+            let (width, scale) = ty.decimal_properties().unwrap_or((18, 3));
             if width > 15 {
-                Node::Raw(cast(casts, &vector, &LogicalType::VARCHAR, count)?)
+                let strings = cast(casts, &vector, &LogicalType::VARCHAR, count)?;
+                if width == scale {
+                    Node::Raw(leading_zero_decimals(&strings, count)?)
+                } else {
+                    Node::Raw(strings)
+                }
             } else {
                 Node::Double(cast(casts, &vector, &LogicalType::DOUBLE, count)?)
             }
@@ -252,13 +310,24 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
                 .collect();
             let mut fields = Vec::with_capacity(names.len());
             for (name, child) in names.iter().zip(vector.struct_children().unwrap_or_default()) {
-                fields.push((object_key(name), convert(casts, child, count)?));
+                fields.push((object_key(name), convert(casts, child, count, geojson, formats)?));
             }
             Node::Struct(vector, fields)
         }
+        L::Tuple => {
+            // `CreateValuesTuple`: member vectors are indexed by the parent's slots.
+            let vector = flat_parent(vector, count);
+            let members = vector
+                .struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|child| convert(casts, child, count, geojson, formats))
+                .collect::<Result<Vec<_>>>()?;
+            Node::Tuple(vector, members)
+        }
         L::List => {
             let child = match vector.list_child() {
-                Some((child, size)) => convert(casts, child, size)?,
+                Some((child, size)) => convert(casts, child, size, geojson, formats)?,
                 None => Node::Null,
             };
             Node::List(vector, Box::new(child))
@@ -270,8 +339,13 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
                 .and_then(|(entries, _)| entries.struct_children())
             {
                 Some([keys, values]) => (
-                    Node::Str(cast(casts, keys, &LogicalType::VARCHAR, size)?),
-                    convert(casts, values, size)?,
+                    Node::Str(
+                        match formats.map(|f| f.apply(casts, keys, size)).transpose()?.flatten() {
+                            Some(keys) => keys,
+                            None => cast(casts, keys, &LogicalType::VARCHAR, size)?,
+                        },
+                    ),
+                    convert(casts, values, size, geojson, formats)?,
                 ),
                 _ => (Node::Null, Node::Null),
             };
@@ -281,7 +355,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
             let flat = vector.flattened(count);
             let size = ty.array_child().map_or(0, |(_, size)| size);
             let child = match flat.array_child() {
-                Some(child) => convert(casts, child, count * size as usize)?,
+                Some(child) => convert(casts, child, count * size as usize, geojson, formats)?,
                 None => Node::Null,
             };
             Node::Array(flat, size, Box::new(child))
@@ -297,7 +371,7 @@ fn convert(casts: &CastFunctionSet, vector: &Vector, count: usize) -> Result<Nod
             let children = vector.struct_children().unwrap_or_default();
             let mut members = Vec::with_capacity(names.len());
             for (name, member) in names.iter().zip(children.iter().skip(1)) {
-                members.push((object_key(name), convert(casts, member, count)?));
+                members.push((object_key(name), convert(casts, member, count, geojson, formats)?));
             }
             Node::Union(vector, members)
         }
@@ -319,6 +393,7 @@ enum Prepared<'a> {
     Raw(&'a Vector, Unified<'a, StringT>),
     Json(&'a Vector, Unified<'a, StringT>),
     Struct(Sel<'a>, &'a ValidityMask, Vec<(&'a [u8], Prepared<'a>)>),
+    Tuple(Sel<'a>, &'a ValidityMask, Vec<Prepared<'a>>),
     List(Unified<'a, ListEntry>, Box<Prepared<'a>>),
     Array(Sel<'a>, &'a ValidityMask, usize, Box<Prepared<'a>>),
     Map(Unified<'a, ListEntry>, Box<Prepared<'a>>, Box<Prepared<'a>>),
@@ -349,6 +424,7 @@ impl<'a> Prepared<'a> {
                     .map(|(key, child)| (key.as_slice(), Self::new(child)))
                     .collect(),
             ),
+            Node::Tuple(v, members) => Self::Tuple(v.sel(), v.validity(), members.iter().map(Self::new).collect()),
             Node::List(v, child) => Self::List(v.unified(), Box::new(Self::new(child))),
             Node::Array(v, size, child) => {
                 Self::Array(v.sel(), v.validity(), *size as usize, Box::new(Self::new(child)))
@@ -386,6 +462,7 @@ impl<'a> Prepared<'a> {
             Self::Double(u) => !u.is_valid(row),
             Self::Str(_, u) | Self::Raw(_, u) | Self::Json(_, u) => !u.is_valid(row),
             Self::Struct(sel, validity, _)
+            | Self::Tuple(sel, validity, _)
             | Self::Array(sel, validity, _, _)
             | Self::Union(sel, validity, _, _) => !validity.is_valid(sel.slot(row)),
             Self::List(u, _) | Self::Map(u, _, _) => !u.is_valid(row),
@@ -423,6 +500,17 @@ impl<'a> Prepared<'a> {
                     child.write(slot, out, arena)?;
                 }
                 out.push(b'}');
+            }
+            Self::Tuple(sel, _, members) => {
+                let slot = sel.slot(row);
+                out.push(b'[');
+                for (i, member) in members.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    member.write(slot, out, arena)?;
+                }
+                out.push(b']');
             }
             Self::List(u, child) => {
                 let entry = u.values[u.slot(row)];
@@ -499,10 +587,11 @@ fn to_json_internal(
     count: usize,
     result: &mut Vector,
     arena: &mut JsonArena,
+    formats: Option<&formats::Formats>,
 ) -> Result<()> {
     let constant = input.is_constant() || count == 1;
     let rows = if input.is_constant() { 1 } else { count };
-    let node = convert(casts, input, rows)?;
+    let node = convert(casts, input, rows, false, formats)?;
     let prepared = Prepared::new(&node);
     let mut builder = StrBuilder::default();
     let mut buf = Vec::new();
@@ -526,7 +615,7 @@ fn to_json_internal(
 fn to_json(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
     let casts = bound_casts(state);
     let arena = local_arena(state);
-    to_json_internal(&casts, args.column(0), args.len(), result, arena)
+    to_json_internal(&casts, args.column(0), args.len(), result, arena, None)
 }
 
 /// `ObjectFunction` / `ArrayFunction`.
@@ -537,7 +626,7 @@ fn create_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector,
     let nodes = args
         .columns()
         .iter()
-        .map(|column| convert(&casts, column, rows))
+        .map(|column| convert(&casts, column, rows, false, None))
         .collect::<Result<Vec<_>>>()?;
     let prepared: Vec<Prepared<'_>> = nodes.iter().map(Prepared::new).collect();
     let arena = local_arena(state);
@@ -625,6 +714,7 @@ pub(crate) fn object_function() -> ScalarFunctionSet {
         },
         true,
     )
+    .fallible()
 }
 
 /// `JSONFunctions::GetArrayFunction`.
@@ -706,7 +796,7 @@ pub(crate) fn any_to_json_cast(casts: &CastFunctionSet) -> BoundCastInfo {
     let casts = casts.clone();
     BoundCastInfo::new(move |source, result, count, _params| {
         let mut arena = JsonArena::default();
-        to_json_internal(&casts, source, count, result, &mut arena)?;
+        to_json_internal(&casts, source, count, result, &mut arena, None)?;
         Ok(true)
     })
 }

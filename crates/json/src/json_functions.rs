@@ -2,6 +2,7 @@
 //! (DuckDB's `json_functions.hpp` / `json_functions.cpp`).
 
 pub(crate) mod copy_json;
+pub(crate) mod geojson;
 pub(crate) mod json_array_length;
 pub(crate) mod json_contains;
 pub(crate) mod json_create;
@@ -9,6 +10,8 @@ pub(crate) mod json_exists;
 pub(crate) mod json_extract;
 pub(crate) mod json_keys;
 pub(crate) mod json_merge_patch;
+pub(crate) mod json_modify;
+pub(crate) mod json_object_ops;
 pub(crate) mod json_pretty;
 pub mod json_serialize_plan;
 pub mod json_serialize_sql;
@@ -141,12 +144,10 @@ pub(crate) fn read_bind(
 
 /// `JSONReadManyFunctionData::Bind`.
 pub(crate) fn read_many_bind(
-    _function: &mut ScalarFunction,
+    function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let Some(Some(paths_val)) = input.constants.get(1) else {
-        return Err(Error::binder("List of paths must be constant"));
-    };
+    let paths_val = input.required_constant(&function.name, 1, "path")?;
     let mut paths = Vec::new();
     for path_val in paths_val.children().unwrap_or_default() {
         let (path, path_type) = check_path(path_val)?;
@@ -178,6 +179,32 @@ pub(crate) fn is_json_type(ty: &LogicalType) -> bool {
     ty.id() == LogicalTypeId::Varchar && ty.alias().is_some_and(|alias| alias.as_bytes() == b"JSON")
 }
 
+/// Marks every overload fallible but those reading a JSON value (which is valid JSON) at an
+/// integer index, which cannot throw (the `ApplyToFunctions` of `GetExtractFunction`,
+/// `GetExtractStringFunction` and `GetValueFunction`).
+pub(crate) fn fallible_unless_json_at_index(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        let json_at_index = function.arguments.first().is_some_and(is_json_type)
+            && function.arguments.get(1).is_some_and(LogicalType::is_numeric);
+        if !json_at_index {
+            function.set_fallible();
+        }
+    }
+    set
+}
+
+/// Marks every overload fallible but the one reading a JSON value without a path, which
+/// cannot throw (the `ApplyToFunctions` of `GetArrayLengthFunction`, `GetKeysFunction` and
+/// `GetTypeFunction`).
+pub(crate) fn fallible_unless_json_without_path(mut set: ScalarFunctionSet) -> ScalarFunctionSet {
+    for function in &mut set.functions {
+        if !(function.arguments.len() == 1 && is_json_type(&function.arguments[0])) {
+            function.set_fallible();
+        }
+    }
+    set
+}
+
 /// The input types of the read functions: VARCHAR and JSON.
 pub(crate) fn input_types() -> [LogicalType; 2] {
     [LogicalType::VARCHAR, json_type()]
@@ -206,6 +233,8 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_create::array_to_json_function());
     functions.push(json_create::row_to_json_function());
     functions.push(json_merge_patch::merge_patch_function());
+    functions.push(json_object_ops::merge_patch_diff_function());
+    functions.push(json_object_ops::deep_merge_function());
     functions.push(json_structure::structure_function());
     add_aliases(
         &["json_transform", "from_json"],
@@ -228,6 +257,15 @@ pub fn json_scalar_functions() -> Vec<ScalarFunctionSet> {
     functions.push(json_serialize_plan::serialize_plan_function());
     functions.push(json_serialize_sql::deserialize_sql_function());
     functions.push(json_pretty::pretty_function());
+    functions.extend(geojson::functions());
+    functions.push(json_create::feature::function());
+    functions.push(json_create::formats::catalog_entry());
+    functions.push(json_object_ops::normalize_function());
+    functions.push(json_object_ops::strip_nulls_function());
+    functions.push(json_modify::insert_function());
+    functions.push(json_modify::remove_function());
+    functions.push(json_modify::replace_function());
+    functions.push(json_modify::set_function());
     functions
 }
 

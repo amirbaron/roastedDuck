@@ -5,8 +5,8 @@ use std::ffi::{c_char, c_void};
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    ExpressionType, FunctionExpression, OrderModifier, OrdinalityType, ParsedExpression,
-    ParsedExpressionKind, TableFunctionRef, TableRef, TableRefKind,
+    ExpressionType, FunctionExpression, OrdinalityType, ParsedExpression, ParsedExpressionKind,
+    TableFunctionRef, TableRef, TableRefKind,
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{ReplacementScan, ReplacementScanInput};
@@ -81,21 +81,13 @@ fn capi_replacement_callback(
     if info.function_name.is_empty() {
         return Ok(None);
     }
-    let function = FunctionExpression {
-        function_name: info.function_name,
-        schema: roastedduck_common::ByteString::new(),
-        children: info
-            .parameters
+    let function = FunctionExpression::new(
+        roastedduck_ast::QualifiedName::new(info.function_name),
+        info.parameters
             .into_iter()
-            .map(ParsedExpression::constant)
+            .map(|parameter| roastedduck_ast::FunctionArgument::new(ParsedExpression::constant(parameter)))
             .collect(),
-        filter: None,
-        order_bys: OrderModifier { orders: Vec::new() },
-        distinct: false,
-        is_operator: false,
-        export_state: false,
-        catalog: roastedduck_common::ByteString::new(),
-    };
+    );
     Ok(Some(TableRef {
         external_dependency: roastedduck_ast::ExternalDependency::default(),
         alias: roastedduck_common::ByteString::new(),
@@ -109,6 +101,7 @@ fn capi_replacement_callback(
             column_name_alias: Vec::new(),
             with_ordinality: OrdinalityType::WithoutOrdinality,
         }),
+        query_location_length: 0,
     }))
 }
 

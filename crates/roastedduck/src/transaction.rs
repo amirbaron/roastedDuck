@@ -26,6 +26,8 @@ pub(crate) struct TransactionContext {
     current: Option<Arc<Transaction>>,
     auto_commit: bool,
     invalidated: bool,
+    /// The error that invalidated the transaction (`ValidChecker::InvalidatedMessage`).
+    invalidated_message: roastedduck_common::ByteString,
     /// `BEGIN TRANSACTION READ ONLY`.
     read_only: bool,
     invalidation_policy: roastedduck_ast::TransactionInvalidationPolicy,
@@ -58,6 +60,7 @@ impl TransactionContext {
             current: None,
             auto_commit: true,
             invalidated: false,
+            invalidated_message: roastedduck_common::ByteString::new(),
             read_only: false,
             invalidation_policy: roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy,
             auto_rollback: false,
@@ -69,7 +72,7 @@ impl TransactionContext {
     /// context.
     fn take_current(&mut self) -> Option<Arc<Transaction>> {
         self.client.set_transaction_context(None);
-        self.client.set_active_transaction(None);
+        self.client.set_active_transaction(None, false);
         self.current.take()
     }
 
@@ -81,6 +84,13 @@ impl TransactionContext {
     /// Whether no explicit transaction is open.
     pub fn is_auto_commit(&self) -> bool {
         self.auto_commit
+    }
+
+    /// `TransactionContext::SetAutoCommit`: whether the current transaction commits when a
+    /// statement ends. The `explain_sql` verifications keep the transaction of their
+    /// EXPLAIN open for the statement they verify.
+    pub fn set_auto_commit(&mut self, value: bool) {
+        self.auto_commit = value;
     }
 
     /// The error of statements run in an aborted transaction (DuckDB's
@@ -99,12 +109,35 @@ impl TransactionContext {
         self.invalidated
     }
 
+    /// Takes back the invalidation of a failure that changed nothing.
+    pub fn restore_validity(&mut self) {
+        self.invalidated = false;
+        self.invalidated_message.clear();
+    }
+
+    /// The error that invalidated the open transaction, if one did.
+    pub fn invalidated_message(&self) -> Option<&[u8]> {
+        self.invalidated.then_some(&*self.invalidated_message)
+    }
+
+    /// The reason a transaction gives once a query failed in it (`EndQueryInternal`).
+    pub const QUERY_FAILED: &[u8] = b"Failed to commit";
+
+    /// Keeps `message` as the reason an invalidated transaction gives
+    /// (`ValidChecker::Invalidate`: a later error replaces an earlier one).
+    pub fn set_invalidated_message(&mut self, message: &[u8]) {
+        if self.invalidated {
+            self.invalidated_message = message.into();
+        }
+    }
+
     /// The transaction a statement runs in, starting one if needed. Statements that
     /// require a valid transaction check [`TransactionContext::is_invalidated`] once bound.
     pub fn current(&mut self) -> Arc<Transaction> {
         let transaction = Arc::clone(self.current.get_or_insert_with(|| Arc::new(self.manager.begin())));
         let erased: Arc<dyn std::any::Any + Send + Sync> = transaction.clone();
-        self.client.set_active_transaction(Some(Arc::downgrade(&erased)));
+        self.client
+            .set_active_transaction(Some(Arc::downgrade(&erased)), !self.auto_commit);
         transaction
     }
 
@@ -135,6 +168,7 @@ impl TransactionContext {
         checkpoint: Option<CommitCheckpoint<'_>>,
     ) -> Result<()> {
         if self.auto_commit {
+            self.invalidated = false;
             return match self.take_current() {
                 Some(transaction) if success => self
                     .manager
@@ -151,12 +185,14 @@ impl TransactionContext {
             StatementEnd::Client => (true, false),
             StatementEnd::Query { allow_invalidation } => (allow_invalidation, true),
         };
-        if !success
-            && allow_invalidation
-            && (invalidates
-                || self.invalidation_policy
-                    == roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
-        {
+        // `ClientContext::ErrorInvalidatesTransaction`: only under
+        // `SYNTACTIC_ERRORS_DO_NOT_INVALIDATE` does the kind of error decide.
+        let policy_invalidates = match self.invalidation_policy {
+            roastedduck_ast::TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate => invalidates,
+            roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy
+            | roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction => true,
+        };
+        if !success && allow_invalidation && policy_invalidates {
             if self.auto_rollback && allow_rollback {
                 self.rollback()?;
             } else {
@@ -166,10 +202,16 @@ impl TransactionContext {
         Ok(())
     }
 
-    /// Aborts the explicit transaction (an error under DuckDB's
-    /// `ALL_ERRORS_INVALIDATE_TRANSACTION` policy).
-    pub fn invalidate(&mut self) {
-        if !self.auto_commit {
+    /// `ClientContext::ApplyInvalidationPolicy` for an error outside a statement's run
+    /// (a parser error): the active transaction, that of an open result included, is invalidated
+    /// if the policy says so; `invalidates` is whether the error's kind invalidates transactions.
+    pub fn apply_invalidation_policy(&mut self, invalidates: bool) {
+        let policy_invalidates = match self.invalidation_policy {
+            roastedduck_ast::TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate => invalidates,
+            roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy
+            | roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction => true,
+        };
+        if policy_invalidates && (!self.auto_commit || self.current.is_some()) {
             self.invalidated = true;
         }
     }

@@ -26,6 +26,10 @@ pub struct PhysicalUpdate {
     constraints: TableConstraints,
     del_and_insert: bool,
     return_chunk: bool,
+    /// Whether the returned rows also hold the old values of the table's columns, after
+    /// the new ones (`capture_old_rows`: the base UPDATE of a trigger chain with
+    /// `REFERENCING OLD TABLE`).
+    capture_old_rows: bool,
     /// An append shared with other operators writing the same table (MERGE actions).
     shared_append: Option<SharedAppend>,
 }
@@ -54,8 +58,37 @@ impl PhysicalUpdate {
             constraints,
             del_and_insert,
             return_chunk,
+            capture_old_rows: false,
             shared_append: None,
         }
+    }
+
+    /// Returns the old values of the table's columns after the new row.
+    #[must_use]
+    pub fn with_old_rows(mut self) -> Self {
+        self.capture_old_rows = true;
+        let mut types = self.table.types();
+        types.extend(self.table.types());
+        self.types = types;
+        self
+    }
+
+    /// The old values of the rows `ids`, fetched before they are changed.
+    fn old_rows(&self, ids: &[i64]) -> Result<Option<Vec<roastedduck_types::Vector>>> {
+        if !self.capture_old_rows {
+            return Ok(None);
+        }
+        let mut rows = DataChunk::default();
+        self.table.fetch(
+            &self.transaction,
+            &mut rows,
+            &all_columns(self.table.columns().len()),
+            ids,
+        )?;
+        if rows.len() != ids.len() {
+            return Err(Error::internal("update could not fetch every old row"));
+        }
+        Ok(Some(rows.into_columns()))
     }
 
     /// Re-inserts rows through `append`, shared with other operators on the same table.
@@ -82,6 +115,12 @@ impl PhysicalOperator for PhysicalUpdate {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    /// Every thread changes its rows in place. Rows that are deleted and inserted again
+    /// stay in the order of the input, so that whether a unique index finds a conflict
+    /// doesn't depend on which thread comes first.
+    fn parallel_sink(&self) -> bool {
+        !self.del_and_insert
+    }
 }
 
 /// The shared state of an update.
@@ -97,6 +136,7 @@ pub struct UpdateGlobal {
 impl PhysicalUpdate {
     fn sink_in_place(&self, chunk: &DataChunk, ids: &[i64], global: &UpdateGlobal) -> Result<()> {
         let updates = DataChunk::new(chunk.columns()[..self.columns.len()].to_vec(), chunk.len());
+        let old = self.old_rows(ids)?;
         self.table
             .update(&self.transaction, ids, &self.columns, &updates, &self.constraints)?;
         if self.return_chunk {
@@ -116,7 +156,8 @@ impl PhysicalUpdate {
             for (index, &column) in self.columns.iter().enumerate() {
                 columns[column] = updates.column(index).clone();
             }
-            global.result.push_returned(DataChunk::new(columns, ids.len()));
+            columns.extend(old.into_iter().flatten());
+            global.result.push_returned(&DataChunk::new(columns, ids.len()))?;
         }
         Ok(())
     }
@@ -147,6 +188,7 @@ impl PhysicalUpdate {
             .delete_with_constraints(&self.transaction, &fresh_ids, &self.constraints)?;
         let sel = SelectionVector::new(fresh);
         let mut columns = rows.into_columns();
+        let old = self.capture_old_rows.then(|| columns.clone());
         for (index, &column) in self.columns.iter().enumerate() {
             columns[column] = chunk.column(index).slice(&sel).flattened(fresh_ids.len());
         }
@@ -163,7 +205,10 @@ impl PhysicalUpdate {
             .ok_or_else(|| Error::internal("update append state missing"))?;
         self.table.local_append(state, &new_rows)?;
         if self.return_chunk {
-            global.result.push_returned(new_rows);
+            let count = new_rows.len();
+            let mut columns = new_rows.into_columns();
+            columns.extend(old.into_iter().flatten());
+            global.result.push_returned(&DataChunk::new(columns, count))?;
         }
         Ok(())
     }
@@ -173,9 +218,9 @@ impl Sink for PhysicalUpdate {
     type Global = UpdateGlobal;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
         Ok(UpdateGlobal {
-            result: ModifyResult::default(),
+            result: ModifyResult::new(&ctx.env.buffer_manager),
             updated_rows: Mutex::default(),
             append: self.shared_append.clone().unwrap_or_default(),
         })
@@ -217,7 +262,7 @@ impl Sink for PhysicalUpdate {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            self.table.finalize_local_append(append);
+            self.table.finalize_local_append(append)?;
         }
         Ok(SinkFinalize::Ready)
     }
@@ -234,6 +279,14 @@ impl Source for PhysicalUpdate {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
         Ok(())
+    }
+
+    fn progress(&self, (sink, next): &Self::Global) -> Option<f64> {
+        Some(
+            sink.downcast_ref::<UpdateGlobal>()?
+                .result
+                .progress(self.return_chunk, next),
+        )
     }
 
     fn get_data(

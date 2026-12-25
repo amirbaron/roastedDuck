@@ -1,11 +1,14 @@
 //! UNION / EXCEPT / INTERSECT (DuckDB's `bind_setop_node.cpp` and `plan_setop.cpp`).
 
-use roastedduck_ast::{DistinctModifier, QueryNode, QueryNodeKind, ResultModifier, SetOperationType};
+use roastedduck_ast::{
+    DistinctModifier, ExpressionClass, ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind,
+    ResultModifier, SelectStatement, SetOperationType, SubqueryRef, TableRefKind,
+};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, CaseInsensitiveSet, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::modifiers::{OrderTargets, bind_modifiers, prepare_modifiers, visit_query_node};
-use super::{BoundResultModifier, bind_node};
+use super::{BoundResultModifier, bind_node, build};
 use crate::ColumnBinding;
 use crate::binder::{BindScope, Binder, BoundChildInfo, BoundStatement, ExtraBoundInfo};
 use crate::expression::Expression;
@@ -13,6 +16,7 @@ use crate::expression_binder::{SelectBindState, contains_type, exchange_type};
 use crate::function_binder::add_cast_to_type;
 use crate::generated::enums::LogicalOperatorType;
 use crate::operator::{LogicalKind, LogicalOperator};
+use crate::parsed_equality::parsed_equals;
 
 /// Records the operands' select-list aliases and expressions so that ORDER BY can refer to
 /// them (DuckDB's `SetOpAliasGatherer`).
@@ -130,7 +134,7 @@ fn build_union_by_name_info(
                 }
             }
         }
-        if !binder.can_contain_nulls && contains_type(&result_type, LogicalTypeId::SqlNull) {
+        if !binder.can_contain_nulls() && contains_type(&result_type, LogicalTypeId::SqlNull) {
             result_type = exchange_type(&result_type, LogicalTypeId::SqlNull, &LogicalType::INTEGER);
         }
         types.push(result_type);
@@ -252,8 +256,71 @@ pub(crate) fn cast_operator_to_types(
     ))
 }
 
+/// Whether an ORDER BY expression of a set operation is one of the select-list entries of its
+/// leaves (DuckDB's `SetOpProvidesOrderExpression`).
+fn provides_order_expression(expr: &ParsedExpression, node: &QueryNode) -> bool {
+    match &node.kind {
+        QueryNodeKind::SetOperation(setop) => setop
+            .children
+            .iter()
+            .any(|child| provides_order_expression(expr, child)),
+        QueryNodeKind::Select(select) => select.select_list.iter().any(|entry| parsed_equals(entry, expr)),
+        _ => true,
+    }
+}
+
+/// DuckDB's `OrderExpressionIsSimple`.
+fn order_expression_is_simple(expr: &ParsedExpression) -> bool {
+    match &expr.kind {
+        ParsedExpressionKind::Collate(collate) => order_expression_is_simple(&collate.child),
+        _ => matches!(
+            expr.expression_class(),
+            ExpressionClass::ColumnRef
+                | ExpressionClass::PositionalReference
+                | ExpressionClass::Constant
+                | ExpressionClass::Parameter
+                | ExpressionClass::Star
+        ),
+    }
+}
+
+/// Whether the set operation is ordered by an expression over its columns, such as
+/// `ORDER BY col IS NULL, col` (DuckDB's `SetOpNeedsOrderWrap`). No operand can compute that;
+/// it is evaluated over the result instead.
+fn needs_order_wrap(node: &QueryNode) -> bool {
+    node.modifiers.iter().any(|modifier| {
+        matches!(modifier, ResultModifier::Order(order) if order.orders.iter().any(|order| {
+            !order_expression_is_simple(&order.expression)
+                && !provides_order_expression(&order.expression, node)
+        }))
+    })
+}
+
+/// `SELECT * FROM (set operation) ORDER BY ...` (DuckDB's `WrapSetOpForOrdering`).
+fn wrap_for_ordering(mut inner: QueryNode) -> QueryNode {
+    let (distinct, outer_modifiers) = std::mem::take(&mut inner.modifiers)
+        .into_iter()
+        .partition(|modifier| matches!(modifier, ResultModifier::Distinct(_)));
+    inner.modifiers = distinct;
+    let mut select = build::select_node();
+    select.select_list.push(ParsedExpression::star());
+    *select.from_table = build::table_ref(TableRefKind::Subquery(SubqueryRef {
+        subquery: Box::new(SelectStatement {
+            node: Box::new(inner),
+            named_param_map: CaseInsensitiveMap::default(),
+        }),
+        column_name_alias: Vec::new(),
+    }));
+    let mut outer = build::query_node(QueryNodeKind::Select(Box::new(select)));
+    outer.modifiers = outer_modifiers;
+    outer
+}
+
 /// DuckDB's `Binder::BindNode(SetOperationNode &)` and `CreatePlan(BoundSetOperationNode &)`.
 pub fn bind_set_operation(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<BoundStatement> {
+    if needs_order_wrap(node) {
+        return bind_node(scope, &mut wrap_for_ordering(node.clone()));
+    }
     let QueryNodeKind::SetOperation(setop) = &mut node.kind else {
         return Err(Error::internal("expected a set operation"));
     };
@@ -308,7 +375,7 @@ pub fn bind_set_operation(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Re
             for child in &bound_children[1..] {
                 result_type = LogicalType::force_max_logical_type(&result_type, &child.types[i]);
             }
-            if !scope.can_contain_nulls && contains_type(&result_type, LogicalTypeId::SqlNull) {
+            if !scope.can_contain_nulls() && contains_type(&result_type, LogicalTypeId::SqlNull) {
                 result_type = exchange_type(&result_type, LogicalTypeId::SqlNull, &LogicalType::INTEGER);
             }
             types.push(result_type);

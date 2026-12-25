@@ -13,19 +13,23 @@ mod dss;
 mod rnd;
 mod speed_seed;
 mod text;
+mod text_pool_checkpoints;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::{
     ColumnDefinition, ColumnList, CompressionType, Constraint, CreateInfo, CreateInfoKind, CreateTableInfo,
     LogicalDependencyList, NotNullConstraint, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
-use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, OrderedMap, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{CaseInsensitiveMap, Error, LogicalIndex, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_execution::operators::{CatalogTableCreator, TableCreator};
-use roastedduck_storage::{DataTable, LocalAppendState, TableConstraints};
+use roastedduck_function::{FunctionClient, FunctionScheduler};
+use roastedduck_storage::{
+    DEFAULT_ROW_GROUP_SIZE, DataTable, LocalAppendState, OptimisticCollection, OptimisticDataWriter,
+    PartialBlocks, TableConstraints,
+};
 use roastedduck_types::{DataChunk, LogicalType, StringHeap, StringT, Value, Vector};
 
 use self::bm_utils::asc_dates;
@@ -218,7 +222,7 @@ const GENERATED_TABLES: [Table; 6] = [
 #[derive(Debug, Clone)]
 pub(crate) struct DbgenTarget {
     pub(crate) catalog: Arc<Catalog>,
-    pub(crate) schema: roastedduck_common::ByteString,
+    pub(crate) schema: roastedduck_ast::SchemaKey,
     pub(crate) transaction: Arc<Transaction>,
 }
 
@@ -236,7 +240,7 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
                 category: TableColumnType::Standard,
                 compression_type: CompressionType::CompressionAuto,
                 comment: Value::default(),
-                tags: OrderedMap::default(),
+                tags: roastedduck_common::CaseInsensitiveMap::default(),
             })
             .collect();
         let constraints = (0..table.columns.len())
@@ -265,14 +269,54 @@ pub(crate) fn create_tpch_schema(target: &DbgenTarget, suffix: &[u8]) -> Result<
                 sort_keys: Vec::new(),
                 options: CaseInsensitiveMap::default(),
             })),
+            extension_name: roastedduck_common::ByteString::new(),
         };
         let creator = CatalogTableCreator {
             catalog: Arc::clone(&target.catalog),
             schema: target.schema.clone(),
             info,
             io: Arc::clone(target.catalog.io()?),
+            replaced: Vec::new(),
         };
         creator.create(&target.transaction)?;
+        // IGNORE ON CONFLICT can retain an existing table. Check its logical
+        // layout before any generator gets an append handle, even at SF 0.
+        let name = roastedduck_common::byte_format!("{}{suffix}", table.name);
+        let entry = target
+            .catalog
+            .get_entry(&target.transaction, CatalogType::Table, &target.schema, &name)
+            .ok_or_else(|| {
+                Error::catalog(roastedduck_common::byte_format!(
+                    "Table with name {name} does not exist!"
+                ))
+            })?;
+        let EntryKind::Table(existing) = &entry.kind else {
+            return Err(Error::catalog(roastedduck_common::byte_format!(
+                "{name} is not a table"
+            )));
+        };
+        if existing.columns.len() != table.columns.len() {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "TPC-H table \"{name}\" has an incompatible schema: expected {} columns but found {}",
+                table.columns.len(),
+                existing.columns.len()
+            )));
+        }
+        for (i, (actual, &(expected, ty))) in existing.columns.iter().zip(table.columns).enumerate() {
+            if !actual.name.eq_ignore_ascii_case(expected.as_bytes()) {
+                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                    "TPC-H table \"{name}\" has an incompatible schema: expected column \"{expected}\" at position {i} but found \"{}\"",
+                    actual.name
+                )));
+            }
+            if actual.logical_type != ty.logical_type() {
+                return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                    "TPC-H table \"{name}\" has an incompatible schema: column \"{expected}\" has type {} but expected {}",
+                    actual.logical_type,
+                    ty.logical_type()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -422,76 +466,86 @@ trait ChunkSink {
     fn push(&mut self, table: Table, chunk: DataChunk) -> Result<()>;
 }
 
-/// The chunks of one part of the tables, in generation order, kept until the parts
-/// before it are appended.
-#[derive(Debug, Default)]
-struct CollectedChunks {
-    chunks: Vec<(Table, DataChunk)>,
+/// A table to generate rows for.
+#[derive(Clone, Debug)]
+struct TargetTable {
+    table: Table,
+    storage: Arc<DataTable>,
+    constraints: TableConstraints,
 }
 
-impl ChunkSink for CollectedChunks {
-    fn push(&mut self, table: Table, chunk: DataChunk) -> Result<()> {
-        self.chunks.push((table, chunk));
-        Ok(())
+/// Looks up the tables of `target` (named with `suffix`).
+fn target_tables(target: &DbgenTarget, suffix: &[u8]) -> Result<Vec<TargetTable>> {
+    let mut tables = Vec::new();
+    for table in Table::ALL {
+        let Some(info) = table_info(table) else {
+            continue;
+        };
+        let name = roastedduck_common::byte_format!("{}{suffix}", info.name);
+        let entry = target
+            .catalog
+            .get_entry(&target.transaction, CatalogType::Table, &target.schema, &name)
+            .ok_or_else(|| {
+                Error::catalog(roastedduck_common::byte_format!(
+                    "Table with name {name} does not exist!"
+                ))
+            })?;
+        let EntryKind::Table(table_entry) = &entry.kind else {
+            return Err(Error::catalog(roastedduck_common::byte_format!(
+                "{name} is not a table"
+            )));
+        };
+        let storage = table_entry
+            .storage
+            .clone()
+            .ok_or_else(|| Error::invalid_input("dbgen is only supported for DuckDB database files"))?;
+        let constraints = TableConstraints {
+            not_null: table_entry
+                .not_null_columns
+                .iter()
+                .filter_map(|&logical| table_entry.logical_to_physical(logical))
+                .collect(),
+            column_names: table_entry
+                .physical_columns()
+                .map(|(_, _, column)| column.name.clone())
+                .collect(),
+            ..TableConstraints::default()
+        };
+        tables.push(TargetTable {
+            table,
+            storage,
+            constraints,
+        });
     }
+    Ok(tables)
 }
 
-/// The appends into the transaction-local storage of the tables (DuckDB's
-/// `TPCHDBgenParameters` with the `LocalAppend` of each appender's flush).
+/// The appends into the transaction-local storage of the tables (`TPCHAppendMode::APPENDER`).
 #[derive(Debug)]
 struct TableAppends {
     appends: Vec<(Table, Arc<DataTable>, LocalAppendState)>,
 }
 
 impl TableAppends {
-    /// Looks the tables up and starts appending to them.
-    fn new(target: &DbgenTarget, suffix: &[u8]) -> Result<Self> {
-        let mut appends = Vec::new();
-        for table in Table::ALL {
-            let Some(info) = table_info(table) else {
-                continue;
-            };
-            let name = roastedduck_common::byte_format!("{}{suffix}", info.name);
-            let entry = target
-                .catalog
-                .get_entry(&target.transaction, CatalogType::Table, &target.schema, &name)
-                .ok_or_else(|| {
-                    Error::catalog(roastedduck_common::byte_format!(
-                        "Table with name {name} does not exist!"
-                    ))
-                })?;
-            let EntryKind::Table(table_entry) = &entry.kind else {
-                return Err(Error::catalog(roastedduck_common::byte_format!(
-                    "{name} is not a table"
-                )));
-            };
-            let storage = table_entry
-                .storage
-                .clone()
-                .ok_or_else(|| Error::invalid_input("dbgen is only supported for DuckDB database files"))?;
-            let constraints = TableConstraints {
-                not_null: table_entry
-                    .not_null_columns
-                    .iter()
-                    .filter_map(|&logical| table_entry.logical_to_physical(logical))
-                    .collect(),
-                column_names: table_entry
-                    .physical_columns()
-                    .map(|(_, _, column)| column.name.clone())
-                    .collect(),
-                ..TableConstraints::default()
-            };
-            let state = storage.initialize_local_append(&target.transaction, constraints)?;
-            appends.push((table, storage, state));
-        }
+    fn new(target: &DbgenTarget, tables: Vec<TargetTable>) -> Result<Self> {
+        let appends = tables
+            .into_iter()
+            .map(|target_table| {
+                let state = target_table
+                    .storage
+                    .initialize_local_append(&target.transaction, target_table.constraints)?;
+                Ok((target_table.table, target_table.storage, state))
+            })
+            .collect::<Result<_>>()?;
         Ok(Self { appends })
     }
 
     /// `Flush`: publishes the appended rows to the transaction.
-    fn finish(self) {
+    fn finish(self) -> Result<()> {
         for (_, storage, state) in self.appends {
-            storage.finalize_local_append(state);
+            storage.finalize_local_append(state)?;
         }
+        Ok(())
     }
 }
 
@@ -503,6 +557,95 @@ impl ChunkSink for TableAppends {
             .find(|(appended, _, _)| *appended == table)
             .ok_or_else(|| Error::internal("dbgen appended to an unknown table"))?;
         storage.local_append(state, &chunk)
+    }
+}
+
+/// The rows of a work item, which its task appends to collections of its own and writes to
+/// the database file (`TPCHAppendMode::OPTIMISTIC`).
+#[derive(Debug)]
+struct OptimisticAppends {
+    appends: Vec<OptimisticAppend>,
+}
+
+#[derive(Debug)]
+struct OptimisticAppend {
+    target: TargetTable,
+    collection: OptimisticCollection,
+    writer: OptimisticDataWriter,
+}
+
+impl OptimisticAppends {
+    /// Appends to the tables that generating `generated` fills.
+    fn new(target: &DbgenTarget, tables: &[TargetTable], generated: Table) -> Result<Self> {
+        let appends = tables
+            .iter()
+            .filter(|target_table| generated.fills(target_table.table))
+            .map(|target_table| {
+                let blocks = if target_table.table == Table::Line {
+                    PartialBlocks::Shared
+                } else {
+                    PartialBlocks::PerColumn
+                };
+                let storage = &target_table.storage;
+                Ok(OptimisticAppend {
+                    collection: storage.create_optimistic_collection(&target.transaction, blocks)?,
+                    writer: storage.create_optimistic_writer(&target.transaction)?,
+                    target: target_table.clone(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { appends })
+    }
+
+    /// `PrepareOptimisticWrites`: writes collections of a row group or more.
+    fn prepare(&mut self) -> Result<()> {
+        for append in &mut self.appends {
+            append.collection.finalize()?;
+            if append.is_large() {
+                append.collection.write_unflushed_row_groups(&mut append.writer)?;
+                append.writer.final_flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `FlushOptimistic`: adds the rows to the transaction-local storage.
+    fn flush(self, target: &DbgenTarget) -> Result<()> {
+        for mut append in self.appends {
+            let is_large = append.is_large();
+            let TargetTable {
+                storage, constraints, ..
+            } = append.target;
+            if append.collection.total_rows() == 0 {
+                continue;
+            }
+            if is_large {
+                storage.local_merge(&target.transaction, &append.collection)?;
+                storage.merge_optimistic_writer(&target.transaction, &mut append.writer)?;
+            } else {
+                let mut state = storage.initialize_local_append(&target.transaction, constraints)?;
+                storage.local_append_collection(&mut state, &append.collection)?;
+                storage.finalize_local_append(state)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OptimisticAppend {
+    fn is_large(&self) -> bool {
+        self.collection.total_rows() >= self.target.storage.row_groups().row_group_size()
+    }
+}
+
+impl ChunkSink for OptimisticAppends {
+    fn push(&mut self, table: Table, chunk: DataChunk) -> Result<()> {
+        let append = self
+            .appends
+            .iter_mut()
+            .find(|append| append.target.table == table)
+            .ok_or_else(|| Error::internal("dbgen appended to an unknown table"))?;
+        append.collection.append(&chunk, &mut append.writer)
     }
 }
 
@@ -584,7 +727,7 @@ impl DataAppender {
         appender.string(o.opriority);
         appender.string(&o.clerk);
         appender.int32(i64::from(o.spriority));
-        appender.string(o.comment);
+        appender.string(self.ctx.text_pool.get(o.comment));
         appender.end_row(sink)?;
 
         let appender = &mut self.appenders.line;
@@ -604,7 +747,7 @@ impl DataAppender {
             appender.date(line.rdate);
             appender.string(line.shipinstruct);
             appender.string(line.shipmode);
-            appender.string(line.comment);
+            appender.string(self.ctx.text_pool.get(line.comment));
             appender.end_row(sink)?;
         }
         Ok(())
@@ -635,7 +778,7 @@ impl DataAppender {
         appender.string(&c.phone);
         appender.int64(c.acctbal);
         appender.string(c.mktsegment);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
@@ -651,7 +794,7 @@ impl DataAppender {
         appender.int32(p.size);
         appender.string(p.container);
         appender.int64(p.retailprice);
-        appender.string(p.comment);
+        appender.string(self.ctx.text_pool.get(p.comment));
         appender.end_row(sink)?;
 
         let appender = &mut self.appenders.psupp;
@@ -660,7 +803,7 @@ impl DataAppender {
             appender.int64(supplier.suppkey);
             appender.int64(supplier.qty);
             appender.int64(supplier.scost);
-            appender.string(supplier.comment);
+            appender.string(self.ctx.text_pool.get(supplier.comment));
             appender.end_row(sink)?;
         }
         Ok(())
@@ -673,7 +816,7 @@ impl DataAppender {
         appender.int32(c.code);
         appender.string(c.text);
         appender.int32(c.join);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
@@ -683,7 +826,7 @@ impl DataAppender {
         let appender = &mut self.appenders.region;
         appender.int32(c.code);
         appender.string(c.text);
-        appender.string(c.comment);
+        appender.string(self.ctx.text_pool.get(c.comment));
         appender.end_row(sink)
     }
 
@@ -722,40 +865,29 @@ impl DataAppender {
         Ok(())
     }
 
-    /// `AppendData`: generates every table, or part `current_step` of `children`
-    /// parts of each.
-    fn append_data(
+    /// `AppendTableData`: generates `table`, or part `step` of `children` parts of it.
+    fn append_table(
         &mut self,
-        children: usize,
-        current_step: Option<usize>,
+        table: Table,
+        (children, step): (usize, Option<usize>),
         sink: &mut dyn ChunkSink,
     ) -> Result<()> {
-        for table in GENERATED_TABLES {
-            let mut rowcnt = self.ctx.tdefs[table.index()].base;
-            if table.index() < Table::Nation.index() {
-                rowcnt *= self.ctx.scale_factor;
+        let rows = self.ctx.row_count(table);
+        match step {
+            Some(step) if children > 1 => {
+                let (offset, count) = part_of(rows, children, step);
+                skip(table, children, offset, &mut self.ctx);
+                self.gen_tbl(table, count, offset, sink)
             }
-            match current_step {
-                Some(step) if children > 1 => {
-                    let part_size = (rowcnt as f64 / children as f64).ceil() as i64;
-                    let part_offset = part_size * step as i64;
-                    let part_end = part_offset + part_size;
-                    let rows = if part_end > rowcnt {
-                        rowcnt - part_offset
-                    } else {
-                        part_size
-                    };
-                    skip(table, children, part_offset, &mut self.ctx);
-                    if rows > 0 {
-                        // Generate part of the table.
-                        self.gen_tbl(table, rows, part_offset, sink)?;
-                    }
-                }
-                // Generate the full table.
-                _ => self.gen_tbl(table, rowcnt, 0, sink)?,
-            }
+            _ => self.gen_tbl(table, rows, 0, sink),
         }
-        Ok(())
+    }
+
+    /// `AppendData`: generates every table, or part `step` of `children` parts of each.
+    fn append_data(&mut self, children: usize, step: Option<usize>, sink: &mut dyn ChunkSink) -> Result<()> {
+        GENERATED_TABLES
+            .into_iter()
+            .try_for_each(|table| self.append_table(table, (children, step), sink))
     }
 
     /// Hands the last rows of every table to `sink`.
@@ -765,6 +897,14 @@ impl DataAppender {
         }
         Ok(())
     }
+}
+
+/// `GetDBGenTableRange`: the first row and the number of rows of part `step` of `children`
+/// parts of a table with `rows` rows.
+fn part_of(rows: i64, children: usize, step: usize) -> (i64, i64) {
+    let part = rows.unsigned_abs().div_ceil(children as u64) as i64;
+    let offset = part * step as i64;
+    (offset, part.min(rows - offset).max(0))
 }
 
 /// `skip`: advances the streams of `table` past its first `step` rows.
@@ -786,22 +926,73 @@ fn skip(table: Table, children: usize, step: i64, ctx: &mut DbgenContext) {
     }
 }
 
-/// The parts of the tables threads generate per scale factor (`CHILDREN_PER_SCALE_FACTOR`).
-const CHILDREN_PER_SCALE_FACTOR: f64 = 20.0;
+/// A part of a table that a task generates (`DBGenWorkItem`).
+#[derive(Clone, Copy, Debug)]
+struct WorkItem {
+    table: Table,
+    children: usize,
+    step: usize,
+    /// About how many rows it adds to all tables.
+    output_rows: i64,
+}
+
+/// `InitializeParallelWorkItems`: the parts of all tables, the largest first and the parts of
+/// a table in order.
+fn work_items(ctx: &DbgenContext, flt_scale: f64) -> Vec<WorkItem> {
+    const CHILDREN_PER_SCALE_FACTOR: f64 = 20.0;
+    const ROWS_PER_CHILD: i64 = 2 * DEFAULT_ROW_GROUP_SIZE as i64;
+    let mut items = Vec::new();
+    for table in GENERATED_TABLES {
+        let rows = ctx.row_count(table);
+        let children = match table {
+            // DuckDB keeps the parts of these small tables, which the statistics depend on.
+            Table::Supp | Table::Cust if flt_scale < 1.0 => 1,
+            Table::Supp | Table::Cust => (CHILDREN_PER_SCALE_FACTOR * flt_scale) as usize,
+            _ => rows.unsigned_abs().div_ceil(ROWS_PER_CHILD.unsigned_abs()).max(1) as usize,
+        }
+        .min(MAX_CHILDREN);
+        let rows_per_row = match table {
+            Table::OrderLine => 5,
+            Table::PartPsupp => SUPP_PER_PART as i64 + 1,
+            _ => 1,
+        };
+        for step in 0..children {
+            let (_, count) = part_of(rows, children, step);
+            if count > 0 {
+                items.push(WorkItem {
+                    table,
+                    children,
+                    step,
+                    output_rows: count * rows_per_row,
+                });
+            }
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.output_rows));
+    items
+}
 
 /// `DBGenWrapper::LoadTPCHData`: generates the data of scale factor `flt_scale` into the
 /// tables (named with `suffix`) of `target`: all of it, or part `current_step` of
-/// `children` parts. Without explicit parts, `threads` threads generate parts of the
-/// tables and the parts are appended in order.
+/// `children` parts. Without explicit parts, tasks on the scheduler of `client` generate and
+/// store parts of the tables, and the parts are added to the transaction in order.
 pub(crate) fn load_tpch_data(
     target: &DbgenTarget,
     flt_scale: f64,
     suffix: &[u8],
     children: usize,
     current_step: Option<usize>,
-    threads: usize,
+    client: &FunctionClient,
 ) -> Result<()> {
-    if flt_scale == 0.0 {
+    if flt_scale.is_nan() {
+        return Err(Error::invalid_input("DBGen requires a valid scale factor."));
+    }
+    if flt_scale > 100_000.0 {
+        return Err(Error::invalid_input(
+            "DBGen does not support a scale factor exceeding 100000.",
+        ));
+    }
+    if flt_scale <= 0.0 {
         return Ok(());
     }
     let mut base_context = DbgenContext::default();
@@ -839,124 +1030,167 @@ pub(crate) fn load_tpch_data(
     base_context.tdefs[Table::Nation.index()].base = dists.nations.count() as i64;
     base_context.tdefs[Table::Region.index()].base = dists.regions.count() as i64;
 
-    let mut appends = TableAppends::new(target, suffix)?;
+    let tables = target_tables(target, suffix)?;
     let explicit_partial_generation = children > 1 && current_step.is_some();
-    if explicit_partial_generation || threads <= 1 {
+    let scheduler = client.scheduler().filter(|scheduler| scheduler.parallelism() > 1);
+    let Some(scheduler) = scheduler.filter(|_| !explicit_partial_generation) else {
         // The parallelism of explicit parts is managed outside of dbgen: only generate
         // the part asked for.
+        let mut appends = TableAppends::new(target, tables)?;
         let mut appender = DataAppender::new(base_context);
         let generated = appender
             .append_data(children, current_step, &mut appends)
             .and_then(|()| appender.flush(&mut appends));
-        appends.finish();
+        appends.finish()?;
         return generated;
-    }
-    // Twenty parts per scale factor by default.
-    let child_count = if flt_scale < 1.0 {
-        1
-    } else {
-        ((CHILDREN_PER_SCALE_FACTOR * flt_scale) as usize).min(MAX_CHILDREN)
     };
-    let generated = generate_parallel(&base_context, child_count, threads, &mut appends);
-    appends.finish();
-    generated
+    let items = work_items(&base_context, flt_scale);
+    let task_target = target.clone();
+    generate_in_order(
+        &*scheduler,
+        items.len(),
+        scheduler.parallelism(),
+        &|| client.interrupt_check(),
+        move |index| {
+            let WorkItem {
+                table,
+                children,
+                step,
+                ..
+            } = items[index];
+            let mut appends = OptimisticAppends::new(&task_target, &tables, table)?;
+            let mut appender = DataAppender::new(base_context.clone());
+            appender.append_table(table, (children, Some(step)), &mut appends)?;
+            appender.flush(&mut appends)?;
+            appends.prepare()?;
+            Ok(appends)
+        },
+        |appends: OptimisticAppends| appends.flush(target),
+    )
 }
 
-/// The progress of a parallel generation, shared by its threads.
-#[derive(Debug, Default)]
-struct ParallelState {
-    /// The number of parts appended (or `usize::MAX` once the generation stopped).
-    appended: Mutex<usize>,
-    progressed: Condvar,
-}
-
-impl ParallelState {
-    /// Waits until part `step` may be generated: at most `window` parts ahead of the
-    /// appends. `false` once the generation stopped.
-    fn wait_for_turn(&self, step: usize, window: usize) -> bool {
-        let mut appended = self.appended.lock().unwrap_or_else(PoisonError::into_inner);
-        while *appended != usize::MAX && step >= *appended + window {
-            appended = self
-                .progressed
-                .wait(appended)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *appended != usize::MAX
-    }
-
-    fn set_appended(&self, count: usize) {
-        *self.appended.lock().unwrap_or_else(PoisonError::into_inner) = count;
-        self.progressed.notify_all();
-    }
-}
-
-/// Generates the `child_count` parts of the tables on `threads` threads and appends
-/// them in order (DuckDB's batches of `ParallelTPCHAppendTask`s, whose appenders are
-/// flushed in step order).
-fn generate_parallel(
-    base_context: &DbgenContext,
-    child_count: usize,
-    threads: usize,
-    appends: &mut TableAppends,
+/// Generates `count` parts as tasks on `scheduler` and consumes them in order on the
+/// calling thread (DuckDB's `ParallelTPCHAppendTask`s on a `TaskExecutor`, whose appenders
+/// are flushed in step order). The generation starts no thread: the scheduler's workers run
+/// at most `parallelism` tasks at once, and the calling thread runs those the workers leave
+/// queued. Parts generated ahead of the consumed ones wait, at most `2 × parallelism` of them.
+fn generate_in_order<T: Send + 'static>(
+    scheduler: &dyn FunctionScheduler,
+    count: usize,
+    parallelism: usize,
+    interrupt_check: &dyn Fn() -> Result<()>,
+    generate: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+    mut consume: impl FnMut(T) -> Result<()>,
 ) -> Result<()> {
-    let threads = threads.min(child_count);
-    // Parts generated ahead of the appends wait in memory; this bounds them.
-    let window = threads * 2;
-    let next_step = AtomicUsize::new(0);
-    let state = ParallelState::default();
-    let (sender, receiver) = mpsc::channel::<(usize, Result<CollectedChunks>)>();
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let sender = sender.clone();
-            let (next_step, state) = (&next_step, &state);
-            scope.spawn(move || {
-                loop {
-                    let step = next_step.fetch_add(1, Ordering::Relaxed);
-                    if step >= child_count || !state.wait_for_turn(step, window) {
-                        break;
-                    }
-                    let mut appender = DataAppender::new(base_context.clone());
-                    let mut chunks = CollectedChunks::default();
-                    let generated = appender
-                        .append_data(child_count, Some(step), &mut chunks)
-                        .and_then(|()| appender.flush(&mut chunks))
-                        .map(|()| chunks);
-                    if sender.send((step, generated)).is_err() {
-                        break;
-                    }
-                }
-            });
+    let window = parallelism.clamp(1, count.max(1)) * 2;
+    let parallelism = parallelism.clamp(1, count.max(1));
+    let generate = Arc::new(generate);
+    // The parts generated and not consumed yet, by step.
+    let finished: Arc<Mutex<BTreeMap<usize, T>>> = Arc::default();
+    let mut tasks = scheduler.task_group();
+    let mut next_step = 0;
+    let mut consumed = 0;
+    while consumed < count {
+        interrupt_check()?;
+        while next_step < count && tasks.unfinished() < parallelism && next_step < consumed + window {
+            let (generate, finished, step) = (Arc::clone(&generate), Arc::clone(&finished), next_step);
+            tasks.schedule(Box::new(move || {
+                let part = generate(step)?;
+                finished
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(step, part);
+                Ok(())
+            }));
+            next_step += 1;
         }
-        drop(sender);
-        let appended = append_in_order(&receiver, child_count, &state, appends);
-        // Stop the threads still waiting for their turn.
-        state.set_appended(usize::MAX);
-        drop(receiver);
-        appended
-    })
-}
-
-/// Appends the parts the threads send, in step order.
-fn append_in_order(
-    receiver: &mpsc::Receiver<(usize, Result<CollectedChunks>)>,
-    child_count: usize,
-    state: &ParallelState,
-    appends: &mut TableAppends,
-) -> Result<()> {
-    let mut pending = BTreeMap::new();
-    let mut next = 0;
-    while next < child_count {
-        let Ok((step, generated)) = receiver.recv() else {
-            return Err(Error::internal("dbgen threads stopped early"));
-        };
-        pending.insert(step, generated?);
-        while let Some(part) = pending.remove(&next) {
-            for (table, chunk) in part.chunks {
-                appends.push(table, chunk)?;
-            }
-            next += 1;
-            state.set_appended(next);
+        tasks.work_until(&|| {
+            finished
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&consumed)
+        })?;
+        loop {
+            let part = finished
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&consumed);
+            let Some(part) = part else {
+                break;
+            };
+            consume(part)?;
+            consumed += 1;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashSet;
+
+    use roastedduck_execution::ClientEnv;
+
+    use super::*;
+
+    /// Parts come back in order, from at most `parallelism` threads, the calling thread
+    /// included: the generation starts no thread of its own.
+    #[test]
+    fn parts_are_generated_by_scheduler_tasks_and_consumed_in_order() {
+        let env = ClientEnv::standalone().unwrap();
+        env.scheduler.set_threads(4);
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let seen = Arc::clone(&threads);
+        let mut order = Vec::new();
+        generate_in_order(
+            &*env,
+            200,
+            env.parallelism(),
+            &|| Ok(()),
+            move |step| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                // Later parts finish first, so some wait for their turn.
+                std::thread::sleep(std::time::Duration::from_micros(((200 - step) % 7) as u64 * 50));
+                Ok(step)
+            },
+            |step| {
+                order.push(step);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(order, (0..200).collect::<Vec<_>>());
+        assert!(
+            threads.lock().unwrap().len() <= 4,
+            "{:?}",
+            threads.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_failed_part_stops_the_generation() {
+        let env = ClientEnv::standalone().unwrap();
+        env.scheduler.set_threads(2);
+        let mut consumed = 0;
+        let error = generate_in_order(
+            &*env,
+            50,
+            env.parallelism(),
+            &|| Ok(()),
+            |step| {
+                if step == 10 {
+                    return Err(Error::internal("part 10"));
+                }
+                Ok(step)
+            },
+            |_| {
+                consumed += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_message(), "part 10");
+        assert_eq!(consumed, 10);
+    }
 }

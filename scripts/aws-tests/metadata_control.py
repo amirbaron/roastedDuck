@@ -87,7 +87,7 @@ def main():
                 chain=",CHAIN 'instance'" if case in ['imds-explicit','imds-explicit-disabled'] else ''
                 sql="CREATE SECRET a(TYPE s3,PROVIDER credential_chain"+chain+")"
                 test="require aws\n\nrequire httpfs\n\nstatement "+('ok' if success else 'error')+'\n'+sql+('' if success else '\n----\nSecret Validation Failure')+'\n\n'
-                test+='query I\nSELECT count(*) FROM duckdb_secrets()\n----\n'+('1' if success else '0')+'\n'
+                test+='query I\nSELECT count(*) FROM duckdb_secrets() WHERE name=\'a\'\n----\n'+('1' if success else '0')+'\n'
                 if success and case not in ['ecs-expired','ecs-missing-expiry','ecs-invalid-expiry']:test+="\nquery I\nSELECT count(*) FROM duckdb_secrets(redact=false) WHERE secret_string LIKE '%key_id=fixture-access%' AND secret_string LIKE '%secret=fixture-secret%'\n----\n1\n"
                 if case in ['ecs-expired','ecs-missing-expiry','ecs-invalid-expiry']:test+="\nquery I\nSELECT count(*) FROM duckdb_secrets(redact=false) WHERE secret_string LIKE '%key_id=%'\n----\n0\n"
                 reference=directory/'reference';reference.mkdir();(reference/'control.test').write_text(test)

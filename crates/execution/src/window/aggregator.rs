@@ -5,22 +5,22 @@ use std::sync::Arc;
 
 use roastedduck_ast::WindowExcludeMode;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_function::aggregate::AggregateInput;
+use roastedduck_function::aggregate::{AggregateInput, WindowFrame};
 use roastedduck_function::{AggregateFunction, FunctionData, StatePtr};
 use roastedduck_types::{LogicalType, SelectionVector, Vector};
 
 use super::WindowExpression;
-use super::boundaries_state::{FrameBounds, WindowBound, WindowBounds};
+use super::boundaries_state::{WindowBound, WindowBounds};
 use super::shared_expressions::WindowSharedExpressions;
 
 /// The subframes a frame splits into for an `EXCLUDE` mode (DuckDB's `InitSubFrames`).
-pub(crate) fn init_subframes(exclude_mode: WindowExcludeMode) -> Vec<FrameBounds> {
+pub(crate) fn init_subframes(exclude_mode: WindowExcludeMode) -> Vec<WindowFrame> {
     let count = match exclude_mode {
         WindowExcludeMode::NoOther => 1,
         WindowExcludeMode::CurrentRow | WindowExcludeMode::Group => 2,
         WindowExcludeMode::Ties => 3,
     };
-    vec![FrameBounds::default(); count]
+    vec![WindowFrame::default(); count]
 }
 
 /// Splits each row's frame into subframes without the excluded rows and calls
@@ -33,8 +33,8 @@ pub(crate) fn evaluate_subframes(
     exclude_mode: WindowExcludeMode,
     count: usize,
     row_idx: usize,
-    frames: &mut [FrameBounds],
-    mut operation: impl FnMut(usize, &[FrameBounds]) -> Result<()>,
+    frames: &mut [WindowFrame],
+    mut operation: impl FnMut(usize, &[WindowFrame]) -> Result<()>,
 ) -> Result<()> {
     let begins = &bounds[WindowBound::FrameBegin];
     let ends = &bounds[WindowBound::FrameEnd];
@@ -44,7 +44,7 @@ pub(crate) fn evaluate_subframes(
         let cur_row = row_idx + i;
         let (frame_begin, frame_end) = (begins[i], ends[i]);
         if exclude_mode == WindowExcludeMode::NoOther {
-            frames[0] = FrameBounds::new(frame_begin, frame_end);
+            frames[0] = WindowFrame::new(frame_begin, frame_end);
         } else {
             // EXCLUDE CURRENT ROW drops the row, GROUP its peer group, TIES the peers but
             // not the row itself.
@@ -54,12 +54,12 @@ pub(crate) fn evaluate_subframes(
             } else {
                 peer_begins[i]
             };
-            frames[nframes] = FrameBounds::new(frame_begin, left_end.min(frame_end).max(frame_begin));
+            frames[nframes] = WindowFrame::new(frame_begin, left_end.min(frame_end).max(frame_begin));
             nframes += 1;
             if exclude_mode == WindowExcludeMode::Ties {
                 let begin = cur_row.max(frame_begin).min(frame_end);
                 let end = (cur_row + 1).min(frame_end).max(frame_begin);
-                frames[nframes] = FrameBounds::new(begin, end);
+                frames[nframes] = WindowFrame::new(begin, end);
                 nframes += 1;
             }
             let right_begin = if exclude_mode == WindowExcludeMode::CurrentRow {
@@ -67,7 +67,7 @@ pub(crate) fn evaluate_subframes(
             } else {
                 peer_ends[i]
             };
-            frames[nframes] = FrameBounds::new(right_begin.max(frame_begin).min(frame_end), frame_end);
+            frames[nframes] = WindowFrame::new(right_begin.max(frame_begin).min(frame_end), frame_end);
         }
         operation(i, frames)?;
     }
@@ -133,9 +133,7 @@ impl WindowAggregator {
 
     /// The input passed to every aggregate callback.
     pub(crate) fn input(&self) -> AggregateInput<'_> {
-        AggregateInput {
-            bind_data: self.bind_info.as_deref(),
-        }
+        AggregateInput::with_bind_data(self.bind_info.as_deref())
     }
 }
 

@@ -80,6 +80,10 @@ impl Expression {
                     && aggregate_functions_equal(&l.function, &r.function)
                     && option_equals(l.filter.as_ref(), r.filter.as_ref())
                     && list_equals(&l.children, &r.children)
+                    && l.children
+                        .iter()
+                        .zip(&r.children)
+                        .all(|(left, right)| left.return_type.equals_including_collation(&right.return_type))
                     && bind_data_equal(l.bind_info.as_ref(), r.bind_info.as_ref())
                     && order_modifiers_equal(l.order_bys.as_ref(), r.order_bys.as_ref())
             }
@@ -98,7 +102,11 @@ impl Expression {
                     && l.else_expr.equals(&r.else_expr)
             }
             (ExpressionKind::Cast(l), ExpressionKind::Cast(r)) => {
-                self.return_type == other.return_type && l.try_cast == r.try_cast && l.child.equals(&r.child)
+                self.return_type == other.return_type
+                    && l.try_cast == r.try_cast
+                    && l.materialization == r.materialization
+                    && l.default_cast == r.default_cast
+                    && l.child.equals(&r.child)
             }
             (ExpressionKind::ColumnRef(l), ExpressionKind::ColumnRef(r)) => l == r,
             (ExpressionKind::Comparison(l), ExpressionKind::Comparison(r)) => {

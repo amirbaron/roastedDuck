@@ -43,26 +43,7 @@ fn parse_explain_format(value: &Value) -> Result<ExplainFormat> {
         return Err(Error::invalid_input("Expected a string as argument to FORMAT"));
     }
     let text = value.as_str().unwrap_or_default();
-    let mut mapping: CiHashMap<ExplainFormat> = CiHashMap::new();
-    for (name, format) in [
-        ("default", ExplainFormat::Default),
-        ("text", ExplainFormat::Text),
-        ("json", ExplainFormat::Json),
-        ("html", ExplainFormat::Html),
-        ("graphviz", ExplainFormat::Graphviz),
-        ("yaml", ExplainFormat::Yaml),
-        ("mermaid", ExplainFormat::Mermaid),
-    ] {
-        mapping.insert(name.to_owned(), format);
-    }
-    if let Some(format) = mapping.get(text) {
-        return Ok(*format);
-    }
-    let options: Vec<&str> = mapping.iter().map(|(name, _)| name).collect();
-    Err(Error::invalid_input(roastedduck_common::byte_format!(
-        "\"{text}\" is not a valid FORMAT argument, valid options are: {}",
-        options.join(", ")
-    )))
+    ExplainFormat::from_print_format(text)
 }
 
 /// A `PragmaStatement` with the given name and constant string parameters.
@@ -169,12 +150,13 @@ impl<'a> Transformer<'a> {
         Ok(SqlStatementKind::Drop(Box::new(DropInfo {
             catalog_type: CatalogType::PreparedStatement,
             catalog: String::new().into(),
-            schema: String::new().into(),
+            schema: roastedduck_ast::SchemaKey::default(),
             name: name.clone(),
             if_not_found: OnEntryNotFound::ThrowException,
             cascade: false,
             allow_drop_internal: false,
             extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
         })))
     }
 
@@ -238,6 +220,7 @@ impl<'a> Transformer<'a> {
                         name,
                         scope: SetScope::Automatic,
                         value,
+                        from_pragma: true,
                     }));
                 }
             }
@@ -300,7 +283,7 @@ impl<'a> Transformer<'a> {
                         return Err(Error::internal("Value is not a constant"));
                     };
                     format_is_set = true;
-                    explain_format = parse_explain_format(&constant.value)?;
+                    explain_format = parse_explain_format(&constant.value()?)?;
                 }
             } else {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
@@ -313,6 +296,7 @@ impl<'a> Transformer<'a> {
             statement: Box::new(statement),
             explain_type,
             explain_format,
+            allow_unsupported_sql: false,
         }))
     }
 
@@ -388,7 +372,12 @@ impl<'a> Transformer<'a> {
                 } else {
                     Some(Box::new(expr))
                 };
-                Ok(SqlStatementKind::Set(SetStatement { name, scope, value }))
+                Ok(SqlStatementKind::Set(SetStatement {
+                    name,
+                    scope,
+                    value,
+                    from_pragma: false,
+                }))
             }
             VariableSetKind::Reset => {
                 if stmt.scope == VariableSetScope::Local {
@@ -398,6 +387,7 @@ impl<'a> Transformer<'a> {
                     name,
                     scope: to_set_scope(stmt.scope),
                     value: None,
+                    from_pragma: false,
                 }))
             }
             _ => Err(Error::not_implemented("Can only SET or RESET a variable")),
@@ -418,8 +408,12 @@ impl<'a> Transformer<'a> {
             .collect::<Result<_>>()?;
         let mut function = build::function(name, children);
         if let ParsedExpressionKind::Function(function) = &mut function.kind {
-            function.catalog = "system".into();
-            function.schema = "main".into();
+            let name = function.function_name().clone();
+            function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                "system",
+                &roastedduck_ast::SchemaKey::new("main"),
+                name,
+            );
         }
         Ok(SqlStatementKind::Call(CallStatement {
             function: Box::new(function),
@@ -438,6 +432,12 @@ impl<'a> Transformer<'a> {
             repository: stmt.repository.clone().unwrap_or_default(),
             version: stmt.version.clone().unwrap_or_default(),
             repo_is_alias: stmt.repo_is_alias,
+            alias: roastedduck_common::ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         })
     }
 
@@ -466,6 +466,8 @@ impl<'a> Transformer<'a> {
             options: OrderedMap::default(),
             on_conflict: transform_on_conflict(stmt.onconflict),
             parsed_options: parsed_options.into_ordered().into_iter().collect(),
+            parsed_path: None,
+            external_resource: None,
         })))
     }
 
@@ -498,6 +500,7 @@ impl<'a> Transformer<'a> {
             name: "schema".into(),
             scope: SetScope::Automatic,
             value: Some(Box::new(build::try_varchar_constant(&name)?)),
+            from_pragma: false,
         }))
     }
 

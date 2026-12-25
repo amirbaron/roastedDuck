@@ -2,18 +2,15 @@
 //! side, the NULL handling of their keys, and the evaluation of trailing conditions.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use roastedduck_ast::ExpressionType;
-use roastedduck_buffer::{BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
+use roastedduck_row::PinProperties;
 use roastedduck_row::sort::{
     ExternalBlockIteratorState, NullOrder, OrderModifiers, OrderType, Sort, SortColumn, SortConfig,
     SortGlobalSinkState, SortKeyType, SortLocalSinkState, SortSource, SortedRun,
-};
-use roastedduck_row::{
-    ChunkIterator, HeapKeepAlive, PinProperties, RowPtr, TupleDataCollection, TupleDataLayout, ValidityType,
 };
 use roastedduck_types::{DataChunk, LogicalType, ValidityMask, Vector};
 
@@ -53,7 +50,10 @@ pub(crate) fn is_strict_comparison(comparison: ExpressionType) -> Result<bool> {
 }
 
 /// Moves the range conditions in front of the others (`PhysicalRangeJoin` constructor).
-pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<JoinCondition> {
+pub(crate) fn reorder_range_conditions(
+    conditions: Vec<JoinCondition>,
+    filters: &mut [JoinFilter],
+) -> Vec<JoinCondition> {
     if conditions.len() <= 1 {
         return conditions;
     }
@@ -61,7 +61,8 @@ pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<Jo
     let mut slots: Vec<Option<JoinCondition>> = (0..count).map(|_| None).collect();
     let mut range_position = 0;
     let mut other_position = count;
-    for condition in conditions {
+    let mut positions = vec![0; count];
+    for (index, condition) in conditions.into_iter().enumerate() {
         if matches!(
             condition.comparison,
             ExpressionType::CompareLessthan
@@ -69,12 +70,19 @@ pub(crate) fn reorder_range_conditions(conditions: Vec<JoinCondition>) -> Vec<Jo
                 | ExpressionType::CompareGreaterthan
                 | ExpressionType::CompareGreaterthanorequalto
         ) {
+            positions[index] = range_position;
             slots[range_position] = Some(condition);
             range_position += 1;
         } else {
             other_position -= 1;
+            positions[index] = other_position;
             slots[other_position] = Some(condition);
         }
+    }
+    // A filter's key is positional in the evaluated right-hand chunk.
+    // Carry its index along with the condition it was bound against.
+    for filter in filters {
+        filter.condition = positions[filter.condition];
     }
     slots.into_iter().flatten().collect()
 }
@@ -88,7 +96,15 @@ fn merge_nulls(keys: &DataChunk, conditions: &[JoinCondition]) -> (Vector, usize
     let mut nulls = 0;
     let mut merged = false;
     for (index, column) in keys.columns().iter().enumerate() {
-        if index > 0 && conditions[index].comparison == ExpressionType::CompareDistinctFrom {
+        // Both DISTINCT comparisons have a defined result on NULLs.
+        // Leave them to the pairwise comparison instead of excluding
+        // their rows from the primary range search.
+        if index > 0
+            && matches!(
+                conditions[index].comparison,
+                ExpressionType::CompareDistinctFrom | ExpressionType::CompareNotDistinctFrom
+            )
+        {
             continue;
         }
         if column.validity().is_all_valid() {
@@ -220,6 +236,7 @@ impl SortedTable {
             threads,
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         };
         let sink = sort.global_sink_state(config);
@@ -446,99 +463,6 @@ pub(crate) fn slice_sorted_payload(
     })
 }
 
-/// Rows with random access by position, kept pinned (the positional join's buffered
-/// right side).
-#[derive(Debug)]
-pub struct MaterializedRows {
-    payload_types: Vec<LogicalType>,
-    payload: TupleDataCollection,
-    rows: Vec<RowPtr>,
-    keep_alive: HeapKeepAlive,
-}
-
-impl MaterializedRows {
-    /// Materializes columns `payload_columns` of `chunks`.
-    pub(crate) fn materialize(
-        buffer_manager: &BufferManager,
-        chunks: &[DataChunk],
-        payload_columns: &[usize],
-        payload_types: Vec<LogicalType>,
-    ) -> Result<Self> {
-        let layout_types = if payload_types.is_empty() {
-            vec![LogicalType::BOOLEAN]
-        } else {
-            payload_types.clone()
-        };
-        let layout = Arc::new(TupleDataLayout::new(layout_types, ValidityType::CanHaveNull)?);
-        let mut payload = TupleDataCollection::new(buffer_manager.clone(), layout, MemoryTag::OrderBy)?;
-        let mut append = payload.initialize_append(PinProperties::KeepEverythingPinned);
-        let mut total = 0;
-        for chunk in chunks {
-            let count = chunk.len();
-            let columns: Vec<Vector> = if payload_types.is_empty() {
-                vec![Vector::flat(LogicalType::BOOLEAN, count)]
-            } else {
-                payload_columns
-                    .iter()
-                    .map(|&column| chunk.column(column).clone())
-                    .collect()
-            };
-            payload.append(&mut append, &DataChunk::new(columns, count))?;
-            total += count;
-        }
-        payload.finalize_pin_state(&mut append.pin_state);
-        let mut rows = Vec::with_capacity(total);
-        if total > 0 {
-            let mut iterator = ChunkIterator::new(&payload, PinProperties::AlreadyPinned, false)?;
-            loop {
-                rows.extend_from_slice(iterator.row_locations());
-                if !iterator.next_chunk()? {
-                    break;
-                }
-            }
-        }
-        let keep_alive = payload.heap_keep_alive();
-        Ok(Self {
-            payload_types,
-            payload,
-            rows,
-            keep_alive,
-        })
-    }
-
-    /// Number of rows.
-    pub(crate) fn count(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Gathers the payload of rows `indices` into `result`.
-    pub(crate) fn gather(&self, indices: &[u32], result: &mut DataChunk) -> Result<()> {
-        let count = indices.len();
-        let mut columns: Vec<Vector> = self
-            .payload_types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), count.max(1)))
-            .collect();
-        let column_ids: Vec<usize> = (0..self.payload_types.len()).collect();
-        if count > 0 && !columns.is_empty() {
-            // SAFETY: every row of the payload stays pinned while `self` lives.
-            unsafe {
-                self.payload.gather(
-                    &self.rows,
-                    Some(indices),
-                    count,
-                    &column_ids,
-                    &mut columns,
-                    None,
-                    Some(&self.keep_alive),
-                )?;
-            }
-        }
-        result.set_columns(columns, count);
-        Ok(())
-    }
-}
-
 /// Keeps the rows of `sel` (or all `count` rows) where `left <comparison> right`
 /// holds (`PhysicalRangeJoin::SelectJoinTail`).
 pub(crate) fn select_join_tail(
@@ -552,4 +476,35 @@ pub(crate) fn select_join_tail(
     Ok((0..count as u32)
         .filter(|&row| values.get(row as usize) == Some(true))
         .collect())
+}
+
+/// Filter the pairs left by the range comparisons. Selection entries are
+/// positions in the original candidate batch, including after a preceding
+/// comparison discarded some pairs. The merge join's left payload still
+/// needs its match selection, while `IEJoin` already gathered both sides.
+pub(crate) fn filter_candidate_pairs(
+    predicate: &mut ExpressionExecutor,
+    left: &DataChunk,
+    left_rows: Option<&[u32]>,
+    right: &DataChunk,
+    candidates: &mut Vec<u32>,
+) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut columns = if let Some(rows) = left_rows {
+        let selected: Vec<u32> = candidates.iter().map(|&idx| rows[idx as usize]).collect();
+        super::slice_columns(left, &selected)
+    } else {
+        super::slice_columns(left, candidates)
+    };
+    columns.extend(super::slice_columns(right, candidates));
+    let pairs = DataChunk::new(columns, candidates.len());
+    let mut matches = Vec::new();
+    predicate.select(&pairs, &mut matches)?;
+    for index in &mut matches {
+        *index = candidates[*index as usize];
+    }
+    *candidates = matches;
+    Ok(())
 }

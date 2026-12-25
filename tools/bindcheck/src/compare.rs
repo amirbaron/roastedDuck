@@ -47,6 +47,7 @@ pub fn run_roastedduck(sql: &str, json: &str) -> RustOutcome {
             query: sql.into(),
             named_param_map: CaseInsensitiveMap::default(),
             kind: SqlStatementKind::Select(statements.remove(0)),
+            depth: roastedduck_ast::StatementDepth::default(),
         })
     };
     let connect = || -> Result<roastedduck::Connection, String> {

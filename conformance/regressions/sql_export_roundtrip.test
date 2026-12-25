@@ -1,0 +1,78 @@
+# A named date_part STRUCT retains both fields and its calendar in a
+# binary plan. Replay its SQL with the same setting and public source.
+require icu
+
+statement ok
+SET TimeZone='America/New_York'
+
+statement ok
+CREATE TABLE instants AS SELECT '2024-01-01 02:03:04+00'::TIMESTAMPTZ AS ts, 2 AS n
+
+statement ok
+CREATE SECURE VIEW view_dates AS SELECT * FROM instants WHERE n>1
+
+statement ok
+SET debug_verify_serializer=true
+
+statement ok
+SET debug_verify_statement='explain_sql_strict'
+
+query IT
+SELECT date_part(['year','hour'], ts).year, CAST(date_part(['year','hour'], ts).hour AS VARCHAR)
+FROM view_dates WHERE n=2
+----
+2023	21
+
+query II
+SELECT date_part(['year','day'], ts::TIMESTAMP).year, date_part(['year','day'], ts::TIMESTAMP).day
+FROM view_dates WHERE n=2
+----
+2023	31
+
+statement ok
+SET pivot_filter_threshold=0
+
+query III
+FROM (VALUES ('a', 3), ('b', NULL)) t(k,v) PIVOT (count(v) FOR k IN ('a','b','c'))
+----
+1	0	0
+
+statement ok
+RESET debug_verify_statement
+
+query T
+SELECT map_from_entries([('a',1),('b',2),('d',3),('c',4)])
+----
+{a=1, b=2, d=3, c=4}
+
+statement error
+SELECT map_from_entries([('a',1),('b',2),('d',3),('a',4)])
+----
+Map keys must be unique
+
+statement error
+SELECT map_from_entries([('a',1),('a',2),('c',3)])
+----
+Map keys must be unique
+
+statement error
+SELECT map_from_entries([('a',1),('b',2),(NULL,3)])
+----
+Map keys can not be NULL
+
+# Equal prefixes require the full key, and duplicates keep input order.
+query III
+WITH t AS (
+  SELECT list('shared-prefix-' || (i%2)::VARCHAR ORDER BY i) AS v
+  FROM range(5000) t(i)
+)
+SELECT list_grade_up(v)[2500], list_grade_up(v)[2501], list_sort(v)[2501] = 'shared-prefix-1'
+FROM t
+----
+4999	2	true
+
+query II
+WITH t AS (SELECT list(i ORDER BY i DESC) AS v FROM range(5000) t(i))
+SELECT list_sort(v)[1], list_sort(v, 'DESC')[1] FROM t
+----
+0	4999

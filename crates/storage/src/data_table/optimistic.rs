@@ -43,12 +43,13 @@ impl OptimisticCollection {
     }
 
     /// Publishes the appended rows (`FinalizeAppend`); further appends start a new one.
-    pub fn finalize(&mut self) {
+    pub fn finalize(&mut self) -> Result<()> {
         if let Some(mut append) = self.append.take() {
             self.row_groups
                 .collection()
-                .finalize_append(self.transaction, &mut append);
+                .finalize_append(self.transaction, &mut append)?;
         }
+        Ok(())
     }
 
     /// Rows in the collection (finalized appends only).
@@ -70,8 +71,7 @@ impl OptimisticCollection {
     /// (the merge of `CollectionMerger::Flush`).
     pub fn append_collection(&mut self, other: &Self, writer: &mut OptimisticDataWriter) -> Result<()> {
         other.scan(|chunk| self.append(chunk, writer))?;
-        self.finalize();
-        Ok(())
+        self.finalize()
     }
 
     /// Calls `f` with the rows in chunks, in order (`Chunks`).
@@ -96,20 +96,40 @@ impl OptimisticCollection {
     }
 }
 
+/// Which row groups of a collection share partially filled blocks
+/// (`OptimisticWritePartialManagers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialBlocks {
+    /// Every column has blocks of its own.
+    PerColumn,
+    /// All columns use the writer's.
+    Shared,
+}
+
 impl DataTable {
     /// An empty thread-local collection for a parallel insert into this table
     /// (`OptimisticDataWriter::CreateCollection`).
     pub fn create_optimistic_collection(
         self: &Arc<Self>,
         transaction: &Transaction,
+        blocks: PartialBlocks,
     ) -> Result<OptimisticCollection> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        let collection = RowGroupCollection::new(Arc::clone(self.io()), self.types(), MAX_ROW_ID);
+        let collection = Arc::new(RowGroupCollection::new(
+            Arc::clone(self.io()),
+            self.types(),
+            MAX_ROW_ID,
+        ));
         Ok(OptimisticCollection {
-            row_groups: OptimisticWriteCollection::per_column(Arc::new(collection), storage.append_blocks()),
+            row_groups: match blocks {
+                PartialBlocks::PerColumn => {
+                    OptimisticWriteCollection::per_column(collection, storage.append_blocks())
+                }
+                PartialBlocks::Shared => OptimisticWriteCollection::new(collection),
+            },
             append: None,
-            transaction: transaction.data(),
+            transaction: transaction.snapshot(self.database()),
         })
     }
 
@@ -145,8 +165,7 @@ impl DataTable {
     }
 
     /// Moves the row groups of a finalized thread-local collection to the end of the
-    /// transaction-local storage (`LocalStorage::LocalMerge`). The table must have no
-    /// indexes: parallel inserts are only planned for tables without them.
+    /// transaction-local storage (`LocalStorage::LocalMerge`).
     pub fn local_merge(
         self: &Arc<Self>,
         transaction: &Transaction,
@@ -154,16 +173,17 @@ impl DataTable {
     ) -> Result<()> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        storage.local_merge(&collection.row_groups)
+        storage.local_merge(transaction.snapshot(self.database()), &collection.row_groups)
     }
 
-    /// Appends the rows of a thread-local collection through a local append, for
-    /// collections smaller than a row group (`PhysicalInsert::Combine`).
+    /// Appends the rows of a thread-local collection, whose constraints were verified when
+    /// the thread appended them, through a local append, for collections smaller than a row
+    /// group (`PhysicalInsert::Combine`).
     pub fn local_append_collection(
         &self,
         state: &mut LocalAppendState,
         collection: &OptimisticCollection,
     ) -> Result<()> {
-        collection.scan(|chunk| self.local_append(state, chunk))
+        collection.scan(|chunk| self.local_append_internal(state, chunk, false))
     }
 }

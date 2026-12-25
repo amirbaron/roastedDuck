@@ -1,0 +1,62 @@
+# name: conformance/regressions/csv_input_boundaries.test
+# description: Keep input rows, rejected data, skip counts and UTF-16 code points at their original boundaries.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT CASE WHEN i%2048=2047 THEN NULL ELSE 'data' END AS a FROM range(4099) t(i))
+TO '{TEST_DIR}/one.csv' (HEADER false);
+
+query III
+SELECT count(*),count(a),countif(a IS NULL) FROM read_csv('{TEST_DIR}/one.csv',
+columns={'a':'VARCHAR'},header=false,nullstr=['','','','NA','']);
+----
+4099	4097	2
+
+query II
+SELECT typeof(SkipRows),SkipRows FROM sniff_csv('{TEST_DIR}/one.csv', skip=4294967345);
+----
+UBIGINT	4294967345
+
+statement ok
+COPY (SELECT from_hex('fffe760061006c00750065000a003dd800de3dd800de780079007a003dd800de0a00'))
+TO '{TEST_DIR}/pair.csv' (FORMAT BLOB);
+
+loop bs 23 29
+
+query I
+SELECT value FROM read_csv('{TEST_DIR}/pair.csv', encoding='utf-16',buffer_size={bs});
+----
+😀😀xyz😀
+
+endloop
+
+statement ok
+COPY (SELECT from_hex('fffe31000a003dd800')) TO '{TEST_DIR}/truncated.csv' (FORMAT BLOB);
+
+statement error
+SELECT * FROM read_csv('{TEST_DIR}/truncated.csv', encoding='utf-16',header=false);
+----
+File is not utf-16 encoded
+
+statement ok
+COPY (SELECT '42' UNION ALL SELECT 'bad') TO '{TEST_DIR}/bad.csv' (HEADER false);
+
+query I
+SELECT * FROM read_csv('{TEST_DIR}/bad.csv', columns={'i':'INTEGER'}, store_rejects=true,
+rejects_scan='a_b', rejects_table='c', auto_detect=false);
+----
+42
+
+query I
+SELECT * FROM read_csv('{TEST_DIR}/bad.csv', columns={'i':'INTEGER'}, store_rejects=true,
+rejects_scan='a', rejects_table='b_c', auto_detect=false);
+----
+42
+
+query II
+SELECT (SELECT count(*) FROM c),(SELECT count(*) FROM b_c);
+----
+1	1

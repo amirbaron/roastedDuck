@@ -7,6 +7,11 @@
 //! pipeline completes, while the scheduler's workers help. A [`QueryExecution`] lets the
 //! caller drive that work one task at a time (pending query results).
 
+mod preferred_order;
+mod recursive;
+mod runtime_filters;
+pub(crate) use recursive::RecursiveExecution;
+
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -22,38 +27,75 @@ use super::pipeline_executor::{
     PARTIAL_CHUNK_COUNT, PipelineExecuteResult, PipelineExecutor, PipelineStates,
 };
 use super::task_scheduler::{ProducerToken, Task, TaskExecutionMode, TaskExecutionResult};
-use crate::operator::{OperatorPartitionInfo, PhysicalRef, SinkFinalize, SinkState};
+use crate::operator::{FinalizeTaskResult, OperatorPartitionInfo, PhysicalRef, SinkFinalize, SinkState};
 use crate::{CardinalityEstimates, ClientEnv, ExecutionContext, QueryClient, QueryProfiler};
 
 /// Settings of one query run.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent client flags, as in DuckDB's ClientConfig"
+)]
 pub struct QueryOptions {
+    /// Verify the progress sampled during this execution.
+    pub progress_verification: Option<super::ProgressVerification>,
     /// Records every operator's rows and time (`EXPLAIN ANALYZE`).
     pub profiler: Option<Arc<QueryProfiler>>,
     /// The `preserve_insertion_order` setting.
     pub preserve_insertion_order: bool,
+    /// `debug_enable_caching_operators`: filters and joins combine chunks of a few rows.
+    pub combine_small_chunks: bool,
     /// The client's interrupt flag (DuckDB's `ClientContext::interrupted`): once set, the
     /// query's tasks fail with `INTERRUPT Error: Interrupted!`.
     pub client_interrupted: Option<Arc<AtomicBool>>,
     /// The planner's estimated cardinality of the plan's operators, which weighs the
     /// pipelines' progress.
     pub estimates: CardinalityEstimates,
+    /// Optional operator budget used to choose between storing a shared
+    /// relation and streaming its chunks through multiple consumers.
+    pub operator_memory_limit: Option<u64>,
     /// Whether the plan's root is a streaming result collector, whose sink blocks until
     /// the client fetches (`HasStreamingResultCollector`).
     pub streaming_result: bool,
     /// The `debug_force_external` setting (`ClientConfig::force_external`).
     pub force_external: bool,
+    /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`).
+    pub verify_parallelism: bool,
+    /// `debug_force_fetch_row`: table scans fetch every row on its own
+    /// (`TableScanOptions::force_fetch_row`).
+    pub force_fetch_row: bool,
+    /// The stack the plan's measure asks for: every task of the query, on whichever thread
+    /// runs it, has at least that much (`task_scheduler::on_task_stack`).
+    pub stack: usize,
+    /// When the query runs out of time (`max_execution_time`, DuckDB's
+    /// `ClientContext::query_deadline`): its tasks then fail with
+    /// `INTERRUPT Error: Query exceeded maximum execution time`.
+    pub deadline: Option<std::time::Instant>,
+    /// `debug_verify_vector`: with `dictionary_expression`, the query's expressions turn
+    /// their flat results into dictionary vectors (`ExpressionExecutor::Verify`).
+    pub debug_verify_vector: crate::operators::DebugVectorVerification,
+    /// Session casts for expression verification through VARIANT.
+    pub verification_casts: Option<Arc<roastedduck_function::cast::CastFunctionSet>>,
 }
 
 impl Default for QueryOptions {
     fn default() -> Self {
         Self {
+            progress_verification: None,
             profiler: None,
             preserve_insertion_order: true,
+            combine_small_chunks: true,
             client_interrupted: None,
             estimates: CardinalityEstimates::default(),
+            operator_memory_limit: None,
             streaming_result: false,
+            stack: 0,
             force_external: false,
+            verify_parallelism: false,
+            force_fetch_row: false,
+            deadline: None,
+            debug_verify_vector: crate::operators::DebugVectorVerification::None,
+            verification_casts: None,
         }
     }
 }
@@ -112,6 +154,7 @@ struct BlockedTasks {
 /// are scheduled, and [`QueryExecution::execute_task`] works on the query's tasks on the
 /// calling thread while the scheduler's workers help. Dropping it cancels the query.
 pub struct QueryExecution {
+    progress_verification: Option<super::ProgressVerification>,
     root: PhysicalRef,
     shared: Arc<ExecutorShared>,
     /// The task the calling thread works on (`Executor::task`). Only accessed through
@@ -125,24 +168,53 @@ impl QueryExecution {
     /// Builds the pipelines of the plan rooted at `root` (a sink, e.g. a result collector)
     /// and schedules the events whose dependencies are met (`Executor::Initialize`).
     pub fn new(root: PhysicalRef, env: Arc<ClientEnv>, options: &QueryOptions) -> Result<Self> {
-        let graph = PipelineBuilder::build(&root, options.preserve_insertion_order)?;
-        let producer = env.scheduler.create_producer();
+        Self::new_epoch(root, env, options, None)
+    }
+
+    fn new_epoch(
+        root: PhysicalRef,
+        env: Arc<ClientEnv>,
+        options: &QueryOptions,
+        recursive: Option<&mut RecursiveExecution>,
+    ) -> Result<Self> {
+        let operator_limit = options
+            .operator_memory_limit
+            .unwrap_or_else(|| env.buffer_manager.query_max_memory());
+        let graph = PipelineBuilder::build(
+            &root,
+            options.preserve_insertion_order,
+            &options.estimates,
+            operator_limit,
+            recursive.is_none().then(|| env.threads()),
+        )?;
+        let producer = env.scheduler.create_producer(options.stack);
         let opener = roastedduck_function::file_system::opener();
         let client = Arc::new(QueryClient {
             force_external: options.force_external,
+            verify_parallelism: options.verify_parallelism,
+            force_fetch_row: options.force_fetch_row,
+            combine_small_chunks: options.combine_small_chunks,
+            preserve_insertion_order: options.preserve_insertion_order,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
+            deadline: options.deadline,
+            debug_verify_vector: options.debug_verify_vector,
+            verification_casts: options.verification_casts.clone(),
         });
+        let mut states = OperatorStates::default();
+        let epoch = recursive.map(|recursive| recursive.prepare(&graph, &mut states, env.threads()));
         let shared = Arc::new(ExecutorShared {
+            epoch,
             env,
             client,
             profiler: options.profiler.clone(),
+            metrics: roastedduck_common::profiling::active_metrics(),
             opener,
             client_interrupted: options.client_interrupted.clone(),
             producer,
             pipelines: graph.pipelines.clone(),
             interrupted: Arc::default(),
-            states: Mutex::default(),
+            states: Mutex::new(states),
             error: Mutex::new(None),
             completed_pipelines: AtomicUsize::new(0),
             total_pipelines: AtomicUsize::new(0),
@@ -153,8 +225,15 @@ impl QueryExecution {
             blocked: Mutex::default(),
             streaming_result: options.streaming_result,
         });
+        super::cte_delivery::log_consumers(&shared.context(0), &graph.pipelines)?;
+        if options.progress_verification.is_some() {
+            for pipeline in &graph.pipelines {
+                pipeline.enable_progress_trace();
+            }
+        }
         shared.schedule(&graph);
         Ok(Self {
+            progress_verification: options.progress_verification.clone(),
             root,
             shared,
             current: Mutex::new(None),
@@ -167,17 +246,49 @@ impl QueryExecution {
         self.current.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Works on one task of the query for a while (`Executor::ExecuteTask`). A failure of
-    /// any of the query's tasks cancels the others and is returned.
-    pub fn execute_task(&mut self) -> Result<ExecutionStep> {
-        if self.done {
+    /// Check for completion, including tasks finished on workers. Polling
+    /// runs no task and leaves collection and commit to the caller.
+    pub fn poll(&mut self) -> Result<ExecutionStep> {
+        if self.check_completion()? {
             return Ok(ExecutionStep::Finished);
+        }
+        Ok(self.idle_state())
+    }
+
+    fn idle_state(&self) -> ExecutionStep {
+        let blocked = lock(&self.shared.blocked);
+        if blocked.tasks.is_empty() {
+            ExecutionStep::NoTasksAvailable
+        } else if self.shared.result_collector_is_blocked(&blocked) {
+            ExecutionStep::ResultReady
+        } else {
+            ExecutionStep::Blocked
+        }
+    }
+
+    fn check_completion(&mut self) -> Result<bool> {
+        if self.done {
+            return Ok(true);
         }
         if let Some(error) = self.shared.take_error() {
             return Err(self.fail(error));
         }
         if self.shared.is_complete() {
+            if let Some(verification) = self.progress_verification.take()
+                && let Err(error) = verification.verify(&self.shared.pipelines, &self.shared.client)
+            {
+                return Err(self.fail(error));
+            }
             self.done = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Works on one task of the query for a while (`Executor::ExecuteTask`). A failure of
+    /// any of the query's tasks cancels the others and is returned.
+    pub fn execute_task(&mut self) -> Result<ExecutionStep> {
+        if self.check_completion()? {
             return Ok(ExecutionStep::Finished);
         }
         let shared = Arc::clone(&self.shared);
@@ -189,17 +300,11 @@ impl QueryExecution {
             if let Some(error) = self.shared.take_error() {
                 return Err(self.fail(error));
             }
-            // No task to run: the others run elsewhere or are blocked.
-            let blocked = lock(&self.shared.blocked);
-            if blocked.tasks.is_empty() {
-                return Ok(ExecutionStep::NoTasksAvailable);
-            }
-            if self.shared.result_collector_is_blocked(&blocked) {
-                return Ok(ExecutionStep::ResultReady);
-            }
-            return Ok(ExecutionStep::Blocked);
+            return Ok(self.idle_state());
         };
-        match task.execute(TaskExecutionMode::ProcessPartial) {
+        let stack = shared.producer.stack();
+        match super::task_scheduler::on_task_stack(stack, || task.execute(TaskExecutionMode::ProcessPartial))
+        {
             TaskExecutionResult::NotFinished => {}
             TaskExecutionResult::Blocked => {
                 if let Some(task) = current.take() {
@@ -219,15 +324,18 @@ impl QueryExecution {
     /// (`Executor::WaitForTask`).
     pub fn wait_for_blocked_task(&self) {
         let shared = &self.shared;
+        let begin = shared.profiler.as_ref().map(|_| std::time::Instant::now());
         {
             let blocked = lock(&shared.blocked);
             if blocked.tasks.is_empty() || shared.result_collector_is_blocked(&blocked) {
+                shared.add_blocked_time(begin);
                 return;
             }
         }
         shared
             .producer
             .wait_timeout(|| shared.is_complete() || shared.is_cancelled(), WAIT_TIME);
+        shared.add_blocked_time(begin);
     }
 
     /// Whether every pipeline completed or a task failed (`Executor::ExecutionIsFinished`).
@@ -239,6 +347,7 @@ impl QueryExecution {
     /// has a chunk to read, or the query completed or failed.
     pub fn wait_for_task(&self) {
         let shared = &self.shared;
+        let begin = shared.profiler.as_ref().map(|_| std::time::Instant::now());
         let generation = shared.wake_generation.load(Ordering::Acquire);
         shared.producer.wait(|| {
             shared.is_complete()
@@ -249,10 +358,15 @@ impl QueryExecution {
                 // producer can wake us again until the client consumes a chunk.
                 || !lock(&shared.blocked).tasks.is_empty()
         });
+        shared.add_blocked_time(begin);
     }
 
     /// Runs the query to completion and returns the root's finalized sink state.
-    pub fn finish(mut self) -> Result<SinkState> {
+    pub fn finish(self) -> Result<SinkState> {
+        self.finish_epoch(None)
+    }
+
+    fn finish_epoch(mut self, recursive: Option<&mut RecursiveExecution>) -> Result<SinkState> {
         loop {
             match self.execute_task()? {
                 ExecutionStep::Finished => break,
@@ -267,7 +381,11 @@ impl QueryExecution {
             }
         }
         self.shared.cancel_tasks();
-        self.shared.take_finalized_sink(&self.root)
+        let result = self.shared.take_finalized_sink(&self.root)?;
+        if let (Some(cache), Some(epoch)) = (recursive, &self.shared.epoch) {
+            cache.finish(epoch, &mut lock(&self.shared.states));
+        }
+        Ok(result)
     }
 
     /// Runs `f` on the global state of the root sink once its pipeline is initialized: a
@@ -291,10 +409,9 @@ impl QueryExecution {
         }
         let mut progress = ProgressData {
             done: 0.0,
-            // C++ also counts the root pull pipeline whose source is the result
-            // collector. It stays uninitialized until the push pipelines finish.
-            // Rust fetches that sink directly, so account for it without a task.
-            total: self.shared.client.estimates.get(&self.root).clamp(1, 1 << 48) as f64,
+            // DuckDB 2.0.1 excludes the result collector's non-executing
+            // pull pipeline. Only the push pipelines below contribute.
+            total: 0.0,
         };
         for pipeline in &self.shared.pipelines {
             let cardinality = self
@@ -304,7 +421,8 @@ impl QueryExecution {
                 .get(&pipeline.source)
                 .clamp(1, 1 << 48) as f64;
             if let Some(state) = pipeline.source_state() {
-                let done = pipeline.source.as_source()?.progress(state.as_ref()).ok()??;
+                let source = pipeline.source_progress(&state, &self.shared.client).ok()??;
+                let done = pipeline.sink.sink_progress(source)?;
                 progress.done += done.clamp(0.0, 1.0) * cardinality;
             }
             progress.total += cardinality;
@@ -353,6 +471,15 @@ impl Drop for QueryExecution {
 pub struct Executor;
 
 impl Executor {
+    pub(crate) fn execute_recursive(
+        root: PhysicalRef,
+        env: Arc<ClientEnv>,
+        options: &QueryOptions,
+        recursive: &mut RecursiveExecution,
+    ) -> Result<SinkState> {
+        QueryExecution::new_epoch(root, env, options, Some(recursive))?.finish_epoch(Some(recursive))
+    }
+
     /// Runs the plan rooted at `root` (a sink, e.g. a result collector) to completion and
     /// returns the root's finalized sink state.
     pub fn execute(root: &PhysicalRef, env: Arc<ClientEnv>) -> Result<SinkState> {
@@ -418,10 +545,13 @@ impl OperatorStates {
 
 /// The state of a running query shared by its events and tasks.
 pub(crate) struct ExecutorShared {
+    epoch: Option<recursive::Epoch>,
     env: Arc<ClientEnv>,
     /// The client's settings, logger and the plan's estimated cardinalities.
     client: Arc<QueryClient>,
     profiler: Option<Arc<QueryProfiler>>,
+    /// The metrics of the query the threads record into while they work on it.
+    metrics: Option<Arc<roastedduck_common::profiling::QueryMetrics>>,
     /// The client's interrupt flag, if the client can interrupt the query.
     client_interrupted: Option<Arc<AtomicBool>>,
     /// The connection's function state the query runs with: worker threads see it as
@@ -479,6 +609,13 @@ impl ExecutorShared {
         &self.producer
     }
 
+    /// Whether the thread that started the query does nothing else until it is complete (an
+    /// iteration of a recursive CTE): it and the workers on its tasks look for the next one as
+    /// soon as they are done with one.
+    pub fn runs_to_completion(&self) -> bool {
+        self.epoch.is_some()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
     }
@@ -526,6 +663,14 @@ impl ExecutorShared {
     /// The query's first error, if one was pushed (taken, so it is reported once).
     fn take_error(&self) -> Option<Error> {
         lock(&self.error).take()
+    }
+
+    /// Records that the query thread waited since `begin` (set when the query is
+    /// profiled) for one of the query's tasks (`Executor::WaitForTask`).
+    fn add_blocked_time(&self, begin: Option<std::time::Instant>) {
+        if let (Some(profiler), Some(begin)) = (&self.profiler, begin) {
+            profiler.add_blocked_time(begin.elapsed());
+        }
     }
 
     /// Creates the event graph and schedules the events without dependencies
@@ -595,12 +740,8 @@ impl ExecutorShared {
         if !self.streaming_result {
             return false;
         }
-        // The result collector is always in the last pipeline.
-        if self.completed_pipelines.load(Ordering::Acquire) + 1
-            != self.total_pipelines.load(Ordering::Acquire)
-        {
-            return false;
-        }
+        // A producer can still be running when its buffered consumer is
+        // blocked on the result collector. Identify that sink directly.
         blocked.tasks.values().any(|task| task.task_blocked_on_result())
     }
 
@@ -638,7 +779,14 @@ impl ExecutorShared {
     fn schedule_events(self: &Arc<Self>, graph: &PipelineGraph) -> Vec<Arc<Event>> {
         let mut events = Vec::new();
         let mut event_map: HashMap<usize, PipelineEventStack> = HashMap::new();
-        let order = graph.meta_pipelines_in_order();
+        let mut order = graph.meta_pipelines_in_order();
+        if self.epoch.is_some() {
+            let states = lock(&self.states);
+            order.retain(|&meta| {
+                let base = graph.meta_pipelines[meta].base();
+                states.finalized(&graph.pipelines[base].sink).is_none()
+            });
+        }
         self.total_pipelines.store(order.len(), Ordering::Release);
         for &meta in &order {
             let meta_pipeline = &graph.meta_pipelines[meta];
@@ -646,7 +794,7 @@ impl ExecutorShared {
             let base = PipelineEventStack {
                 initialize: Event::new(self, EventKind::PipelineInitialize(Arc::clone(base_pipeline))),
                 pipeline: Event::new(self, EventKind::Pipeline(Arc::clone(base_pipeline))),
-                prepare_finish: Event::new(self, EventKind::PipelinePrepareFinish),
+                prepare_finish: Event::new(self, EventKind::PipelinePrepareFinish(Arc::clone(base_pipeline))),
                 finish: Event::new(
                     self,
                     EventKind::PipelineFinish {
@@ -688,7 +836,8 @@ impl ExecutorShared {
                 } else if meta_pipeline.has_finish_event(id) {
                     // Its own finish event, despite going into the same sink: the sink is
                     // finalized after the base pipeline and again after this one.
-                    let prepare_finish = Event::new(self, EventKind::PipelinePrepareFinish);
+                    let prepare_finish =
+                        Event::new(self, EventKind::PipelinePrepareFinish(Arc::clone(pipeline)));
                     let finish = Event::new(
                         self,
                         EventKind::PipelineFinish {
@@ -725,9 +874,15 @@ impl ExecutorShared {
 
         for (&id, stack) in &event_map {
             let pipeline = &graph.pipelines[id];
-            for dependency in &pipeline.dependencies {
-                if let Some(dependency) = event_map.get(dependency) {
+            for &id in &pipeline.dependencies {
+                if let Some(dependency) = event_map.get(&id) {
                     stack.pipeline.add_dependency(&dependency.complete);
+                    // A direct reader starts consuming during the producer's
+                    // execute event. Its sink must already exist then. Racing
+                    // the initialize task can run CREATE TABLE twice.
+                    if pipeline.external_input && graph.pipelines[id].sink.is_cte() {
+                        dependency.pipeline.add_dependency(&stack.initialize);
+                    }
                 }
             }
             for dependency in &pipeline.intra_dependencies {
@@ -737,16 +892,19 @@ impl ExecutorShared {
             }
         }
 
-        // Sibling join builds finalize together: every build's prepare-finish waits for
-        // all siblings to have combined, and every finalize for all prepare-finishes.
+        // A large build waits for all its siblings to combine before preparing,
+        // and for them to prepare before finalizing. Small builds may finish
+        // independently, even if another sibling is large.
         for &meta in &order {
             let children = &graph.meta_pipelines[meta].children;
             for &child1 in children {
                 let child1_meta = &graph.meta_pipelines[child1];
-                if child1_meta.kind != MetaPipelineType::JoinBuild {
+                if !child1_meta.coordinates_build(&graph.pipelines, &self.client.estimates) {
                     continue;
                 }
-                let first = &event_map[&child1_meta.base()];
+                let Some(first) = event_map.get(&child1_meta.base()) else {
+                    continue;
+                };
                 for &child2 in children {
                     let child2_meta = &graph.meta_pipelines[child2];
                     if child2_meta.kind != MetaPipelineType::JoinBuild
@@ -755,12 +913,16 @@ impl ExecutorShared {
                     {
                         continue;
                     }
-                    let second = &event_map[&child2_meta.base()];
+                    let Some(second) = event_map.get(&child2_meta.base()) else {
+                        continue;
+                    };
                     first.prepare_finish.add_dependency(&second.pipeline);
                     first.finish.add_dependency(&second.prepare_finish);
                 }
             }
         }
+        preferred_order::schedule(graph, &events, &event_map);
+        runtime_filters::schedule(graph, &events, &event_map, &self.client.estimates);
         debug_assert!(events_are_acyclic(&events));
         lock(&self.events).extend(events.iter().cloned());
         events
@@ -777,6 +939,11 @@ impl ExecutorShared {
             .as_sink()
             .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
         let state: SharedState = Arc::from(sink.global_sink_state(&self.context(0))?);
+        if self.epoch.as_ref().is_some_and(|epoch| epoch.preserve(key))
+            && let Some(hash) = state.downcast_ref::<crate::operators::join::HashJoinGlobalSinkState>()
+        {
+            hash.preserve_for_recursion();
+        }
         lock(&self.states)
             .sinks
             .entry(key)
@@ -787,8 +954,64 @@ impl ExecutorShared {
     /// Creates the pipeline's operator and source states (`Pipeline::Reset`) and decides
     /// on how many threads it runs (`ScheduleParallel`).
     pub fn pipeline_task_count(&self, pipeline: &Pipeline) -> Result<usize> {
+        if pipeline.external_input {
+            // The CTE's tasks already supplied and combined the inputs. The
+            // zero-task event still schedules this sink's normal finish stage.
+            return Ok(0);
+        }
+        let mut count = self.initialize_pipeline(pipeline)?;
+        for consumer in &pipeline.direct_consumers {
+            count = count.min(self.initialize_pipeline(consumer)?);
+        }
+        if let Some(profiler) = &self.profiler {
+            if pipeline.sink.is_cte() {
+                pipeline.profile_cte(profiler);
+            }
+            if let Some((exchange, _)) = &pipeline.buffered_input {
+                profiler.record_extra_info(
+                    operator_key(&pipeline.source),
+                    vec![
+                        ("CTE Mode".into(), "BUFFERED".into()),
+                        (
+                            "Scan Mode".into(),
+                            if exchange.batch_scan { "BATCH" } else { "CHUNK" }.into(),
+                        ),
+                    ],
+                );
+            }
+        }
+        // Chunk readers share one ordered cursor. Batch readers claim
+        // whole packets, so their tasks can run on separate workers.
+        if pipeline
+            .buffered_input
+            .as_ref()
+            .is_some_and(|(exchange, _)| !exchange.batch_scan)
+            || pipeline
+                .buffered_output
+                .as_ref()
+                .is_some_and(|exchange| !exchange.batch_scan)
+        {
+            count = 1;
+        }
+        if let Some(epoch) = &self.epoch {
+            epoch.scheduled(count);
+        }
+        pipeline.reserve_exchange_workers(count);
+        for consumer in &pipeline.direct_consumers {
+            consumer.reserve_exchange_workers(count);
+        }
+        if let Some((exchange, index)) = &pipeline.buffered_input {
+            exchange.start_reader(*index, count);
+        }
+        if let Some(exchange) = &pipeline.buffered_output {
+            exchange.start_producer(count);
+        }
+        Ok(count)
+    }
+
+    fn initialize_pipeline(&self, pipeline: &Pipeline) -> Result<usize> {
         self.reset_sink(pipeline)?;
-        let ctx = self.context(0);
+        let mut ctx = self.context(0);
         for op in &pipeline.operators {
             let key = operator_key(op);
             let sink_state = {
@@ -808,6 +1031,13 @@ impl ExecutorShared {
             .source
             .as_source()
             .ok_or_else(|| Error::internal("Source of pipeline does not have IsSource set"))?;
+        if pipeline.sink.required_partition_info().batch_index {
+            ctx.source_batch_size = Some(
+                pipeline
+                    .batch_sink_size()
+                    .unwrap_or(roastedduck_storage::DEFAULT_ROW_GROUP_SIZE),
+            );
+        }
         let source_state = pipeline.reset_source(|| {
             let sink_state = lock(&self.states)
                 .finalized(&pipeline.source)
@@ -831,7 +1061,14 @@ impl ExecutorShared {
             ));
         }
         let active_threads = self.env.threads();
-        let mut max_threads = source.max_threads(source_state.as_ref())?.min(active_threads);
+        let active_threads = self.epoch.as_ref().map_or(active_threads, |epoch| {
+            epoch.limit_workers(pipeline, active_threads)
+        });
+        let mut max_threads = if pipeline.external_input || pipeline.buffered_input.is_some() {
+            active_threads
+        } else {
+            source.max_threads(source_state.as_ref())?.min(active_threads)
+        };
         let sink_state = self.building_sink_state(pipeline)?;
         let sink = pipeline
             .sink
@@ -963,13 +1200,18 @@ impl ExecutorShared {
         }
     }
 
-    fn execute_finalize_task(&self, pipeline: &Pipeline, task: usize, thread_index: usize) -> Result<()> {
+    fn poll_finalize_task(
+        &self,
+        ctx: &ExecutionContext,
+        pipeline: &Pipeline,
+        task: usize,
+    ) -> Result<FinalizeTaskResult> {
         let sink = pipeline
             .sink
             .as_sink()
             .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
         let state = self.finalized_sink_state(pipeline)?;
-        sink.execute_finalize_task(&self.context(thread_index), state.as_ref(), task)
+        sink.poll_finalize_task(ctx, state.as_ref(), task)
     }
 
     /// The root sink's finalized state once the query completed.
@@ -1020,6 +1262,8 @@ pub(crate) enum TaskKind {
         pipeline: Arc<Pipeline>,
         executor: Option<Box<PipelineExecutor>>,
     },
+    /// `PipelinePreFinishTask`.
+    PipelinePrepareFinish(Arc<Pipeline>),
     /// `PipelineFinishTask`.
     PipelineFinish {
         pipeline: Arc<Pipeline>,
@@ -1037,6 +1281,14 @@ pub(crate) struct ExecutorTask {
     thread_index: usize,
     /// Identifies the task to its interrupt state.
     task_id: u64,
+}
+
+/// The context of a task whose operators can block: their interrupt state reschedules it
+/// (`SetTaskForInterrupts`).
+fn task_context(executor: &Arc<ExecutorShared>, thread_index: usize, task_id: u64) -> ExecutionContext {
+    let mut context = executor.context(thread_index);
+    context.interrupt_state = InterruptState::task(Arc::downgrade(executor), task_id);
+    context
 }
 
 impl ExecutorTask {
@@ -1060,14 +1312,13 @@ impl ExecutorTask {
             TaskKind::Pipeline { pipeline, executor } => {
                 if executor.is_none() {
                     let states = self.executor.pipeline_states(pipeline)?;
-                    // `SetTaskForInterrupts`: a blocked sink reschedules this task.
-                    let mut ctx = self.executor.context(self.thread_index);
-                    ctx.interrupt_state = InterruptState::task(Arc::downgrade(&self.executor), self.task_id);
-                    *executor = Some(Box::new(PipelineExecutor::new(
-                        ctx,
-                        Arc::clone(pipeline),
-                        states,
-                    )?));
+                    let ctx = task_context(&self.executor, self.thread_index, self.task_id);
+                    let mut runner = PipelineExecutor::new(ctx, Arc::clone(pipeline), states)?;
+                    for consumer in &pipeline.direct_consumers {
+                        let states = self.executor.pipeline_states(consumer)?;
+                        runner.add_consumer(Arc::clone(consumer), states)?;
+                    }
+                    *executor = Some(Box::new(runner));
                 }
                 let pipeline_executor = executor
                     .as_mut()
@@ -1076,7 +1327,12 @@ impl ExecutorTask {
                     TaskExecutionMode::ProcessAll => usize::MAX,
                     TaskExecutionMode::ProcessPartial => PARTIAL_CHUNK_COUNT,
                 };
-                match pipeline_executor.execute(max_chunks)? {
+                let start = self.executor.epoch.as_ref().and_then(recursive::Epoch::start);
+                let result = pipeline_executor.execute(max_chunks)?;
+                if let (Some(epoch), Some(start)) = (&self.executor.epoch, start) {
+                    epoch.record(pipeline, start.elapsed());
+                }
+                match result {
                     PipelineExecuteResult::NotFinished => return Ok(TaskExecutionResult::NotFinished),
                     PipelineExecuteResult::Interrupted => return Ok(TaskExecutionResult::Blocked),
                     PipelineExecuteResult::Finished => {}
@@ -1084,6 +1340,14 @@ impl ExecutorTask {
                 // The executor holds the sink state: release it before the event can
                 // finalize the sink.
                 *executor = None;
+            }
+            TaskKind::PipelinePrepareFinish(pipeline) => {
+                let state = self.executor.building_sink_state(pipeline)?;
+                let sink = pipeline
+                    .sink
+                    .as_sink()
+                    .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
+                sink.prepare_finalize(&self.executor.context(self.thread_index), state.as_ref())?;
             }
             TaskKind::PipelineFinish {
                 pipeline,
@@ -1095,8 +1359,14 @@ impl ExecutorTask {
                     .finalize_sink(&pipeline, &self.event, finalizes_again)?;
             }
             TaskKind::SinkFinalizeStage { pipeline, task } => {
-                self.executor
-                    .execute_finalize_task(pipeline, *task, self.thread_index)?;
+                if self.executor.poll_finalize_task(
+                    &task_context(&self.executor, self.thread_index, self.task_id),
+                    pipeline,
+                    *task,
+                )? == FinalizeTaskResult::Blocked
+                {
+                    return Ok(TaskExecutionResult::Blocked);
+                }
             }
         }
         self.event.finish_task();
@@ -1113,7 +1383,8 @@ impl Task for ExecutorTask {
 
     fn task_blocked_on_result(&self) -> bool {
         // A pipeline task whose sink blocked keeps the chunk it could not sink.
-        matches!(&self.kind, TaskKind::Pipeline { executor: Some(executor), .. } if executor.remaining_sink_chunk())
+        matches!(&self.kind, TaskKind::Pipeline { executor: Some(executor), pipeline }
+            if executor.remaining_sink_chunk() && pipeline.sink.as_ref().as_any().is::<crate::operators::PhysicalResultCollector>())
     }
 
     fn execute(&mut self, mode: TaskExecutionMode) -> TaskExecutionResult {
@@ -1121,17 +1392,14 @@ impl Task for ExecutorTask {
             return TaskExecutionResult::Error;
         }
         // The thread records into the query's metrics while it works on the query.
-        let _metrics = roastedduck_common::profiling::activate(
-            self.executor
-                .profiler
-                .as_ref()
-                .and_then(|profiler| profiler.query_metrics()),
-        );
+        let _metrics = roastedduck_common::profiling::activate(self.executor.metrics.as_ref());
         let _opener = self
             .executor
             .opener
             .clone()
             .map(roastedduck_function::file_system::activate_opener);
+        // The thread's expression executors verify vectors as the query's setting asks.
+        let _verification = crate::expression_executor::activate_vector_verification(&self.executor.client);
         match catch_unwind(AssertUnwindSafe(|| self.execute_task(mode))) {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
@@ -1170,7 +1438,7 @@ mod streaming_wait_tests {
     use super::*;
     use crate::operators::PhysicalResultCollector;
     use roastedduck_buffer::{BufferManager, BufferManagerConfig};
-    use roastedduck_planner::{LogicalKind, LogicalOperator};
+    use roastedduck_planner::LogicalOperator;
     use roastedduck_types::{DataChunk, LogicalType, Vector};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -1183,11 +1451,11 @@ mod streaming_wait_tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let mut logical = LogicalOperator::new(LogicalKind::ChunkGet {
-            table_index: 0,
-            chunk_types: vec![LogicalType::INTEGER],
-            collection: Arc::from(vec![DataChunk::with_types(&[LogicalType::INTEGER], 0)]),
-        });
+        let mut logical = LogicalOperator::chunk_get(
+            0,
+            vec![LogicalType::INTEGER],
+            Arc::from(vec![DataChunk::with_types(&[LogicalType::INTEGER], 0)]),
+        );
         logical.resolve_operator_types()?;
         let physical = crate::create_physical_plan(logical)?;
         let root: PhysicalRef = Arc::new(PhysicalResultCollector::streaming(physical, 1, false, 1));
@@ -1217,11 +1485,8 @@ mod streaming_wait_tests {
         let mut vector = Vector::flat(LogicalType::INTEGER, 2048);
         vector.values_mut::<i32>().fill(7);
         let chunk = DataChunk::new(vec![vector], 2048);
-        let mut logical = LogicalOperator::new(LogicalKind::ChunkGet {
-            table_index: 0,
-            chunk_types: vec![LogicalType::INTEGER],
-            collection: Arc::from(vec![chunk; 32]),
-        });
+        let mut logical =
+            LogicalOperator::chunk_get(0, vec![LogicalType::INTEGER], Arc::from(vec![chunk; 32]));
         logical.resolve_operator_types()?;
         let physical = crate::create_physical_plan(logical)?;
         // One chunk fills the buffer, so no consumer can finish the producer yet.

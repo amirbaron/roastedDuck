@@ -23,6 +23,11 @@ pub struct JsonReaderOptions {
     pub scan_type: JsonScanType,
     pub format: JsonFormat,
     pub record_type: JsonRecordType,
+    /// Explicit override, or inferred from a .geojson/.geojsonl path.
+    pub geojson: Option<bool>,
+    pub case_insensitive_keys: bool,
+    /// In output order, true for a key from a Feature's properties object.
+    pub feature_properties: Vec<bool>,
     pub compression: FileCompressionType,
     /// Malformed JSON becomes NULL (newline-delimited only) and conversion errors NULL.
     pub ignore_errors: bool,
@@ -65,6 +70,9 @@ impl Default for JsonReaderOptions {
             scan_type: JsonScanType::ReadJson,
             format: JsonFormat::AutoDetect,
             record_type: JsonRecordType::AutoDetect,
+            geojson: None,
+            case_insensitive_keys: false,
+            feature_properties: Vec::new(),
             compression: FileCompressionType::AutoDetect,
             ignore_errors: false,
             maximum_object_size: 16_777_216,
@@ -84,22 +92,8 @@ impl Default for JsonReaderOptions {
     }
 }
 
-/// `EnumUtil::FromString<FileCompressionType>` of an upper-cased name.
 pub(crate) fn parse_compression(text: &str) -> Result<FileCompressionType> {
-    let upper = text.to_uppercase();
-    Ok(match upper.as_str() {
-        "AUTO_DETECT" => FileCompressionType::AutoDetect,
-        "UNCOMPRESSED" => FileCompressionType::Uncompressed,
-        "GZIP" => FileCompressionType::Gzip,
-        "ZSTD" => FileCompressionType::Zstd,
-        _ => {
-            return Err(roastedduck_function::logging::enum_error(
-                &upper,
-                "FileCompressionType",
-                &["AUTO_DETECT", "UNCOMPRESSED", "GZIP", "ZSTD"],
-            ));
-        }
-    })
+    FileCompressionType::from_string(text)
 }
 
 fn as_bool(value: &Value) -> bool {
@@ -125,7 +119,8 @@ impl JsonReaderOptions {
         let key = key.as_ref();
         if value.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Cannot use NULL as argument to key {key}"
+                "Cannot use NULL as argument to key {}",
+                roastedduck_types::identifier::write_quoted_bytes(key, b'"')
             )));
         }
         match key.to_ascii_lowercase().as_slice() {
@@ -134,6 +129,8 @@ impl JsonReaderOptions {
                 let size = value.as_i128().map_or(0, |v| v as u64);
                 self.maximum_object_size = size.max(self.maximum_object_size);
             }
+            b"geojson" => self.geojson = Some(as_bool(value)),
+            b"case_insensitive_keys" => self.case_insensitive_keys = as_bool(value),
             b"format" => {
                 let arg = as_text(value)?.to_lowercase();
                 self.format = match arg.as_str() {
@@ -245,8 +242,33 @@ impl JsonReaderOptions {
                 }
                 self.timestamp_format = format;
             }
+            b"array" => {
+                // A shorthand for the format: a JSON array of values, or newline-delimited.
+                self.format = if as_bool(value) {
+                    JsonFormat::Array
+                } else {
+                    JsonFormat::NewlineDelimited
+                };
+            }
             b"records" => {
-                self.record_type = match as_text(value)?.as_str() {
+                // Tri-state; a boolean is accepted for 'true' and 'false'.
+                let arg = match value.logical_type().id() {
+                    LogicalTypeId::Boolean => {
+                        if as_bool(value) {
+                            "true".to_owned()
+                        } else {
+                            "false".to_owned()
+                        }
+                    }
+                    LogicalTypeId::Varchar => as_text(value)?,
+                    _ => {
+                        return Err(Error::binder(format!(
+                            "read_json \"records\" parameter must be a string ('auto', 'true' or 'false') or a boolean, not {}",
+                            value.logical_type()
+                        )));
+                    }
+                };
+                self.record_type = match arg.as_str() {
                     "auto" => JsonRecordType::AutoDetect,
                     "true" => JsonRecordType::Records,
                     "false" => JsonRecordType::Values,
@@ -265,7 +287,7 @@ impl JsonReaderOptions {
                     self.maximum_sample_files = arg as u64;
                 } else {
                     return Err(Error::binder(
-                        "read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove the limit on the number of files used to sample \"sample_size\" rows.",
+                        "\"maximum_sample_files\" parameter must be positive, or -1 to remove the limit on the number of files used to determine the schema.",
                     ));
                 }
             }
@@ -275,46 +297,38 @@ impl JsonReaderOptions {
         Ok(true)
     }
 
-    /// `JSONMultiFileInfo::ParseCopyOption`: whether `key` is a `COPY ... FROM` option.
+    /// The single-file table function declares the types accepted by
+    /// `COPY FROM`. A bare flag supplies true. Other scalar options must
+    /// have exactly one argument, cast before the normal reader binding.
     pub fn parse_copy_option(&mut self, key: &[u8], values: &[Value]) -> Result<bool> {
-        let single = |values: &[Value]| -> Result<Value> {
-            match values {
-                [value] => Ok(value.clone()),
-                _ => Err(Error::binder(roastedduck_common::byte_format!(
-                    "COPY (FORMAT JSON) parameter {key} expects a single argument."
-                ))),
-            }
+        self.bind_copy_option(None, key, values)
+    }
+
+    pub(crate) fn bind_copy_option(
+        &mut self,
+        context: Option<&ClientContext>,
+        key: &[u8],
+        values: &[Value],
+    ) -> Result<bool> {
+        use roastedduck_function::cast::ValueCast;
+        let Some((name, ty)) = crate::json_functions::read_json::read_json_parameters()
+            .into_iter()
+            .find(|(name, _)| key.eq_ignore_ascii_case(name.as_bytes()))
+        else {
+            return Ok(false);
         };
-        let to_bool = |value: &Value| -> Result<bool> {
-            use roastedduck_function::cast::ValueCast;
-            Ok(value
-                .default_cast_as(&LogicalType::BOOLEAN)?
-                .as_bool()
-                .unwrap_or(false))
+        let value = match values {
+            [] if ty.id() == LogicalTypeId::Boolean => Value::boolean(true),
+            [value] if ty.id() == LogicalTypeId::Any || value.logical_type() == &ty => value.clone(),
+            [value] => value.default_cast_as(&ty)?,
+            _ if ty.id() == LogicalTypeId::Any => {
+                let child = values
+                    .first()
+                    .map_or(LogicalType::SQLNULL, |v| v.logical_type().clone());
+                Value::list(child, values.to_vec())
+            }
+            _ => return Err(Error::binder(format!("COPY parameter \"{name}\" expects a single argument"))),
         };
-        match key.to_ascii_lowercase().as_slice() {
-            b"dateformat" | b"date_format" => self.date_format = as_text(&single(values)?)?,
-            b"timestampformat" | b"timestamp_format" => self.timestamp_format = as_text(&single(values)?)?,
-            b"auto_detect" => {
-                if values.is_empty() {
-                    self.auto_detect = true;
-                } else {
-                    self.auto_detect = to_bool(&single(values)?)?;
-                    if self.format == JsonFormat::AutoDetect {
-                        self.format = JsonFormat::NewlineDelimited;
-                    }
-                }
-            }
-            b"compression" => self.compression = parse_compression(&as_text(&single(values)?)?)?,
-            b"array" => {
-                if values.is_empty() || to_bool(&single(values)?)? {
-                    self.format = JsonFormat::Array;
-                } else {
-                    self.format = JsonFormat::NewlineDelimited;
-                }
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
+        self.parse_option(context, name, &value)
     }
 }

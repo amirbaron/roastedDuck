@@ -19,17 +19,21 @@ pub struct Command {
     pub sql: String,
     /// Loop-variable conditions from `skipif`/`onlyif`.
     pub conditions: Vec<Condition>,
+    /// `set query_timeout` in effect at the command's position in the file (seconds, 0 = none),
+    /// captured when the command is parsed, like `Command::query_timeout`.
+    pub query_timeout: f64,
     pub kind: CommandKind,
 }
 
 impl Command {
-    /// A command without SQL, line, connection or conditions.
+    /// A command without SQL, line, connection, conditions or timeout.
     pub fn bare(kind: CommandKind) -> Self {
         Self {
             line: None,
             connection: None,
             sql: String::new(),
             conditions: Vec::new(),
+            query_timeout: 0.0,
             kind,
         }
     }
@@ -74,12 +78,15 @@ pub enum CommandKind {
     Load(LoadCommand),
 }
 
-/// `statement ok|error|maybe|debug`.
+/// `statement ok|error|maybe|debug`, and roastedDuck's `stream ok|error <chunks>`.
 #[derive(Clone, Debug)]
 pub struct StatementCommand {
     pub expected: ExpectedResult,
     /// Expected error text (substring, or `<REGEX>:`/`<!REGEX>:` pattern); may be empty.
     pub expected_error: String,
+    /// `stream`: the statement runs as a streaming result closed after this many chunks
+    /// ([`crate::backend::Engine::query_closing_early`]).
+    pub close_after: Option<u64>,
 }
 
 /// `query <types> [sort|connection] [label]`.
@@ -144,5 +151,5 @@ pub struct ExecuteContext {
     /// The SQL of the command being executed, after loop replacement.
     pub sql: String,
     /// In a concurrent loop: the line of the first failed statement or query.
-    pub error_line: Option<Option<usize>>,
+    pub error: Option<(Option<usize>, String)>,
 }

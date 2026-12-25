@@ -8,9 +8,10 @@ use std::sync::{Arc, PoisonError};
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_function::{
-    AggregateFunction, AggregateFunctionSet, BindInput, FunctionData, NullHandling, ScalarFunction,
-    ScalarFunctionSet, TableFunction, TableFunctionSet, named_parameters_in_map_order,
+    AggregateFunction, AggregateFunctionSet, BindInput, FunctionData, KeywordParameter, NullHandling,
+    ScalarFunction, ScalarFunctionSet, TableFunction, TableFunctionSet, Variadic,
 };
+use roastedduck_function::function_descriptions::{SignatureParameter, signature_parameters};
 use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, Value};
 
 use crate::context::ClientContext;
@@ -18,6 +19,7 @@ use crate::expression::{
     AggregateType, BoundAggregateExpression, BoundCastExpression, BoundOrderModifier, Expression,
     ExpressionKind,
 };
+use crate::function_arguments::{display_constant_signature, display_signature};
 use crate::expression_binder::{BindError, collation, expression_return_type, parameter_not_resolved};
 
 /// Whether a type is usable as a cast target (DuckDB's `LogicalType::IsValid`).
@@ -45,6 +47,13 @@ pub fn add_cast_to_type(
         } else if data.return_type.id() == LogicalTypeId::Unknown {
             data.return_type = target.clone();
         } else if &data.return_type != target {
+            if expression.return_type == data.return_type {
+                // The inner cast pinned this occurrence. Preserve its type and
+                // apply the outer conversion as a separate expression.
+                drop(data);
+                return wrap_cast(context, expression, target, try_cast);
+            }
+            // A different occurrence requested a conflicting parameter type.
             data.return_type = LogicalType::INVALID;
         }
         drop(data);
@@ -67,18 +76,29 @@ pub fn add_cast_to_type(
     {
         return Ok(expression);
     }
+    wrap_cast(context, expression, target, try_cast)
+}
+
+fn wrap_cast(
+    context: &ClientContext,
+    expression: Expression,
+    target: &LogicalType,
+    try_cast: bool,
+) -> Result<Expression> {
     let bound_cast = context.casts.get_cast_function(&expression.return_type, target)?;
-    let location = expression.query_location;
+    let location = expression.location();
     let mut cast = Expression::new(
         ExpressionType::OperatorCast,
         target.clone(),
         ExpressionKind::Cast(Box::new(BoundCastExpression {
+            materialization: false,
+            default_cast: false,
             child: expression,
             try_cast,
             bound_cast,
         })),
     );
-    cast.query_location = location;
+    cast.set_location(location);
     Ok(cast)
 }
 
@@ -164,6 +184,7 @@ fn switch_varchar_comparison(ty: &LogicalType) -> bool {
             | L::TimestampNs
             | L::Interval
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimeTz
             | L::IntegerLiteral
     )
@@ -242,7 +263,38 @@ fn collation_of(ty: &LogicalType) -> &[u8] {
 pub trait FunctionSignature {
     fn name(&self) -> &[u8];
     fn arguments(&self) -> &[LogicalType];
+    fn required_arguments(&self) -> usize {
+        self.arguments().len()
+    }
     fn varargs(&self) -> Option<&LogicalType>;
+    /// What `varargs` is called.
+    fn varargs_name(&self) -> &'static str {
+        "args"
+    }
+    /// How a call passes the arguments `varargs` receives.
+    fn variadic(&self) -> Variadic {
+        Variadic::Positional
+    }
+    /// The declared parameters, for a call that passes arguments by name.
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        None
+    }
+    /// The value of parameter `index` for a call that leaves it out.
+    fn default(&self, _index: usize) -> Option<&Value> {
+        None
+    }
+    /// The parameters that a call can only pass by name.
+    fn keyword_only(&self) -> &[KeywordParameter] {
+        &[]
+    }
+    /// The options a call can pass by name (DuckDB's `TypedKwargs`).
+    fn options(&self) -> &[(String, LogicalType)] {
+        &[]
+    }
+    /// See [`ScalarFunction::capture_argument_aliases`].
+    fn captures_argument_aliases(&self) -> bool {
+        false
+    }
     /// How the overload prints in error messages (DuckDB's `ToString`).
     fn signature(&self) -> roastedduck_common::ByteString;
 }
@@ -284,15 +336,40 @@ impl FunctionSignature for ScalarFunction {
         &self.arguments
     }
 
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
+    }
+
     fn varargs(&self) -> Option<&LogicalType> {
         self.varargs.as_ref()
     }
 
+    fn variadic(&self) -> Variadic {
+        self.variadic
+    }
+
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        if self.positional_only {
+            return None;
+        }
+        signature_parameters(self.name.as_bytes(), "scalar", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.argument_default(index)
+    }
+
+    fn captures_argument_aliases(&self) -> bool {
+        self.capture_argument_aliases
+    }
+
     fn signature(&self) -> roastedduck_common::ByteString {
-        roastedduck_common::byte_format!(
-            "{} -> {}",
-            call_to_bytes(self.name.as_bytes(), &self.arguments, self.varargs.as_ref()),
-            self.return_type
+        display_signature(
+            self.name.as_bytes(),
+            &self.arguments,
+            self.parameters().as_deref(),
+            self.varargs.as_ref().map(|ty| (ty, self.variadic)),
+            &self.return_type,
         )
     }
 }
@@ -306,15 +383,29 @@ impl FunctionSignature for AggregateFunction {
         &self.arguments
     }
 
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
+    }
+
     fn varargs(&self) -> Option<&LogicalType> {
         self.varargs.as_ref()
     }
 
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "aggregate", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.argument_default(index)
+    }
+
     fn signature(&self) -> roastedduck_common::ByteString {
-        roastedduck_common::byte_format!(
-            "{} -> {}",
-            call_to_bytes(self.name.as_bytes(), &self.arguments, self.varargs.as_ref()),
-            self.return_type
+        display_signature(
+            self.name.as_bytes(),
+            &self.arguments,
+            self.parameters().as_deref(),
+            self.varargs.as_ref().map(|ty| (ty, Variadic::Positional)),
+            &self.return_type,
         )
     }
 }
@@ -332,12 +423,28 @@ impl FunctionSignature for TableFunction {
         self.varargs.as_ref()
     }
 
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
+    }
+
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "table", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.trailing_defaults.get(index.checked_sub(self.required_arguments())?)
+    }
+
+    fn keyword_only(&self) -> &[KeywordParameter] {
+        &self.keyword_only
+    }
+
+    fn options(&self) -> &[(String, LogicalType)] {
+        &self.named_parameters
+    }
+
     fn signature(&self) -> roastedduck_common::ByteString {
-        let mut parts: Vec<String> = self.arguments.iter().map(ToString::to_string).collect();
-        parts.extend(
-            named_parameters_in_map_order(&self.named_parameters).map(|(name, ty)| format!("{name} : {ty}")),
-        );
-        roastedduck_common::byte_format!("{}({})", self.name.as_bytes(), parts.join(", "))
+        display_constant_signature(self)
     }
 }
 
@@ -354,28 +461,38 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
         self.varargs.as_ref()
     }
 
+    fn varargs_name(&self) -> &'static str {
+        self.varargs_name
+    }
+
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "pragma", &self.arguments)
+    }
+
+    fn options(&self) -> &[(String, LogicalType)] {
+        &self.named_parameters
+    }
+
     /// `PragmaFunction::ToString`.
     fn signature(&self) -> roastedduck_common::ByteString {
         match self.pragma_type {
-            roastedduck_function::PragmaType::Statement => {
-                roastedduck_common::byte_format!("PRAGMA {}", self.name.as_bytes())
-            }
+            roastedduck_function::PragmaType::Statement => roastedduck_common::byte_format!(
+                "PRAGMA {}",
+                roastedduck_types::identifier::write_quoted_bytes(self.name.as_bytes(), b'"')
+            ),
             roastedduck_function::PragmaType::Call => {
-                let mut parts: Vec<String> = self.arguments.iter().map(ToString::to_string).collect();
-                parts.extend(
-                    named_parameters_in_map_order(&self.named_parameters)
-                        .map(|(name, ty)| format!("{name} : {ty}")),
-                );
-                roastedduck_common::byte_format!("PRAGMA {}({})", self.name.as_bytes(), parts.join(", "))
+                roastedduck_common::byte_format!("PRAGMA {}", display_constant_signature(self))
             }
         }
     }
 }
 
+pub use roastedduck_function::client::bind_index_key;
+
 /// Binds calls against function sets (DuckDB's `FunctionBinder`).
 #[derive(Debug)]
 pub struct FunctionBinder<'a> {
-    context: &'a ClientContext,
+    pub(crate) context: &'a ClientContext,
     /// The lambda argument of the call being bound, for lambda functions.
     lambda: Option<roastedduck_function::LambdaInput>,
 }
@@ -395,7 +512,7 @@ impl<'a> FunctionBinder<'a> {
         self
     }
 
-    fn implicit_cast_cost(&self, from: &LogicalType, to: &LogicalType) -> i64 {
+    pub(crate) fn implicit_cast_cost(&self, from: &LogicalType, to: &LogicalType) -> i64 {
         let cost = self.context.casts.implicit_cast_cost(from, to);
         if cost < 0
             && self.context.config.old_implicit_casting
@@ -442,7 +559,7 @@ impl<'a> FunctionBinder<'a> {
         {
             return self.varargs_cost(function, arguments);
         }
-        if function.arguments().len() != arguments.len() {
+        if !(function.required_arguments()..=function.arguments().len()).contains(&arguments.len()) {
             return None;
         }
         let mut cost = 0u64;
@@ -461,6 +578,46 @@ impl<'a> FunctionBinder<'a> {
         Some(if has_parameter { 0 } else { cost })
     }
 
+    fn no_matching_function<F: FunctionSignature>(
+        name: &[u8],
+        functions: &[F],
+        call: roastedduck_common::ByteString,
+    ) -> Error {
+        let signatures: Vec<roastedduck_common::ByteString> =
+            functions.iter().map(FunctionSignature::signature).collect();
+        Self::no_matching_signature(name, call, &signatures)
+    }
+
+    pub(crate) fn no_matching_signature(
+        name: &[u8],
+        call: roastedduck_common::ByteString,
+        signatures: &[roastedduck_common::ByteString],
+    ) -> Error {
+        let list =
+            signatures
+                .iter()
+                .fold(roastedduck_common::ByteString::new(), |mut list, signature| {
+                    list.push_bytes(roastedduck_common::byte_format!("\t{signature}\n"));
+                    list
+                });
+        // `BinderException::NoMatchingFunction`, caught into the binder's `ErrorData`;
+        // every function set lives in the system catalog's main schema.
+        Error::binder(roastedduck_common::byte_format!(
+            "No function matches the given name and argument types '{call}'. You might need to add \
+             explicit type casts.\n\tCandidate functions:\n{list}"
+        ))
+        .with_subtype("NO_MATCHING_FUNCTION")
+        .with_extra_info("name", name)
+        .with_extra_info("catalog", "system")
+        .with_extra_info("schema", "main")
+        .with_extra_info("call", call)
+        .with_extra_info(
+            "candidates",
+            roastedduck_common::ByteString::join(signatures, b","),
+        )
+        .with_extra_info_round_trip()
+    }
+
     /// The best overload for `arguments` (DuckDB's `BindFunctionFromArguments`): `Ok(Err)`
     /// is a soft "no function matches"/"could not choose" error.
     pub fn bind_function<F: FunctionSignature>(
@@ -470,11 +627,29 @@ impl<'a> FunctionBinder<'a> {
         arguments: &[LogicalType],
     ) -> Result<std::result::Result<usize, Error>> {
         let name = name.as_ref();
+        Self::select_overload(
+            name,
+            functions,
+            arguments,
+            || call_to_bytes(name, arguments, None),
+            |function| self.function_cost(function, arguments),
+        )
+    }
+
+    /// The overload with the lowest `cost`; `call` prints the call for the error if there is
+    /// none, or no single one.
+    pub(crate) fn select_overload<F: FunctionSignature>(
+        name: &[u8],
+        functions: &[F],
+        arguments: &[LogicalType],
+        call: impl Fn() -> roastedduck_common::ByteString,
+        cost: impl Fn(&F) -> Option<u64>,
+    ) -> Result<std::result::Result<usize, Error>> {
         let mut lowest_cost = u64::MAX;
         let mut candidates: Vec<usize> = Vec::new();
         let mut best = None;
         for (index, function) in functions.iter().enumerate() {
-            let Some(cost) = self.function_cost(function, arguments) else {
+            let Some(cost) = cost(function) else {
                 continue;
             };
             if cost == lowest_cost {
@@ -489,32 +664,7 @@ impl<'a> FunctionBinder<'a> {
             best = Some(index);
         }
         let Some(best) = best else {
-            let call = call_to_bytes(name, arguments, None);
-            let signatures: Vec<roastedduck_common::ByteString> =
-                functions.iter().map(FunctionSignature::signature).collect();
-            let list =
-                signatures
-                    .iter()
-                    .fold(roastedduck_common::ByteString::new(), |mut list, signature| {
-                        list.push_bytes(roastedduck_common::byte_format!("\t{signature}\n"));
-                        list
-                    });
-            // `BinderException::NoMatchingFunction`, caught into the binder's `ErrorData`;
-            // every function set lives in the system catalog's main schema.
-            return Ok(Err(Error::binder(roastedduck_common::byte_format!(
-                "No function matches the given name and argument types '{call}'. You might need to add \
-                 explicit type casts.\n\tCandidate functions:\n{list}"
-            ))
-            .with_subtype("NO_MATCHING_FUNCTION")
-            .with_extra_info("name", name)
-            .with_extra_info("catalog", "system")
-            .with_extra_info("schema", "main")
-            .with_extra_info("call", call)
-            .with_extra_info(
-                "candidates",
-                roastedduck_common::ByteString::join(&signatures, b","),
-            )
-            .with_extra_info_round_trip()));
+            return Ok(Err(Self::no_matching_function(name, functions, call())));
         };
         candidates.push(best);
         if candidates.len() > 1 {
@@ -524,7 +674,7 @@ impl<'a> FunctionBinder<'a> {
             {
                 return Err(parameter_not_resolved());
             }
-            let call = call_to_bytes(name, arguments, None);
+            let call = call();
             let list = candidates
                 .iter()
                 .fold(roastedduck_common::ByteString::new(), |mut list, &index| {
@@ -548,15 +698,26 @@ impl<'a> FunctionBinder<'a> {
     }
 
     /// The input of a bind callback.
-    fn bind_input(&self, children: &[Expression]) -> (Vec<LogicalType>, Vec<Option<Value>>) {
+    fn bind_input(
+        &self,
+        children: &[Expression],
+        errors: &mut Vec<(usize, Error)>,
+    ) -> (Vec<LogicalType>, Vec<Option<Value>>) {
         let types = children.iter().map(|child| child.return_type.clone()).collect();
         let constants = children
             .iter()
-            .map(|child| {
-                child
-                    .is_foldable()
-                    .then(|| self.context.evaluator.evaluate_scalar(child).ok())
-                    .flatten()
+            .enumerate()
+            .map(|(index, child)| {
+                if !child.is_foldable() {
+                    return None;
+                }
+                match self.context.evaluator.evaluate_scalar(child) {
+                    Ok(value) => Some(value),
+                    Err(error) => {
+                        errors.push((index, error));
+                        None
+                    }
+                }
             })
             .collect();
         (types, constants)
@@ -586,7 +747,19 @@ impl<'a> FunctionBinder<'a> {
                      instead"
                 )));
             }
-            if child.return_type.id() == LogicalTypeId::Lambda || !requires_cast(&child.return_type, &target)
+            if child.return_type.id() == LogicalTypeId::Unknown && !target.is_complete() {
+                // An unresolved parameter cannot take an incomplete type: the statement is
+                // bound again when it is executed.
+                return Err(parameter_not_resolved());
+            }
+            let target = if target.id() == LogicalTypeId::List && child.return_type.id() == LogicalTypeId::Array {
+                resolve_parameter_type(&target, &child.return_type)
+            } else {
+                target
+            };
+            if child.return_type.id() == LogicalTypeId::Lambda
+                || !requires_cast(&child.return_type, &target)
+                || target.contains_type(|ty| ty.id() == LogicalTypeId::Any)
             {
                 result.push(child);
             } else {
@@ -596,37 +769,110 @@ impl<'a> FunctionBinder<'a> {
         Ok(result)
     }
 
-    /// Binds a call to the scalar function set (DuckDB's `BindScalarFunction(entry, ...)`):
-    /// `Ok(Err)` is a soft error when no overload matches.
+    /// Binds a call that passes `children` by position to the scalar function set: `Ok(Err)`
+    /// is a soft error when no overload matches.
     pub fn bind_scalar_function(
         &self,
         functions: &ScalarFunctionSet,
         children: Vec<Expression>,
         is_operator: bool,
     ) -> Result<std::result::Result<Expression, BindError>> {
-        let types = Self::argument_types(&children);
-        let index = match self.bind_function(&*functions.name, &functions.functions, &types)? {
-            Ok(index) => index,
+        let names = vec![roastedduck_common::ByteString::new(); children.len()];
+        self.bind_scalar_call(functions, children, names, is_operator)
+    }
+
+    /// Binds a call to the scalar function set (DuckDB's `BindScalarFunction(entry, ...)`).
+    /// `names` is parallel to `children`, empty for an argument passed by position.
+    pub(crate) fn bind_scalar_call(
+        &self,
+        functions: &ScalarFunctionSet,
+        children: Vec<Expression>,
+        mut names: Vec<roastedduck_common::ByteString>,
+        is_operator: bool,
+    ) -> Result<std::result::Result<Expression, BindError>> {
+        let selected = self.resolve_call(functions.name.as_bytes(), &functions.functions, &children, &mut names)?;
+        let (index, placement) = match selected {
+            Ok(selected) => selected,
             Err(error) => return Ok(Err(error.into())),
         };
-        let function = functions.functions[index].clone();
+        let function = &functions.functions[index];
+        let (children, kwargs) = placement.arrange(function, children, &names)?;
+        let mut bound = self.bind_scalar_candidate(function.clone(), children, is_operator)?;
+        if let Ok(Expression {
+            kind: ExpressionKind::Function(function),
+            ..
+        }) = &mut bound
+        {
+            function.named_arguments = kwargs;
+        }
+        Ok(bound)
+    }
+
+    fn bind_scalar_candidate(
+        &self,
+        function: ScalarFunction,
+        children: Vec<Expression>,
+        is_operator: bool,
+    ) -> Result<std::result::Result<Expression, BindError>> {
         if function.null_handling == NullHandling::Default {
-            // DuckDB's `IsComplete`: templates count as incomplete too.
-            let null_type = if function.return_type.is_valid() && !is_templated(&function.return_type) {
+            // DuckDB's `NullReturnType`: the return type if it is complete (`IsComplete`: a
+            // DECIMAL without width and scale, a template or ANY is not), else SQLNULL.
+            let complete = function.return_type.is_complete() && !is_templated(&function.return_type);
+            let null_type = if complete {
                 function.return_type.clone()
             } else {
                 LogicalType::SQLNULL
             };
-            for child in &children {
-                if child.return_type.id() == LogicalTypeId::SqlNull {
-                    return Ok(Ok(Expression::constant(Value::null(null_type))));
+            if children
+                .iter()
+                .any(|child| child.return_type.id() == LogicalTypeId::SqlNull)
+            {
+                return Ok(Ok(Expression::constant(Value::null(null_type))));
+            }
+            let has_null_constant = children.iter().any(|child| {
+                child.is_foldable()
+                    && self
+                        .context
+                        .evaluator
+                        .evaluate_scalar(child)
+                        .is_ok_and(|value| value.is_null())
+            });
+            if has_null_constant {
+                if complete {
+                    // A typed NULL retains the result collation. Skip argument
+                    // casts and catalog-dependent bind callbacks on this path.
+                    let mut function = function;
+                    if requires_collation_propagation(&function.return_type)
+                        && function.collation_handling == roastedduck_function::CollationHandling::PropagateCollations
+                    {
+                        self.handle_collations(&mut function, children)?;
+                    }
+                    return Ok(Ok(Expression::constant(Value::null(function.return_type))));
                 }
-                if child.is_foldable()
-                    && let Ok(value) = self.context.evaluator.evaluate_scalar(child)
-                    && value.is_null()
-                {
-                    return Ok(Ok(Expression::constant(Value::null(null_type))));
+                // DuckDB 2.0.1: a typed NULL argument keeps the return type the function
+                // resolves to (`ResolveScalarFunctionTypes`), e.g. `NULL::VARCHAR || 'z'`
+                // is a VARCHAR NULL and `NULL::DECIMAL(18,3) + 1.5` a DECIMAL(19,3) NULL. The
+                // errors of a `resolve_types` callback are raised (`round(x, NULL::INTEGER)`:
+                // the precision must not be NULL); DuckDB does not run other binds here, so
+                // their errors are not.
+                // An unconstrained ANY result supplied only by a bind callback
+                // (e.g. union_extract) has no resolved type at NULL folding time.
+                if function.return_type.id() == LogicalTypeId::Any && !function.resolves_types {
+                    return Ok(Ok(Expression::constant(Value::null(LogicalType::SQLNULL))));
                 }
+                let resolves_types = function.resolves_types;
+                let bound = self.bind_scalar_overload(function, children, is_operator);
+                let resolved = if resolves_types {
+                    bound?.return_type
+                } else {
+                    bound.map_or(LogicalType::SQLNULL, |bound| bound.return_type)
+                };
+                let resolved = if resolved.is_complete() && !is_templated(&resolved) {
+                    resolved
+                } else {
+                    LogicalType::SQLNULL
+                };
+                return Ok(Ok(Expression::constant(Value::null(resolved))));
             }
         }
         self.bind_scalar_overload(function, children, is_operator).map(Ok)
@@ -643,46 +889,62 @@ impl<'a> FunctionBinder<'a> {
         if function.collation_handling == CollationHandling::IgnoreCollations {
             return Ok(children);
         }
-        // `ExtractCollation`.
-        let mut collation = roastedduck_common::ByteString::new();
-        for child in &children {
-            if !requires_collation_propagation(&child.return_type) {
-                continue;
-            }
-            let child_collation = collation_of(&child.return_type);
-            if collation.is_empty() {
-                collation = child_collation.into();
-            } else if !child_collation.is_empty() && collation.as_bytes() != child_collation {
-                return Err(Error::binder("Cannot combine types with different collation!"));
-            }
-        }
-        if collation.is_empty() {
-            return Ok(children);
-        }
-        let collation_type = LogicalType::with_info(
-            LogicalTypeId::Varchar,
-            roastedduck_types::TypeInfo::String(roastedduck_types::StringTypeInfo { collation }),
-        );
-        if requires_collation_propagation(&function.return_type) {
-            function.return_type = collation_type.clone();
-        }
+        let mut collations = crate::collation_binding::FunctionCollations::default();
         if function.collation_handling == CollationHandling::PropagateCollations {
+            if requires_collation_propagation(&function.return_type) {
+                for child in &children {
+                    if requires_collation_propagation(&child.return_type) {
+                        collations.extract(&child.return_type, &child.return_type)?;
+                    }
+                }
+                function.return_type = collations.apply(&function.return_type);
+            }
             return Ok(children);
+        }
+        let targets = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                function
+                    .arguments
+                    .get(index)
+                    .or(function.varargs.as_ref())
+                    .filter(|ty| ty.is_complete())
+                    .unwrap_or(&child.return_type)
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        for (child, target) in children.iter().zip(&targets) {
+            collations.extract(&child.return_type, target)?;
+        }
+        if collations.is_empty() && roastedduck_function::client::binding_index_key() {
+            return Ok(children);
+        }
+        if requires_collation_propagation(&function.return_type) {
+            function.return_type = collations.apply(&function.return_type);
         }
         children
             .into_iter()
-            .map(|mut child| {
+            .zip(targets)
+            .enumerate()
+            .map(|(index, (child, target))| {
+                let ty = collations.apply(&target);
+                let mut child = add_cast_to_type(self.context, child, &ty, false)?;
                 if requires_collation_propagation(&child.return_type) {
-                    child.return_type = collation_type.clone();
+                    child.set_return_type(ty.clone());
                 }
-                let ty = child.return_type.clone();
-                crate::collation_binding::push_collation_with(
+                let (child, pushed) = crate::collation_binding::push_collation_with(
                     self.context,
                     child,
                     &ty,
                     crate::collation_binding::CollationType::CombinableCollations,
-                )
-                .map(|(child, _)| child)
+                )?;
+                // A comparison key can change the physical representation
+                // (for example VARIANT becomes BLOB). Do not cast it back.
+                if pushed && let Some(argument) = function.arguments.get_mut(index) {
+                    *argument = child.return_type.clone();
+                }
+                Ok(child)
             })
             .collect()
     }
@@ -703,8 +965,23 @@ impl<'a> FunctionBinder<'a> {
             self.context.config.old_implicit_casting,
         )?;
         let mut bind_info: Option<Arc<dyn FunctionData>> = None;
+        let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
+        let original_name = function.name.clone();
         if let Some(bind) = function.bind.clone() {
-            let (argument_types, constants) = self.bind_input(&children);
+            // An unresolved parameter cannot be cast to an incomplete type such as ANY, which
+            // DuckDB notices before the bind callback runs (`CastToFunctionArguments`).
+            let unresolved = children.iter().enumerate().any(|(index, child)| {
+                child.return_type.id() == LogicalTypeId::Unknown
+                    && function
+                        .arguments
+                        .get(index)
+                        .or(function.varargs.as_ref())
+                        .is_some_and(|ty| !ty.is_complete())
+            });
+            let mut constant_errors = Vec::new();
+            let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let expression_types = Self::argument_types(&children);
+            let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -712,7 +989,10 @@ impl<'a> FunctionBinder<'a> {
                 &mut function,
                 &BindInput {
                     argument_types: &argument_types,
+                    expression_types: &expression_types,
                     constants: &constants,
+                    constant_errors: &constant_errors,
+                    locations: &locations,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,
@@ -721,17 +1001,50 @@ impl<'a> FunctionBinder<'a> {
                     aggregates: Some(self.context as &dyn roastedduck_function::AggregateResolver),
                     lambda: self.lambda.as_ref(),
                 },
-            )?;
+            )
+            .map_err(|error| if unresolved { parameter_not_resolved() } else { error })?;
+            if let Some(unary) = function
+                .rewrite_expression
+                .as_deref()
+                .and_then(|rewrite| rewrite.downcast_ref::<roastedduck_function::UnarySpecialization>())
+            {
+                if unary.argument >= children.len() || children.len() < 2 {
+                    return Err(Error::internal("Invalid unary specialization"));
+                }
+                let lookup = self
+                    .context
+                    .get_entry(
+                        "system",
+                        &roastedduck_ast::SchemaKey::main(),
+                        roastedduck_catalog::CatalogType::ScalarFunction,
+                        unary.name,
+                        false,
+                    )?
+                    .ok_or_else(|| Error::internal("Missing unary specialization"))?;
+                let roastedduck_catalog::EntryKind::ScalarFunction(set) = &lookup.entry.kind else {
+                    return Err(Error::binder(format!("{} is not a scalar function", unary.name)));
+                };
+                return self
+                    .bind_scalar_function(set, vec![children.remove(unary.argument)], false)?
+                    .map_err(|error| error.error);
+            }
             for (index, target) in std::mem::take(&mut function.argument_casts) {
                 let child = children.remove(index);
                 children.insert(index, add_cast_to_type(self.context, child, &target, false)?);
             }
             // The bind may have dropped arguments (DuckDB's `EraseArgument`).
+            let mut positions: Vec<usize> = (0..children.len()).collect();
             for index in std::mem::take(&mut function.erased_arguments) {
-                children.remove(index);
+                dropped_arguments.push((positions.remove(index), children.remove(index)));
             }
-            if function.varargs.is_none() {
-                children.truncate(function.arguments.len());
+            if function.varargs.is_none() && children.len() > function.arguments.len() {
+                for (position, child) in positions
+                    .split_off(function.arguments.len())
+                    .into_iter()
+                    .zip(children.split_off(function.arguments.len()))
+                {
+                    dropped_arguments.push((position, child));
+                }
             }
         }
         check_template_types_resolved(
@@ -742,6 +1055,13 @@ impl<'a> FunctionBinder<'a> {
         )?;
         let argument_types: Vec<LogicalType> =
             children.iter().map(|child| child.return_type.clone()).collect();
+        // Check before bind_expression can replace the function (for
+        // instance getvariable) with a session-specific constant.
+        if function.stability == roastedduck_function::Stability::ConsistentWithinQuery
+            || bind_info.as_deref().is_some_and(FunctionData::requires_rebind)
+        {
+            roastedduck_function::client::note_session_dependency();
+        }
         if let Some(bind_expression) = &function.bind_expression
             && let Some(value) = bind_expression(bind_info.as_deref(), &argument_types)?
         {
@@ -755,7 +1075,22 @@ impl<'a> FunctionBinder<'a> {
         function.arguments = arguments;
         function.varargs = varargs;
         let rewrite = function.rewrite_expression.clone();
-        let bound = Expression::function(function, children, bind_info, is_operator);
+        let derived_lambda = function.derived_lambda.take();
+        // A bind that swapped in an unnamed implementation keeps the call's name (2.0.1 keeps
+        // the definition apart from the implementation).
+        if function.name.is_empty() {
+            function.name = original_name.clone();
+        }
+        let mut bound = Expression::function(function, children, bind_info, is_operator);
+        if let ExpressionKind::Function(function) = &mut bound.kind {
+            function.dropped_arguments = dropped_arguments;
+        }
+        if let Some(derived) = derived_lambda
+            && let Some(body) = derived.downcast_ref::<Expression>()
+            && let ExpressionKind::Function(function) = &mut bound.kind
+        {
+            function.lambda = Some(Box::new(body.clone()));
+        }
         match rewrite
             .as_deref()
             .and_then(|rewrite| rewrite.downcast_ref::<RewriteExpression>())
@@ -769,11 +1104,18 @@ impl<'a> FunctionBinder<'a> {
     pub fn bind_aggregate_function(
         &self,
         mut function: AggregateFunction,
-        children: Vec<Expression>,
+        mut children: Vec<Expression>,
         filter: Option<Expression>,
         aggr_type: AggregateType,
         order_bys: Option<BoundOrderModifier>,
     ) -> Result<Expression> {
+        // Defaults stay in the expression tree and participate in binding and serialization.
+        for index in children.len()..function.arguments.len() {
+            let Some(value) = function.argument_default(index) else {
+                break;
+            };
+            children.push(Expression::constant(value.clone()));
+        }
         resolve_template_types(
             function.name.as_bytes(),
             &mut function.arguments,
@@ -783,10 +1125,14 @@ impl<'a> FunctionBinder<'a> {
             self.context.config.old_implicit_casting,
         )?;
         let mut bind_info = None;
-        let mut children = children;
-        self.push_aggregate_collations(&mut function, &mut children)?;
+        let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
+        let original_name = function.name.clone();
+        self.push_aggregate_collations(&mut function, &mut children, aggr_type)?;
         if let Some(bind) = function.bind.clone() {
-            let (argument_types, constants) = self.bind_input(&children);
+            let mut constant_errors = Vec::new();
+            let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let expression_types = Self::argument_types(&children);
+            let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -794,7 +1140,10 @@ impl<'a> FunctionBinder<'a> {
                 &mut function,
                 &BindInput {
                     argument_types: &argument_types,
+                    expression_types: &expression_types,
                     constants: &constants,
+                    constant_errors: &constant_errors,
+                    locations: &locations,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,
@@ -805,7 +1154,15 @@ impl<'a> FunctionBinder<'a> {
                 },
             )?;
             // The bind may have dropped arguments.
-            children.truncate(function.arguments.len());
+            if children.len() > function.arguments.len() {
+                let start = function.arguments.len();
+                dropped_arguments = children
+                    .split_off(start)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, child)| (start + index, child))
+                    .collect();
+            }
         }
         check_template_types_resolved(
             function.name.as_bytes(),
@@ -819,6 +1176,9 @@ impl<'a> FunctionBinder<'a> {
             self.cast_to_arguments(function.name.as_bytes(), &mut arguments, &mut varargs, children)?;
         function.arguments = arguments;
         function.varargs = varargs;
+        if function.name.is_empty() {
+            function.name = original_name;
+        }
         let return_type = function.return_type.clone();
         Ok(Expression::new(
             ExpressionType::BoundAggregate,
@@ -830,24 +1190,39 @@ impl<'a> FunctionBinder<'a> {
                 aggr_type,
                 filter,
                 order_bys,
+                dropped_arguments,
             })),
         ))
     }
 
-    /// The collation handling of DuckDB's aggregate binds (`BindMinMax` and
-    /// `ArgMinMaxBase::Bind`): see [`roastedduck_function::AggregateCollation`].
+    /// The collation handling of DuckDB's aggregate binds (`BindMinMax`,
+    /// `ArgMinMaxBase::Bind`, and `BindAggregateFunction`'s `PUSH_DISTINCT_COLLATIONS`): see
+    /// [`roastedduck_function::AggregateCollation`].
     fn push_aggregate_collations(
         &self,
         function: &mut AggregateFunction,
         children: &mut Vec<Expression>,
+        aggr_type: AggregateType,
     ) -> Result<()> {
         use crate::collation_binding::{CollationType, push_collation_with};
         match function.collation {
             roastedduck_function::AggregateCollation::None => {}
+            roastedduck_function::AggregateCollation::PushDistinct => {
+                // A DISTINCT call takes the arguments' comparison keys.
+                if aggr_type == AggregateType::Distinct {
+                    for child in children.iter_mut() {
+                        let ty = child.return_type.clone();
+                        let original =
+                            std::mem::replace(child, Expression::constant(Value::null(LogicalType::SQLNULL)));
+                        *child =
+                            push_collation_with(self.context, original, &ty, CollationType::AllCollations)?.0;
+                    }
+                }
+            }
             roastedduck_function::AggregateCollation::Argument(index) => {
-                if let Some(child) = children.get_mut(index)
-                    && child.return_type.physical_type() == roastedduck_types::PhysicalType::Varchar
-                {
+                // 2.0.1 `ArgMinMaxBase::Bind` / `ArgMinMaxNBind` push the ordering argument's
+                // collation whatever its type (TIMETZ, BIT and VARIANT order by their keys).
+                if let Some(child) = children.get_mut(index) {
                     let ty = child.return_type.clone();
                     let original =
                         std::mem::replace(child, Expression::constant(Value::null(LogicalType::SQLNULL)));
@@ -859,10 +1234,21 @@ impl<'a> FunctionBinder<'a> {
                 let Some(first) = children.first() else {
                     return Ok(());
                 };
-                // Only VARCHAR is collated here (DuckDB's internal #8704).
-                if first.return_type.id() != LogicalTypeId::Varchar
-                    || (collation_of(&first.return_type).is_empty()
-                        && self.context.config.default_collation.is_empty())
+                // 2.0.1 `MinMaxUsesCollation`: BIT, TIMETZ and VARIANT use their byte-comparable keys,
+                // so min/max follows the order of comparisons and ORDER BY; VARCHAR when collated
+                // (the generic non-VARCHAR path is DuckDB's internal #8704). Nested keys
+                // depend on the comparisons required by their individual fields.
+                let id = first.return_type.id();
+                let varchar_collation = id == LogicalTypeId::Varchar
+                    && (!collation_of(&first.return_type).is_empty()
+                        || !self.context.config.default_collation.is_empty());
+                let nested = matches!(
+                    id,
+                    LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::List | LogicalTypeId::Array
+                );
+                if !(matches!(id, LogicalTypeId::Bit | LogicalTypeId::TimeTz | LogicalTypeId::Variant)
+                    || varchar_collation
+                    || nested)
                 {
                     return Ok(());
                 }
@@ -879,7 +1265,7 @@ impl<'a> FunctionBinder<'a> {
                 };
                 let lookup = self.context.get_entry(
                     "system",
-                    "main",
+                    &roastedduck_ast::SchemaKey::main(),
                     roastedduck_catalog::CatalogType::AggregateFunction,
                     name,
                     true,
@@ -893,7 +1279,9 @@ impl<'a> FunctionBinder<'a> {
                         function.name
                     )));
                 };
-                let types = [ty.clone(), collated.return_type.clone()];
+                // `min(x, n)` binds the top-N `arg_min(x, collated, n)` (`MinMaxNBind`).
+                let mut types = vec![ty.clone(), collated.return_type.clone()];
+                types.extend(children.get(1).map(|n| n.return_type.clone()));
                 let mut replacement = self
                     .bind_aggregate_overload(functions, &types)?
                     .map_err(|error| {
@@ -902,13 +1290,51 @@ impl<'a> FunctionBinder<'a> {
                             error.raw_message()
                         ))
                     })?;
-                children.push(collated);
-                replacement.arguments[0] = ty.clone();
-                replacement.return_type = ty;
+                children.insert(1, collated);
+                if children.len() == 2 {
+                    replacement.arguments[0] = ty.clone();
+                    replacement.return_type = ty;
+                }
                 *function = replacement;
             }
         }
         Ok(())
+    }
+
+    /// Selects the overload of an aggregate call and puts `children` in the order of its
+    /// parameters. The parsed `arguments` are the last children: WITHIN GROUP can put an
+    /// ordering expression before them.
+    pub(crate) fn bind_aggregate_call(
+        &self,
+        functions: &AggregateFunctionSet,
+        arguments: &[roastedduck_ast::FunctionArgument],
+        legacy: bool,
+        children: &mut Vec<Expression>,
+    ) -> Result<std::result::Result<AggregateFunction, Error>> {
+        let first = children
+            .len()
+            .checked_sub(arguments.len())
+            .ok_or_else(|| Error::internal("an aggregate argument was not bound"))?;
+        let mut names = vec![roastedduck_common::ByteString::new(); children.len()];
+        for ((child, name), argument) in children[first..].iter_mut().zip(&mut names[first..]).zip(arguments) {
+            if argument.name.is_empty() {
+                continue;
+            }
+            // The old storage format matches arguments by alias, but the calls it stores
+            // pass every argument by position.
+            child.alias.clone_from(&argument.name);
+            if !legacy {
+                name.clone_from(&argument.name);
+            }
+        }
+        let selected = self.resolve_call(functions.name.as_bytes(), &functions.functions, children, &mut names)?;
+        let (index, placement) = match selected {
+            Ok(selected) => selected,
+            Err(error) => return Ok(Err(error)),
+        };
+        let function = &functions.functions[index];
+        (*children, _) = placement.arrange(function, std::mem::take(children), &names)?;
+        Ok(Ok(function.clone()))
     }
 
     /// Resolves an aggregate overload (DuckDB's `BindFunction(AggregateFunctionSet)`).
@@ -932,6 +1358,14 @@ impl<'a> FunctionBinder<'a> {
             .bind_function(&*functions.name, &functions.functions, arguments)?
             .map(|index| functions.functions[index].clone()))
     }
+}
+
+/// Where each argument is in the query, for errors about one of them.
+fn argument_locations(children: &[Expression]) -> Vec<(Option<u64>, u32)> {
+    children
+        .iter()
+        .map(|child| (child.query_location, child.query_location_length))
+        .collect()
 }
 
 /// `ANY` arguments with a target type become that type (DuckDB's `PrepareTypeForCast`).
@@ -959,12 +1393,16 @@ fn prepare_type_for_cast(ty: &mut LogicalType) {
 }
 
 /// Whether a child of type `source` needs a cast to `target` (DuckDB's `RequiresCast`).
-fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
+pub(crate) fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
     if target.id() == LogicalTypeId::Any || source == target {
         return false;
     }
     match (source.id(), target.id()) {
-        (LogicalTypeId::List, LogicalTypeId::List) | (LogicalTypeId::Array, LogicalTypeId::Array) => {
+        (LogicalTypeId::Array, LogicalTypeId::Array) => match (source.array_child(), target.array_child()) {
+            (Some((src, n)), Some((dst, m))) => (m != 0 && n != m) || requires_cast(src, dst),
+            _ => true,
+        },
+        (LogicalTypeId::List, LogicalTypeId::List) => {
             match (source.child_type(), target.child_type()) {
                 (Some(s), Some(t)) => requires_cast(s, t),
                 _ => true,
@@ -972,6 +1410,21 @@ fn requires_cast(source: &LogicalType, target: &LogicalType) -> bool {
         }
         _ => true,
     }
+}
+
+/// A parameter declared LIST(ANY) may accept an ARRAY or nested list.
+/// Substitute the supplied element type before constructing a cast target.
+pub(crate) fn resolve_parameter_type(target: &LogicalType, source: &LogicalType) -> LogicalType {
+    if target.id() == LogicalTypeId::Any {
+        return source.clone();
+    }
+    if target.id() == LogicalTypeId::List
+        && matches!(source.id(), LogicalTypeId::Array | LogicalTypeId::List)
+        && let (Some(dst), Some(src)) = (target.child_type(), source.child_type())
+    {
+        return LogicalType::list(resolve_parameter_type(dst, src));
+    }
+    target.clone()
 }
 
 fn template_name(ty: &LogicalType) -> Option<&str> {
@@ -997,7 +1450,7 @@ type TemplateBindings = CaseInsensitiveMap<Vec<LogicalType>>;
 /// What a failed inference reports: the function and the argument being inferred.
 struct TemplateContext<'a> {
     signature: &'a roastedduck_common::ByteString,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
     /// `old_implicit_casting`: bindings of any two types combine.
     old_implicit_casting: bool,
 }
@@ -1081,7 +1534,7 @@ fn infer_template(
         message.push_bytes(roastedduck_common::byte_format!(
             " - '{actual}', which is incompatible with previously inferred type!"
         ));
-        return Err(Error::binder(message).with_position(context.location));
+        return Err(Error::binder(message).with_location(context.location));
     }
     if matches!(source.id(), LogicalTypeId::List | LogicalTypeId::Array)
         && matches!(actual.id(), LogicalTypeId::List | LogicalTypeId::Array)
@@ -1098,11 +1551,11 @@ fn infer_template(
         }
         return Ok(());
     }
-    if source.id() == LogicalTypeId::Struct
-        && actual.id() == LogicalTypeId::Struct
+    // Structs only implicitly cast to structs: an unnamed source infers positionally.
+    if source.is_unnamed_struct()
+        && actual.is_struct()
         && let (Some(source_children), Some(actual_children)) =
             (source.struct_children(), actual.struct_children())
-        && source_children.iter().all(|(name, _)| name.is_empty())
     {
         for ((_, source_child), (_, actual_child)) in source_children.iter().zip(actual_children) {
             infer_template(source_child, actual_child, bindings, context)?;
@@ -1134,7 +1587,7 @@ fn substitute_template(ty: &LogicalType, bindings: &TemplateBindings) -> Result<
             ),
             None => ty.clone(),
         },
-        LogicalTypeId::Struct => match ty.struct_children() {
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => match ty.struct_children() {
             Some(children) => LogicalType::struct_type(
                 children
                     .iter()
@@ -1172,7 +1625,7 @@ fn resolve_template_types(
         if is_templated(argument) {
             let context = TemplateContext {
                 signature: &signature,
-                location: child.query_location,
+                location: child.location(),
                 old_implicit_casting,
             };
             infer_template(argument, &expression_return_type(child), &mut bindings, &context)?;
@@ -1182,7 +1635,7 @@ fn resolve_template_types(
         for child in children.iter().skip(arguments.len()) {
             let context = TemplateContext {
                 signature: &signature,
-                location: child.query_location,
+                location: child.location(),
                 old_implicit_casting,
             };
             infer_template(varargs, &expression_return_type(child), &mut bindings, &context)?;
@@ -1245,6 +1698,13 @@ fn expression_name(expression: &Expression) -> roastedduck_common::ByteString {
 /// DuckDB's `Catalog::GetSystemCatalog(context).GetEntry<AggregateFunctionCatalogEntry>`,
 /// `FunctionBinder::BindFunction` and `FunctionBinder::BindAggregateFunction`.
 impl roastedduck_function::AggregateResolver for ClientContext {
+    fn comparison_key(&self, ty: &LogicalType) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>> {
+        use crate::collation_binding::{CollationType, push_collation_with};
+        let source = Expression::reference("", ty.clone(), 0);
+        let (key, pushed) = push_collation_with(self, source, ty, CollationType::AllCollations)?;
+        Ok(pushed.then(|| Arc::new(key) as Arc<dyn std::any::Any + Send + Sync>))
+    }
+
     fn bind_aggregate(
         &self,
         name: &str,
@@ -1253,7 +1713,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
         let lookup = self
             .get_entry(
                 "system",
-                "main",
+                &roastedduck_ast::SchemaKey::main(),
                 roastedduck_catalog::CatalogType::AggregateFunction,
                 name,
                 false,
@@ -1284,8 +1744,29 @@ impl roastedduck_function::AggregateResolver for ClientContext {
             return Err(Error::internal("aggregate binding did not produce an aggregate"));
         };
         let aggregate = (**aggregate).clone();
+        // Arguments the bind added after the given ones are derived from the aggregated input
+        // (2.0.1 `ListAggregatesLocalState::derived_executor`).
+        let mut derived = aggregate
+            .children
+            .iter()
+            .enumerate()
+            .skip(arguments.len())
+            .filter(|(_, child)| child.as_constant().is_none());
+        let derived_argument = match (derived.next(), derived.next()) {
+            (None, _) => None,
+            (Some((index, child)), None) => {
+                Some((index, Arc::new(child.clone()) as Arc<dyn std::any::Any + Send + Sync>))
+            }
+            (Some(_), Some(_)) => {
+                return Err(Error::not_implemented(format!(
+                    "Aggregate function {display} derives more than one argument"
+                )));
+            }
+        };
+        drop(derived);
         Ok(roastedduck_function::BoundAggregateFunction {
             argument_count: aggregate.children.len(),
+            derived_argument,
             display,
             function: aggregate.function,
             bind_data: aggregate.bind_info,
@@ -1293,5 +1774,172 @@ impl roastedduck_function::AggregateResolver for ClientContext {
                 roastedduck_serde::Serialize::serialize(&bound, serializer)
             }),
         })
+    }
+
+    fn bind_exported_aggregate(
+        &self,
+        name: &str,
+        argument_types: &[LogicalType],
+        constant_parameters: &std::collections::BTreeMap<usize, Value>,
+    ) -> Result<roastedduck_function::BoundAggregateFunction> {
+        // DuckDB 2.0.1's `BindExportedAggregate` (`aggregate_export.cpp`).
+        let lookup = self
+            .get_entry(
+                "system",
+                &roastedduck_ast::SchemaKey::main(),
+                roastedduck_catalog::CatalogType::AggregateFunction,
+                name,
+                false,
+            )?
+            .ok_or_else(|| Error::internal("aggregate lookup returned nothing"))?;
+        let roastedduck_catalog::EntryKind::AggregateFunction(functions) = &lookup.entry.kind else {
+            return Err(Error::binder(format!("Could not find aggregate {name}")));
+        };
+        let binder = FunctionBinder::new(self);
+        let index = match binder.bind_function(&*functions.name, &functions.functions, argument_types)? {
+            Ok(index) => index,
+            Err(error) => {
+                return Err(Error::binder(format!(
+                    "Could not re-bind exported aggregate {name}: {}",
+                    error.raw_message()
+                )));
+            }
+        };
+        let function = functions.functions[index].clone();
+        for (index, ty) in argument_types.iter().enumerate() {
+            if ty.id() != LogicalTypeId::Any {
+                continue;
+            }
+            let parameter = function.arguments.get(index).or(function.varargs.as_ref());
+            // ANY must describe a state-capable implementation, not a placeholder for type
+            // specialization.
+            let canonical_any = parameter.is_some_and(|parameter| {
+                parameter.id() == LogicalTypeId::Any
+                    && !matches!(parameter.info(), Some(TypeInfo::Any(info))
+                        if info.target_type.id() != LogicalTypeId::Invalid
+                            && info.target_type.id() != LogicalTypeId::Any)
+            });
+            let state_capable = function
+                .ops
+                .state_type(&roastedduck_function::aggregate::StateTypeInput {
+                    return_type: &function.return_type,
+                    arguments: &function.arguments,
+                    bind_data: None,
+                })
+                .is_some();
+            if !canonical_any || !state_capable {
+                return Err(Error::binder(format!(
+                    "Aggregate {name} requires a concrete type for signature argument {}",
+                    index + 1
+                )));
+            }
+        }
+        // Bind callbacks see NULL placeholders for parameters carried by the state, and
+        // the recorded constants for the parameters the binding itself needs.
+        let children = argument_types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| match constant_parameters.get(&index) {
+                Some(value) => Expression::constant(value.clone()),
+                None => Expression::constant(Value::null(ty.clone())),
+            })
+            .collect();
+        let bound = binder.bind_aggregate_function(function, children, None, AggregateType::NonDistinct, None)?;
+        let display = bound.to_string();
+        let ExpressionKind::Aggregate(aggregate) = &bound.kind else {
+            return Err(Error::internal("aggregate binding did not produce an aggregate"));
+        };
+        let aggregate = (**aggregate).clone();
+        let bound_arguments = &aggregate.function.signature_arguments();
+        let signature_matches = bound_arguments.len() == argument_types.len()
+            && bound_arguments.iter().zip(argument_types).all(|(bound, requested)| {
+                // An ANY argument of the signature matches any requested type.
+                bound.id() == LogicalTypeId::Any || bound.equals_including_collation(requested)
+            });
+        if !signature_matches {
+            let render = |types: &[LogicalType]| {
+                types
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(Error::binder(format!(
+                "Type mismatch for exported aggregate {name}: bound=[{}] requested=[{}]",
+                render(bound_arguments),
+                render(argument_types)
+            )));
+        }
+        // The signature can retain ANY, but result and state values need complete types.
+        if !aggregate.function.return_type.is_complete() {
+            return Err(Error::binder(format!(
+                "Aggregate {name} signature does not resolve a complete result type"
+            )));
+        }
+        let layout = aggregate
+            .function
+            .ops
+            .state_type(&roastedduck_function::aggregate::StateTypeInput {
+                return_type: &aggregate.function.return_type,
+                arguments: &aggregate.function.signature_arguments(),
+                bind_data: aggregate.bind_info.as_deref(),
+            });
+        if let Some(layout) = &layout
+            && !layout.ty.is_complete()
+        {
+            return Err(Error::binder(format!(
+                "Aggregate {name} signature does not resolve a complete state type"
+            )));
+        }
+        Ok(roastedduck_function::BoundAggregateFunction {
+            argument_count: aggregate.children.len(),
+            derived_argument: None,
+            display,
+            function: aggregate.function,
+            bind_data: aggregate.bind_info,
+            serialize: Arc::new(move |serializer| {
+                roastedduck_serde::Serialize::serialize(&bound, serializer)
+            }),
+        })
+    }
+
+    fn parse_type(&self, text: &str) -> Result<LogicalType> {
+        // `TransformStringToLogicalType`: the text as the type of a column definition.
+        if text.eq_ignore_ascii_case("null") {
+            return Ok(LogicalType::SQLNULL);
+        }
+        let definition = roastedduck_common::byte_format!("dummy {text}");
+        let column = roastedduck_parser::parse_column_definition_bytes(
+            &definition,
+            &roastedduck_parser::ParserOptions::default(),
+        )
+        .map_err(|_| {
+            Error::invalid_input(roastedduck_common::byte_format!(
+                "Value \"{text}\" can not be converted to a DuckDB Type."
+            ))
+        })?;
+        crate::bind_logical_type(self, &column.logical_type)
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_array_lengths_participate_in_nested_casts() {
+        let one = LogicalType::array(LogicalType::INTEGER, 1);
+        let three = LogicalType::array(LogicalType::INTEGER, 3);
+        assert!(requires_cast(&one, &three));
+        assert!(!requires_cast(&three, &LogicalType::array(LogicalType::INTEGER, 0)));
+        assert!(!requires_cast(&three, &three));
+        assert!(requires_cast(&LogicalType::list(one), &LogicalType::list(three)));
+    }
+
+    #[test]
+    fn resolves_any_for_nested_file_parameters() {
+        let source = LogicalType::array(LogicalType::array(LogicalType::VARCHAR, 3), 2);
+        let target = LogicalType::list(LogicalType::list(LogicalType::ANY));
+        assert_eq!(resolve_parameter_type(&target, &source), LogicalType::list(LogicalType::list(LogicalType::VARCHAR)));
     }
 }

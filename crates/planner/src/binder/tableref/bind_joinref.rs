@@ -24,9 +24,7 @@ fn column_ref(column_name: &[u8], alias: &BindingAlias) -> ParsedExpression {
         if !alias.catalog.is_empty() {
             names.push(alias.catalog.clone());
         }
-        if !alias.schema.is_empty() {
-            names.push(alias.schema.clone());
-        }
+        names.extend(alias.schema.path());
         names.push(alias.alias.clone());
     }
     names.push(column_name.into());
@@ -153,7 +151,7 @@ fn remove_duplicate_using_columns(using_columns: Vec<ByteString>) -> Vec<ByteStr
 }
 
 /// The `NATURAL JOIN` columns: names of the left side also present on the right.
-fn natural_join_columns(left: &Binder, right: &Binder, location: Option<u64>) -> Result<Vec<ByteString>> {
+fn natural_join_columns(left: &Binder, right: &Binder, location: roastedduck_common::QueryLocation) -> Result<Vec<ByteString>> {
     let mut lhs_columns = Vec::new();
     let mut seen = CaseInsensitiveSet::<ByteString>::default();
     for binding in left.bind_context.bindings() {
@@ -191,7 +189,7 @@ fn natural_join_columns(left: &Binder, right: &Binder, location: Option<u64>) ->
             candidates(left),
             candidates(right)
         ))
-        .with_position(location));
+        .with_location(location));
     }
     Ok(result)
 }
@@ -216,12 +214,91 @@ fn bind_join_side(
     result
 }
 
+/// `Binder::BindNearestJoin`: `left JOIN target NEAREST k BY ranking` is a lateral join
+/// against the top `k` rows of the target:
+/// `left JOIN (SELECT * FROM target WHERE ranking IS NOT NULL ORDER BY ranking LIMIT k)
+/// target_alias ON TRUE`. The target stays visible under its alias, else its table name.
+fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: roastedduck_common::QueryLocation) -> Result<BoundStatement> {
+    use roastedduck_ast::{
+        LimitModifier, LimitValueType, OrderByNode, OrderByNullType, OrderModifier, ResultModifier, SubqueryRef,
+        TableRefKind,
+    };
+    let target = std::mem::replace(
+        &mut join.right,
+        Box::new(roastedduck_ast::build::table_ref(TableRefKind::Empty)),
+    );
+    let target_alias = if !target.alias.is_empty() {
+        target.alias.clone()
+    } else if let TableRefKind::BaseTable(base) = &target.kind {
+        base.qualified_name.name().clone()
+    } else {
+        roastedduck_common::ByteString::new()
+    };
+    let ranking = join
+        .ranking_expression
+        .take()
+        .ok_or_else(|| Error::internal("NEAREST join without a ranking expression"))?;
+    let mut select = roastedduck_ast::build::select_node();
+    select.select_list.push(roastedduck_ast::build::star());
+    select.from_table = target;
+    // Candidates whose ranking is NULL never rank.
+    select.where_clause = Some(Box::new(ParsedExpression::operator(
+        roastedduck_ast::ExpressionType::OperatorIsNotNull,
+        vec![(*ranking).clone()],
+    )));
+    let mut node = roastedduck_ast::build::query_node(roastedduck_ast::QueryNodeKind::Select(Box::new(select)));
+    node.modifiers.push(ResultModifier::Order(OrderModifier {
+        orders: vec![OrderByNode {
+            order_type: join.nearest_order_type,
+            null_order: OrderByNullType::OrderDefault,
+            expression: ranking,
+        }],
+    }));
+    node.modifiers.push(ResultModifier::Limit(LimitModifier {
+        limit: Some(Box::new(ParsedExpression::constant(roastedduck_types::Value::bigint(
+            i64::try_from(join.nearest_count).unwrap_or(i64::MAX),
+        )))),
+        offset: None,
+        limit_type: LimitValueType::RowCount,
+    }));
+    let mut right = roastedduck_ast::build::table_ref(TableRefKind::Subquery(SubqueryRef {
+        subquery: Box::new(roastedduck_ast::SelectStatement {
+            node: Box::new(node),
+            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
+        }),
+        column_name_alias: Vec::new(),
+    }));
+    right.alias = target_alias;
+    let mut lateral = JoinRef {
+        left: std::mem::replace(
+            &mut join.left,
+            Box::new(roastedduck_ast::build::table_ref(TableRefKind::Empty)),
+        ),
+        right: Box::new(right),
+        condition: Some(Box::new(ParsedExpression::constant(roastedduck_types::Value::boolean(true)))),
+        join_type: join.join_type,
+        ref_type: JoinRefType::Regular,
+        using_columns: Vec::new(),
+        delim_flipped: false,
+        duplicate_eliminated_columns: Vec::new(),
+        is_implicit: false,
+        ranking_expression: None,
+        nearest_count: 0,
+        nearest_order_type: join.nearest_order_type,
+        nearest_approx: false,
+    };
+    bind_join(scope, &mut lateral, location)
+}
+
 /// `left JOIN right ...` (DuckDB's `Binder::Bind(JoinRef &)`).
 pub fn bind_join(
     scope: &mut BindScope<'_>,
     join: &mut JoinRef,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BoundStatement> {
+    if join.ref_type == JoinRefType::Nearest {
+        return bind_nearest_join(scope, join, location);
+    }
     let mut left_binder = scope.binder.child()?;
     let mut right_binder = scope.binder.child()?;
     let mut unnamed_index = scope.binder.unnamed_subquery_index;
@@ -257,7 +334,7 @@ pub struct JoinSpec<'a> {
     pub using_columns: &'a [ByteString],
     /// The `ON` condition; USING columns are added to it.
     pub condition: &'a mut Option<Box<ParsedExpression>>,
-    pub location: Option<u64>,
+    pub location: roastedduck_common::QueryLocation,
 }
 
 /// Finishes binding a join whose sides are bound in `left` and `right` (the rest of
@@ -302,10 +379,10 @@ pub fn bind_bound_join(
             let left_set = left_binder.bind_context.using_binding(using_column)?;
             let right_set = right_binder.bind_context.using_binding(using_column)?;
             if left_set.is_none() {
-                left_binder.bind_context.matching_binding(using_column, None)?;
+                left_binder.bind_context.matching_binding(using_column, roastedduck_common::QueryLocation::default())?;
             }
             if right_set.is_none() {
-                right_binder.bind_context.matching_binding(using_column, None)?;
+                right_binder.bind_context.matching_binding(using_column, roastedduck_common::QueryLocation::default())?;
             }
             left_sets.push(left_set);
             right_sets.push(right_set);
@@ -357,6 +434,19 @@ pub fn bind_bound_join(
         }
     }
 
+    // Retain null-extension through nested joins. A derived table creates
+    // a new binding of its own, whose rows are once again all present.
+    let full = join_type == JoinType::Outer || ref_type == JoinRefType::Positional;
+    if full || join_type == JoinType::Left {
+        for binding in right_binder.bind_context.bindings_mut() {
+            binding.null_extended = true;
+        }
+    }
+    if full || join_type == JoinType::Right {
+        for binding in left_binder.bind_context.bindings_mut() {
+            binding.null_extended = true;
+        }
+    }
     let right_aliases = right_binder.bind_context.binding_aliases();
     let left_aliases = left_binder.bind_context.binding_aliases();
     scope
@@ -411,7 +501,7 @@ pub fn bind_bound_join(
             scope.binder.bind_context.add_generic_binding(
                 mark_index,
                 &alias,
-                vec!["__mark_index_column".into()],
+                vec!["__mark_join_marker".into()],
                 vec![roastedduck_types::LogicalType::BOOLEAN],
             )?;
         }

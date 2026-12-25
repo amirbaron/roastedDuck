@@ -123,9 +123,14 @@ impl CScalarFunction {
         let bind_info = Arc::clone(&self.info);
         function =
             function.with_bind(move |function, input| c_scalar_function_bind(&bind_info, function, input));
+        function.positional_only = true;
         function.varargs.clone_from(&self.varargs);
+        function.variadic = roastedduck_function::Variadic::Both;
         function.null_handling = self.null_handling;
         function.stability = self.stability;
+        // A client's function can always raise an error (`duckdb_scalar_function_set_error`),
+        // so it is fallible (`scalar_function-c.cpp`'s `SetFallible`).
+        function.set_fallible();
         function
     }
 

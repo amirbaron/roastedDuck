@@ -1,0 +1,73 @@
+# name: conformance/regressions/window_keys.test
+# description: Distinct partition keys, peer masks and out-of-range LEAD/LAG targets.
+# group: [regressions]
+
+statement ok
+SET threads=1;
+
+statement ok
+CREATE TABLE keys AS SELECT * FROM (VALUES (1,1,10),(1,1,20),(1,2,30),(2,1,40)) t(a,b,v);
+
+foreach mode enable disable
+
+statement ok
+PRAGMA {mode}_optimizer;
+
+query III
+SELECT sum(v) OVER (PARTITION BY a,a),sum(v) OVER (PARTITION BY a,b),
+       sum(v) OVER (PARTITION BY b,a,b)
+FROM keys ORDER BY v;
+----
+60	30	30
+60	30	30
+60	30	30
+40	40	40
+
+# The peer mask must use the shared sort's partition width.
+query II
+SELECT sum(v) OVER (PARTITION BY a,a ORDER BY b),
+       sum(v) OVER (PARTITION BY a ORDER BY b,v)
+FROM keys ORDER BY v;
+----
+30	10
+30	30
+60	60
+40	40
+
+query II
+SELECT sum(v) OVER (PARTITION BY a ORDER BY b),
+       sum(v) OVER (PARTITION BY a,a ORDER BY b,v)
+FROM keys ORDER BY v;
+----
+30	10
+30	30
+60	60
+40	40
+
+query II
+SELECT count(*) FILTER (WHERE n=-1), count(p) FROM (
+    SELECT lead(i,9223372036854775807,-1 ORDER BY i DESC) OVER () AS n,
+           lag(i,(-9223372036854775808)::BIGINT) OVER () AS p FROM range(4100) r(i)
+);
+----
+4100	0
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer;
+
+statement ok
+CREATE TABLE empty_window(v BIGINT);
+
+query II
+SELECT lag(v,CAST('bad' AS BIGINT)) OVER (), lead(v,1,CAST('bad' AS BIGINT)) OVER () FROM empty_window;
+----
+
+statement ok
+INSERT INTO empty_window VALUES (1);
+
+statement error
+SELECT lag(v,CAST('bad' AS BIGINT)) OVER () FROM empty_window;
+----
+Could not convert string

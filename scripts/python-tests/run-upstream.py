@@ -1,18 +1,68 @@
-"""Run unmodified pinned upstream Python tests with bounded, isolated SSD output."""
+"""Runs the unmodified upstream tests with an installed client, and compares each verdict.
+
+Usage: run-upstream.py PYTHON DUCKDB_PYTHON_CHECKOUT OUTPUT_DIR [--reference JUNIT_XML] [-- PYTEST_ARGUMENTS]
+
+The checkout is that of `python/upstream.json`. The tests run in a working directory, home and
+temporary directory of their own below OUTPUT_DIR, which must be new. Without arguments for pytest
+they are `tests/fast` in three processes. The reference is the `junit.xml` of a run with the
+official wheel; differences that `python/test-differences.json` does not declare are printed.
+"""
+
+import argparse
+import collections
+import os
 from pathlib import Path
-import argparse,json,os,subprocess,sys,xml.etree.ElementTree as ET
-parser=argparse.ArgumentParser();parser.add_argument('--python',required=True);parser.add_argument('--source',required=True);parser.add_argument('--output',required=True);parser.add_argument('--rust',action='store_true');parser.add_argument('tests',nargs='+');args=parser.parse_args()
-output=Path(args.output).resolve();output.mkdir(parents=True,exist_ok=True)
-if (output/'test.log').exists():raise SystemExit('Use a fresh output directory to preserve prior evidence')
-source=Path(args.source).resolve();work=output/'work';work.mkdir();env=os.environ.copy();env['TMPDIR']=str(output/'tmp');Path(env['TMPDIR']).mkdir();env['PYTHONPYCACHEPREFIX']=str(output/'pycache')
-interpreter=str(Path(args.python).resolve())
-# Keep the virtualenv entry point (resolving its symlink would select the base interpreter).
-interpreter=str(Path(args.python).absolute())
-if args.rust:
- with (output/'identity.json').open('w')as log:subprocess.run([interpreter,str(Path(__file__).with_name('identity.py').resolve())],cwd=work,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
-command=['nice','-n','10',interpreter,'-m','pytest','-q','--continue-on-collection-errors','-o','cache_dir='+str(output/'cache'),'--basetemp='+str(output/'pytest-tmp'),'--junitxml='+str(output/'junit.xml'),*[str(source/test)for test in args.tests]]
-with (output/'test.log').open('w')as log:run=subprocess.run(command,cwd=work,env=env,stdout=log,stderr=subprocess.STDOUT)
-report={'exit_code':run.returncode,'tests':args.tests,'python':interpreter,'source':str(source),'rust_identity_checked':args.rust}
-if (output/'junit.xml').exists():
- suites=ET.parse(output/'junit.xml').getroot();report['suites']=[dict(suite.attrib)for suite in suites.iter('testsuite')]
-(output/'summary.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report));raise SystemExit(run.returncode)
+import subprocess
+import sys
+
+import verdicts
+
+
+def compare(reference, path):
+    official, ours = verdicts.read(reference), verdicts.read(path)
+    differences = verdicts.differences(official, ours)
+    groups = collections.Counter()
+    for name, difference in differences.items():
+        change = f"{difference['official']} -> {difference['ours']}"
+        groups[change] += 1
+        if not difference["declared"]:
+            print(f"{change}: {name}\n    {difference['message'][:300]!r}")
+    undeclared = sum(not difference["declared"] for difference in differences.values())
+    print(f"{len(official)} and {len(ours)} tests, {len(differences)} verdicts differ: {dict(groups)}")
+    print(f"{undeclared} of them are not in {verdicts.DECLARED.name}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("python", type=Path)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--reference", type=Path)
+    arguments, tests = parser.parse_known_args()
+    tests = [test for test in tests if test != "--"] or ["tests/fast", "-n", "3"]
+    source, output = arguments.source.resolve(), arguments.output.resolve()
+    for name in ("work", "home", "tmp"):
+        (output / name).mkdir(parents=True)
+    environment = dict(
+        os.environ,
+        HOME=str(output / "home"),
+        TMPDIR=str(output / "tmp"),
+        PYTHONPYCACHEPREFIX=str(output / "pycache"),
+    )
+    tests = [str(source / test) if test.startswith("tests/") else test for test in tests]
+    command = [
+        # Not resolved: the link of a virtual environment is what selects it.
+        *("nice", "-n", "19", str(arguments.python.absolute()), "-P", "-m", "pytest", "-q"),
+        *("-c", str(source / "pyproject.toml"), f"--rootdir={source}", "-p", "no:codspeed"),
+        *("-o", f"cache_dir={output / 'cache'}", f"--basetemp={output / 'pytest'}"),
+        *(f"--junitxml={output / 'junit.xml'}", *tests),
+    ]
+    with (output / "log").open("w") as log:
+        code = subprocess.run(command, cwd=output / "work", env=environment, stdout=log, stderr=log).returncode
+    print((output / "log").read_text().rstrip().rsplit("\n", 1)[-1])
+    if arguments.reference:
+        compare(arguments.reference, output / "junit.xml")
+    sys.exit(code)
+
+
+main()

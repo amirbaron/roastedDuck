@@ -1,0 +1,571 @@
+//! The transform functions of DuckDB's `transform_common.cpp`: identifiers, literals and
+//! type names. Types are built as `TypeExpression`s and wrapped as UNBOUND types, which
+//! hold the expression as an [`UnboundTypeInfo`].
+
+use roastedduck_function::cast::ValueCast;
+use roastedduck_types::{TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo};
+
+use super::prelude::*;
+
+/// `TypeExpression(catalog, schema, name, children)`.
+pub(super) fn type_expression(
+    catalog: impl Into<ByteString>,
+    schema: &SchemaKey,
+    name: impl Into<ByteString>,
+    children: Vec<ParsedExpression>,
+) -> ParsedExpression {
+    ParsedExpression::new(
+        ExpressionType::Type,
+        ParsedExpressionKind::Type(Box::new(TypeExpression {
+            children,
+            qualified_name: ast::QualifiedName::from_parts(catalog, schema, name),
+        })),
+    )
+}
+
+/// `TypeExpression(name, children)`.
+pub(super) fn simple_type_expression(name: &str, children: Vec<ParsedExpression>) -> ParsedExpression {
+    type_expression("", &SchemaKey::default(), name, children)
+}
+
+/// `LogicalType::UNBOUND(type_expression)`: the type expression as the parse tree's
+/// [`UnboundTypeInfo`].
+pub(super) fn unbound_type(expression: ParsedExpression) -> Result<LogicalType> {
+    Ok(LogicalType::with_info(
+        LogicalTypeId::Unbound,
+        TypeInfo::Unbound(unbound_type_info(expression)?),
+    ))
+}
+
+/// The [`UnboundTypeInfo`] of a type expression: its constant children are type
+/// parameters, its type children nested types; aliases name the parameters.
+fn unbound_type_info(expression: ParsedExpression) -> Result<UnboundTypeInfo> {
+    let query_location = expression.query_location;
+    let query_location_length = expression.query_location_length;
+    let ParsedExpressionKind::Type(ty) = expression.kind else {
+        return Err(Error::internal(format!(
+            "Expected a type expression, found {:?}",
+            expression.expression_class()
+        )));
+    };
+    let (catalog, schema, name) = (ty.catalog().clone(), ty.schema().clone(), ty.type_name().clone());
+    let parameters = ty
+        .children
+        .into_iter()
+        .map(|child| {
+            let name = child.alias.clone();
+            let query_location = child.query_location;
+            let query_location_length = child.query_location_length;
+            let value = match child.kind {
+                ParsedExpressionKind::Constant(constant) => TypeParameterValue::Constant(constant.value()?),
+                // Array bounds nest a type without nesting the parse tree (`INT[][]...`), so
+                // the transformer's measure of the statement comes too late for this.
+                ParsedExpressionKind::Type(_) => {
+                    TypeParameterValue::Type(roastedduck_common::stack::grow(|| unbound_type_info(child))?)
+                }
+                _ => {
+                    return Err(Error::parser("Expected a constant or a type as type parameter"));
+                }
+            };
+            Ok(TypeParameter {
+                name,
+                value,
+                query_location,
+                query_location_length,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(UnboundTypeInfo {
+        catalog,
+        schema,
+        name,
+        parameters,
+        query_location,
+        query_location_length,
+    })
+}
+
+/// `UnboundType::GetTypeExpression(type)->Copy()`: the type expression of an UNBOUND
+/// type.
+pub(super) fn type_expression_of(ty: &LogicalType) -> Result<ParsedExpression> {
+    match ty.info() {
+        Some(TypeInfo::Unbound(info)) => Ok(type_expression_from_info(info)),
+        _ => Err(Error::internal(format!("Expected an UNBOUND type, found {ty}"))),
+    }
+}
+
+/// The type expression an [`UnboundTypeInfo`] stands for.
+fn type_expression_from_info(info: &UnboundTypeInfo) -> ParsedExpression {
+    let children = info
+        .parameters
+        .iter()
+        .map(|parameter| {
+            let mut child = match &parameter.value {
+                TypeParameterValue::Constant(value) => ParsedExpression::constant(value.clone()),
+                TypeParameterValue::Type(inner) => type_expression_from_info(inner),
+            };
+            child.alias.clone_from(&parameter.name);
+            child.query_location = parameter.query_location;
+            child.query_location_length = parameter.query_location_length;
+            child
+        })
+        .collect();
+    let mut expression = type_expression(&info.catalog, &info.schema, &info.name, children);
+    expression.query_location = info.query_location;
+    expression.query_location_length = info.query_location_length;
+    expression
+}
+
+/// The value of a constant expression, or the parser error `message`.
+fn constant_value(expression: &ParsedExpression, message: &str) -> Result<Value> {
+    match &expression.kind {
+        ParsedExpressionKind::Constant(constant) => Ok(constant.value()?.clone()),
+        _ => Err(Error::parser(message.to_owned())),
+    }
+}
+
+/// `Value::GetValue<int64_t>`.
+fn bigint_value(value: &Value) -> Result<i64> {
+    value
+        .default_cast_as(&LogicalType::BIGINT)?
+        .as_i64()
+        .ok_or_else(|| Error::internal("BIGINT value without payload"))
+}
+
+/// `ConstantExpression::Number`: a numeric literal keeps its text (`1_000`, `1e3`); the
+/// binder gives it its value (`Literal::ToValue`).
+pub(super) fn number_literal_expression(text: &str) -> Result<ParsedExpression> {
+    Ok(ParsedExpression::literal(Literal::number(text)))
+}
+
+/// The constant of a numeric literal (see [`number_literal_expression`]).
+pub(super) fn convert_number_to_value(text: &str) -> Result<ParsedExpression> {
+    number_literal_expression(text)
+}
+
+impl PegTransformer {
+    /// `TransformIdentifierOrKeyword`: the text of an identifier or keyword rule.
+    pub(super) fn transform_identifier_or_keyword(&mut self, parse_result: &ParseResult) -> Result<String> {
+        match &parse_result.kind {
+            ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
+            ParseResultKind::Keyword(keyword) => return Ok(keyword.to_string()),
+            ParseResultKind::Choice { result, .. } => return self.transform(result),
+            ParseResultKind::List(children) => {
+                for child in *children {
+                    match &child.kind {
+                        ParseResultKind::List(grandchildren) if grandchildren.is_empty() => {}
+                        ParseResultKind::Choice { result, .. } => {
+                            return match &result.kind {
+                                ParseResultKind::Identifier(identifier) => Ok(identifier.to_string()),
+                                ParseResultKind::Keyword(keyword) => Ok(keyword.to_string()),
+                                _ => self.transform(result),
+                            };
+                        }
+                        ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
+                        _ => {
+                            return Err(Error::internal(format!(
+                                "Unexpected IdentifierOrKeyword type encountered {}.",
+                                child.result_type().name()
+                            )));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Err(Error::parser(
+            "Unexpected ParseResult type in identifier transformation.",
+        ))
+    }
+
+    /// `TransformType`: an UNBOUND type, with its array bounds (`INT[]`, `INT[3]`).
+    pub(super) fn transform_type(&mut self, parse_result: &ParseResult) -> Result<LogicalType> {
+        let list = parse_result.list()?;
+        let ty: ParsedExpression = self.transform(list.list(0)?.choice(0)?)?;
+        let ty = self.nested_type(ty, list.optional(1)?)?;
+        unbound_type(ty)
+    }
+
+    /// `TransformNestedType`: `ty` in the lists and arrays its `ArrayBounds*` ask for.
+    pub(super) fn nested_type(
+        &mut self,
+        mut ty: ParsedExpression,
+        array_bounds: Option<&ParseResult>,
+    ) -> Result<ParsedExpression> {
+        let Some(array_bounds) = array_bounds else {
+            return Ok(ty);
+        };
+        let array_bounds = array_bounds.repeat()?;
+        self.stack_check(array_bounds.len())?;
+        for array_bound in array_bounds {
+            let array_size: i64 = self.transform(array_bound)?;
+            ty = if array_size < 0 {
+                simple_type_expression("list", vec![ty])
+            } else {
+                simple_type_expression("array", vec![ty, ParsedExpression::integer_constant(array_size)])
+            };
+        }
+        Ok(ty)
+    }
+
+    /// `TransformArrayBounds`: the size of `[n]`, or -1 for a list (`[]` / `ARRAY`).
+    pub(super) fn transform_array_bounds(&mut self, parse_result: &ParseResult) -> Result<i64> {
+        let bound = parse_result.list()?.choice(0)?;
+        if bound.name.is_empty() {
+            return Ok(-1);
+        }
+        self.transform(bound)
+    }
+
+    /// `TransformArrayKeyword`: `ARRAY` is a list.
+    pub(super) fn transform_array_keyword(&mut self, _parse_result: &ParseResult) -> Result<i64> {
+        Ok(-1)
+    }
+
+    /// `TransformSquareBracketsArray`: `[n]`, or -1 for `[]`.
+    pub(super) fn transform_square_brackets_array(&mut self, parse_result: &ParseResult) -> Result<i64> {
+        let Some(size) = parse_result.list()?.optional(1)? else {
+            return Ok(-1);
+        };
+        let number: ParsedExpression = self.transform(size)?;
+        let value = constant_value(&number, "Expected a constant number as array size")?;
+        if !value.logical_type().is_integral() {
+            return Err(Error::binder(format!(
+                "Expected an integer as array bound instead of {}",
+                value.to_varchar()?
+            )));
+        }
+        let size = bigint_value(&value)?;
+        if size < 0 {
+            return Err(Error::parser("Array size must be greater than 0"));
+        }
+        Ok(size)
+    }
+
+    /// `TransformTimeType`: `TIME` / `TIMESTAMP [(precision)] [WITH[OUT] TIME ZONE]`.
+    pub(super) fn transform_time_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let list = parse_result.list()?;
+        let ty: LogicalTypeId = self.transform_child(list, 0)?;
+        let modifiers: Vec<ParsedExpression> = self.transform_optional(list, 1)?.unwrap_or_default();
+        let with_timezone: bool = self.transform_optional(list, 2)?.unwrap_or(false);
+        let named = |ty: LogicalType| Ok(simple_type_expression(&ty.to_string(), Vec::new()));
+        match ty {
+            LogicalTypeId::Time => {
+                if !modifiers.is_empty() {
+                    return Err(Error::parser("Type TIME does not allow any modifiers"));
+                }
+                named(if with_timezone {
+                    LogicalType::TIME_TZ
+                } else {
+                    LogicalType::TIME
+                })
+            }
+            LogicalTypeId::Timestamp => {
+                let Some(precision) = modifiers.first() else {
+                    return named(if with_timezone {
+                        LogicalType::TIMESTAMP_TZ
+                    } else {
+                        LogicalType::TIMESTAMP
+                    });
+                };
+                if with_timezone {
+                    return Err(Error::parser("TIMESTAMP WITH TIME ZONE does not take a precision"));
+                }
+                if modifiers.len() > 1 {
+                    return Err(Error::parser("TIMESTAMP only supports a single modifier"));
+                }
+                let precision = constant_value(
+                    precision,
+                    "Expected a constant expression for timestamp precision",
+                )?;
+                if precision.is_null() {
+                    return Err(Error::parser("TIMESTAMP precision cannot be NULL"));
+                }
+                if !precision.logical_type().is_integral() {
+                    return Err(Error::parser("TIMESTAMP precision must be an integral type"));
+                }
+                let precision = bigint_value(&precision)?;
+                if precision > 10 {
+                    return Err(Error::parser(
+                        "TIMESTAMP only supports until nano-second precision (9)",
+                    ));
+                }
+                if precision < 0 {
+                    return Err(Error::parser(
+                        "TIMESTAMP precision should be between 0 and 10 (inclusive)",
+                    ));
+                }
+                named(match precision {
+                    0 => LogicalType::TIMESTAMP_S,
+                    1..=3 => LogicalType::TIMESTAMP_MS,
+                    // Microseconds, the default TIMESTAMP.
+                    4..=6 => LogicalType::TIMESTAMP,
+                    _ => LogicalType::TIMESTAMP_NS,
+                })
+            }
+            _ => Err(Error::parser("Unexpected time type encountered")),
+        }
+    }
+
+    /// `TransformTimeZone`: whether `WITH TIME ZONE` (rather than `WITHOUT`).
+    pub(super) fn transform_time_zone(&mut self, parse_result: &ParseResult) -> Result<bool> {
+        self.transform_child(parse_result.list()?, 0)
+    }
+
+    /// `TransformWithOrWithout`.
+    pub(super) fn transform_with_or_without(&mut self, parse_result: &ParseResult) -> Result<bool> {
+        Self::transform_enum(parse_result.list()?.child(0)?)
+    }
+
+    /// `TransformTimeOrTimestamp`.
+    pub(super) fn transform_time_or_timestamp(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<LogicalTypeId> {
+        Self::transform_enum(parse_result.list()?.choice(0)?)
+    }
+
+    /// `TransformNumericType`.
+    pub(super) fn transform_numeric_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        self.transform(parse_result.list()?.choice(0)?)
+    }
+
+    /// `TransformSimpleNumericType`: `INT`, `BIGINT`, `DOUBLE`, ...
+    pub(super) fn transform_simple_numeric_type(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let numeric: String = Self::transform_enum(parse_result.list()?.choice(0)?)?;
+        Ok(simple_type_expression(&numeric, Vec::new()))
+    }
+
+    /// `TransformDecimalNumericType`.
+    pub(super) fn transform_decimal_numeric_type(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        self.transform(parse_result.list()?.choice(0)?)
+    }
+
+    /// `TransformFloatType`: `FLOAT [(precision)]`; the binder picks FLOAT or DOUBLE by the
+    /// precision.
+    pub(super) fn transform_float_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        // FloatType <- 'FLOAT' Parens(NumberLiteral)?
+        let Some(precision) = parse_result.list()?.optional(1)? else {
+            return Ok(simple_type_expression("FLOAT", Vec::new()));
+        };
+        // a bare NumberLiteral carries no location
+        let mut precision: ParsedExpression = self.transform(precision.parens_content()?)?;
+        precision.query_location = None;
+        precision.query_location_length = 0;
+        Ok(simple_type_expression("FLOAT", vec![precision]))
+    }
+
+    /// `TransformDecimalType`: `DECIMAL` / `DEC` / `NUMERIC [(width, scale)]`.
+    pub(super) fn transform_decimal_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let modifiers: Vec<ParsedExpression> = self
+            .transform_optional(parse_result.list()?, 1)?
+            .unwrap_or_default();
+        Ok(simple_type_expression("DECIMAL", modifiers))
+    }
+
+    /// `TransformTypeModifiers`: the constants in `(...)` after a type name.
+    pub(super) fn transform_type_modifiers(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<ParsedExpression>> {
+        let mut result = Vec::new();
+        if let Some(modifiers) = parse_result.list()?.list(0)?.child(1)?.optional()? {
+            for modifier in modifiers.list_elements()? {
+                let expression: ParsedExpression = self.transform(modifier)?;
+                if !matches!(expression.kind, ParsedExpressionKind::Constant(_)) {
+                    return Err(Error::parser("Expected a constant as type modifier"));
+                }
+                result.push(expression);
+            }
+        }
+        Ok(result)
+    }
+
+    /// `TransformMapType`: `MAP(key, value)`.
+    pub(super) fn transform_map_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        // the binder checks the number of type parameters
+        let mut children = Vec::new();
+        if let Some(parens) = parse_result.list()?.optional(1)? {
+            for nested in parens.parens_content()?.list_elements()? {
+                let ty: LogicalType = self.transform(nested)?;
+                children.push(type_expression_of(&located_type(ty, nested))?);
+            }
+        }
+        Ok(simple_type_expression("MAP", children))
+    }
+
+    /// `TransformTupleType`: `TUPLE(type, ...)`.
+    pub(super) fn transform_tuple_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let mut children = Vec::new();
+        for nested in parse_result.list()?.child(1)?.parens_content()?.list_elements()? {
+            let ty: LogicalType = self.transform(nested)?;
+            children.push(type_expression_of(&located_type(ty, nested))?);
+        }
+        Ok(simple_type_expression("TUPLE", children))
+    }
+
+    /// `TransformRowType`: `STRUCT(name type, ...)` / `ROW(...)`.
+    pub(super) fn transform_row_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        // RowType <- RowOrStruct ColIdTypeList?
+        let fields: Vec<(String, LogicalType)> = match parse_result.list()?.optional(1)? {
+            Some(fields) => self.transform_col_id_type_list(fields)?,
+            None => Vec::new(),
+        };
+        Ok(simple_type_expression("STRUCT", named_type_expressions(fields)?))
+    }
+
+    /// `TransformGeometryType`: `GEOMETRY [(crs)]`.
+    pub(super) fn transform_geometry_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let Some(crs) = parse_result.list()?.optional(1)? else {
+            return Ok(simple_type_expression("GEOMETRY", Vec::new()));
+        };
+        let crs: ParsedExpression = self.transform(crs.parens_content()?)?;
+        if !matches!(crs.kind, ParsedExpressionKind::Constant(_)) {
+            return Err(Error::parser("Expected a constant as type modifier"));
+        }
+        Ok(simple_type_expression("GEOMETRY", vec![crs]))
+    }
+
+    /// `TransformVariantType`.
+    pub(super) fn transform_variant_type(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
+        Ok(simple_type_expression("VARIANT", Vec::new()))
+    }
+
+    /// `TransformUnionType`: `UNION(name type, ...)`.
+    pub(super) fn transform_union_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        let members: Vec<(String, LogicalType)> = self.transform_child(parse_result.list()?, 1)?;
+        Ok(simple_type_expression("UNION", named_type_expressions(members)?))
+    }
+
+    /// `TransformColIdTypeList`: `(name type, ...)`.
+    pub(super) fn transform_col_id_type_list(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<Vec<(String, LogicalType)>> {
+        parse_result
+            .list()?
+            .child(0)?
+            .parens_content()?
+            .list_elements()?
+            .into_iter()
+            .map(|field| self.transform(field))
+            .collect()
+    }
+
+    /// `TransformColIdType`: `name type`.
+    pub(super) fn transform_col_id_type(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<(String, LogicalType)> {
+        let list = parse_result.list()?;
+        let name: String = self.transform_child(list, 0)?;
+        let ty: LogicalType = self.transform_child(list, 1)?;
+        // the NestedType rule's result gets the rule's location (`SetResultLocation`)
+        Ok((name, located_type(ty, list.child(1)?)))
+    }
+
+    /// `TransformBitType`: `BIT [VARYING] [(n)]`.
+    pub(super) fn transform_bit_type(&mut self, _parse_result: &ParseResult) -> Result<ParsedExpression> {
+        Ok(simple_type_expression("BIT", Vec::new()))
+    }
+
+    /// `TransformIntervalType`.
+    pub(super) fn transform_interval_type(
+        &mut self,
+        _parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        Ok(simple_type_expression("INTERVAL", Vec::new()))
+    }
+
+    /// `TransformIntervalInterval`: `INTERVAL [unit]` is the type the unit is counted
+    /// in, or an INTERVAL.
+    pub(super) fn transform_interval_interval(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        let Some(interval) = parse_result.list()?.optional(1)? else {
+            return Ok(simple_type_expression("INTERVAL", Vec::new()));
+        };
+        // DuckDB transforms the unit (a `DatePartSpecifier`) as a `LogicalType`: the
+        // transform runs, then its result has the wrong type.
+        let _: DatePartSpecifier = self.transform(interval)?;
+        Err(Error::internal(format!(
+            "Transformer for rule '{}' returned an unexpected type.",
+            interval.name
+        )))
+    }
+
+    /// `TransformInterval`: the unit of an interval.
+    pub(super) fn transform_interval(&mut self, parse_result: &ParseResult) -> Result<DatePartSpecifier> {
+        let choice = parse_result.list()?.child(0)?;
+        if choice.name.eq_ignore_ascii_case("IntervalToInterval") {
+            self.transform(choice.choice()?)
+        } else {
+            Self::transform_enum(choice)
+        }
+    }
+
+    /// `TransformIntervalToInterval`: `YEAR TO MONTH` and the like are not supported.
+    pub(super) fn transform_interval_to_interval(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<DatePartSpecifier> {
+        let units = parse_result.list()?.choice(0)?.list()?;
+        let first: DatePartSpecifier = Self::transform_enum(units.child(0)?)?;
+        let second: DatePartSpecifier = Self::transform_enum(units.child(2)?)?;
+        Err(Error::parser(format!(
+            "{} TO {} is not supported",
+            first.enum_name(),
+            second.enum_name()
+        )))
+    }
+
+    /// `TransformNumberLiteral`.
+    pub(super) fn transform_number_literal(
+        &mut self,
+        parse_result: &ParseResult,
+    ) -> Result<ParsedExpression> {
+        convert_number_to_value(parse_result.number()?)
+    }
+
+    /// `TransformSetofType`: `SETOF type` is the type.
+    pub(super) fn transform_setof_type(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
+        // the nested type keeps its own location
+        let nested = parse_result.list()?.child(1)?;
+        let ty: LogicalType = self.transform(nested)?;
+        type_expression_of(&located_type(ty, nested))
+    }
+
+    /// `TransformStringLiteral`: the string without quotes.
+    pub(super) fn transform_string_literal(&mut self, parse_result: &ParseResult) -> Result<String> {
+        Ok(parse_result.string_literal()?.0.to_owned())
+    }
+}
+
+/// The type expressions of `STRUCT` / `UNION` members, aliased by member name.
+fn named_type_expressions(members: Vec<(String, LogicalType)>) -> Result<Vec<ParsedExpression>> {
+    members
+        .into_iter()
+        .map(|(name, ty)| Ok(type_expression_of(&ty)?.with_alias(name)))
+        .collect()
+}
+
+/// An UNBOUND type without a location with the location of the rule that returned it
+/// (`SetResultLocation` of a rule returning the type expression).
+fn located_type(ty: LogicalType, parse_result: &ParseResult) -> LogicalType {
+    match (ty.info(), parse_result.offset()) {
+        (Some(TypeInfo::Unbound(info)), Some(offset)) if info.query_location.is_none() => {
+            let mut info = info.clone();
+            info.query_location = Some(offset as u64);
+            info.query_location_length = parse_result.length().map_or(0, |length| length as u32);
+            LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info))
+        }
+        _ => ty,
+    }
+}

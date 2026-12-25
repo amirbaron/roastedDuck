@@ -1,32 +1,244 @@
-use std::io::{BufWriter, Write};
-use std::sync::{Arc, Mutex};
+//! `COPY ... TO` for workbooks.
 
-use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_function::cast::ValueCast;
-use roastedduck_function::copy::{CopyFunctionExecutionMode, CopyGlobalState, CopyOption, CopyOptionMode};
+use std::io::{BufWriter, Write};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use roastedduck_common::{ByteString, Error, Result, byte_format};
+use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters, ValueCast};
+use roastedduck_function::copy::{CopyFunctionBindInput, CopyFunctionExecutionMode, CopyGlobalState};
 use roastedduck_function::file_system;
-use roastedduck_function::registered_files::Output;
-use roastedduck_function::{CopyFunction, FunctionClient, FunctionData};
+use roastedduck_function::registered_files::{self, ExistingFile, Output};
+use roastedduck_function::{CopyFunction, FunctionData};
 use roastedduck_planner::ClientContext;
-use roastedduck_types::{LogicalType, LogicalTypeId, Value};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, NativeType, Value, Vector};
 use zip::write::{SimpleFileOptions, StreamWriter};
 use zip::{CompressionMethod, ZipWriter};
 
-use super::{EXCEL_EPOCH, MAX_COLUMNS, MAX_ROWS, MICROS_PER_DAY, column_name, escaped_code_unit, io_error};
+use super::append::ExistingWorkbook;
+use super::package::{Package, zip_error};
+use super::{EXCEL_EPOCH, MAX_ROWS, SECONDS_PER_DAY, column_name, io_error};
 
-const NS_SHEET: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-const NS_DOC_RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const NS_PKG_RELS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const NS_TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-const NS_CONTENT: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+const XML_DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
 
+/// The parts of a new workbook besides its sheet and `xl/workbook.xml`.
+const PARTS: [(&str, &str); 6] = [
+    (
+        "[Content_Types].xml",
+        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+    ),
+    (
+        "_rels/.rels",
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>"#,
+    ),
+    (
+        "xl/_rels/workbook.xml.rels",
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+    ),
+    // Strings are written into their cells, not shared.
+    (
+        "xl/sharedStrings.xml",
+        r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>"#,
+    ),
+    (
+        "docProps/app.xml",
+        r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>DuckDB</Application><TotalTime>0</TotalTime></Properties>"#,
+    ),
+    (
+        "docProps/core.xml",
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:created xsi:type="dcterms:W3CDTF">2024-11-15T13:37:00.00Z</dcterms:created><dc:creator>DuckDB</dc:creator><cp:lastModifiedBy>DuckDB</cp:lastModifiedBy><dcterms:modified xsi:type="dcterms:W3CDTF">2024-11-15T13:37:00.00Z</dcterms:modified><cp:revision>1</cp:revision></cp:coreProperties>"#,
+    ),
+];
+
+const WORKSHEET_START: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>"#;
+const WORKSHEET_END: &str = "</sheetData></worksheet>";
+
+/// The styles of the cells that need one, as positions in `cellXfs` of `xl/styles.xml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum Style {
+    Date,
+    /// A timestamp of a type without fractions of seconds.
+    TimestampSeconds,
+    Time,
+    /// Excel shows no more than milliseconds.
+    Timestamp,
+    Boolean,
+}
+
+/// The number format of each [`Style`].
+pub(super) const NUMBER_FORMATS: [&str; 5] = [
+    "dd/mm/yy",
+    r"dd/mm/yyyy\ hh:mm:ss",
+    "hh:mm:ss",
+    r"dd/mm/yyyy\ hh:mm:ss.000",
+    r#""TRUE";"TRUE";"FALSE""#,
+];
+
+/// Escapes `text` for XML, which has no way to represent a NUL (`EscapeXMLString`). The
+/// other control characters that it lacks are written the way Excel does, `_x0001_`.
+fn escape_into(text: &[u8], out: &mut Vec<u8>) {
+    let mut written = 0;
+    for (position, &byte) in text.iter().enumerate() {
+        let escaped: &[u8] = match byte {
+            0 => b"",
+            b'&' => b"&amp;",
+            b'<' => b"&lt;",
+            b'>' => b"&gt;",
+            b'"' => b"&quot;",
+            b'\'' => b"&apos;",
+            1..=8 | 0x0b | 0x0c | 0x0e..=0x1f => &[],
+            _ => continue,
+        };
+        out.extend_from_slice(&text[written..position]);
+        out.extend_from_slice(escaped);
+        if byte != 0 && escaped.is_empty() {
+            out.extend_from_slice(format!("_x{byte:04X}_").as_bytes());
+        }
+        written = position + 1;
+    }
+    out.extend_from_slice(&text[written..]);
+}
+
+fn push(out: &mut Vec<u8>, parts: &[&[u8]]) {
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+}
+
+pub(super) fn escape(text: &str) -> String {
+    let mut escaped = Vec::new();
+    escape_into(text.as_bytes(), &mut escaped);
+    String::from_utf8_lossy(&escaped).into_owned()
+}
+
+/// `xl/styles.xml` of a new workbook: the default style, then one for each [`Style`].
+fn styles_xml() -> String {
+    use std::fmt::Write as _;
+    let mut formats = String::new();
+    let mut cells = String::new();
+    for (id, code) in (164..).zip(std::iter::once("General").chain(NUMBER_FORMATS)) {
+        let _ = write!(
+            formats,
+            r#"<numFmt formatCode="{}" numFmtId="{id}"/>"#,
+            escape(code)
+        );
+        let _ = write!(cells, r#"<xf numFmtId="{id}" xfId="0"/>"#);
+    }
+    format!(
+        r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="6">{formats}</numFmts><fonts count="1"><font><name val="Arial"/><family val="2"/><sz val="12"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border diagonalDown="false" diagonalUp="false"><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="164"></xf></cellStyleXfs><cellXfs count="6">{cells}</cellXfs><cellStyles count="1"><cellStyle builtinId="0" customBuiltin="false" name="Normal" xfId="0"/></cellStyles></styleSheet>"#
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// Write a new workbook.
+    Create,
+    /// Add a sheet to the workbook, if there is one.
+    Append,
+    /// Write a sheet of the workbook anew, if there is one.
+    Replace,
+}
+
+/// How the values of a column are written into cells.
+#[derive(Clone)]
+struct Column {
+    kind: CellKind,
+    /// The casts that take a value to the text of the cell; a [`CellKind::Serial`] is
+    /// converted to a number of days between them.
+    base: BoundCastInfo,
+    base_type: LogicalType,
+    text: BoundCastInfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellKind {
+    Text,
+    Number,
+    Boolean,
+    /// A number of days shown as a date or time.
+    Serial(Style),
+}
+
+impl std::fmt::Debug for Column {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind.fmt(f)
+    }
+}
+
+impl Column {
+    fn new(casts: &CastFunctionSet, ty: &LogicalType) -> Result<Self> {
+        use LogicalTypeId as Id;
+        let (kind, base_type) = match ty.id() {
+            Id::Timestamp | Id::TimestampTz | Id::TimestampMs | Id::TimestampNs => {
+                (CellKind::Serial(Style::Timestamp), LogicalType::TIMESTAMP)
+            }
+            Id::TimestampSec => (CellKind::Serial(Style::TimestampSeconds), LogicalType::TIMESTAMP),
+            Id::Time | Id::TimeTz => (CellKind::Serial(Style::Time), LogicalType::TIME),
+            Id::Date => (CellKind::Serial(Style::Date), LogicalType::DATE),
+            Id::Boolean => (CellKind::Boolean, LogicalType::INTEGER),
+            _ if ty.is_numeric() => (CellKind::Number, ty.clone()),
+            _ => (CellKind::Text, ty.clone()),
+        };
+        let text_source = match kind {
+            CellKind::Serial(_) => &LogicalType::DOUBLE,
+            _ => &base_type,
+        };
+        Ok(Self {
+            kind,
+            base: casts.get_cast_function(ty, &base_type)?,
+            text: casts.get_cast_function(text_source, &LogicalType::VARCHAR)?,
+            base_type,
+        })
+    }
+
+    /// The text of the cells of `values`.
+    fn cell_text(&self, values: &Vector, count: usize) -> Result<Vector> {
+        let mut base = Vector::flat(self.base_type.clone(), count);
+        self.base
+            .execute(values, &mut base, count, &mut CastParameters::new())?;
+        if let CellKind::Serial(_) = self.kind {
+            let day = (SECONDS_PER_DAY * 1_000_000) as f64;
+            base = match self.base_type.id() {
+                LogicalTypeId::Date => days(&base, count, |date: i32| (i64::from(date) + EXCEL_EPOCH) as f64),
+                LogicalTypeId::Time => days(&base, count, |time: i64| time as f64 / day),
+                _ => days(&base, count, |timestamp: i64| {
+                    timestamp as f64 / 1e6 / SECONDS_PER_DAY as f64 + EXCEL_EPOCH as f64
+                }),
+            };
+        }
+        let mut text = Vector::flat(LogicalType::VARCHAR, count);
+        self.text
+            .execute(&base, &mut text, count, &mut CastParameters::new())?;
+        Ok(text)
+    }
+}
+
+/// Converts dates or times to the numbers of days that cells hold.
+fn days<T: NativeType>(values: &Vector, count: usize, convert: impl Fn(T) -> f64) -> Vector {
+    let mut result = Vector::flat(LogicalType::DOUBLE, count);
+    let source = values.values::<T>();
+    for row in 0..count {
+        if values.is_null(row) {
+            result.set_null(row);
+        } else {
+            result.values_mut::<f64>()[row] = convert(source[values.sel().slot(row)]);
+        }
+    }
+    result
+}
+
+/// A sheet to write (DuckDB's `WriteXLSXData`).
 #[derive(Debug)]
 struct WriteData {
-    client: Arc<FunctionClient>,
+    /// The path of the statement; the file being written can have another one.
+    path: ByteString,
     names: Vec<ByteString>,
+    columns: Vec<Column>,
     sheet: String,
-    limit: usize,
+    /// How many rows may be written; any number if it is negative.
+    row_limit: i32,
     header: bool,
+    mode: Mode,
 }
 
 impl FunctionData for WriteData {
@@ -35,337 +247,362 @@ impl FunctionData for WriteData {
     }
 }
 
-type Archive = ZipWriter<StreamWriter<BufWriter<Output>>>;
+/// DuckDB uses zlib at level 6. miniz compresses worksheets as well at level 5, in half the time
+/// of its level 6.
+const COMPRESSION_LEVEL: i64 = 5;
 
-struct Writer {
-    archive: Archive,
-    names: Vec<String>,
-    rows: usize,
-    limit: usize,
+pub(super) type Archive = ZipWriter<StreamWriter<BufWriter<Output>>>;
+
+/// Starts the entry `name`. Excel does not read entries of the ZIP64 format.
+pub(super) fn start_entry(archive: &mut Archive, name: &str) -> Result<()> {
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(COMPRESSION_LEVEL));
+    archive.start_file(name, options).map_err(zip_error)
 }
 
-fn xml(text: &str) -> String {
-    let mut escaped = String::new();
-    for (offset, ch) in text.char_indices() {
-        match ch {
-            '_' if escaped_code_unit(&text[offset..]).is_some() => escaped.push_str("_x005F_"),
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            '\r' => escaped.push_str("&#13;"),
-            '\0'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
-                use std::fmt::Write as _;
-                let _ = write!(escaped, "_x{:04X}_", u32::from(ch));
-            }
-            _ => escaped.push(ch),
+pub(super) fn write_entry(archive: &mut Archive, name: &str, contents: &str) -> Result<()> {
+    start_entry(archive, name)?;
+    archive
+        .write_all(contents.as_bytes())
+        .map_err(|error| io_error(&error))
+}
+
+/// A file that takes the place of another one once it is complete, and is removed if it
+/// never is.
+struct TemporaryFile {
+    path: ByteString,
+    target: ByteString,
+}
+
+impl TemporaryFile {
+    fn new(target: &[u8]) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos());
+        let number = COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self {
+            path: byte_format!("{target}.xlsxapp.tmp.{time}.{number}"),
+            target: target.into(),
         }
     }
-    escaped
+
+    fn finish(self) -> Result<()> {
+        if let Some(fs) = registered_files::lookup(&self.path) {
+            return fs.rename(&self.path, &self.target);
+        }
+        std::fs::rename(
+            file_system::native_path(&self.path)?,
+            file_system::native_path(&self.target)?,
+        )
+        .map_err(|error| io_error(&error))
+    }
 }
 
-fn options() -> SimpleFileOptions {
-    SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .large_file(true)
+impl Drop for TemporaryFile {
+    /// Without a file there is nothing to remove.
+    fn drop(&mut self) {
+        if let Some(fs) = registered_files::lookup(&self.path) {
+            let _ = fs.remove(&self.path);
+        } else if let Ok(path) = file_system::native_path(&self.path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
-fn part(archive: &mut Archive, path: &str, content: &str) -> Result<()> {
-    archive.start_file(path, options()).map_err(io_error)?;
-    archive.write_all(content.as_bytes()).map_err(io_error)
+/// Writes one sheet of a workbook, new or existing.
+struct Writer {
+    archive: Archive,
+    /// The letters of the columns.
+    columns: Vec<String>,
+    styles: [usize; NUMBER_FORMATS.len()],
+    row: usize,
+    row_limit: i32,
+    buffer: Vec<u8>,
+    temporary: Option<TemporaryFile>,
+}
+
+fn file_exists(path: &[u8]) -> Result<bool> {
+    file_system::verify_can_access_file(path)?;
+    if let Some(fs) = registered_files::lookup(path) {
+        return fs.is_file(path);
+    }
+    Ok(file_system::native_path(path)?.is_file())
 }
 
 impl Writer {
     fn new(data: &WriteData, path: &[u8]) -> Result<Self> {
-        let _opener = file_system::activate_opener(data.client.clone());
-        let mut archive = ZipWriter::new_stream(BufWriter::new(Output::create(path)?));
-        part(
-            &mut archive,
-            "[Content_Types].xml",
-            &format!(
-                r#"<Types xmlns="{NS_TYPES}">
-                <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-                <Default Extension="xml" ContentType="application/xml"/>
-                <Override PartName="/xl/workbook.xml" ContentType="{NS_CONTENT}.sheet.main+xml"/>
-                <Override PartName="/xl/styles.xml" ContentType="{NS_CONTENT}.styles+xml"/>
-                <Override PartName="/xl/worksheets/sheet1.xml" ContentType="{NS_CONTENT}.worksheet+xml"/>
-            </Types>"#
-            ),
-        )?;
-        part(
-            &mut archive,
-            "_rels/.rels",
-            &format!(
-                r#"<Relationships xmlns="{NS_PKG_RELS}">
-                <Relationship Id="rId1" Type="{NS_DOC_RELS}/officeDocument" Target="xl/workbook.xml"/>
-            </Relationships>"#
-            ),
-        )?;
-        part(
-            &mut archive,
-            "xl/workbook.xml",
-            &format!(
-                r#"<workbook xmlns="{NS_SHEET}" xmlns:r="{NS_DOC_RELS}">
-                <sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets>
-            </workbook>"#,
-                xml(&data.sheet)
-            ),
-        )?;
-        part(
-            &mut archive,
-            "xl/_rels/workbook.xml.rels",
-            &format!(
-                r#"<Relationships xmlns="{NS_PKG_RELS}">
-                <Relationship Id="rId1" Type="{NS_DOC_RELS}/worksheet" Target="worksheets/sheet1.xml"/>
-                <Relationship Id="rId2" Type="{NS_DOC_RELS}/styles" Target="styles.xml"/>
-            </Relationships>"#
-            ),
-        )?;
-        part(
-            &mut archive,
-            "xl/styles.xml",
-            &format!(
-                r#"<styleSheet xmlns="{NS_SHEET}">
-                <numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss.000"/>
-                <numFmt numFmtId="165" formatCode="hh:mm:ss.000"/></numFmts>
-                <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
-                <fills count="2"><fill><patternFill patternType="none"/></fill>
-                <fill><patternFill patternType="gray125"/></fill></fills>
-                <borders count="1"><border/></borders>
-                <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-                <cellXfs count="4">
-                    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-                    <xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-                    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-                    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
-                </cellXfs>
-                <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
-            </styleSheet>"#
-            ),
-        )?;
-        archive
-            .start_file("xl/worksheets/sheet1.xml", options())
-            .map_err(io_error)?;
-        write!(archive, r#"<worksheet xmlns="{NS_SHEET}"><sheetData>"#).map_err(io_error)?;
-        let mut writer = Self {
-            archive,
-            names: (0..data.names.len()).map(column_name).collect(),
-            rows: 0,
-            limit: data.limit,
+        if data.mode != Mode::Create && file_system::is_remote_file(&data.path) {
+            // The rename that puts a complete workbook in place needs a local file system.
+            return Err(Error::not_implemented(byte_format!(
+                "XLSX MODE '{}' is only supported for local files; '{}' is on a remote filesystem. Write \
+                 the workbook to a local path and upload it instead.",
+                if data.mode == Mode::Replace {
+                    "replace"
+                } else {
+                    "append"
+                },
+                data.path
+            )));
+        }
+        let target = file_system::expand_path_bytes(&data.path);
+        let create = |path: &[u8]| -> Result<Archive> {
+            let output = Output::open(path, ExistingFile::Truncate)?;
+            Ok(ZipWriter::new_stream(BufWriter::new(output)))
         };
+        let writer = |archive, styles, temporary| Self {
+            archive,
+            columns: (1..=data.columns.len()).map(column_name).collect(),
+            styles,
+            row: 0,
+            row_limit: data.row_limit,
+            buffer: Vec::new(),
+            temporary,
+        };
+        let mut writer = if data.mode != Mode::Create && file_exists(&target)? {
+            let mut package = Package::open(&target)?;
+            let workbook =
+                ExistingWorkbook::new(&mut package, &target, &data.sheet, data.mode == Mode::Replace)?;
+            let temporary =
+                (*target == *file_system::expand_path_bytes(path)).then(|| TemporaryFile::new(&target));
+            let mut archive = create(temporary.as_ref().map_or(path, |file| &file.path))?;
+            workbook.copy(&mut package, &mut archive)?;
+            start_entry(&mut archive, &workbook.sheet_entry)?;
+            writer(archive, workbook.styles, temporary)
+        } else {
+            let mut archive = create(path)?;
+            for (name, contents) in PARTS {
+                write_entry(&mut archive, name, &format!("{XML_DECLARATION}{contents}"))?;
+            }
+            let workbook = format!(
+                r#"{XML_DECLARATION}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr/><sheets><sheet name="{}" state="visible" sheetId="1" r:id="rId3"/></sheets><definedNames/><calcPr/></workbook>"#,
+                escape(&data.sheet)
+            );
+            write_entry(&mut archive, "xl/workbook.xml", &workbook)?;
+            let styles = format!("{XML_DECLARATION}{}", styles_xml());
+            write_entry(&mut archive, "xl/styles.xml", &styles)?;
+            start_entry(&mut archive, "xl/worksheets/sheet1.xml")?;
+            writer(archive, std::array::from_fn(|style| style + 1), None)
+        };
+        writer.buffer.extend_from_slice(XML_DECLARATION.as_bytes());
+        writer.buffer.extend_from_slice(WORKSHEET_START.as_bytes());
         if data.header {
-            let names = data
-                .names
-                .iter()
-                .map(|name| Value::try_varchar(name.as_bytes()))
-                .collect::<Result<Vec<_>>>()?;
-            writer.row(names)?;
+            writer.write_row(
+                data.names
+                    .iter()
+                    .map(|name| (CellKind::Text, Some(name.as_bytes()))),
+            )?;
         }
         Ok(writer)
     }
 
-    fn row(&mut self, values: impl IntoIterator<Item = Value>) -> Result<()> {
-        self.rows += 1;
-        let row = self.rows;
-        if row > self.limit {
-            let limit = self.limit;
-            let note = if limit == MAX_ROWS {
-                "\n * XLSX files and compatible applications generally have a limit of '1048576' rows\n * You can export larger sheets at your own risk by setting the 'sheet_row_limit' parameter to a higher value"
+    /// Writes a row of cells given by their text; NULL makes no cell.
+    fn write_row<'a>(&mut self, cells: impl Iterator<Item = (CellKind, Option<&'a [u8]>)>) -> Result<()> {
+        self.row += 1;
+        let row = self.row.to_string();
+        let out = &mut self.buffer;
+        push(out, &[b"<row r=\"", row.as_bytes(), b"\">"]);
+        for (column, (kind, text)) in self.columns.iter().zip(cells) {
+            let Some(text) = text else { continue };
+            push(out, &[b"<c r=\"", column.as_bytes(), row.as_bytes(), b"\""]);
+            let style = match kind {
+                CellKind::Text => {
+                    push(out, &[b" t=\"inlineStr\"><is><t"]);
+                    if text.trim_ascii().len() < text.len() {
+                        push(out, &[b" xml:space=\"preserve\""]);
+                    }
+                    push(out, &[b">"]);
+                    escape_into(text, out);
+                    push(out, &[b"</t></is></c>"]);
+                    continue;
+                }
+                CellKind::Number => None,
+                CellKind::Boolean => {
+                    push(out, &[b" t=\"b\""]);
+                    Some(Style::Boolean)
+                }
+                CellKind::Serial(style) => Some(style),
+            };
+            if let Some(style) = style {
+                let style = self.styles[style as usize].to_string();
+                push(out, &[b" s=\"", style.as_bytes(), b"\""]);
+            }
+            push(out, &[b"><v>", text, b"</v></c>"]);
+        }
+        push(out, &[b"</row>"]);
+        if usize::try_from(self.row_limit).is_ok_and(|limit| self.row > limit) {
+            let limit = self.row_limit;
+            let note = if limit as usize >= MAX_ROWS {
+                format!(
+                    "\n * XLSX files and compatible applications generally have a limit of '{MAX_ROWS}' rows\
+                     \n * You can export larger sheets at your own risk by setting the 'sheet_row_limit' \
+                     parameter to a higher value"
+                )
             } else {
-                ""
+                String::new()
             };
             return Err(Error::invalid_input(format!(
                 "XLSX: Sheet row limit of '{limit}' rows exceeded!{note}"
             )));
         }
-        write!(self.archive, r#"<row r="{row}">"#).map_err(io_error)?;
-        for (col, value) in values.into_iter().enumerate() {
-            let reference = format!("{}{row}", self.names[col]);
-            write_cell(&mut self.archive, &reference, &value)?;
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, columns: &[Column], chunk: &DataChunk) -> Result<()> {
+        let texts = columns
+            .iter()
+            .zip(chunk.columns())
+            .map(|(column, values)| column.cell_text(values, chunk.len()))
+            .collect::<Result<Vec<_>>>()?;
+        for row in 0..chunk.len() {
+            self.write_row(
+                columns.iter().zip(&texts).map(|(column, text)| {
+                    (column.kind, (!text.is_null(row)).then(|| text.string_bytes(row)))
+                }),
+            )?;
         }
-        self.archive.write_all(b"</row>").map_err(io_error)
+        self.flush()
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.archive
+            .write_all(&self.buffer)
+            .map_err(|error| io_error(&error))?;
+        self.buffer.clear();
+        Ok(())
     }
 
     fn finish(mut self) -> Result<()> {
-        self.archive
-            .write_all(b"</sheetData></worksheet>")
-            .map_err(io_error)?;
-        let mut output = self.archive.finish().map_err(io_error)?.into_inner();
-        output.flush().map_err(io_error)?;
-        output.get_mut().close().map_err(io_error)
+        self.buffer.extend_from_slice(WORKSHEET_END.as_bytes());
+        self.flush()?;
+        let mut output = self.archive.finish().map_err(zip_error)?.into_inner();
+        output
+            .flush()
+            .and_then(|()| output.get_mut().close())
+            .map_err(|error| io_error(&error))?;
+        self.temporary.map_or(Ok(()), TemporaryFile::finish)
     }
 }
 
-fn write_cell(writer: &mut impl Write, reference: &str, value: &Value) -> Result<()> {
-    use LogicalTypeId as Id;
-    let ty = value.logical_type();
-    if value.is_null() {
-        return Ok(());
-    }
-    let numeric = match ty.id() {
-        Id::Boolean => {
-            let number = u8::from(value.as_bool().unwrap_or_default());
-            return write!(writer, r#"<c r="{reference}" t="b"><v>{number}</v></c>"#).map_err(io_error);
-        }
-        Id::Date => value
-            .as_date()
-            .filter(|date| date.is_finite())
-            .map(|date| (1, f64::from(date.0) + EXCEL_EPOCH)),
-        Id::Time | Id::TimeNs | Id::TimeTz => value
-            .try_cast(&LogicalType::TIME)?
-            .as_time()
-            .map(|time| (2, time.0 as f64 / MICROS_PER_DAY as f64)),
-        Id::Timestamp | Id::TimestampTz | Id::TimestampSec | Id::TimestampMs | Id::TimestampNs => value
-            .try_cast(&LogicalType::TIMESTAMP)?
-            .as_timestamp()
-            .filter(|timestamp| timestamp.is_finite())
-            .map(|timestamp| (3, timestamp.0 as f64 / MICROS_PER_DAY as f64 + EXCEL_EPOCH)),
-        _ if ty.is_numeric() => {
-            let text = value.to_varchar()?;
-            if text.parse::<f64>().is_ok_and(f64::is_finite) {
-                return write!(writer, r#"<c r="{reference}"><v>{text}</v></c>"#).map_err(io_error);
-            }
-            None
-        }
+/// The value of an option that must have one of type `ty` (`ParseCopyToOptions`).
+fn option_value(
+    input: &CopyFunctionBindInput<'_>,
+    name: &str,
+    description: &str,
+    ty: &LogicalType,
+) -> Result<Option<Value>> {
+    let Some(values) = input.options.get(name) else {
+        return Ok(None);
+    };
+    let value = match values.as_slice() {
+        // The text options take no other values, the others any that can be cast.
+        [value] if *ty == LogicalType::VARCHAR && value.logical_type() != ty => None,
+        [value] => value.default_cast_as(ty).ok().filter(|value| !value.is_null()),
         _ => None,
     };
-    if let Some((style, number)) = numeric {
-        write!(writer, r#"<c r="{reference}" s="{style}"><v>{number}</v></c>"#)
-    } else {
-        let text = xml(&value.to_varchar()?);
-        write!(
-            writer,
-            r#"<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>"#
-        )
-    }
-    .map_err(io_error)
+    value.map_or_else(|| Err(Error::binder(description)), |value| Ok(Some(value)))
 }
 
-fn writer(state: &CopyGlobalState) -> Result<std::sync::MutexGuard<'_, Option<Writer>>> {
-    state
+fn bind(
+    input: &mut CopyFunctionBindInput<'_>,
+    names: &[ByteString],
+    types: &[LogicalType],
+) -> Result<Arc<dyn FunctionData>> {
+    let header = option_value(
+        input,
+        "header",
+        "Header option must be a single boolean value",
+        &LogicalType::BOOLEAN,
+    )?;
+    let sheet = option_value(
+        input,
+        "sheet",
+        "Sheet name option must be a single string value",
+        &LogicalType::VARCHAR,
+    )?;
+    let row_limit = option_value(
+        input,
+        "sheet_row_limit",
+        "Sheet row limit option must be a single integer value",
+        &LogicalType::INTEGER,
+    )?;
+    let mode = option_value(
+        input,
+        "mode",
+        "MODE option must be a string ('create', 'append', or 'replace')",
+        &LogicalType::VARCHAR,
+    )?;
+    let mode = match mode.map(|mode| mode.to_varchar()).transpose()? {
+        None => Mode::Create,
+        Some(mode) => match mode.to_ascii_lowercase().as_str() {
+            "create" => Mode::Create,
+            "append" => Mode::Append,
+            "replace" => Mode::Replace,
+            mode => {
+                return Err(Error::binder(format!(
+                    "Invalid MODE '{mode}' (expected 'create', 'append', or 'replace')"
+                )));
+            }
+        },
+    };
+    let context = input
+        .binder
+        .and_then(|binder| binder.downcast_ref::<ClientContext>())
+        .ok_or_else(|| Error::internal("XLSX COPY requires a client context"))?;
+    Ok(Arc::new(WriteData {
+        path: input.file_path.into(),
+        names: names.to_vec(),
+        columns: types
+            .iter()
+            .map(|ty| Column::new(&context.casts, ty))
+            .collect::<Result<_>>()?,
+        sheet: sheet.map_or_else(|| Ok("Sheet1".to_owned()), |sheet| sheet.to_varchar())?,
+        row_limit: row_limit
+            .and_then(|limit| limit.as_i128())
+            .and_then(|limit| i32::try_from(limit).ok())
+            .unwrap_or(MAX_ROWS as i32),
+        header: header.and_then(|header| header.as_bool()) == Some(true),
+        mode,
+    }))
+}
+
+fn write_data(data: &dyn FunctionData) -> Result<&WriteData> {
+    data.as_any()
+        .downcast_ref::<WriteData>()
+        .ok_or_else(|| Error::internal("Missing XLSX write data"))
+}
+
+/// Calls `write` with the writer of a file, unless it is finished.
+fn with_writer(state: &CopyGlobalState, write: impl FnOnce(&mut Option<Writer>) -> Result<()>) -> Result<()> {
+    let writer = state
         .downcast_ref::<Mutex<Option<Writer>>>()
-        .ok_or_else(|| Error::internal("Missing XLSX writer"))?
-        .lock()
-        .map_err(|_| Error::internal("XLSX writer lock poisoned"))
+        .ok_or_else(|| Error::internal("Missing XLSX writer"))?;
+    write(&mut writer.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 pub(super) fn copy_function() -> CopyFunction {
     let mut function = CopyFunction::new("xlsx");
-    function.extension = "xlsx".to_owned();
-    for (name, ty) in super::read::options() {
-        let mode = match name {
-            "sheet" | "header" => CopyOptionMode::ReadWrite,
-            _ => CopyOptionMode::ReadOnly,
-        };
-        function
-            .options
-            .push((name.to_owned(), CopyOption::new(ty, mode)));
-    }
-    function.options.push((
-        "sheet_row_limit".to_owned(),
-        CopyOption::new(LogicalType::INTEGER, CopyOptionMode::WriteOnly),
-    ));
-    function.options.push((
-        "sheet_name".to_owned(),
-        CopyOption::new(LogicalType::VARCHAR, CopyOptionMode::WriteOnly),
-    ));
-    // Bind zone conversion in the query, where the session's casts and time
-    // zone are available, before encoding timezone-free Excel serials.
-    function.copy_to_select = Some(Arc::new(|input| {
-        let types: Vec<_> = input
-            .types
-            .iter()
-            .map(|ty| match ty.id() {
-                LogicalTypeId::TimestampTz => LogicalType::TIMESTAMP,
-                LogicalTypeId::TimeTz => LogicalType::TIME,
-                _ => ty.clone(),
-            })
-            .collect();
-        Ok((types != input.types).then_some(types))
+    "xlsx".clone_into(&mut function.extension);
+    function.copy_to_bind = Some(Arc::new(bind));
+    function.copy_to_initialize_global = Some(Arc::new(|data, path| {
+        Ok(Box::new(Mutex::new(Some(Writer::new(write_data(data)?, path)?))))
     }));
-    function.copy_to_bind = Some(Arc::new(|input, names, _| {
-        if names.len() > MAX_COLUMNS {
-            return Err(Error::invalid_input(format!(
-                "XLSX: cannot write more than {MAX_COLUMNS} columns"
-            )));
-        }
-        let first = |key: &str| input.options.get(key).and_then(|values| values.first());
-        let sheet = first("sheet")
-            .or_else(|| first("sheet_name"))
-            .map_or_else(|| Ok("Sheet1".to_owned()), Value::to_varchar)?;
-        if sheet.is_empty()
-            || sheet.encode_utf16().count() > 31
-            || sheet.contains(['[', ']', ':', '*', '?', '/', '\\'])
-            || sheet.starts_with('\'')
-            || sheet.ends_with('\'')
-            || sheet.chars().any(char::is_control)
-        {
-            return Err(Error::invalid_input(format!(
-                "XLSX: invalid sheet name '{sheet}'"
-            )));
-        }
-        let limit = first("sheet_row_limit").map_or(Ok(MAX_ROWS), |value| {
-            value
-                .as_i128()
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|limit| *limit > 0)
-                .ok_or_else(|| Error::invalid_input("XLSX: sheet_row_limit must be a positive integer"))
-        })?;
-        let header = input
-            .options
-            .get("header")
-            .is_some_and(|values| values.first().is_none_or(|value| value.as_bool() == Some(true)));
-        let client = input
-            .binder
-            .and_then(|binder| binder.downcast_ref::<ClientContext>())
-            .map(|context| context.function_client.clone())
-            .ok_or_else(|| Error::internal("XLSX COPY requires a client context"))?;
-        Ok(Arc::new(WriteData {
-            client,
-            names: names.to_vec(),
-            sheet,
-            limit,
-            header,
-        }))
-    }));
-    function.copy_to_initialize_global = Some(Arc::new(|bind, path| {
-        let data = bind
-            .as_any()
-            .downcast_ref::<WriteData>()
-            .ok_or_else(|| Error::internal("Missing XLSX write data"))?;
-        Ok(Box::new(Mutex::new(Some(Writer::new(data, path)?))))
-    }));
-    function.copy_to_sink = Some(Arc::new(|_, state, chunk| {
-        let mut guard = writer(state)?;
-        let output = guard
-            .as_mut()
-            .ok_or_else(|| Error::internal("XLSX output is closed"))?;
-        for row in 0..chunk.len() {
-            output.row(chunk.columns().iter().map(|column| column.get_value(row)))?;
-        }
-        Ok(())
+    function.copy_to_sink = Some(Arc::new(|data, state, chunk| {
+        let data = write_data(data)?;
+        with_writer(state, |writer| {
+            writer
+                .as_mut()
+                .ok_or_else(|| Error::internal("XLSX output is closed"))?
+                .write_chunk(&data.columns, chunk)
+        })
     }));
     function.copy_to_finalize = Some(Arc::new(|_, state| {
-        if let Some(output) = writer(state)?.take() {
-            output.finish()?;
-        }
-        Ok(())
+        with_writer(state, |writer| writer.take().map_or(Ok(()), Writer::finish))
     }));
     function.execution_mode = Some(Arc::new(|_, _, _| CopyFunctionExecutionMode::RegularCopyToFile));
-    function.copy_from_bind = Some(Arc::new(|input, _, types| {
-        let (_, _, data) = super::read::bind(
-            input.file_path,
-            |key| {
-                input
-                    .options
-                    .get(key)
-                    .map(|values| values.first().cloned().unwrap_or_else(|| Value::boolean(true)))
-            },
-            Some(types),
-        )?;
-        Ok(data)
-    }));
-    function.copy_from_function = Some(super::read::reader());
+    function.copy_from_bind = Some(Arc::new(super::read::bind_copy_from));
+    function.copy_from_function = Some(super::read::function());
     function
 }

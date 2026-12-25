@@ -13,7 +13,8 @@ use roastedduck_row::hash::hash_columns;
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType, create_sort_keys, decode_sort_key, sort_key_type_for,
 };
-use roastedduck_types::{LogicalType, LogicalTypeId, StringT, Value, Vector};
+use roastedduck_types::compare::SqlOrd;
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, StringT, Value, Vector};
 
 use crate::scalar::executor::addressable;
 use crate::scalar::nested::all_constant;
@@ -109,14 +110,7 @@ pub fn alias_functions() -> ScalarFunctionSet {
     set("alias", vec![function])
 }
 
-/// The argument name is retained at bind time; `AliasFunction` constructs VARCHAR at execution.
-#[derive(Debug, Clone, PartialEq)]
-struct AliasName(roastedduck_common::ByteString);
-impl FunctionData for AliasName {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
+use roastedduck_function::AliasName;
 
 /// A value computed at bind time.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,7 +130,7 @@ pub fn version_functions() -> ScalarFunctionSet {
             "version",
             Vec::new(),
             LogicalType::VARCHAR,
-            |_, _, result| constant(result, &Value::varchar("v1.5.6")),
+            |_, _, result| constant(result, &Value::varchar(roastedduck_common::LIBRARY_VERSION)),
         )],
     )
 }
@@ -216,7 +210,84 @@ pub fn error_functions() -> ScalarFunctionSet {
         },
     );
     function.stability = Stability::Volatile;
+    function.set_fallible();
     set("error", vec![function])
+}
+
+/// `__internal_barrier(x)`: `x` unchanged (DuckDB 2.0.1's `BarrierFun`). The optimizer wraps
+/// filters that can throw, are volatile or hold subqueries in it before pushing them into a
+/// secure view: it is fallible (`SetFallible`), so they are never evaluated on rows a filter
+/// of the view removes. Its NULL handling is special: a NULL-typed argument such as
+/// `error('boom')` must not fold to a NULL constant.
+pub fn barrier_functions() -> ScalarFunctionSet {
+    let mut function = ScalarFunction::new(
+        "__internal_barrier",
+        vec![LogicalType::ANY],
+        LogicalType::ANY,
+        |args, _, result| {
+            *result = args.column(0).clone();
+            Ok(())
+        },
+    )
+    .with_bind(|function, input| {
+        function.return_type = input.argument_types[0].clone();
+        Ok(None)
+    });
+    function.null_handling = NullHandling::Special;
+    function.set_fallible();
+    set("__internal_barrier", vec![function])
+}
+
+/// The functions DuckDB represents bound casts and pushed-down filters with. They are in the
+/// catalog, but binding a call of one is an error; plans here have their own expressions and
+/// filters for them.
+pub fn internal_only_functions() -> Vec<ScalarFunctionSet> {
+    let table_filter = || Error::binder("Table filter functions are for internal use only!");
+    let functions: [(&str, LogicalType, fn() -> Error); 7] = [
+        ("__cast", LogicalType::ANY, || {
+            Error::invalid_input("Cast function cannot be called directly")
+        }),
+        (
+            "__internal_compressed_materialization_cast",
+            LogicalType::ANY,
+            || Error::binder("Compressed materialization functions are for internal use only!"),
+        ),
+        (
+            "__internal_tablefilter_bloom_filter",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_dynamic",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_optional",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_prefix_range",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_selectivity_optional",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+    ];
+    functions
+        .into_iter()
+        .map(|(name, return_type, error)| {
+            let function = ScalarFunction::new(name, vec![LogicalType::ANY], return_type, move |_, _, _| {
+                Err(error())
+            })
+            .with_bind(move |_, _| Err(error()));
+            set(name, vec![function])
+        })
+        .collect()
 }
 
 /// `constant_or_null(constant, x, ...)`: the constant where every other argument is
@@ -256,15 +327,11 @@ pub fn constant_or_null_functions() -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        if input.argument_types[0].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(value) = &input.constants[0] else {
-            return Err(Error::binder("ConstantOrNull requires a constant input"));
-        };
+        let value = crate::constant_argument(input, 0, "arg1", "constant_or_null", true)?;
         function.return_type = input.argument_types[0].clone();
-        Ok(Some(Arc::new(ConstantValue(value.clone()))))
+        Ok(Some(Arc::new(ConstantValue(value))))
     });
+    function.resolves_types = true;
     function.varargs = Some(LogicalType::ANY);
     set("constant_or_null", vec![function])
 }
@@ -294,11 +361,44 @@ pub fn hash_functions() -> ScalarFunctionSet {
     );
     function.varargs = Some(LogicalType::ANY);
     function.null_handling = NullHandling::Special;
+    // 2.0.1: hash the arguments after their combinable collations (a VARIANT hashes its
+    // `variant_comparator` key, so objects that differ only in key order hash equal).
+    function.collation_handling = roastedduck_function::CollationHandling::PushCombinableCollations;
     set("hash", vec![function])
 }
 
-/// `least`/`greatest`: the smallest/largest non-NULL argument (DuckDB's `least.cpp`), compared
-/// through sort keys whose NULL placement makes NULLs lose.
+/// The least or greatest value of each row, and the first of equal ones: 0 and -0 are equal,
+/// but not the same.
+fn least_greatest_native<T: SqlOrd>(columns: &[Vector], rows: usize, greatest: bool, out: &mut Vector) {
+    let mut found = vec![false; rows];
+    for column in columns {
+        let input = column.unified::<T>();
+        let best = out.values_mut::<T>();
+        for (row, found) in found.iter_mut().enumerate() {
+            let slot = input.slot(row);
+            if !input.validity.is_valid(slot) {
+                continue;
+            }
+            let value = input.values[slot];
+            let (high, low) = if greatest {
+                (value, best[row])
+            } else {
+                (best[row], value)
+            };
+            if !*found || high.sql_gt(low) {
+                *found = true;
+                best[row] = value;
+            }
+        }
+    }
+    for (row, _) in found.iter().enumerate().filter(|(_, found)| !**found) {
+        out.set_null(row);
+    }
+}
+
+/// `least`/`greatest`: the smallest/largest non-NULL argument (DuckDB's `least.cpp`). The types
+/// that DuckDB does not compare as they are go through sort keys, whose NULL placement makes
+/// NULLs lose.
 fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         name,
@@ -311,6 +411,29 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
             }
             let constant = all_constant(args.columns());
             let rows = if constant { 1 } else { args.len() };
+            let columns: Vec<Vector> = args
+                .columns()
+                .iter()
+                .map(|column| addressable(column, rows).into_owned())
+                .collect();
+            let mut out = Vector::flat(result.logical_type().clone(), rows.max(1));
+            let native = match out.logical_type().physical_type() {
+                PhysicalType::Int8 => Some(least_greatest_native::<i8> as fn(&[Vector], _, _, &mut Vector)),
+                PhysicalType::Int16 => Some(least_greatest_native::<i16> as _),
+                PhysicalType::Int32 => Some(least_greatest_native::<i32> as _),
+                PhysicalType::Int64 => Some(least_greatest_native::<i64> as _),
+                PhysicalType::Int128 => Some(least_greatest_native::<i128> as _),
+                PhysicalType::Double => Some(least_greatest_native::<f64> as _),
+                _ => None,
+            };
+            if let Some(native) = native {
+                native(&columns, rows, greatest, &mut out);
+                if constant {
+                    out.make_constant();
+                }
+                *result = out;
+                return Ok(());
+            }
             // Ascending keys; NULLs last for `least` and first for `greatest`, so they never win.
             let modifiers = OrderModifiers::new(
                 OrderType::Ascending,
@@ -320,16 +443,10 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
                     NullOrder::NullsLast
                 },
             );
-            let columns: Vec<Vector> = args
-                .columns()
-                .iter()
-                .map(|column| addressable(column, rows).into_owned())
-                .collect();
             let keys = columns
                 .iter()
                 .map(|column| create_sort_keys(&[column], &[modifiers], rows))
                 .collect::<Result<Vec<_>>>()?;
-            let mut out = Vector::flat(result.logical_type().clone(), rows.max(1));
             for row in 0..rows {
                 let mut best: Option<usize> = None;
                 for (index, column) in columns.iter().enumerate() {
@@ -367,12 +484,14 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        let mut child_type = input.argument_types[0].clone();
-        for ty in &input.argument_types[1..] {
+        let mut child_type = input.expression_type(0).clone();
+        for index in 1..input.argument_types.len() {
+            let ty = input.expression_type(index);
             child_type = LogicalType::try_max_logical_type(&child_type, ty).ok_or_else(|| {
-                Error::binder(format!(
-                    "Cannot combine types of {child_type} and {ty} - an explicit cast is required"
-                ))
+                input.argument_error(
+                    index,
+                    format!("Cannot combine types of {child_type} and {ty} - an explicit cast is required"),
+                )
             })?;
         }
         if child_type.id() == LogicalTypeId::Unknown {
@@ -385,6 +504,7 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
         Ok(None)
     });
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = roastedduck_function::Variadic::Both;
     function.null_handling = NullHandling::Special;
     set(name, vec![function])
 }
@@ -404,6 +524,10 @@ pub fn greatest_functions() -> ScalarFunctionSet {
 struct SortKeyModifiers(Vec<OrderModifiers>);
 
 impl FunctionData for SortKeyModifiers {
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -421,14 +545,16 @@ fn bind_create_sort_key(
     }
     let mut modifiers = Vec::new();
     for index in (1..input.argument_types.len()).step_by(2) {
-        let Some(specifier) = &input.constants[index] else {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "sort_specifier must be a constant value - but got {}",
-                input.aliases[index]
-            )));
-        };
+        let specifier = input.required_constant_at(&function.name, index)?;
         if specifier.is_null() {
-            return Err(Error::binder("sort_specifier cannot be NULL"));
+            return Err(input.argument_error(
+                index,
+                roastedduck_common::byte_format!(
+                    "Argument #{} in function \"{}\" must not be NULL",
+                    index + 1,
+                    function.name
+                ),
+            ));
         }
         modifiers.push(OrderModifiers::parse(&specifier.to_varchar()?)?);
     }
@@ -486,10 +612,10 @@ fn replace_type(ty: &LogicalType, from: &LogicalType, to: &LogicalType) -> Logic
             || ty.clone(),
             |(key, value)| LogicalType::map(replace(key), replace(value)),
         ),
-        LogicalTypeId::Struct => ty.struct_children().map_or_else(
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty.struct_children().map_or_else(
             || ty.clone(),
             |children| {
-                LogicalType::struct_type(
+                ty.with_struct_children(
                     children
                         .iter()
                         .map(|(name, child)| (name.clone(), replace(child)))
@@ -554,6 +680,7 @@ fn vector_type_functions() -> ScalarFunctionSet {
         |args, _, result| {
             let name = match args.column(0).kind() {
                 roastedduck_types::VectorKind::Flat => "FLAT_VECTOR",
+                roastedduck_types::VectorKind::Shredded => "SHREDDED_VECTOR",
                 roastedduck_types::VectorKind::Constant => "CONSTANT_VECTOR",
                 roastedduck_types::VectorKind::Dictionary => "DICTIONARY_VECTOR",
                 roastedduck_types::VectorKind::Sequence => "SEQUENCE_VECTOR",
@@ -562,6 +689,7 @@ fn vector_type_functions() -> ScalarFunctionSet {
         },
     );
     function.null_handling = NullHandling::Special;
+    function.stability = Stability::Volatile;
     set("vector_type", vec![function])
 }
 
@@ -589,13 +717,14 @@ fn sleep_ms_functions() -> ScalarFunctionSet {
     set("sleep_ms", vec![function])
 }
 
-/// `stats(x) -> VARCHAR`: the statistics the optimizer derived for `x` (DuckDB's
-/// `StatsFun`).
+/// `stats(x) -> VARIANT`: the statistics the optimizer derived for `x` (DuckDB 2.0.1's
+/// `StatsFun`, `core_functions/scalar/generic/stats.cpp`): `BaseStatistics::ToStruct`
+/// cast to VARIANT, or a NULL VARIANT without statistics propagation.
 pub fn stats_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "stats",
         vec![LogicalType::ANY],
-        LogicalType::VARCHAR,
+        LogicalType::variant(),
         |_, state, result| {
             let stats = state
                 .bind_data
@@ -604,19 +733,16 @@ pub fn stats_functions() -> ScalarFunctionSet {
                     data.as_any()
                         .downcast_ref::<roastedduck_function::StatsBindData>()
                 })
-                .map(|data| {
+                .and_then(|data| {
                     data.stats
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone()
-                })
-                .unwrap_or_default();
-            let text = if stats.is_empty() {
-                "No statistics".to_owned()
-            } else {
-                stats
+                });
+            *result = match stats {
+                Some(value) => Vector::constant(&value)?,
+                None => Vector::constant_null(LogicalType::variant()),
             };
-            *result = Vector::constant(&Value::varchar(text))?;
             Ok(())
         },
     )
@@ -656,25 +782,10 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        let key = &input.argument_types[0];
-        if key.id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let constant = input.constants.first().cloned().flatten();
-        let (LogicalTypeId::Varchar, Some(key)) = (key.id(), constant) else {
-            return Err(Error::parser(
-                "Key name for current_setting needs to be a constant string",
-            ));
-        };
-        let name = if key.is_null() {
-            String::new()
-        } else {
-            key.to_varchar()?
-        };
+        let name =
+            crate::constant_argument(input, 0, "setting_name", "current_setting", false)?.to_varchar()?;
         if name.is_empty() {
-            return Err(Error::parser(
-                "Key name for current_setting needs to be neither NULL nor empty",
-            ));
+            return Err(Error::parser("Key name for current_setting must not be empty"));
         }
         let settings = input
             .client
@@ -684,7 +795,11 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         let value = match settings.current_setting(&name) {
             // The setting of an extension that is not loaded yet: autoload it.
             Err(error) => {
-                if !roastedduck_function::file_system::autoload_extension_by_setting(input.client, &name)? {
+                if !roastedduck_function::file_system::autoload_from_entry(
+                    input.client,
+                    &name,
+                    roastedduck_function::extension_entries::EXTENSION_SETTINGS,
+                )? {
                     return Err(error);
                 }
                 settings.current_setting(&name)?
@@ -695,6 +810,7 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         Ok(Some(Arc::new(SettingValue(value)) as Arc<dyn FunctionData>))
     });
     function.null_handling = NullHandling::Special;
+    function.stability = Stability::ConsistentWithinQuery;
     set("current_setting", vec![function])
 }
 
@@ -708,6 +824,7 @@ pub fn generic_functions() -> Vec<ScalarFunctionSet> {
         can_cast_implicitly_functions(),
         cast_to_type_functions(),
         error_functions(),
+        barrier_functions(),
         constant_or_null_functions(),
         hash_functions(),
         least_functions(),
@@ -733,6 +850,32 @@ mod tests {
         (function.kernel)(&args, &mut FunctionState::default(), &mut result).unwrap();
         assert_eq!(result.get_value(0), Value::varchar("BIGINT"));
     }
+
+    #[test]
+    fn the_first_of_equal_numbers_is_the_least_and_the_greatest() {
+        let null = Value::null(LogicalType::DOUBLE);
+        let arguments = [
+            (Value::double(-0.0), Value::double(0.0)),
+            (null.clone(), Value::double(-0.0)),
+            (null.clone(), null),
+        ];
+        for (mut set, name) in [(least_functions(), "least"), (greatest_functions(), "greatest")] {
+            let function = set.functions.remove(0);
+            for (left, right) in &arguments {
+                let columns = [left, right].map(|value| Vector::constant(value).unwrap());
+                let args = roastedduck_types::DataChunk::new(columns.to_vec(), 1);
+                let mut result = Vector::flat(LogicalType::DOUBLE, 1);
+                (function.kernel)(&args, &mut FunctionState::default(), &mut result).unwrap();
+                let expected = if left.is_null() { right } else { left };
+                assert_eq!(
+                    result.get_value(0).to_varchar(),
+                    expected.to_varchar(),
+                    "{name}({left:?}, {right:?})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn typeof_binding_preserves_native_value_errors() {
         let function = &typeof_functions().functions[0];

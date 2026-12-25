@@ -9,14 +9,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use roastedduck_buffer::{BlockId, BlockManager, BlockRegistry, FileBuffer};
-use roastedduck_common::profiling::{MetricType, add_to_counter};
+
+use crate::unordered_map::BlockIdMap;
+use roastedduck_common::file_lock::FileLock;
+use roastedduck_common::profiling::{track_read, track_write};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionKeyManager, EncryptionVersion};
 use roastedduck_function::logging::FileSystemLogger;
 use roastedduck_function::registered_files::OpenFlags;
 
+use crate::database_io::{FileIoMode, FileIoOptions, Mapping};
 use crate::file_system::{DatabaseFileSystem, StorageFile};
 
 use crate::compression::CompressionConfig;
@@ -28,7 +33,7 @@ use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataReader, Metadat
 use crate::storage_info::{
     BLOCK_START, DB_IDENTIFIER_LEN, DEFAULT_BLOCK_HEADER_SIZE, DEPRECATED_VERSION_NUMBER, DatabaseHeader,
     FILE_HEADER_SIZE, INVALID_BLOCK_INDEX, MAGIC_BYTE_OFFSET, MAGIC_BYTES, MainHeader, STANDARD_VECTOR_SIZE,
-    VERSION_NUMBER, checksum, unsupported_version_error,
+    StorageVersion, VERSION_NUMBER, checksum,
 };
 
 fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -38,6 +43,9 @@ fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
 /// Positional file I/O (DuckDB's `FileHandle::Read/Write` at a location).
 #[derive(Debug)]
 struct FileHandle {
+    mapping: Option<Mutex<Mapping>>,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+    direct: bool,
     file: StorageFile,
     file_system: DatabaseFileSystem,
     path: roastedduck_common::ByteString,
@@ -47,9 +55,17 @@ struct FileHandle {
 
 impl FileHandle {
     /// A handle of `file`, opened now at `path`.
-    fn new(file: StorageFile, path: impl AsRef<[u8]>, file_system: DatabaseFileSystem) -> Self {
+    fn new(
+        file: StorageFile,
+        path: impl AsRef<[u8]>,
+        file_system: DatabaseFileSystem,
+        _mode: FileIoMode,
+    ) -> Self {
         let path = path.as_ref();
         Self {
+            mapping: None,
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+            direct: _mode == FileIoMode::Direct,
             file,
             file_system,
             path: path.into(),
@@ -57,10 +73,29 @@ impl FileHandle {
         }
     }
 
-    /// Reads `buffer.len()` bytes at `location`; the running query counts them
-    /// (`FileHandle::Read`'s `TOTAL_BYTES_READ`).
+    fn enable_mapping(&mut self, options: BlockManagerOptions) -> Result<()> {
+        if options.file_io.mode == FileIoMode::Mmap {
+            let StorageFile::Local(file) = &self.file else {
+                return Err(Error::not_implemented("MMAP requires a local database"));
+            };
+            let mapping = Mapping::open(file, options.read_only, options.file_io.mmap_reserve_size)
+                .map_err(|error| self.error("map", 0, &error))?;
+            self.mapping = Some(Mutex::new(mapping));
+        }
+        Ok(())
+    }
+
+    /// Reads `buffer.len()` bytes at `location`, counted for the running query
+    /// (`FileHandle::Read`).
     fn read_at(&self, buffer: &mut [u8], location: u64) -> Result<()> {
-        add_to_counter(MetricType::TotalBytesRead, buffer.len() as u64);
+        let started = Instant::now();
+        roastedduck_function::debug_fs::delay()?;
+        self.read_untracked(buffer, location)?;
+        track_read(buffer.len() as u64, started.elapsed());
+        Ok(())
+    }
+
+    fn read_untracked(&self, buffer: &mut [u8], location: u64) -> Result<()> {
         if let Some(logger) = &self.logger {
             logger.read(buffer.len() as u64, location);
         }
@@ -83,11 +118,41 @@ impl FileHandle {
                 return Ok(());
             }
         };
+        // `LocalFileSystem::Read`: a read that ends before the buffer is full is DuckDB's
+        // short-read error, naming the bytes and location left.
+        if let Some(mapping) = &self.mapping {
+            return mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(location, buffer)
+                .map_err(|error| self.error("read from", location, &error));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+        if self.direct {
+            return crate::database_io::direct::read(file, location, buffer)
+                .map_err(|error| self.error("read from", location, &error));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            file.read_exact_at(buffer, location)
-                .map_err(|error| self.error("read from", location, &error))
+            let mut done = 0;
+            while done < buffer.len() {
+                let position = location + done as u64;
+                let read = match file.read_at(&mut buffer[done..], position) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(self.error("read from", position, &error)),
+                };
+                if read == 0 {
+                    return Err(io_error(roastedduck_common::byte_format!(
+                        "Could not read enough bytes from file \"{}\": attempted to read {} bytes from location {position}",
+                        self.path,
+                        buffer.len() - done
+                    )));
+                }
+                done += read;
+            }
+            Ok(())
         }
         #[cfg(windows)]
         {
@@ -109,17 +174,24 @@ impl FileHandle {
         }
     }
 
-    /// Writes `buffer` at `location`; the running query counts the bytes
-    /// (`FileHandle::Write`'s `TOTAL_BYTES_WRITTEN`).
+    /// Writes `buffer` at `location`.
     fn write_at(&self, buffer: &[u8], location: u64) -> Result<()> {
+        roastedduck_function::debug_fs::delay()?;
         self.write_parts_at(&[], buffer, location)
     }
 
     /// Writes `header` followed by `data` at `location` as one write, as DuckDB writes a
-    /// block together with the checksum in front of it.
+    /// block together with the checksum in front of it. The running query counts it
+    /// (`FileHandle::Write`).
     fn write_parts_at(&self, header: &[u8], data: &[u8], location: u64) -> Result<()> {
+        let started = Instant::now();
+        self.write_untracked(header, data, location)?;
+        track_write((header.len() + data.len()) as u64, started.elapsed());
+        Ok(())
+    }
+
+    fn write_untracked(&self, header: &[u8], data: &[u8], location: u64) -> Result<()> {
         let total = header.len() + data.len();
-        add_to_counter(MetricType::TotalBytesWritten, total as u64);
         if let Some(logger) = &self.logger {
             logger.write(total as u64, location);
         }
@@ -143,6 +215,17 @@ impl FileHandle {
                 return Ok(());
             }
         };
+        if let Some(mapping) = &self.mapping {
+            return mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write(&self.path, location, header, data);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd", windows))]
+        if self.direct {
+            return crate::database_io::direct::write(file, location, header, data)
+                .map_err(|error| self.error("write to", location, &error));
+        }
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -230,6 +313,13 @@ impl FileHandle {
     }
 
     fn sync(&self) -> Result<()> {
+        if let Some(mapping) = &self.mapping {
+            mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sync()
+                .map_err(|error| self.error("sync mapping for", 0, &error))?;
+        }
         self.file.sync_data().map_err(|error| {
             if let Some(callback) = crate::file_system::callback_error(&error) {
                 return callback;
@@ -242,6 +332,13 @@ impl FileHandle {
     }
 
     fn truncate(&self, size: u64) -> Result<()> {
+        if let (Some(mapping), StorageFile::Local(file)) = (&self.mapping, &self.file) {
+            mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trim(file, size);
+            return Ok(());
+        }
         self.file.set_len(size).map_err(|error| {
             if let Some(callback) = crate::file_system::callback_error(&error) {
                 return callback;
@@ -270,7 +367,9 @@ struct BlockState {
     /// Free blocks that still have a live handle; they join the free list on unregister.
     free_blocks_in_use: BTreeSet<BlockId>,
     /// Blocks referenced more than once, with their reference count.
-    multi_use_blocks: BTreeMap<BlockId, u32>,
+    /// Blocks several segments share, with their number of references, in DuckDB's (libc++)
+    /// `unordered_map` order, the order the free list lists them in.
+    multi_use_blocks: BlockIdMap<u32>,
     /// Blocks freed since the last checkpoint: reusable once the next header is written.
     modified_blocks: BTreeSet<BlockId>,
     /// Blocks allocated since the last checkpoint.
@@ -299,13 +398,25 @@ enum FreeBlockType {
     CheckpointedBlock,
 }
 
+/// The main header version of a new file written for `storage_version`
+/// (`SingleFileBlockManager::GetVersionNumber`): 64 before v1.2.0, otherwise the storage
+/// version of the release that introduced it (written as 999 from v2.0.0 on).
+fn main_header_version(storage_version: StorageVersion) -> StorageVersion {
+    if storage_version < StorageVersion::V1_2_0 {
+        return StorageVersion::V0_10_2;
+    }
+    StorageVersion::from_name(storage_version.name(false)).unwrap_or(StorageVersion::INVALID)
+}
+
 /// Options of a database file (DuckDB's `StorageManagerOptions`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockManagerOptions {
+    pub file_io: FileIoOptions,
     pub read_only: bool,
     pub block_alloc_size: usize,
-    /// The serialization version (`storage_version`); `None` keeps the file's.
-    pub storage_version: Option<u64>,
+    /// The storage version to write (`storage_version`); `None` keeps the file's (and
+    /// gives a new file the latest).
+    pub storage_version: Option<StorageVersion>,
 }
 
 /// The block manager of a database file.
@@ -314,9 +425,10 @@ pub struct SingleFileBlockManager {
     handle: FileHandle,
     block_alloc_size: usize,
     read_only: bool,
-    /// `MainHeader::version_number`; a checkpoint upgrading the file from 64 raises it.
+    /// `MainHeader::version_number` (999 from v2.0.0 on); a checkpoint upgrading the
+    /// file from 64 raises it.
     version_number: AtomicU64,
-    storage_version: u64,
+    storage_version: StorageVersion,
     /// The random identity of the file, matched by its WAL (`MainHeader::db_identifier`);
     /// the salt of the key of an encrypted file.
     db_identifier: [u8; DB_IDENTIFIER_LEN],
@@ -412,7 +524,7 @@ impl SingleFileBlockManager {
         let path = path.as_ref();
         let file_system = DatabaseFileSystem::for_path(path);
         let file = file_system
-            .open(
+            .open_with_io(
                 path,
                 OpenFlags {
                     read: true,
@@ -420,6 +532,8 @@ impl SingleFileBlockManager {
                     create: true,
                     truncate: true,
                 },
+                options.file_io.mode,
+                Some(FileLock::Write),
             )
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
@@ -430,21 +544,11 @@ impl SingleFileBlockManager {
                     roastedduck_common::os_error_text(&error)
                 ))
             })?;
-        let storage_version = options
-            .storage_version
-            .unwrap_or(crate::storage_info::DEFAULT_SERIALIZATION_VERSION);
-        let version_number = if storage_version < 4 {
-            VERSION_NUMBER
-        } else {
-            crate::storage_info::storage_version(&crate::storage_info::storage_version_name(
-                storage_version,
-                false,
-            ))
-            .unwrap_or(VERSION_NUMBER)
-        };
+        let storage_version = options.storage_version.unwrap_or(StorageVersion::LATEST);
+        let version_number = main_header_version(storage_version).raw();
         let mut main_header = MainHeader::new(version_number);
         // The identifier is the salt of an encrypted file's key.
-        if encryption.is_some() || version_number >= 67 {
+        if encryption.is_some() || StorageVersion::from_raw(version_number) >= StorageVersion::V1_4_0 {
             main_header.db_identifier = random_identifier()?;
         }
         let mut file_encryption = None;
@@ -481,8 +585,10 @@ impl SingleFileBlockManager {
         } else {
             DEFAULT_BLOCK_HEADER_SIZE
         };
+        let mut handle = FileHandle::new(file, path, file_system, options.file_io.mode);
+        handle.enable_mapping(options)?;
         let manager = Self {
-            handle: FileHandle::new(file, path, file_system),
+            handle,
             block_alloc_size: options.block_alloc_size,
             read_only: false,
             version_number: AtomicU64::new(version_number),
@@ -502,10 +608,7 @@ impl SingleFileBlockManager {
         let mut content = Vec::with_capacity(FILE_HEADER_SIZE);
         main_header.write(&mut content);
         manager.write_main_header_block(&content)?;
-        // The database headers are serialized over the main header's buffer, as DuckDB
-        // does, so the files are identical; writing the main header behind the larger
-        // block header of an encrypted file moved it to the front of that buffer.
-        let mut content = content.split_off(manager.delta());
+        // Each database header is serialized into a cleared buffer.
         let header = DatabaseHeader {
             iteration: 0,
             meta_block: INVALID_BLOCK_INDEX,
@@ -513,13 +616,12 @@ impl SingleFileBlockManager {
             block_count: 0,
             block_alloc_size: options.block_alloc_size as u64,
             vector_size: STANDARD_VECTOR_SIZE,
-            serialization_compatibility: storage_version,
+            storage_compatibility: storage_version,
         };
         let mut header_bytes = Vec::new();
         header.write(&mut header_bytes);
-        content[..header_bytes.len()].copy_from_slice(&header_bytes);
-        manager.write_header_block(&content, FILE_HEADER_SIZE as u64)?;
-        manager.write_header_block(&content, 2 * FILE_HEADER_SIZE as u64)?;
+        manager.write_header_block(&header_bytes, FILE_HEADER_SIZE as u64)?;
+        manager.write_header_block(&header_bytes, 2 * FILE_HEADER_SIZE as u64)?;
         manager.handle.sync()?;
         Ok(manager)
     }
@@ -536,37 +638,34 @@ impl SingleFileBlockManager {
     ) -> Result<Self> {
         let path = path.as_ref();
         let file_system = DatabaseFileSystem::for_path(path);
-        if options.read_only && file_system.is_registered() && !file_system.exists(path)? {
-            return Err(io_error(roastedduck_common::byte_format!(
-                "Cannot open database \"{path}\" in read-only mode: database does not exist"
-            )));
-        }
-        let file = file_system
-            .open(
-                path,
-                OpenFlags {
-                    read: true,
-                    write: !options.read_only,
-                    create: false,
-                    truncate: false,
-                },
-            )
+        let flags = OpenFlags {
+            read: true,
+            write: !options.read_only,
+            create: false,
+            truncate: false,
+        };
+        let opened = if options.read_only {
+            file_system.open_if_exists_with_io(path, flags, options.file_io.mode, Some(FileLock::Read))
+        } else {
+            let opened = file_system.open_with_io(path, flags, options.file_io.mode, Some(FileLock::Write));
+            opened.map(Some)
+        };
+        let file = opened
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
                     return callback;
                 }
-                if options.read_only && error.kind() == std::io::ErrorKind::NotFound {
-                    io_error(roastedduck_common::byte_format!(
-                        "Cannot open database \"{path}\" in read-only mode: database does not exist"
-                    ))
-                } else {
-                    io_error(roastedduck_common::byte_format!(
-                        "Cannot open file \"{path}\": {}",
-                        roastedduck_common::os_error_text(&error)
-                    ))
-                }
+                io_error(roastedduck_common::byte_format!(
+                    "Cannot open file \"{path}\": {}",
+                    roastedduck_common::os_error_text(&error)
+                ))
+            })?
+            .ok_or_else(|| {
+                io_error(roastedduck_common::byte_format!(
+                    "Cannot open database \"{path}\" in read-only mode: database does not exist"
+                ))
             })?;
-        let handle = FileHandle::new(file, path, file_system);
+        let handle = FileHandle::new(file, path, file_system, options.file_io.mode);
         // `MainHeader::CheckMagicBytes`.
         let not_a_database = || {
             io_error(roastedduck_common::byte_format!(
@@ -586,7 +685,7 @@ impl SingleFileBlockManager {
             block_alloc_size: options.block_alloc_size,
             read_only: options.read_only,
             version_number: AtomicU64::new(VERSION_NUMBER),
-            storage_version: 1,
+            storage_version: StorageVersion::V0_10_2,
             db_identifier: [0; DB_IDENTIFIER_LEN],
             // A key implies the block header of an encrypted file.
             block_header_size: if encryption.is_some() {
@@ -621,37 +720,52 @@ impl SingleFileBlockManager {
             &main_header,
             &manager.read_header_block(2 * FILE_HEADER_SIZE as u64)?,
         )?;
-        if main_header.version_number == DEPRECATED_VERSION_NUMBER {
-            let active = if h1.iteration > h2.iteration { h1 } else { h2 };
-            return Err(unsupported_version_error(active.serialization_compatibility));
-        }
         let (active_header, header) = if h1.iteration > h2.iteration {
             (0, h1)
         } else {
             (1, h2)
         };
         manager.initialize(&header, options)?;
+        // Validate the existing headers before extending the reservation.
+        manager.handle.enable_mapping(options)?;
         manager.lock().active_header = active_header;
         Ok(manager)
     }
 
     /// `Initialize`: adopts the active header.
     fn initialize(&mut self, header: &DatabaseHeader, options: BlockManagerOptions) -> Result<()> {
+        // `Storage::VerifyBlockAllocSize`, failing as corruption.
+        let alloc_size = header.block_alloc_size;
+        if !alloc_size.is_power_of_two()
+            || alloc_size < crate::storage_info::MIN_BLOCK_ALLOC_SIZE as u64
+            || alloc_size > crate::storage_info::MAX_BLOCK_ALLOC_SIZE as u64
+        {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block allocation size {alloc_size}"),
+            ));
+        }
+        if i64::try_from(header.block_count).is_err() {
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                format!("Corrupt database file: invalid block count {}", header.block_count),
+            ));
+        }
         let path = &self.handle.path;
         if let Some(requested) = options.storage_version {
-            if requested < header.serialization_compatibility {
+            if requested < header.storage_compatibility {
                 return Err(Error::invalid_input(roastedduck_common::byte_format!(
                     "Error opening \"{path}\": cannot initialize database with storage version {requested} - which \
                      is lower than what the database itself uses ({}). The storage version of an existing database \
                      cannot be lowered.",
-                    header.serialization_compatibility
+                    header.storage_compatibility
                 )));
             }
             self.storage_version = requested;
         } else {
-            self.storage_version = header.serialization_compatibility;
+            self.storage_version = header.storage_compatibility;
         }
-        if header.serialization_compatibility > crate::storage_info::LATEST_SERIALIZATION_VERSION {
+        if header.storage_compatibility > StorageVersion::LATEST {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "Error opening \"{path}\": file was written with a storage version greater than the latest version \
                  supported by this DuckDB instance. Try opening the file with a newer version of DuckDB."
@@ -680,13 +794,30 @@ impl SingleFileBlockManager {
         &self.handle.file_system
     }
 
+    /// Writes a new main header of `version_number` (`RewriteMainHeader`): like
+    /// DuckDB's, it keeps neither the identifier nor the encryption metadata.
+    fn rewrite_main_header(&self, version_number: StorageVersion) -> Result<()> {
+        self.version_number.store(version_number.raw(), Ordering::Relaxed);
+        let mut main_header = Vec::with_capacity(FILE_HEADER_SIZE);
+        MainHeader::new(version_number.raw()).write(&mut main_header);
+        self.write_main_header_block(&main_header)?;
+        // avoid having the sync at the end write two blocks
+        self.handle.sync()
+    }
+
+    /// The version number of the storage version reads and writes follow
+    /// (`SingleFileBlockManager::GetVersionNumber`; unlike the main header's, never 999).
+    pub fn storage_version_number(&self) -> StorageVersion {
+        main_header_version(self.storage_version)
+    }
+
     /// The file's version number (`MainHeader::version_number`).
     pub fn version_number(&self) -> u64 {
         self.version_number.load(Ordering::Relaxed)
     }
 
-    /// The serialization version (`StorageManager::GetStorageVersion`).
-    pub fn storage_version(&self) -> u64 {
+    /// The storage version reads and writes follow (`StorageManager::GetStorageVersion`).
+    pub fn storage_version(&self) -> StorageVersion {
         self.storage_version
     }
 
@@ -728,10 +859,15 @@ impl SingleFileBlockManager {
     /// Reads the free list and the metadata block list (`LoadFreeList`). Every other block
     /// of the file holds data the checkpoint on disk references.
     pub fn load_free_list(&self, metadata: &MetadataManager) -> Result<()> {
+        // The data blocks of the checkpoint lie in the file: a block count beyond its end (a
+        // corrupt header) adds none, and costs no memory, as DuckDB keeps no list of them.
+        let blocks_in_file =
+            BlockId::try_from(self.handle.size()?.saturating_sub(BLOCK_START) / self.block_alloc_size as u64)
+                .unwrap_or(BlockId::MAX);
         let free_pointer = MetaBlockPointer::new(self.lock().free_list_id, 0);
         if !free_pointer.is_valid() {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block).collect();
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file)).collect();
             return Ok(());
         }
         let mut reader = MetadataReader::new(metadata, free_pointer, true)?;
@@ -741,11 +877,11 @@ impl SingleFileBlockManager {
             free_list.insert(reader.read_i64()?);
         }
         let multi_use_count = reader.read_u64()?;
-        let mut multi_use = BTreeMap::new();
+        let mut multi_use = Vec::new();
         for _ in 0..multi_use_count {
             let block = reader.read_i64()?;
             let count = reader.read_u32()?;
-            multi_use.insert(block, count);
+            multi_use.push((block, count));
         }
         metadata.read_block_list(&mut reader)?;
         let metadata_blocks: BTreeSet<BlockId> = metadata
@@ -755,11 +891,14 @@ impl SingleFileBlockManager {
             .collect();
         {
             let mut state = self.lock();
-            state.checkpoint_blocks = (0..state.max_block)
+            state.checkpoint_blocks = (0..state.max_block.min(blocks_in_file))
                 .filter(|block| !free_list.contains(block) && !metadata_blocks.contains(block))
                 .collect();
             state.free_list = free_list;
-            state.multi_use_blocks = multi_use;
+            state.multi_use_blocks.clear();
+            for (block, count) in multi_use {
+                state.multi_use_blocks.insert(block, count);
+            }
         }
         metadata.mark_blocks_as_modified();
         Ok(())
@@ -840,7 +979,7 @@ impl SingleFileBlockManager {
     }
 
     fn increase_reference_count(state: &mut BlockState, block_id: BlockId) {
-        *state.multi_use_blocks.entry(block_id).or_insert(1) += 1;
+        *state.multi_use_blocks.entry_or_insert_with(block_id, || 1) += 1;
     }
 
     /// `IncreaseBlockReferenceCount`.
@@ -852,10 +991,10 @@ impl SingleFileBlockManager {
     /// checkpoint are freed at once, blocks on disk after the next checkpoint.
     pub fn mark_block_as_modified(&self, block_id: BlockId) -> Result<()> {
         let mut state = self.lock();
-        if let Some(count) = state.multi_use_blocks.get_mut(&block_id) {
+        if let Some(count) = state.multi_use_blocks.get_mut(block_id) {
             *count -= 1;
             if *count <= 1 {
-                state.multi_use_blocks.remove(&block_id);
+                state.multi_use_blocks.remove(block_id);
             }
             return Ok(());
         }
@@ -888,6 +1027,68 @@ impl SingleFileBlockManager {
         }
     }
 
+    /// `VerifyBlocks` (`debug_verify_blocks`): every block of the file is either used by
+    /// the checkpoint (`usage`: how often it is referenced), newly used, free, or free but
+    /// still in use; blocks used more than once are multi-use blocks with that count, and
+    /// blocks used once are not free.
+    pub fn verify_blocks(&self, usage: &BTreeMap<BlockId, u64>) -> Result<()> {
+        let state = self.lock();
+        let mut referenced = BTreeSet::new();
+        for (&block, &count) in usage {
+            if block == roastedduck_buffer::INVALID_BLOCK {
+                continue;
+            }
+            if block >= state.max_block {
+                return Err(Error::internal(format!(
+                    "Block {block} is used, but it is bigger than the max block {}",
+                    state.max_block
+                )));
+            }
+            referenced.insert(block);
+            if count > 1 {
+                match state.multi_use_blocks.get(block) {
+                    None => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but not present in multi_use_blocks"
+                        )));
+                    }
+                    Some(&uses) if u64::from(uses) != count => {
+                        return Err(Error::internal(format!(
+                            "Block {block} was used {count} times, but multi_use_blocks says it is used {uses} times"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            } else if state.free_list.contains(&block) {
+                return Err(Error::internal(format!(
+                    "Block {block} was used, but it is present in the free list"
+                )));
+            }
+        }
+        referenced.extend(state.newly_used_blocks.iter().copied());
+        referenced.extend(state.free_list.iter().copied());
+        referenced.extend(state.free_blocks_in_use.iter().copied());
+        if referenced.len() as u64 != u64::try_from(state.max_block).unwrap_or(0) {
+            let list = |blocks: &mut dyn Iterator<Item = BlockId>| {
+                blocks
+                    .map(|block| block.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let missing = list(&mut (0..state.max_block).filter(|block| !referenced.contains(block)));
+            return Err(Error::internal(format!(
+                "Block verification failed - blocks \"{missing}\" were not found as being used OR marked as free\nMax \
+                 block: {}\nBlock usage: {}\nFree list: {}\nMulti-use blocks: {}\nNewly used blocks: {}",
+                state.max_block,
+                list(&mut usage.keys().copied()),
+                list(&mut state.free_list.iter().copied()),
+                list(&mut state.multi_use_blocks.keys()),
+                list(&mut state.newly_used_blocks.iter().copied()),
+            )));
+        }
+        Ok(())
+    }
+
     /// Writes the free list and the database header of a checkpoint (`WriteHeader`).
     /// `data_blocks` are the data blocks the new checkpoint references; those of the
     /// previous checkpoint it no longer uses are freed, except blocks commits logged
@@ -897,6 +1098,7 @@ impl SingleFileBlockManager {
         metadata: &MetadataManager,
         mut header: DatabaseHeader,
         data_blocks: &BTreeMap<BlockId, u32>,
+        reference_order: &[BlockId],
         abort: crate::storage_manager::CheckpointAbort,
     ) -> Result<()> {
         let released: Vec<BlockId> = {
@@ -905,7 +1107,7 @@ impl SingleFileBlockManager {
             new_blocks.extend(state.committed_during_checkpoint.take().unwrap_or_default());
             let previous = std::mem::replace(&mut state.checkpoint_blocks, new_blocks);
             let released: Vec<BlockId> = previous.difference(&state.checkpoint_blocks).copied().collect();
-            for block in &released {
+            for &block in &released {
                 state.multi_use_blocks.remove(block);
             }
             // Blocks optimistic writes added that the checkpoint keeps are in use now
@@ -913,11 +1115,24 @@ impl SingleFileBlockManager {
             for block in data_blocks.keys() {
                 state.newly_used_blocks.remove(block);
             }
-            // Blocks shared by several segments are multi-use blocks (`IncreaseBlockReferenceCount`).
+            // Blocks shared by several segments are multi-use blocks. Those of segments
+            // this checkpoint keeps (or that optimistic writes shared) take their count
+            // now; a block left with one segment is one no longer.
+            let raised: BTreeSet<BlockId> = reference_order.iter().copied().collect();
             for (&block, &uses) in data_blocks {
+                if raised.contains(&block) {
+                    continue;
+                }
                 if uses > 1 {
                     state.multi_use_blocks.insert(block, uses);
+                } else {
+                    state.multi_use_blocks.remove(block);
                 }
+            }
+            // Blocks this checkpoint shared, in the order it shared them
+            // (`IncreaseBlockReferenceCount`).
+            for &block in reference_order {
+                Self::increase_reference_count(&mut state, block);
             }
             released
         };
@@ -926,24 +1141,26 @@ impl SingleFileBlockManager {
         }
         let free_list_blocks = self.free_list_blocks(metadata)?;
         metadata.mark_blocks_as_modified();
-        let (all_free_blocks, written_multi_use) = {
+        // The blocks this checkpoint frees are written as free, but they become usable only
+        // once the new header is durable: the header on disk still points at them, and an
+        // optimistic write that claimed one meanwhile would overwrite it (2.0.1's
+        // `checkpoint_freed_blocks`).
+        let (all_free_blocks, written_multi_use, checkpoint_freed) = {
             let mut state = self.lock();
             state.iteration_count += 1;
             header.iteration = state.iteration_count;
             let mut all_free = state.free_list.clone();
-            let modified: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
-            for block in modified {
-                all_free.insert(block);
-                self.add_free_block(&mut state, block);
-            }
-            let mut written_multi_use = state.multi_use_blocks.clone();
+            all_free.extend(state.free_blocks_in_use.iter().copied());
+            let checkpoint_freed: Vec<BlockId> = state.modified_blocks.iter().copied().collect();
+            all_free.extend(checkpoint_freed.iter().copied());
+            let mut written_multi_use = state.multi_use_blocks.copy();
+            // Newly used blocks are still free for this checkpoint.
             let newly_used: Vec<BlockId> = state.newly_used_blocks.iter().copied().collect();
             for block in newly_used {
                 all_free.insert(block);
-                written_multi_use.remove(&block);
+                written_multi_use.remove(block);
             }
-            state.modified_blocks.clear();
-            (all_free, written_multi_use)
+            (all_free, written_multi_use, checkpoint_freed)
         };
         if free_list_blocks.is_empty() {
             header.free_list = INVALID_BLOCK_INDEX;
@@ -955,25 +1172,30 @@ impl SingleFileBlockManager {
                 writer.write_i64(*block)?;
             }
             writer.write_u64(written_multi_use.len() as u64)?;
-            for (block, count) in &written_multi_use {
-                writer.write_i64(*block)?;
-                writer.write_u32(*count)?;
+            for (block, &count) in written_multi_use.iter() {
+                writer.write_i64(block)?;
+                writer.write_u32(count)?;
             }
             metadata.write_block_list(&mut writer)?;
             writer.flush()?;
         }
         metadata.flush()?;
         header.block_count = self.total_blocks();
-        header.serialization_compatibility = self.storage_version;
+        header.storage_compatibility = self.storage_version;
         abort.check(crate::storage_manager::CheckpointAbort::AfterFreeListWrite)?;
         self.handle.sync()?;
         // A file of version 64 upgraded to a storage version that stores its
         // compatibility in the database header gets a version 65 main header.
-        if self.version_number() == 64 && self.storage_version >= 4 {
-            self.version_number.store(65, Ordering::Relaxed);
-            let mut main_header = Vec::with_capacity(FILE_HEADER_SIZE);
-            MainHeader::new(65).write(&mut main_header);
-            self.write_main_header_block(&main_header)?;
+        if self.version_number() == StorageVersion::V0_10_2.raw()
+            && self.storage_version >= StorageVersion::V1_2_0
+        {
+            self.rewrite_main_header(StorageVersion::V1_2_0)?;
+        }
+        // A file of v2.0.0 or later written for an earlier version gets that version's
+        // main header again.
+        if self.version_number() == DEPRECATED_VERSION_NUMBER && self.storage_version < StorageVersion::V2_0_0
+        {
+            self.rewrite_main_header(self.storage_version)?;
         }
         let mut content = Vec::with_capacity(FILE_HEADER_SIZE);
         header.write(&mut content);
@@ -992,7 +1214,13 @@ impl SingleFileBlockManager {
             state.meta_block = header.meta_block;
             state.free_list_id = header.free_list;
         }
-        self.handle.sync()
+        self.handle.sync()?;
+        let mut state = self.lock();
+        for block in checkpoint_freed {
+            state.modified_blocks.remove(&block);
+            self.add_free_block(&mut state, block);
+        }
+        Ok(())
     }
 
     /// Reserves the metadata blocks the free list is written to (`GetFreeListBlocks`).
@@ -1030,7 +1258,8 @@ impl SingleFileBlockManager {
         self.handle.sync()
     }
 
-    /// Cuts free blocks off the end of the file (`Truncate`).
+    /// Cuts free blocks off the end of the file (`Truncate`), and whatever lies beyond the
+    /// last block, such as the blocks of a checkpoint that was aborted.
     pub fn truncate(&self) -> Result<()> {
         let mut state = self.lock();
         let mut truncated = false;
@@ -1042,12 +1271,15 @@ impl SingleFileBlockManager {
             state.max_block -= 1;
             truncated = true;
         }
-        if !truncated {
-            return Ok(());
-        }
         let size = BLOCK_START + u64::try_from(state.max_block).unwrap_or(0) * self.block_alloc_size as u64;
+        // The lock is held until the file is cut (`single_file_block_lock` in `Truncate`): a
+        // block allocated meanwhile would lie past `size`, and its optimistic write could be
+        // cut off.
+        if truncated || self.handle.size()? > size {
+            self.handle.truncate(size)?;
+        }
         drop(state);
-        self.handle.truncate(size)
+        Ok(())
     }
 
     /// Writes the data of block `block_id` behind its checksum, encrypted in an encrypted
@@ -1087,10 +1319,14 @@ fn verify_checksum(block: &[u8], delta: usize, location: u64) -> Result<()> {
     let stored = u64::from_le_bytes(stored);
     let computed = checksum(&block[delta + DEFAULT_BLOCK_HEADER_SIZE..]);
     if stored != computed {
-        return Err(io_error(roastedduck_common::byte_format!(
-            "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in block \
-             at location {location}"
-        )));
+        // 2.0.1 raises a `DataCorruptionException` (1.5.6 an `IOException`).
+        return Err(Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!(
+                "Corrupt database file: computed checksum {computed} does not match stored checksum {stored} in \
+                 block at location {location}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1170,11 +1406,27 @@ impl BlockManager for SingleFileBlockManager {
         false
     }
 
+    fn is_remote(&self) -> bool {
+        self.file_system().is_registered()
+    }
+
     fn read(&self, block_id: BlockId, buffer: &mut FileBuffer) -> Result<()> {
         let location = self.block_location(block_id)?;
         let bytes = buffer.internal_mut();
         self.handle.read_at(bytes, location)?;
         self.unseal_block(bytes, location)
+    }
+
+    fn read_contiguous(&self, first: BlockId, bytes: &mut [u8]) -> Result<bool> {
+        if !bytes.len().is_multiple_of(self.block_alloc_size) {
+            return Err(Error::internal("partial block in native prefetch"));
+        }
+        let location = self.block_location(first)?;
+        self.handle.read_at(bytes, location)?;
+        for (offset, block) in bytes.chunks_exact_mut(self.block_alloc_size).enumerate() {
+            self.unseal_block(block, location + (offset * self.block_alloc_size) as u64)?;
+        }
+        Ok(true)
     }
 
     /// Blocks are immutable while their handle lives (a rewritten block gets a new

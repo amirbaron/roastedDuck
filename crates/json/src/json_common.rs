@@ -112,6 +112,7 @@ fn path_error(path: &[u8], pos: usize, binder: bool) -> Error {
 struct KeyReadResult<'a> {
     chars_read: usize,
     recursive: bool,
+    wildcard: bool,
     /// Borrowed from the path unless it had escapes.
     key: Cow<'a, [u8]>,
 }
@@ -121,6 +122,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 0,
             recursive: false,
+            wildcard: false,
             key: Cow::Borrowed(&[]),
         }
     }
@@ -129,6 +131,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 1,
             recursive: false,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -137,6 +140,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 2,
             recursive: true,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -145,6 +149,7 @@ impl KeyReadResult<'_> {
         Self {
             chars_read: 1,
             recursive: true,
+            wildcard: true,
             key: Cow::Borrowed(b"*"),
         }
     }
@@ -154,7 +159,7 @@ impl KeyReadResult<'_> {
     }
 
     fn is_wildcard(&self) -> bool {
-        *self.key == *b"*"
+        self.wildcard
     }
 }
 
@@ -168,6 +173,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
             return KeyReadResult {
                 chars_read: close,
                 recursive: false,
+                wildcard: false,
                 key: Cow::Borrowed(&path[..close]),
             };
         }
@@ -197,6 +203,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
         KeyReadResult {
             chars_read: i,
             recursive: false,
+            wildcard: false,
             key: Cow::Owned(key),
         }
     } else {
@@ -207,6 +214,7 @@ fn read_path_string(path: &[u8], escaped: bool) -> KeyReadResult<'_> {
         KeyReadResult {
             chars_read: len,
             recursive: false,
+            wildcard: false,
             key: Cow::Borrowed(&path[..len]),
         }
     }
@@ -273,6 +281,10 @@ fn read_integer(path: &[u8], idx: &mut u64) -> usize {
         *idx = u64::from(digit) + *idx * 10;
         i += 1;
     }
+    // DuckDB 2.0.1: no closing `]`, or too many digits, is invalid.
+    if path.get(i) != Some(&b']') {
+        return 0;
+    }
     if *idx == u64::MAX { 0 } else { i }
 }
 
@@ -322,6 +334,71 @@ fn read_array_index(path: &[u8]) -> std::result::Result<(ArrayIndex, usize), usi
         return Err(pos);
     }
     Ok((ArrayIndex::Index { index, from_back }, pos + len + 1))
+}
+
+/// DuckDB 2.0.1's `JSONPathElement`: one step of a `$...` path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathElement {
+    /// `.key`
+    Key(Vec<u8>),
+    /// `[i]`
+    Index(u64),
+    /// `[#-i]` or `[-i]`: counted from the back.
+    ReverseIndex(u64),
+    /// `[#]`: the position after the last element.
+    Append,
+    /// `.*` or `[*]`
+    Wildcard,
+    /// `.**` (and `..key`)
+    RecursiveWildcard,
+}
+
+/// DuckDB 2.0.1's `JSONCommon::ParsePathElements` (`JSONPathIterator`): the steps of a
+/// `$...` path, with `ValidatePath`'s errors.
+pub fn parse_path_elements(path: &[u8], binder: bool) -> Result<Vec<PathElement>> {
+    let mut elements = Vec::new();
+    let end = path.len();
+    let mut pos = 1;
+    while pos != end {
+        let c = path[pos];
+        pos += 1;
+        if pos == end {
+            return Err(path_error(path, pos, binder));
+        }
+        match c {
+            b'.' => {
+                let key = read_key(&path[pos..]);
+                if !key.is_valid() {
+                    return Err(path_error(path, pos, binder));
+                }
+                pos += key.chars_read;
+                elements.push(if key.recursive {
+                    PathElement::RecursiveWildcard
+                } else if key.is_wildcard() {
+                    PathElement::Wildcard
+                } else {
+                    PathElement::Key(key.key.into_owned())
+                });
+            }
+            b'[' => {
+                if path[pos..].starts_with(b"#]") {
+                    elements.push(PathElement::Append);
+                    pos += 2;
+                    continue;
+                }
+                let (index, consumed) = read_array_index(&path[pos..])
+                    .map_err(|failed| path_error(path, pos + failed, binder))?;
+                elements.push(match index {
+                    ArrayIndex::Wildcard => PathElement::Wildcard,
+                    ArrayIndex::Index { index, from_back: false } => PathElement::Index(index),
+                    ArrayIndex::Index { index, from_back: true } => PathElement::ReverseIndex(index),
+                });
+                pos += consumed;
+            }
+            _ => return Err(path_error(path, pos, binder)),
+        }
+    }
+    Ok(elements)
 }
 
 /// `JSONCommon::ValidatePath`: checks a `$...` path and reports whether it has wildcards.

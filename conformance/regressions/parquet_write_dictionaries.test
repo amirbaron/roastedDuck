@@ -1,0 +1,228 @@
+# name: conformance/regressions/parquet_write_dictionaries.test
+# description: Parquet dictionaries of many types, with their statistics and bloom filters
+# group: [regressions]
+
+require parquet
+
+# Values of every width, strings of every length around the inlined ones, NULLs, NaNs and both zeros
+statement ok
+CREATE TABLE t AS SELECT i,
+    CASE WHEN i % 7 <> 0 THEN (i * 37) % 1000 END AS n,
+    ((i * 37) % 1000)::HUGEINT * 100000000000 AS h,
+    CASE i % 5 WHEN 0 THEN 'nan'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE i % 100 END AS d,
+    repeat(chr((97 + i % 26)::INTEGER), (i % 20)::INTEGER) AS s,
+    CASE WHEN i % 3 <> 0 THEN 'a long string, number ' || i % 1500 END AS l,
+    md5((i % 300)::VARCHAR)::UUID AS u,
+    to_days((i % 40)::INTEGER) AS v,
+    [i % 11, NULL, i % 13] AS a
+FROM range(50000) r(i)
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V1)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	PLAIN	0	49999	0	NULL	0
+n	PLAIN_DICTIONARY	0	999	7143	1000	1
+h	PLAIN_DICTIONARY	NULL	NULL	0	1000	1
+d	PLAIN_DICTIONARY	NULL	NULL	0	43	1
+s	PLAIN_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	PLAIN_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	PLAIN_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	PLAIN_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	PLAIN_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V1, DICTIONARY_SIZE_LIMIT 50)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	PLAIN	0	49999	0	NULL	0
+n	PLAIN	0	999	7143	NULL	0
+h	PLAIN	NULL	NULL	0	NULL	0
+d	PLAIN_DICTIONARY	NULL	NULL	0	43	1
+s	PLAIN	(empty)	zzzzzzzzzzzzzzzzzzz	0	NULL	0
+l	PLAIN	a long string, number 1	a long string, number 998	16667	NULL	0
+u	PLAIN	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	NULL	0
+v	PLAIN_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	PLAIN_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V1, STRING_DICTIONARY_PAGE_SIZE_LIMIT 5000)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	PLAIN	0	49999	0	NULL	0
+n	PLAIN_DICTIONARY	0	999	7143	1000	1
+h	PLAIN_DICTIONARY	NULL	NULL	0	1000	1
+d	PLAIN_DICTIONARY	NULL	NULL	0	43	1
+s	PLAIN_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	PLAIN	a long string, number 1	a long string, number 998	16667	NULL	0
+u	PLAIN_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	PLAIN_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	PLAIN_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V1, WRITE_PAGE_INDEX true)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	PLAIN	0	49999	0	NULL	0
+n	PLAIN_DICTIONARY	0	999	7143	1000	1
+h	PLAIN_DICTIONARY	NULL	NULL	0	1000	1
+d	PLAIN_DICTIONARY	NULL	NULL	0	43	1
+s	PLAIN_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	PLAIN_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	PLAIN_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	PLAIN_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	PLAIN_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V1, ROW_GROUP_SIZE 5000)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	PLAIN	0	6143	0	NULL	0
+n	PLAIN_DICTIONARY	0	999	7143	1000	1
+h	PLAIN_DICTIONARY	NULL	NULL	0	1000	1
+d	PLAIN_DICTIONARY	NULL	NULL	0	43	1
+s	PLAIN_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	PLAIN_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	PLAIN_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	PLAIN_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	PLAIN_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V2)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	DELTA_BINARY_PACKED	0	49999	0	NULL	0
+n	RLE_DICTIONARY	0	999	7143	1000	1
+h	RLE_DICTIONARY	NULL	NULL	0	1000	1
+d	RLE_DICTIONARY	NULL	NULL	0	43	1
+s	RLE_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	RLE_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	RLE_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	RLE_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	RLE_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V2, DICTIONARY_SIZE_LIMIT 50)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	DELTA_BINARY_PACKED	0	49999	0	NULL	0
+n	DELTA_BINARY_PACKED	0	999	7143	NULL	0
+h	BYTE_STREAM_SPLIT	NULL	NULL	0	NULL	0
+d	RLE_DICTIONARY	NULL	NULL	0	43	1
+s	DELTA_LENGTH_BYTE_ARRAY	(empty)	zzzzzzzzzzzzzzzzzzz	0	NULL	0
+l	DELTA_LENGTH_BYTE_ARRAY	a long string, number 1	a long string, number 998	16667	NULL	0
+u	PLAIN	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	NULL	0
+v	RLE_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	RLE_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V2, STRING_DICTIONARY_PAGE_SIZE_LIMIT 5000)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	DELTA_BINARY_PACKED	0	49999	0	NULL	0
+n	RLE_DICTIONARY	0	999	7143	1000	1
+h	RLE_DICTIONARY	NULL	NULL	0	1000	1
+d	RLE_DICTIONARY	NULL	NULL	0	43	1
+s	RLE_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	DELTA_LENGTH_BYTE_ARRAY	a long string, number 1	a long string, number 998	16667	NULL	0
+u	RLE_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	RLE_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	RLE_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V2, WRITE_PAGE_INDEX true)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	DELTA_BINARY_PACKED	0	49999	0	NULL	0
+n	RLE_DICTIONARY	0	999	7143	1000	1
+h	RLE_DICTIONARY	NULL	NULL	0	1000	1
+d	RLE_DICTIONARY	NULL	NULL	0	43	1
+s	RLE_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	RLE_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	RLE_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	RLE_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	RLE_DICTIONARY	0	12	50000	13	1
+
+statement ok
+COPY t TO '__TEST_DIR__/dict.parquet' (PARQUET_VERSION V2, ROW_GROUP_SIZE 5000)
+
+query I
+SELECT count(*) FROM t JOIN '__TEST_DIR__/dict.parquet' p USING (i) WHERE row(t.n, t.d, t.s, t.l, t.u, t.v, t.a)::VARCHAR = row(p.n, p.d, p.s, p.l, p.u, p.v, p.a)::VARCHAR AND t.h = p.h::HUGEINT
+----
+50000
+
+query IIIIIII
+SELECT path_in_schema, any_value(encodings), min(stats_min_value), max(stats_max_value), sum(stats_null_count), max(stats_distinct_count), bool_or(bloom_filter_offset IS NOT NULL) FROM parquet_metadata('__TEST_DIR__/dict.parquet') GROUP BY path_in_schema, column_id ORDER BY column_id
+----
+i	DELTA_BINARY_PACKED	0	6143	0	NULL	0
+n	RLE_DICTIONARY	0	999	7143	1000	1
+h	RLE_DICTIONARY	NULL	NULL	0	1000	1
+d	RLE_DICTIONARY	NULL	NULL	0	43	1
+s	RLE_DICTIONARY	(empty)	zzzzzzzzzzzzzzzzzzz	0	248	1
+l	RLE_DICTIONARY	a long string, number 1	a long string, number 998	16667	1000	1
+u	RLE_DICTIONARY	006f52e9-102a-8d3b-e2fe-5614f42ba989	fe9fc289-c3ff-0af1-42b6-d3bead98a923	0	300	1
+v	RLE_DICTIONARY	NULL	NULL	NULL	NULL	1
+a, list, element	RLE_DICTIONARY	0	12	50000	13	1

@@ -1,0 +1,84 @@
+# name: conformance/regressions/window_count_star.test
+# description: count(*), and count(column) without NULLs, add up frame sizes instead of scanning the frames.
+# group: [regressions]
+
+statement ok
+CREATE TABLE r AS SELECT i AS id, 1 AS one, i % 3 AS part, i // 4 AS k, i % 5 <> 0 AS keep,
+    CASE WHEN i % 5 <> 0 THEN i END AS kept
+FROM range(5000) t(i);
+
+query IIIIII
+SELECT id,
+    count(*) OVER (ORDER BY k),
+    count(*) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),
+    count(id) OVER (ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP),
+    count(*) FILTER (keep) OVER (ORDER BY k RANGE BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES),
+    count(*) OVER (PARTITION BY part)
+FROM (FROM r LIMIT 9) ORDER BY id;
+----
+0	4	1	0	0	3
+1	4	2	0	1	3
+2	4	2	0	1	3
+3	4	2	0	1	3
+4	8	2	4	4	3
+5	8	2	4	3	3
+6	8	2	4	4	3
+7	8	2	4	4	3
+8	9	1	4	4	3
+
+# Every frame counts the rows that aggregates over columns see.
+foreach unit ROWS RANGE GROUPS
+
+query II
+SELECT count(*), bool_and(agree) FROM (SELECT
+count(*) OVER w1 = coalesce(sum(one) OVER w1, 0) AND count(id) OVER w1 = count(*) OVER w1
+        AND count(*) FILTER (keep) OVER w1 = count(kept) OVER w1
+    AND count(*) OVER w2 = coalesce(sum(one) OVER w2, 0) AND count(id) OVER w2 = count(*) OVER w2
+        AND count(*) FILTER (keep) OVER w2 = count(kept) OVER w2
+    AND count(*) OVER w3 = coalesce(sum(one) OVER w3, 0) AND count(id) OVER w3 = count(*) OVER w3
+        AND count(*) FILTER (keep) OVER w3 = count(kept) OVER w3
+    AND count(*) OVER w4 = coalesce(sum(one) OVER w4, 0) AND count(id) OVER w4 = count(*) OVER w4
+        AND count(*) FILTER (keep) OVER w4 = count(kept) OVER w4
+    AND count(*) OVER w5 = coalesce(sum(one) OVER w5, 0) AND count(id) OVER w5 = count(*) OVER w5
+        AND count(*) FILTER (keep) OVER w5 = count(kept) OVER w5
+    AND count(*) OVER w6 = coalesce(sum(one) OVER w6, 0) AND count(id) OVER w6 = count(*) OVER w6
+        AND count(*) FILTER (keep) OVER w6 = count(kept) OVER w6
+    AND count(*) OVER w7 = coalesce(sum(one) OVER w7, 0) AND count(id) OVER w7 = count(*) OVER w7
+        AND count(*) FILTER (keep) OVER w7 = count(kept) OVER w7
+    AND count(*) OVER w8 = coalesce(sum(one) OVER w8, 0) AND count(id) OVER w8 = count(*) OVER w8
+        AND count(*) FILTER (keep) OVER w8 = count(kept) OVER w8
+    AND count(*) OVER w9 = coalesce(sum(one) OVER w9, 0) AND count(id) OVER w9 = count(*) OVER w9
+        AND count(*) FILTER (keep) OVER w9 = count(kept) OVER w9
+    AND count(*) OVER w10 = coalesce(sum(one) OVER w10, 0) AND count(id) OVER w10 = count(*) OVER w10
+        AND count(*) FILTER (keep) OVER w10 = count(kept) OVER w10
+    AND count(*) OVER w11 = coalesce(sum(one) OVER w11, 0) AND count(id) OVER w11 = count(*) OVER w11
+        AND count(*) FILTER (keep) OVER w11 = count(kept) OVER w11
+    AND count(*) OVER w12 = coalesce(sum(one) OVER w12, 0) AND count(id) OVER w12 = count(*) OVER w12
+        AND count(*) FILTER (keep) OVER w12 = count(kept) OVER w12 AS agree
+FROM r WINDOW
+    w1 AS (PARTITION BY part ORDER BY k {unit} BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE NO OTHERS),
+    w2 AS (PARTITION BY part ORDER BY k {unit} BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW),
+    w3 AS (PARTITION BY part ORDER BY k {unit} BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP),
+    w4 AS (PARTITION BY part ORDER BY k {unit} BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES),
+    w5 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS),
+    w6 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),
+    w7 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP),
+    w8 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES),
+    w9 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS),
+    w10 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW),
+    w11 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+    w12 AS (PARTITION BY part ORDER BY k {unit} BETWEEN 3 FOLLOWING AND UNBOUNDED FOLLOWING EXCLUDE TIES));
+----
+5000	true
+
+endloop
+
+# A scan of these frames would read 125 billion rows.
+statement ok
+CREATE TABLE big AS SELECT i AS id, (hash(i) % 97)::INTEGER AS g FROM range(500000) t(i);
+
+query II
+SELECT sum(rows), sum(values) FROM (
+    SELECT count(*) OVER (ORDER BY id) AS rows, count(g) OVER (PARTITION BY id % 2 ORDER BY id) AS values FROM big);
+----
+125000250000	62500250000

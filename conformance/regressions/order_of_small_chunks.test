@@ -1,0 +1,97 @@
+# name: conformance/regressions/order_of_small_chunks.test
+# description: Sinks that write or cut rows in order get them in order when a filter returns small chunks first.
+# group: [regressions]
+
+require json
+
+require parquet
+
+# Rows 0 to 4095 leave the filter about 21 at a time, those from 4096 on all at once.
+statement ok
+CREATE VIEW src AS SELECT range i FROM range(8192)
+
+foreach threads 1 4
+
+statement ok
+SET threads = ${threads}
+
+query II
+SELECT min(i), max(i) FROM (SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096 LIMIT 10%)
+----
+0	4467
+
+statement ok
+CREATE TYPE e AS ENUM (SELECT 'v' || i FROM (SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096))
+
+query T
+SELECT enum_first(NULL::e)
+----
+v0
+
+statement ok
+DROP TYPE e
+
+statement ok
+CREATE TABLE pk(i BIGINT PRIMARY KEY)
+
+statement ok
+INSERT INTO pk SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096
+
+query I
+SELECT count(*) FROM (SELECT i, lag(i) OVER (ORDER BY rowid) p FROM pk) WHERE p > i
+----
+0
+
+statement ok
+CREATE TABLE created AS SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096
+
+query I
+SELECT count(*) FROM (SELECT i, lag(i) OVER (ORDER BY rowid) p FROM created) WHERE p > i
+----
+0
+
+statement ok
+CREATE TABLE returned(i BIGINT)
+
+statement ok
+INSERT INTO returned SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096 RETURNING i
+
+query I
+SELECT count(*) FROM (SELECT i, lag(i) OVER (ORDER BY rowid) p FROM returned) WHERE p > i
+----
+0
+
+statement ok
+COPY (SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096) TO '__TEST_DIR__/order_${threads}.csv'
+
+query II
+SELECT first(i), last(i) FROM '__TEST_DIR__/order_${threads}.csv'
+----
+0	8191
+
+statement ok
+COPY (SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096) TO '__TEST_DIR__/order_${threads}.parquet'
+
+query II
+SELECT first(i), last(i) FROM '__TEST_DIR__/order_${threads}.parquet'
+----
+0	8191
+
+statement ok
+COPY (SELECT i FROM src WHERE i % 100 = 0 OR i >= 4096) TO '__TEST_DIR__/order_${threads}.json'
+
+query II
+SELECT first(i), last(i) FROM '__TEST_DIR__/order_${threads}.json'
+----
+0	8191
+
+statement ok
+DROP TABLE pk
+
+statement ok
+DROP TABLE created
+
+statement ok
+DROP TABLE returned
+
+endloop

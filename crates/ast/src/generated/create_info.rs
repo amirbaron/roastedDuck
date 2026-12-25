@@ -2,10 +2,13 @@
 
 use crate::{
     CatalogType, ColumnList, Constraint, CreateMacroInfo, CreateViewInfo, DeprecatedIndexType,
-    IndexConstraintType, LogicalDependencyList, OnCreateConflict, ParsedExpression, SelectStatement,
+    IndexConstraintType, LogicalDependencyList, OnCreateConflict, ParsedExpression, QualifiedName, QueryNode,
+    SelectStatement, TableRef, TriggerEventType, TriggerForEach, TriggerTiming,
 };
 use roastedduck_common::CaseInsensitiveMap;
-use roastedduck_serde::{DeserializeObject, Deserializer, Error, Result, SerializeObject, Serializer};
+use roastedduck_serde::{
+    DeserializeObject, Deserializer, Error, Result, SerializeObject, Serializer, StorageVersion,
+};
 use roastedduck_types::{LogicalType, Value};
 
 /// DuckDB's `CreateInfo`: the members shared by all subclasses, with the subclass in `kind`.
@@ -14,7 +17,7 @@ pub struct CreateInfo {
     /// `catalog` (property 101).
     pub catalog: roastedduck_common::ByteString,
     /// `schema` (property 102).
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     /// `temporary` (property 103).
     pub temporary: bool,
     /// `internal` (property 104).
@@ -29,6 +32,8 @@ pub struct CreateInfo {
     pub tags: CaseInsensitiveMap<String>,
     /// `dependencies` (property 109).
     pub dependencies: LogicalDependencyList,
+    /// `extension_name` (property 110).
+    pub extension_name: roastedduck_common::ByteString,
     /// The subclass, serialized as `type` (property 100).
     pub kind: CreateInfoKind,
 }
@@ -48,7 +53,7 @@ pub enum CreateInfoKind {
     /// `CreateTableInfo` (`CatalogType::TABLE_ENTRY`).
     Table(Box<CreateTableInfo>),
     /// `CreateSchemaInfo` (`CatalogType::SCHEMA_ENTRY`).
-    Schema,
+    Schema(CreateSchemaInfo),
     /// `CreateViewInfo` (`CatalogType::VIEW_ENTRY`).
     View(Box<CreateViewInfo>),
     /// `CreateTypeInfo` (`CatalogType::TYPE_ENTRY`).
@@ -59,6 +64,8 @@ pub enum CreateInfoKind {
     TableMacro(CreateMacroInfo),
     /// `CreateSequenceInfo` (`CatalogType::SEQUENCE_ENTRY`).
     Sequence(Box<CreateSequenceInfo>),
+    /// `CreateTriggerInfo` (`CatalogType::TRIGGER_ENTRY`).
+    Trigger(Box<CreateTriggerInfo>),
     /// `CreateSecretInfo` (`CatalogType::SECRET_ENTRY`); never serialized.
     Secret(Box<crate::CreateSecretInfo>),
 }
@@ -69,12 +76,13 @@ impl CreateInfoKind {
         match self {
             Self::Index(_) => CatalogType::IndexEntry,
             Self::Table(_) => CatalogType::TableEntry,
-            Self::Schema => CatalogType::SchemaEntry,
+            Self::Schema(_) => CatalogType::SchemaEntry,
             Self::View(_) => CatalogType::ViewEntry,
             Self::Type(_) => CatalogType::TypeEntry,
             Self::Macro(_) => CatalogType::MacroEntry,
             Self::TableMacro(_) => CatalogType::TableMacroEntry,
             Self::Sequence(_) => CatalogType::SequenceEntry,
+            Self::Trigger(_) => CatalogType::TriggerEntry,
             Self::Secret(_) => CatalogType::SecretEntry,
         }
     }
@@ -83,11 +91,12 @@ impl CreateInfoKind {
         match self {
             Self::Index(value) => value.serialize_fields(serializer),
             Self::Table(value) => value.serialize_fields(serializer),
+            Self::Schema(value) => value.serialize_fields(serializer),
             Self::View(value) => value.serialize_fields(serializer),
             Self::Type(value) => value.serialize_fields(serializer),
             Self::Macro(value) | Self::TableMacro(value) => value.serialize_fields(serializer),
             Self::Sequence(value) => value.serialize_fields(serializer),
-            Self::Schema => Ok(()),
+            Self::Trigger(value) => value.serialize_fields(serializer),
             Self::Secret(_) => Err(Error::serialization("Cannot serialize a CREATE SECRET")),
         }
     }
@@ -96,8 +105,12 @@ impl CreateInfoKind {
 impl SerializeObject for CreateInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(100, "type", &self.kind.catalog_type())?;
-        serializer.write_property_with_default(101, "catalog", &self.catalog)?;
-        serializer.write_property_with_default(102, "schema", &self.schema)?;
+        if !serializer.should_serialize(StorageVersion::V2_0_0) {
+            serializer.write_property_with_default(101, "catalog", &(self.catalog))?;
+        }
+        if !serializer.should_serialize(StorageVersion::V2_0_0) {
+            serializer.write_property_with_default(102, "schema", &(self.legacy_schema()))?;
+        }
         serializer.write_property_with_default(103, "temporary", &self.temporary)?;
         serializer.write_property_with_default(104, "internal", &self.internal)?;
         serializer.write_property(105, "on_conflict", &self.on_conflict)?;
@@ -109,12 +122,22 @@ impl SerializeObject for CreateInfo {
             &self.tags,
             &CaseInsensitiveMap::default(),
         )?;
-        if serializer.should_serialize(2) {
+        if serializer.should_serialize(StorageVersion::V0_10_3) {
             serializer.write_property_with_explicit_default(
                 109,
                 "dependencies",
                 &self.dependencies,
                 &LogicalDependencyList::default(),
+            )?;
+        }
+        serializer.write_property_with_default(110, "extension_name", &self.extension_name)?;
+        if serializer.should_serialize(StorageVersion::V2_0_0) || (self.has_nested_name()) {
+            serializer.write_property(
+                111,
+                "qualified_name",
+                &(crate::QualifiedName {
+                    path: self.qualified_path(),
+                }),
             )?;
         }
         self.kind.serialize_fields(serializer)
@@ -126,8 +149,7 @@ impl DeserializeObject for CreateInfo {
         let catalog_type: CatalogType = deserializer.read_property(100, "type")?;
         let catalog: roastedduck_common::ByteString =
             deserializer.read_property_with_default(101, "catalog")?;
-        let schema: roastedduck_common::ByteString =
-            deserializer.read_property_with_default(102, "schema")?;
+        let schema: crate::SchemaKey = deserializer.read_property_with_default(102, "schema")?;
         let temporary: bool = deserializer.read_property_with_default(103, "temporary")?;
         let internal: bool = deserializer.read_property_with_default(104, "internal")?;
         let on_conflict: OnCreateConflict = deserializer.read_property(105, "on_conflict")?;
@@ -141,6 +163,14 @@ impl DeserializeObject for CreateInfo {
             "dependencies",
             LogicalDependencyList::default(),
         )?;
+        let extension_name: roastedduck_common::ByteString =
+            deserializer.read_property_with_default(110, "extension_name")?;
+        let qualified_name: QualifiedName = deserializer.read_property_with_explicit_default(
+            111,
+            "qualified_name",
+            QualifiedName::default(),
+        )?;
+        let (catalog, schema) = crate::create_info::qualification(catalog, schema, qualified_name);
         let kind = match catalog_type {
             CatalogType::IndexEntry => {
                 CreateInfoKind::Index(Box::new(CreateIndexInfo::deserialize_fields(deserializer)?))
@@ -148,7 +178,9 @@ impl DeserializeObject for CreateInfo {
             CatalogType::TableEntry => {
                 CreateInfoKind::Table(Box::new(CreateTableInfo::deserialize_fields(deserializer)?))
             }
-            CatalogType::SchemaEntry => CreateInfoKind::Schema,
+            CatalogType::SchemaEntry => {
+                CreateInfoKind::Schema(CreateSchemaInfo::deserialize_fields(deserializer)?)
+            }
             CatalogType::ViewEntry => {
                 CreateInfoKind::View(Box::new(CreateViewInfo::deserialize_fields(deserializer)?))
             }
@@ -162,6 +194,9 @@ impl DeserializeObject for CreateInfo {
             CatalogType::SequenceEntry => {
                 CreateInfoKind::Sequence(Box::new(CreateSequenceInfo::deserialize_fields(deserializer)?))
             }
+            CatalogType::TriggerEntry => {
+                CreateInfoKind::Trigger(Box::new(CreateTriggerInfo::deserialize_fields(deserializer)?))
+            }
             CatalogType::Invalid
             | CatalogType::PreparedStatement
             | CatalogType::CollationEntry
@@ -172,6 +207,7 @@ impl DeserializeObject for CreateInfo {
             | CatalogType::AggregateFunctionEntry
             | CatalogType::PragmaFunctionEntry
             | CatalogType::CopyFunctionEntry
+            | CatalogType::WindowFunctionEntry
             | CatalogType::DeletedEntry
             | CatalogType::RenamedEntry
             | CatalogType::SecretEntry
@@ -193,6 +229,7 @@ impl DeserializeObject for CreateInfo {
             comment,
             tags,
             dependencies,
+            extension_name,
             kind,
         })
     }
@@ -218,14 +255,15 @@ pub struct CreateIndexInfo {
     /// `column_ids` (property 207).
     pub column_ids: Vec<u64>,
     /// `options` (property 208).
-    pub options: roastedduck_common::CaseInsensitiveMap<Value, roastedduck_common::ByteString>,
+    pub options:
+        roastedduck_common::CaseInsensitiveMap<roastedduck_types::Value, roastedduck_common::ByteString>,
     /// `index_type_name` (property 209).
     pub index_type_name: roastedduck_common::ByteString,
 }
 
 impl SerializeObject for CreateIndexInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "name", &self.name)?;
+        serializer.write_property_with_default(200, "name", &(self.name))?;
         serializer.write_property_with_default(201, "table", &self.table)?;
         // `index_type` (202) is no longer written.
         serializer.write_property(203, "constraint_type", &self.constraint_type)?;
@@ -251,10 +289,13 @@ impl DeserializeObject for CreateIndexInfo {
         let names: Vec<roastedduck_common::ByteString> =
             deserializer.read_property_with_default(206, "names")?;
         let column_ids: Vec<u64> = deserializer.read_property_with_default(207, "column_ids")?;
-        let options: roastedduck_common::CaseInsensitiveMap<Value, roastedduck_common::ByteString> =
-            deserializer.read_property_with_default(208, "options")?;
+        let options: roastedduck_common::CaseInsensitiveMap<
+            roastedduck_types::Value,
+            roastedduck_common::ByteString,
+        > = deserializer.read_property_with_default(208, "options")?;
         let index_type_name: roastedduck_common::ByteString =
             deserializer.read_property_with_default(209, "index_type_name")?;
+
         Ok(Self {
             name,
             table,
@@ -290,7 +331,7 @@ pub struct CreateTableInfo {
 
 impl SerializeObject for CreateTableInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "table", &self.table)?;
+        serializer.write_property_with_default(200, "table", &(self.table))?;
         serializer.write_property(201, "columns", &self.columns)?;
         serializer.write_property_with_default(202, "constraints", &self.constraints)?;
         serializer.write_property_with_default(203, "query", &self.query)?;
@@ -314,6 +355,7 @@ impl DeserializeObject for CreateTableInfo {
             ParsedExpression,
             roastedduck_common::ByteString,
         > = deserializer.read_property_with_default(206, "options")?;
+
         Ok(Self {
             table,
             columns,
@@ -323,6 +365,30 @@ impl DeserializeObject for CreateTableInfo {
             sort_keys,
             options,
         })
+    }
+}
+
+/// DuckDB's `CreateSchemaInfo`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CreateSchemaInfo {
+    /// `options` (property 200).
+    pub options: roastedduck_common::CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
+}
+
+impl SerializeObject for CreateSchemaInfo {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_property_with_default(200, "options", &self.options)?;
+        Ok(())
+    }
+}
+
+impl DeserializeObject for CreateSchemaInfo {
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        let options: roastedduck_common::CaseInsensitiveMap<
+            ParsedExpression,
+            roastedduck_common::ByteString,
+        > = deserializer.read_property_with_default(200, "options")?;
+        Ok(Self { options })
     }
 }
 
@@ -339,7 +405,7 @@ pub struct CreateTypeInfo {
 
 impl SerializeObject for CreateTypeInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "name", &self.name)?;
+        serializer.write_property_with_default(200, "name", &(self.name))?;
         serializer.write_property(201, "logical_type", &self.logical_type)?;
         Ok(())
     }
@@ -349,6 +415,7 @@ impl DeserializeObject for CreateTypeInfo {
     fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
         let name: roastedduck_common::ByteString = deserializer.read_property_with_default(200, "name")?;
         let logical_type: LogicalType = deserializer.read_property(201, "logical_type")?;
+
         Ok(Self {
             name,
             logical_type,
@@ -374,17 +441,22 @@ pub struct CreateSequenceInfo {
     pub start_value: i64,
     /// `cycle` (property 206).
     pub cycle: bool,
+    /// `last_value` (property 207).
+    pub last_value: Option<i64>,
 }
 
 impl SerializeObject for CreateSequenceInfo {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "name", &self.name)?;
+        serializer.write_property_with_default(200, "name", &(self.name))?;
         serializer.write_property_with_default(201, "usage_count", &self.usage_count)?;
         serializer.write_property_with_default(202, "increment", &self.increment)?;
         serializer.write_property_with_default(203, "min_value", &self.min_value)?;
         serializer.write_property_with_default(204, "max_value", &self.max_value)?;
         serializer.write_property_with_default(205, "start_value", &self.start_value)?;
         serializer.write_property_with_default(206, "cycle", &self.cycle)?;
+        if serializer.should_serialize(StorageVersion::V2_0_0) {
+            serializer.write_property_with_default(207, "last_value", &self.last_value)?;
+        }
         Ok(())
     }
 }
@@ -398,6 +470,8 @@ impl DeserializeObject for CreateSequenceInfo {
         let max_value: i64 = deserializer.read_property_with_default(204, "max_value")?;
         let start_value: i64 = deserializer.read_property_with_default(205, "start_value")?;
         let cycle: bool = deserializer.read_property_with_default(206, "cycle")?;
+        let last_value: Option<i64> = deserializer.read_property_with_default(207, "last_value")?;
+
         Ok(Self {
             name,
             usage_count,
@@ -406,6 +480,76 @@ impl DeserializeObject for CreateSequenceInfo {
             max_value,
             start_value,
             cycle,
+            last_value,
+        })
+    }
+}
+
+/// DuckDB's `CreateTriggerInfo`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateTriggerInfo {
+    /// `trigger_name` (property 200).
+    pub trigger_name: roastedduck_common::ByteString,
+    /// `base_table` (property 201).
+    pub base_table: TableRef,
+    /// `timing` (property 204).
+    pub timing: TriggerTiming,
+    /// `event_type` (property 205).
+    pub event_type: TriggerEventType,
+    /// `columns` (property 206).
+    pub columns: Vec<roastedduck_common::ByteString>,
+    /// `for_each` (property 207).
+    pub for_each: TriggerForEach,
+    /// `trigger_action` (property 208).
+    pub trigger_action: Option<Box<QueryNode>>,
+    /// `referencing_new_table` (property 209).
+    pub referencing_new_table: roastedduck_common::ByteString,
+    /// `referencing_old_table` (property 210).
+    pub referencing_old_table: roastedduck_common::ByteString,
+}
+
+impl SerializeObject for CreateTriggerInfo {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_property_with_default(200, "trigger_name", &(self.trigger_name))?;
+        serializer.write_property(201, "base_table", &self.base_table)?;
+        serializer.write_property(204, "timing", &self.timing)?;
+        serializer.write_property(205, "event_type", &self.event_type)?;
+        serializer.write_property_with_default(206, "columns", &self.columns)?;
+        serializer.write_property(207, "for_each", &self.for_each)?;
+        serializer.write_property_with_default(208, "trigger_action", &self.trigger_action)?;
+        serializer.write_property_with_default(209, "referencing_new_table", &self.referencing_new_table)?;
+        serializer.write_property_with_default(210, "referencing_old_table", &self.referencing_old_table)?;
+        Ok(())
+    }
+}
+
+impl DeserializeObject for CreateTriggerInfo {
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        let trigger_name: roastedduck_common::ByteString =
+            deserializer.read_property_with_default(200, "trigger_name")?;
+        let base_table: TableRef = deserializer.read_property(201, "base_table")?;
+        let timing: TriggerTiming = deserializer.read_property(204, "timing")?;
+        let event_type: TriggerEventType = deserializer.read_property(205, "event_type")?;
+        let columns: Vec<roastedduck_common::ByteString> =
+            deserializer.read_property_with_default(206, "columns")?;
+        let for_each: TriggerForEach = deserializer.read_property(207, "for_each")?;
+        let trigger_action: Option<Box<QueryNode>> =
+            deserializer.read_property_with_default(208, "trigger_action")?;
+        let referencing_new_table: roastedduck_common::ByteString =
+            deserializer.read_property_with_default(209, "referencing_new_table")?;
+        let referencing_old_table: roastedduck_common::ByteString =
+            deserializer.read_property_with_default(210, "referencing_old_table")?;
+
+        Ok(Self {
+            trigger_name,
+            base_table,
+            timing,
+            event_type,
+            columns,
+            for_each,
+            trigger_action,
+            referencing_new_table,
+            referencing_old_table,
         })
     }
 }

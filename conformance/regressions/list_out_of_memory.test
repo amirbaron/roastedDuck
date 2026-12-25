@@ -1,0 +1,30 @@
+# name: conformance/regressions/list_out_of_memory.test
+# description: Grouped lists that fit neither in memory nor in the temporary directory give an error
+# group: [regressions]
+
+statement ok
+SET threads=4
+
+statement ok
+SET temp_directory='__TEST_DIR__/list_out_of_memory'
+
+statement ok
+SET max_temp_directory_size='10MB'
+
+statement ok
+SET memory_limit='100MB'
+
+loop i 0 3
+
+statement error
+SELECT count(*), sum(len(l)) FROM (SELECT i//2 g, list(repeat('x', 20)||i) l FROM range(3000000) t(i) GROUP BY g)
+----
+Out of Memory Error
+
+endloop
+
+# What the failed queries held is free again.
+query II
+SELECT count(*), sum(len(l)) FROM (SELECT i//2 g, list(repeat('x', 20)||i) l FROM range(1000000) t(i) GROUP BY g)
+----
+500000	1000000

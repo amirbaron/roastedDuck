@@ -26,6 +26,7 @@ pub fn read_enum<E>(
 ) -> Result<E> {
     if deserializer.deserialize_enum_from_string() {
         let text = deserializer.read_string()?;
+        deserializer.check_enum_name(enum_name, &text)?;
         return from_name(&text).ok_or_else(|| {
             Error::not_implemented(format!(
                 "Enum value: unrecognized value \"{text}\" for enum \"{enum_name}\""

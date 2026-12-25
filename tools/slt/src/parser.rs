@@ -16,6 +16,10 @@ pub enum TokenKind {
     SkipIf,
     OnlyIf,
     Statement,
+    /// roastedDuck's own `stream ok|error <chunks> [connection]`: a statement run as a streaming
+    /// result that the client closes after `chunks` chunks (DuckDB's runner reads every result to
+    /// its end). Used by `conformance/regressions` only.
+    Stream,
     Query,
     HashThreshold,
     Halt,
@@ -29,6 +33,7 @@ pub enum TokenKind {
     EndLoop,
     Require,
     RequireEnv,
+    RequireEnvNot,
     TestEnv,
     Load,
     Restart,
@@ -37,6 +42,7 @@ pub enum TokenKind {
     Unzip,
     Tags,
     Continue,
+    Include,
 }
 
 impl TokenKind {
@@ -45,6 +51,7 @@ impl TokenKind {
             "skipif" => Self::SkipIf,
             "onlyif" => Self::OnlyIf,
             "statement" => Self::Statement,
+            "stream" => Self::Stream,
             "query" => Self::Query,
             "hash-threshold" => Self::HashThreshold,
             "halt" => Self::Halt,
@@ -58,6 +65,7 @@ impl TokenKind {
             "endloop" => Self::EndLoop,
             "require" => Self::Require,
             "require-env" => Self::RequireEnv,
+            "require-env-not" => Self::RequireEnvNot,
             "test-env" => Self::TestEnv,
             "load" => Self::Load,
             "restart" => Self::Restart,
@@ -66,6 +74,7 @@ impl TokenKind {
             "unzip" => Self::Unzip,
             "tags" => Self::Tags,
             "continue" => Self::Continue,
+            "include" => Self::Include,
             _ => return None,
         })
     }
@@ -74,13 +83,13 @@ impl TokenKind {
     pub fn is_single_line(self) -> bool {
         !matches!(
             self,
-            Self::SkipIf | Self::OnlyIf | Self::Invalid | Self::Statement | Self::Query
+            Self::SkipIf | Self::OnlyIf | Self::Invalid | Self::Statement | Self::Stream | Self::Query
         )
     }
 
     /// Records that execute SQL (`IsTestCommand`); tags must precede the first of them.
     pub fn is_test_command(self) -> bool {
-        matches!(self, Self::Statement | Self::Query)
+        matches!(self, Self::Statement | Self::Stream | Self::Query)
     }
 }
 
@@ -144,19 +153,25 @@ pub struct Condition {
 }
 
 /// Cursor over the lines of a test file (`SQLLogicParser`).
+///
+/// An `include <path>` directive opens a nested parser; while it is active, record parsing reads
+/// from the included file (`current_include`), but record line numbers and the parser failures
+/// raised by the runner stay on the including file's `include` line, like in DuckDB's runner.
 #[derive(Debug)]
 pub struct Parser {
     file_name: String,
     lines: Vec<String>,
     current_line: usize,
     seen_statement: bool,
+    include: Option<Box<Self>>,
 }
 
 impl Parser {
-    /// Reads `path` (`OpenFile`); `\r` characters are removed from every line.
+    /// Reads `path` (`OpenFile`); `\r` characters are removed from every line and invalid UTF-8
+    /// survives as escapes (`text::decode_lossless`).
     pub fn open(path: &Path, file_name: &str) -> std::io::Result<Self> {
         let content = std::fs::read(path)?;
-        Ok(Self::from_text(&String::from_utf8_lossy(&content), file_name))
+        Ok(Self::from_text(&text::decode_lossless(&content), file_name))
     }
 
     /// A parser over in-memory text, split like `std::getline`.
@@ -170,10 +185,20 @@ impl Parser {
             lines,
             current_line: 0,
             seen_statement: false,
+            include: None,
         }
     }
 
-    /// The 0-based index of the current line.
+    /// `IncludeFile`: continues parsing in `path` (relative to the working directory) until it is
+    /// exhausted. An `include` inside an included file replaces it, as in DuckDB.
+    pub fn include_file(&mut self, path: &str) -> Result<(), Failure> {
+        let included = Self::open(Path::new(path), path)
+            .map_err(|_| self.fail(&format!("Failed to open include file {path}")))?;
+        self.include = Some(Box::new(included));
+        Ok(())
+    }
+
+    /// The 0-based index of the current line of this file (not of an active include).
     pub fn current_line(&self) -> usize {
         self.current_line
     }
@@ -190,6 +215,9 @@ impl Parser {
 
     /// Whether the line after the current one is empty, a comment, or past the end.
     pub fn next_line_empty_or_comment(&self) -> bool {
+        if let Some(include) = &self.include {
+            return include.next_line_empty_or_comment();
+        }
         self.lines
             .get(self.current_line + 1)
             .is_none_or(|line| Self::empty_or_comment(line))
@@ -197,6 +225,13 @@ impl Parser {
 
     /// Moves to the first line of the next record; returns `false` at the end of the file.
     pub fn next_statement(&mut self) -> bool {
+        if let Some(include) = &mut self.include {
+            if include.next_statement() {
+                return true;
+            }
+            // finished processing the include: continue with this file
+            self.include = None;
+        }
         if self.seen_statement {
             while self.line_is_record_body() {
                 self.current_line += 1;
@@ -210,11 +245,18 @@ impl Parser {
     }
 
     pub fn next_line(&mut self) {
+        if let Some(include) = &mut self.include {
+            include.next_line();
+            return;
+        }
         self.current_line += 1;
     }
 
     /// Reads the SQL text up to the next empty line, comment or `----` separator.
     pub fn extract_statement(&mut self) -> String {
+        if let Some(include) = &mut self.include {
+            return include.extract_statement();
+        }
         let mut statement = String::new();
         let mut first_line = true;
         while self.line_is_record_body() {
@@ -234,6 +276,9 @@ impl Parser {
 
     /// Reads the expected result lines after an optional `----` up to the next empty line.
     pub fn extract_expected_result(&mut self) -> Vec<String> {
+        if let Some(include) = &mut self.include {
+            return include.extract_expected_result();
+        }
         if self
             .lines
             .get(self.current_line)
@@ -255,6 +300,9 @@ impl Parser {
         expected: ExpectedResult,
         original_sqlite_test: bool,
     ) -> Result<String, Failure> {
+        if let Some(include) = &mut self.include {
+            return include.extract_expected_error(expected, original_sqlite_test);
+        }
         let expect_error_message = matches!(expected, ExpectedResult::Error | ExpectedResult::Unknown);
         if self
             .lines
@@ -285,6 +333,9 @@ impl Parser {
 
     /// Splits the current line into a keyword and parameters (`Tokenize`).
     pub fn tokenize(&self) -> Result<Token, Failure> {
+        if let Some(include) = &self.include {
+            return include.tokenize();
+        }
         let Some(line) = self.lines.get(self.current_line) else {
             return Ok(Token {
                 kind: TokenKind::Invalid,
@@ -367,7 +418,7 @@ const COMPRESSIONS: [&str; 9] = [
     "alp",
     "alprd",
 ];
-const ALL_TYPES_COLUMNS: [&str; 52] = [
+const ALL_TYPES_COLUMNS: [&str; 53] = [
     "bool",
     "tinyint",
     "smallint",
@@ -420,14 +471,60 @@ const ALL_TYPES_COLUMNS: [&str; 52] = [
     "fixed_struct_array",
     "struct_of_fixed_array",
     "fixed_array_of_int_list",
+    "list_of_fixed_int_array",
 ];
 
-/// `ForEachTokenReplace`: expands collection tokens (`<numeric>`, `<compression>`, ...) and
-/// applies `!token` removals into `tokens`. Returns `false` if `parameter` is a plain token that
-/// the caller must append itself.
-pub fn expand_foreach_token(parameter: &str, tokens: &mut Vec<String>) -> bool {
+/// `SQLLogicTestRunner::IsVariableReplacement`: a `<variable:...>` foreach or `set variable` token.
+pub fn is_variable_replacement(token: &str) -> bool {
+    token.starts_with("<variable:")
+}
+
+/// The target of a `<variable:[connection:]name>` token (`GetVariableReplacement`'s parsing).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableReference {
+    /// `None` reads the variable from the main connection.
+    pub connection: Option<String>,
+    pub name: String,
+}
+
+impl VariableReference {
+    /// Parses `<variable:name>` or `<variable:connection:name>`; errors carry DuckDB's
+    /// `InvalidInputException` text.
+    pub fn parse(token: &str) -> Result<Self, String> {
+        let prefix = "<variable:".len();
+        if !token.ends_with('>') {
+            return Err(format!("Invalid Input Error: Expected <variable:var_name>, got {token}"));
+        }
+        let section = token.get(prefix..token.len() - 1).unwrap_or_default();
+        let components = text::split(section, ":");
+        match components.as_slice() {
+            [_] => Ok(Self {
+                connection: None,
+                name: section.to_owned(),
+            }),
+            [connection, name] => Ok(Self {
+                connection: Some(connection.clone()),
+                name: name.clone(),
+            }),
+            _ => Err(
+                "Invalid Input Error: Expected either <variable:variable_name> or <variable:connection:variable_name>"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+/// `LoopCommand::ForEachTokenReplace`: expands collection tokens (`<numeric>`, `<compression>`,
+/// `<variable:...>`, ...) and applies `!token` removals into `tokens`. Returns `false` if
+/// `parameter` is a plain token that the caller must append itself. `variable` resolves a
+/// `<variable:...>` token (lowercased, as DuckDB passes it) to the variable's list values.
+pub fn expand_foreach_token<E>(
+    parameter: &str,
+    tokens: &mut Vec<String>,
+    variable: &mut dyn FnMut(&str) -> Result<Vec<String>, E>,
+) -> Result<bool, E> {
     if parameter.is_empty() {
-        return true;
+        return Ok(true);
     }
     let name = text::trim(&parameter.to_ascii_lowercase());
     let is_all = name == "<alltypes>";
@@ -439,9 +536,13 @@ pub fn expand_foreach_token(parameter: &str, tokens: &mut Vec<String>) -> bool {
     if name.starts_with('!') {
         let removed = parameter.get(1..).unwrap_or_default();
         let Some(position) = tokens.iter().position(|token| token == removed) else {
-            return false;
+            return Ok(false);
         };
         tokens.remove(position);
+        collection = true;
+    }
+    if is_variable_replacement(&name) {
+        tokens.extend(variable(&name)?);
         collection = true;
     }
     let mut extend = |items: &[&str]| {
@@ -466,7 +567,7 @@ pub fn expand_foreach_token(parameter: &str, tokens: &mut Vec<String>) -> bool {
     if name == "<all_types_columns>" {
         extend(&ALL_TYPES_COLUMNS);
     }
-    collection
+    Ok(collection)
 }
 
 #[cfg(test)]
@@ -575,23 +676,115 @@ mod tests {
         assert_eq!(SortStyle::parse("con1"), None);
     }
 
+    fn expand(parameter: &str, tokens: &mut Vec<String>) -> bool {
+        expand_foreach_token(parameter, tokens, &mut |_| Err::<Vec<String>, ()>(())).unwrap()
+    }
+
     #[test]
     fn foreach_collections_and_removal() {
         let mut tokens = Vec::new();
-        assert!(expand_foreach_token("<integral>", &mut tokens));
+        assert!(expand("<integral>", &mut tokens));
         assert_eq!(tokens.len(), 10);
-        assert!(expand_foreach_token("!hugeint", &mut tokens));
+        assert!(expand("!hugeint", &mut tokens));
         assert!(!tokens.contains(&"hugeint".to_owned()));
-        assert!(!expand_foreach_token("!missing", &mut tokens));
-        assert!(!expand_foreach_token("varchar", &mut tokens));
+        assert!(!expand("!missing", &mut tokens));
+        assert!(!expand("varchar", &mut tokens));
         let mut tokens = Vec::new();
-        assert!(expand_foreach_token("<numeric>", &mut tokens));
+        assert!(expand("<numeric>", &mut tokens));
         assert_eq!(tokens.last().map(String::as_str), Some("double"));
         let mut tokens = Vec::new();
-        assert!(expand_foreach_token("<ALL_TYPES_COLUMNS>", &mut tokens));
-        assert_eq!(tokens.len(), 52);
+        assert!(expand("<ALL_TYPES_COLUMNS>", &mut tokens));
+        assert_eq!(tokens.len(), 53);
+        assert_eq!(tokens.last().map(String::as_str), Some("list_of_fixed_int_array"));
         let mut tokens = Vec::new();
-        assert!(expand_foreach_token("<compression>", &mut tokens));
+        assert!(expand("<compression>", &mut tokens));
         assert_eq!(tokens.len(), 9);
+    }
+
+    #[test]
+    fn foreach_variable_tokens_are_resolved_lowercased() {
+        let mut tokens = vec!["a".to_owned()];
+        let mut seen = Vec::new();
+        let expanded = expand_foreach_token("<variable:My_Files>", &mut tokens, &mut |name| {
+            seen.push(name.to_owned());
+            Ok::<_, ()>(vec!["x.csv".to_owned(), "y.csv".to_owned()])
+        })
+        .unwrap();
+        assert!(expanded);
+        assert_eq!(seen, ["<variable:my_files>"]);
+        assert_eq!(tokens, ["a", "x.csv", "y.csv"]);
+        let failed = expand_foreach_token("<variable:x>", &mut Vec::new(), &mut |_| Err::<Vec<String>, _>("boom"));
+        assert_eq!(failed, Err("boom"));
+    }
+
+    #[test]
+    fn variable_references() {
+        assert!(is_variable_replacement("<variable:x>"));
+        assert!(!is_variable_replacement("x"));
+        assert_eq!(
+            VariableReference::parse("<variable:x>").unwrap(),
+            VariableReference {
+                connection: None,
+                name: "x".to_owned()
+            }
+        );
+        assert_eq!(
+            VariableReference::parse("<variable:con1:x>").unwrap(),
+            VariableReference {
+                connection: Some("con1".to_owned()),
+                name: "x".to_owned()
+            }
+        );
+        assert!(VariableReference::parse("<variable:x").is_err());
+        assert!(VariableReference::parse("<variable:a:b:c>").is_err());
+    }
+
+    #[test]
+    fn new_directives_are_single_line_records() {
+        for (line, kind) in [
+            ("include test/x.test_template", TokenKind::Include),
+            ("require-env-not FOO", TokenKind::RequireEnvNot),
+        ] {
+            let token = parser(line).tokenize().unwrap();
+            assert_eq!(token.kind, kind);
+            assert!(token.kind.is_single_line());
+            assert!(!token.kind.is_test_command());
+        }
+    }
+
+    #[test]
+    fn includes_are_read_in_place_and_keep_the_include_line() {
+        let dir = std::env::temp_dir().join(format!("slt-include-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let included = dir.join("setup.test_template");
+        std::fs::write(&included, "statement ok\nCREATE TABLE t(i INT)\n\nquery I\nSELECT 1\n----\n1\n").unwrap();
+        // The directive takes one whitespace-delimited token. Resolve it against
+        // the fixture directory after tokenization, even when TMPDIR has spaces.
+        let mut p = parser("include setup.test_template\n\nstatement ok\nSELECT 2\n");
+        assert!(p.next_statement());
+        let token = p.tokenize().unwrap();
+        assert_eq!(token.kind, TokenKind::Include);
+        assert_eq!(token.params, ["setup.test_template"]);
+        p.include_file(&dir.join(&token.params[0]).to_string_lossy()).unwrap();
+        assert!(p.next_statement());
+        assert_eq!(p.tokenize().unwrap().kind, TokenKind::Statement);
+        // record lines stay on the including file's `include` line
+        assert_eq!(p.current_line(), 0);
+        p.next_line();
+        assert_eq!(p.extract_statement(), "CREATE TABLE t(i INT)");
+        assert!(p.next_statement());
+        assert_eq!(p.tokenize().unwrap().kind, TokenKind::Query);
+        p.next_line();
+        assert_eq!(p.extract_statement(), "SELECT 1");
+        assert_eq!(p.extract_expected_result(), ["1"]);
+        // the include is exhausted: back in the main file, after the include line
+        assert!(p.next_statement());
+        assert_eq!(p.current_line(), 2);
+        p.next_line();
+        assert_eq!(p.extract_statement(), "SELECT 2");
+        assert!(!p.next_statement());
+        let failure = parser("include x").include_file("does/not/exist.test").unwrap_err();
+        assert!(failure.message.contains("Failed to open include file does/not/exist.test"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

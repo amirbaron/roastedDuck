@@ -100,6 +100,12 @@ impl FilterPullup {
                 ) {
                     let child = take_child(&mut op, 0);
                     op.children[0] = self.rewrite(child)?;
+                    // Keep the entire filter below DISTINCT if any predicate must run per input row.
+                    if self.filters_expr_pullup.iter().any(Expression::is_volatile) {
+                        let child = take_child(&mut op, 0);
+                        op.children[0] =
+                            generate_pullup_filter(child, std::mem::take(&mut self.filters_expr_pullup));
+                    }
                     return Ok(op);
                 }
                 self.finish_pullup(op)
@@ -140,6 +146,7 @@ impl FilterPullup {
         }
         match &mut op.kind {
             LogicalKind::ComparisonJoin(join) => {
+                expressions.extend(join.predicate.take());
                 expressions.extend(
                     std::mem::take(&mut join.conditions)
                         .into_iter()
@@ -228,6 +235,16 @@ impl FilterPullup {
         let LogicalKind::Projection { table_index } = op.kind else {
             return Ok(op);
         };
+        if self
+            .filters_expr_pullup
+            .iter()
+            .any(crate::expression_util::can_throw)
+        {
+            // Fallible predicates stay below the projection (`RevertFilterPullup`).
+            let child = take_child(&mut op, 0);
+            op.children[0] = generate_pullup_filter(child, std::mem::take(&mut self.filters_expr_pullup));
+            return Ok(op);
+        }
         if !self.can_add_column {
             self.project_set_operation(&mut op, table_index);
             return Ok(op);

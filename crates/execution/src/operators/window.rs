@@ -15,8 +15,7 @@
 use roastedduck_common::tree_renderer::RenderParams;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::{Expression, ExpressionKind};
@@ -28,8 +27,9 @@ use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
-    PhysicalOperator, PhysicalRef, SinkState,
+    PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality,
 };
+use crate::parallel::{InterruptState, NextTask, ParkedTasks};
 use crate::window::WindowExpression;
 use crate::window::collection::{WindowCollection, delta_flags};
 use crate::window::executor::{ExecutorGlobalState, ExecutorLocalState, WindowExecutor, WindowGroup};
@@ -37,9 +37,6 @@ use crate::window::mask::{BITS_PER_ENTRY, WindowMask};
 use crate::window::order_modifiers;
 use crate::window::shared_expressions::WindowSharedExpressions;
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
-
-/// How long a thread without a task waits before checking for an interrupt again.
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -194,6 +191,9 @@ impl PhysicalOperator for PhysicalWindow {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }
@@ -229,13 +229,14 @@ impl PhysicalOperator for PhysicalWindow {
         }
     }
 
-    fn params_to_string(&self, _: u64) -> RenderParams {
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.name.as_bytes()).collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projections, b"\n"),
         );
+        set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
 }
@@ -264,6 +265,7 @@ impl Sink for PhysicalWindow {
             threads: ctx.env.threads(),
             connections: 1,
             force_external: ctx.force_external(),
+            verify_parallelism: ctx.verify_parallelism(),
             ..SortConfig::default()
         })?;
         Ok(WindowGlobalSinkState { strategy, sink })
@@ -438,8 +440,7 @@ impl WindowHashGroup {
     fn try_prepare_next_stage(&self, schedule: &mut GroupSchedule) -> bool {
         let stage = schedule.stage;
         if stage >= Stage::GetData {
-            // Never block in GETDATA.
-            return true;
+            return false;
         }
         if self.stage_completed[stage as usize].load(Ordering::Acquire) < schedule.group_threads {
             return false;
@@ -511,10 +512,13 @@ pub struct WindowGlobalSourceState {
     /// descending bin).
     groups: Vec<Mutex<Option<Arc<WindowHashGroup>>>>,
     schedule: Mutex<SourceSchedule>,
-    /// Signalled when a stage completes or a task fails.
-    changed: Condvar,
+    /// The tasks without work in the current stages.
+    parked: ParkedTasks,
     total_blocks: usize,
     total_tasks: usize,
+    /// Completed work is visible before handing off the last chunk. The
+    /// scheduler separately retains its backing buffers until the next fetch.
+    executed: AtomicUsize,
     started: AtomicUsize,
     finished: AtomicUsize,
     stopped: AtomicBool,
@@ -546,6 +550,7 @@ impl WindowGlobalSourceState {
     /// (`FinishTask`).
     fn finish_task(&self, task: &WindowSourceTask) {
         let mut schedule = lock(&self.schedule);
+        let mut advanced = false;
         if let Ok(group) = self.group(task.group) {
             group.stage_completed[task.stage as usize].fetch_add(1, Ordering::AcqRel);
             let completed = group.completed.fetch_add(1, Ordering::AcqRel) + 1;
@@ -553,30 +558,55 @@ impl WindowGlobalSourceState {
                 *lock(&self.groups[task.group]) = None;
                 // Remove it from the active groups.
                 schedule.active_groups.retain(|&active| active != task.group);
+            } else {
+                advanced = group.try_prepare_next_stage(&mut schedule.groups[task.group]);
             }
         }
         self.finished.fetch_add(1, Ordering::AcqRel);
         drop(schedule);
-        self.changed.notify_all();
+        if advanced {
+            self.parked.unblock();
+        }
+    }
+
+    /// The next task. Without one, the calling task is parked under the lock of the failed
+    /// search, or no one might wake it.
+    fn next_task(&self, interrupt: &InterruptState) -> NextTask<WindowSourceTask> {
+        let mut schedule = lock(&self.schedule);
+        let mut advanced = false;
+        let task = self.try_next_task(&mut schedule, &mut advanced);
+        let has_more_tasks = self.has_more_tasks();
+        if task.is_none() && has_more_tasks && !advanced {
+            return if self.parked.park(interrupt, schedule) {
+                NextTask::Parked
+            } else {
+                NextTask::Retry
+            };
+        }
+        drop(schedule);
+        if !has_more_tasks || advanced {
+            self.parked.unblock();
+        }
+        match task {
+            Some(task) => NextTask::Task(task),
+            None if has_more_tasks => NextTask::Retry,
+            None => NextTask::Finished,
+        }
     }
 
     /// The next task: from the active groups first, else from the next group to start
-    /// (`TryNextTask`).
-    fn try_next_task(&self) -> Option<WindowSourceTask> {
-        let mut schedule = lock(&self.schedule);
+    /// (`TryNextTaskLocked`). Sets `advanced` if a group moved to its next stage.
+    fn try_next_task(&self, schedule: &mut SourceSchedule, advanced: &mut bool) -> Option<WindowSourceTask> {
         if !self.has_more_tasks() {
             return None;
         }
-        let schedule = &mut *schedule;
         // Run through the active groups looking for one that can assign a task.
         for &group in &schedule.active_groups {
             let Ok(hash_group) = self.group(group) else {
                 continue;
             };
             let group_schedule = &mut schedule.groups[group];
-            if hash_group.try_prepare_next_stage(group_schedule) {
-                self.changed.notify_all();
-            }
+            *advanced |= hash_group.try_prepare_next_stage(group_schedule);
             if let Some(task) = hash_group.try_next_task(group, group_schedule) {
                 self.started.fetch_add(1, Ordering::AcqRel);
                 return Some(task);
@@ -591,9 +621,7 @@ impl WindowGlobalSourceState {
                 continue;
             };
             let group_schedule = &mut schedule.groups[group];
-            if hash_group.try_prepare_next_stage(group_schedule) {
-                self.changed.notify_all();
-            }
+            *advanced |= hash_group.try_prepare_next_stage(group_schedule);
             let Some(task) = hash_group.try_next_task(group, group_schedule) else {
                 // The group has no tasks (empty?).
                 continue;
@@ -642,28 +670,17 @@ impl WindowLocalSourceState {
 }
 
 impl PhysicalWindow {
-    /// The widths of the peer masks: each executor's partition plus ORDER BY width.
+    /// All peer masks refer to the physical sort. Its partition prefix can
+    /// have a different number of duplicate keys than the individual call.
+    fn mask_width(&self, executor: &WindowExecutor) -> usize {
+        self.over().window.partitions.len() + executor.order_count()
+    }
+
     fn mask_widths(&self) -> Vec<usize> {
-        let mut widths: Vec<usize> = self.executors.iter().map(WindowExecutor::key_count).collect();
+        let mut widths: Vec<usize> = self.executors.iter().map(|e| self.mask_width(e)).collect();
         widths.sort_unstable();
         widths.dedup();
         widths
-    }
-
-    /// Takes the next task, completing the previous one (`TryAssignTask`).
-    fn try_assign_task(gsource: &WindowGlobalSourceState, local: &mut WindowLocalSourceState) -> bool {
-        // Because downstream operators may be using our internal buffers, we can't
-        // "finish" a task until we are about to get the next one.
-        local.scan = None;
-        local.group = None;
-        if let Some(task) = local.task.take() {
-            gsource.finish_task(&task);
-        }
-        let Some(task) = gsource.try_next_task() else {
-            return false;
-        };
-        local.task = Some(task);
-        true
     }
 
     /// Runs (a step of) the current task (`ExecuteTask`).
@@ -907,7 +924,7 @@ impl PhysicalWindow {
                 partition_mask: &masks.partition,
                 order_mask: masks
                     .orders
-                    .get(&executor.key_count())
+                    .get(&self.mask_width(executor))
                     .ok_or_else(|| Error::internal("window peer mask missing"))?,
                 collection: &build.collection,
             };
@@ -984,7 +1001,7 @@ impl PhysicalWindow {
                 order_mask: ready
                     .masks
                     .orders
-                    .get(&executor.key_count())
+                    .get(&self.mask_width(executor))
                     .ok_or_else(|| Error::internal("window peer mask missing"))?,
                 collection: &ready.collection,
             };
@@ -1068,9 +1085,10 @@ impl Source for PhysicalWindow {
                 active_groups: Vec::new(),
                 next_group: 0,
             }),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             total_blocks,
             total_tasks,
+            executed: AtomicUsize::new(0),
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -1094,7 +1112,7 @@ impl Source for PhysicalWindow {
     }
 
     /// Any call must produce rows unless the operator is done, so this loops until it has
-    /// rows, waiting for stages other threads are still working on (`GetDataInternal`).
+    /// rows, or parks the task until others complete their stage (`GetDataInternal`).
     fn get_data(
         &self,
         ctx: &ExecutionContext,
@@ -1107,27 +1125,29 @@ impl Source for PhysicalWindow {
         chunk.set_columns(Vec::new(), 0);
         while gsource.has_unfinished_tasks() && chunk.is_empty() {
             ctx.check_interrupted()?;
-            if !local.task_finished() || Self::try_assign_task(gsource, local) {
-                if let Err(error) = self.execute_task(ctx, gsource, local, chunk) {
-                    gsource.stopped.store(true, Ordering::Release);
-                    gsource.changed.notify_all();
-                    return Err(error);
+            if local.task_finished() {
+                // Because downstream operators may be using our internal buffers, we can't
+                // "finish" a task until we are about to get the next one.
+                local.scan = None;
+                local.group = None;
+                if let Some(task) = local.task.take() {
+                    gsource.finish_task(&task);
                 }
-                continue;
+                match gsource.next_task(&ctx.interrupt_state) {
+                    NextTask::Task(task) => local.task = Some(task),
+                    NextTask::Retry => continue,
+                    NextTask::Parked => return Ok(SourceResult::Blocked),
+                    NextTask::Finished => return Ok(SourceResult::Finished),
+                }
             }
-            let schedule = lock(&gsource.schedule);
-            if !gsource.has_more_tasks() {
-                // No more tasks: exit.
-                gsource.changed.notify_all();
-                break;
+            if let Err(error) = self.execute_task(ctx, gsource, local, chunk) {
+                gsource.stopped.store(true, Ordering::Release);
+                gsource.parked.unblock();
+                return Err(error);
             }
-            // There are more tasks, but we can't execute them yet.
-            drop(
-                gsource
-                    .changed
-                    .wait_timeout(schedule, WAIT_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            if local.task_finished() {
+                gsource.executed.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(if chunk.is_empty() {
             SourceResult::Finished
@@ -1142,7 +1162,7 @@ impl Source for PhysicalWindow {
 
     fn progress(&self, global: &Arc<WindowGlobalSourceState>) -> Option<f64> {
         (global.total_tasks > 0)
-            .then(|| global.finished.load(Ordering::Relaxed) as f64 / global.total_tasks as f64)
+            .then(|| global.executed.load(Ordering::Relaxed) as f64 / global.total_tasks as f64)
     }
 
     /// The batch index of the last chunk: its group's base plus its block

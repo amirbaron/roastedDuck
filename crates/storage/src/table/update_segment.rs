@@ -6,19 +6,23 @@
 //! segment data, applies the base node, and then restores the old values of every
 //! transaction node it must not see — newest to oldest, so the oldest relevant value wins.
 
+mod pages;
+use pages::StoredNode;
+pub(crate) use pages::{UpdatePages, UpdatePin};
+
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{
-    DataChunk, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, SelectionVector, StringHeap,
-    StringT, ValidityMask, Vector,
+    DataChunk, Interval, LogicalType, NativeType, PhysicalType, SelectionVector, StringHeap, StringT,
+    ValidityMask, Vector,
 };
 
 use crate::VECTOR_SIZE;
-use crate::statistics::BaseStatistics;
-use crate::transaction::TransactionData;
+use crate::statistics::{BaseStatistics, StringStatsWriter};
+use crate::transaction::{TransactionData, UpdateContext, update_info_size};
 
 /// The version of a transaction's update node: the transaction id until it commits, then
 /// the commit id (DuckDB's `UpdateInfo::version_number`).
@@ -53,8 +57,6 @@ impl UpdateVersion {
 /// Typed value arrays of update nodes.
 #[derive(Clone, Debug)]
 enum Values {
-    /// Validity updates: `true` = valid.
-    Validity(Vec<bool>),
     Bool(Vec<bool>),
     I8(Vec<i8>),
     I16(Vec<i16>),
@@ -83,10 +85,18 @@ trait UpdateType: NativeType {
     fn own(self, _source: &Vector, _heap: &mut StringHeap) -> Self {
         self
     }
-    /// Accounts for a new value in the update statistics.
-    fn update_stats(_stats: &mut BaseStatistics, _value: Self, _source: &Vector) -> Result<()> {
-        Ok(())
+    /// The writer that collects one update's statistics before they are merged in, for
+    /// types that use one (`StatsWriter<string_t>`).
+    fn stats_writer(_stats: &BaseStatistics) -> Option<StringStatsWriter> {
+        None
     }
+    /// Accounts for a new value in the update statistics, or in `writer`.
+    fn update_stats(
+        stats: &mut BaseStatistics,
+        writer: Option<&mut StringStatsWriter>,
+        value: Self,
+        source: &Vector,
+    ) -> Result<()>;
 }
 
 macro_rules! numeric_update_type {
@@ -105,7 +115,12 @@ macro_rules! numeric_update_type {
             fn same(self, other: Self, _: &Vector, _: &Vector) -> bool {
                 self == other
             }
-            fn update_stats(stats: &mut BaseStatistics, value: Self, _: &Vector) -> Result<()> {
+            fn update_stats(
+                stats: &mut BaseStatistics,
+                _: Option<&mut StringStatsWriter>,
+                value: Self,
+                _: &Vector,
+            ) -> Result<()> {
                 if let Some(numeric) = stats.numeric_mut() {
                     numeric.update([value]);
                 }
@@ -133,6 +148,17 @@ impl UpdateType for Interval {
     fn same(self, other: Self, _: &Vector, _: &Vector) -> bool {
         self == other
     }
+    fn update_stats(
+        stats: &mut BaseStatistics,
+        _: Option<&mut StringStatsWriter>,
+        value: Self,
+        _: &Vector,
+    ) -> Result<()> {
+        if let Some(numeric) = stats.numeric_mut() {
+            numeric.update([value]);
+        }
+        Ok(())
+    }
 }
 
 impl UpdateType for StringT {
@@ -155,12 +181,19 @@ impl UpdateType for StringT {
             heap.add(source.string_value(&self))
         }
     }
-    fn update_stats(stats: &mut BaseStatistics, value: Self, source: &Vector) -> Result<()> {
-        let check_unicode = stats.logical_type().id() == LogicalTypeId::Varchar;
-        if let Some(string) = stats.string_mut() {
-            string.update(source.string_value(&value), check_unicode)?;
+    fn stats_writer(stats: &BaseStatistics) -> Option<StringStatsWriter> {
+        Some(StringStatsWriter::new(stats.logical_type()))
+    }
+    fn update_stats(
+        _: &mut BaseStatistics,
+        writer: Option<&mut StringStatsWriter>,
+        value: Self,
+        source: &Vector,
+    ) -> Result<()> {
+        match writer {
+            Some(writer) => writer.update(source.string_value(&value)),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -175,12 +208,13 @@ struct UpdateNode {
 #[derive(Debug)]
 struct TransactionNode {
     version: Arc<UpdateVersion>,
-    node: UpdateNode,
+    node: StoredNode,
 }
 
 #[derive(Debug)]
 struct VectorUpdates {
-    base: UpdateNode,
+    capacity: usize,
+    base: StoredNode,
     /// Newest first.
     chain: Vec<TransactionNode>,
 }
@@ -198,6 +232,8 @@ impl UpdateHeap {
 /// The updates of one column of a row group.
 #[derive(Debug)]
 pub struct UpdateSegment {
+    manager: Option<roastedduck_buffer::BufferManager>,
+    pages: Mutex<UpdatePages>,
     /// The column type (`VALIDITY` for validity columns).
     ty: LogicalType,
     vectors: RwLock<Vec<Option<VectorUpdates>>>,
@@ -285,34 +321,32 @@ fn conflict_on_update() -> Error {
     Error::new(ErrorKind::Transaction, "Conflict on update!")
 }
 
+/// Merges two lists of values sorted by tuple (`MergeUpdateLoopInternal`): `values` wins for
+/// a tuple in both, and `value` gives the value of the tuples only `others` has, in order.
+fn merge_sorted<T: Copy>(
+    values: Vec<(u16, T)>,
+    others: &[(u16, T)],
+    mut value: impl FnMut((u16, T)) -> T,
+) -> Vec<(u16, T)> {
+    if others.is_empty() {
+        return values;
+    }
+    let mut merged = Vec::with_capacity((values.len() + others.len()).min(STANDARD_VECTOR_SIZE));
+    let mut values = values.into_iter().peekable();
+    for &other in others {
+        while let Some(pair) = values.next_if(|pair| pair.0 < other.0) {
+            merged.push(pair);
+        }
+        let pair = values.next_if(|pair| pair.0 == other.0);
+        merged.push(pair.unwrap_or_else(|| (other.0, value(other))));
+    }
+    merged.extend(values);
+    merged
+}
+
 /// Applies `node` to the flat vector `result` at rows `tuples` (`MergeUpdateInfo`).
-fn merge_into<T: UpdateType>(node: &UpdateNode, result: &mut Vector) {
-    let Some(values) = T::values(&node.values) else {
-        return;
-    };
-    let data = result.values_mut::<T>();
-    for (&tuple, &value) in node.tuples.iter().zip(values) {
-        data[usize::from(tuple)] = value;
-    }
-}
-
-fn merge_validity(node: &UpdateNode, result: &mut Vector) {
-    let Values::Validity(values) = &node.values else {
-        return;
-    };
-    let capacity = result.capacity();
-    let mask = result.validity_mut();
-    for (&tuple, &valid) in node.tuples.iter().zip(values) {
-        mask.set(usize::from(tuple), valid, capacity);
-    }
-}
-
 fn merge_node(physical: PhysicalType, node: &UpdateNode, result: &mut Vector) {
-    if physical == PhysicalType::Bit {
-        merge_validity(node, result);
-        return;
-    }
-    dispatch!(physical, T => merge_into::<T>(node, result), ());
+    merge_node_range(physical, node, 0, STANDARD_VECTOR_SIZE, 0, result);
 }
 
 /// Like [`merge_node`] for tuples `start..end` of the vector, written at
@@ -325,29 +359,38 @@ fn merge_node_range(
     result_offset: usize,
     result: &mut Vector,
 ) {
-    let in_range = node
-        .tuples
-        .iter()
-        .enumerate()
-        .filter(|(_, tuple)| (start..end).contains(&usize::from(**tuple)));
+    // The tuples are in ascending order.
+    let position = |row: usize| node.tuples.partition_point(|&tuple| usize::from(tuple) < row);
+    let updated = position(start)..position(end);
+    let tuples = &node.tuples[updated.clone()];
+    let (Some(&first), Some(&last)) = (tuples.first(), tuples.last()) else {
+        return;
+    };
+    let target = |tuple: u16| result_offset + usize::from(tuple) - start;
     if physical == PhysicalType::Bit {
-        let Values::Validity(values) = &node.values else {
+        let Values::Bool(values) = &node.values else {
             return;
         };
         let capacity = result.capacity();
-        for (index, &tuple) in in_range {
-            let row = result_offset + usize::from(tuple) - start;
-            result.validity_mut().set(row, values[index], capacity);
+        let mask = result.validity_mut();
+        for (&tuple, &valid) in tuples.iter().zip(&values[updated]) {
+            mask.set(target(tuple), valid, capacity);
         }
         return;
     }
+    let contiguous = usize::from(last - first) + 1 == tuples.len();
     dispatch!(
         physical,
         T => {
             let Some(values) = T::values(&node.values) else { return };
+            let values = &values[updated];
             let data = result.values_mut::<T>();
-            for (index, &tuple) in in_range {
-                data[result_offset + usize::from(tuple) - start] = values[index];
+            if contiguous {
+                data[target(first)..][..values.len()].copy_from_slice(values);
+            } else {
+                for (&tuple, &value) in tuples.iter().zip(values) {
+                    data[target(tuple)] = value;
+                }
             }
         },
         ()
@@ -359,10 +402,19 @@ impl UpdateSegment {
     pub fn new(ty: LogicalType) -> Self {
         let stats = BaseStatistics::create_empty(ty.clone());
         Self {
+            manager: None,
+            pages: Mutex::default(),
             ty,
             vectors: RwLock::default(),
             stats: Mutex::new(stats),
             heap: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_manager(ty: LogicalType, manager: roastedduck_buffer::BufferManager) -> Self {
+        Self {
+            manager: Some(manager),
+            ..Self::new(ty)
         }
     }
 
@@ -417,41 +469,48 @@ impl UpdateSegment {
 
     /// Merges the updates visible to `transaction` into the flat vector `result`, which
     /// holds vector `vector_index` (`FetchUpdates`).
-    pub fn fetch_updates(&self, transaction: TransactionData, vector_index: usize, result: &mut Vector) {
+    pub fn fetch_updates(
+        &self,
+        transaction: TransactionData,
+        vector_index: usize,
+        result: &mut Vector,
+    ) -> Result<()> {
         let vectors = self.read();
         let Some(Some(updates)) = vectors.get(vector_index) else {
-            return;
+            return Ok(());
         };
         let physical = self.physical();
-        merge_node(physical, &updates.base, result);
+        merge_node(physical, &updates.base.load(physical)?, result);
         for node in updates
             .chain
             .iter()
             .filter(|node| node.version.applies_to(transaction))
         {
-            merge_node(physical, &node.node, result);
+            merge_node(physical, &node.node.load(physical)?, result);
         }
         drop(vectors);
         self.keep_heap_alive(result);
+        Ok(())
     }
 
     /// Merges the newest values (committed or not) into vector `vector_index`
     /// (`FetchCommitted`).
-    pub fn fetch_committed(&self, vector_index: usize, result: &mut Vector) {
+    pub fn fetch_committed(&self, vector_index: usize, result: &mut Vector) -> Result<()> {
         let vectors = self.read();
         let Some(Some(updates)) = vectors.get(vector_index) else {
-            return;
+            return Ok(());
         };
-        merge_node(self.physical(), &updates.base, result);
+        merge_node(self.physical(), &updates.base.load(self.physical())?, result);
         drop(vectors);
         self.keep_heap_alive(result);
+        Ok(())
     }
 
     /// Merges the newest values of rows `start_row..start_row + count` into `result`
     /// starting at row 0 (`FetchCommittedRange`).
-    pub fn fetch_committed_range(&self, start_row: u64, count: u64, result: &mut Vector) {
+    pub fn fetch_committed_range(&self, start_row: u64, count: u64, result: &mut Vector) -> Result<()> {
         if count == 0 {
-            return;
+            return Ok(());
         }
         let vectors = self.read();
         let end_row = start_row + count;
@@ -464,10 +523,18 @@ impl UpdateSegment {
             let start = start_row.saturating_sub(vector_row).min(VECTOR_SIZE) as usize;
             let end = (end_row - vector_row).min(VECTOR_SIZE) as usize;
             let result_offset = (vector_row + start as u64 - start_row) as usize;
-            merge_node_range(physical, &updates.base, start, end, result_offset, result);
+            merge_node_range(
+                physical,
+                &updates.base.load(physical)?,
+                start,
+                end,
+                result_offset,
+                result,
+            );
         }
         drop(vectors);
         self.keep_heap_alive(result);
+        Ok(())
     }
 
     /// Merges the updates of row `row` (within the row group) visible to `transaction`
@@ -478,10 +545,10 @@ impl UpdateSegment {
         row: u64,
         result: &mut Vector,
         result_index: usize,
-    ) {
+    ) -> Result<()> {
         let vectors = self.read();
         let Some(Some(updates)) = vectors.get((row / VECTOR_SIZE) as usize) else {
-            return;
+            return Ok(());
         };
         let tuple = (row % VECTOR_SIZE) as usize;
         let physical = self.physical();
@@ -493,10 +560,18 @@ impl UpdateSegment {
                 .map(|node| &node.node),
         );
         for node in nodes {
-            merge_node_range(physical, node, tuple, tuple + 1, result_index, result);
+            merge_node_range(
+                physical,
+                &node.load(physical)?,
+                tuple,
+                tuple + 1,
+                result_index,
+                result,
+            );
         }
         drop(vectors);
         self.keep_heap_alive(result);
+        Ok(())
     }
 
     /// The statistics of all values ever written by updates.
@@ -511,24 +586,33 @@ impl UpdateSegment {
     /// Returns the version of a newly created transaction node, which the caller must
     /// register in the transaction's undo log. Updates of transaction-local data
     /// (`transaction_id` 0) are applied directly and return `None`.
-    pub fn update(
+    pub fn update<'a>(
         &self,
-        transaction: TransactionData,
+        transaction: impl Into<UpdateContext<'a>>,
         update: &Vector,
         ids: &[i64],
         base: &Vector,
         row_group_start: u64,
     ) -> Result<Option<Arc<UpdateVersion>>> {
         let physical = self.physical();
-        dispatch!(
+        let transaction = transaction.into();
+        // A later update publishes these statistics. Never let it publish
+        // values from a failed allocation or a conflicting write.
+        let mut pending = BaseStatistics::create_empty(self.ty.clone());
+        let version = dispatch!(
             physical,
-            T => self.update_typed::<T>(transaction, update, ids, base, row_group_start),
+            T => self.update_typed::<T>(transaction, update, ids, base, row_group_start, &mut pending),
             if physical == PhysicalType::Bit {
-                self.update_validity(transaction, update, ids, base, row_group_start)
+                self.update_validity(transaction, update, ids, base, row_group_start, &mut pending)
             } else {
                 Err(unsupported(physical))
             }
-        )
+        )?;
+        self.stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .merge(&pending);
+        Ok(version)
     }
 
     /// Sorts the rows to update by id and drops duplicates (`SortSelectionVector`);
@@ -548,26 +632,30 @@ impl UpdateSegment {
 
     fn update_typed<T: UpdateType>(
         &self,
-        transaction: TransactionData,
+        context: UpdateContext<'_>,
         update: &Vector,
         ids: &[i64],
         base: &Vector,
         row_group_start: u64,
+        stats: &mut BaseStatistics,
     ) -> Result<Option<Arc<UpdateVersion>>> {
         let mut vectors = self.write();
         let source = update.unified::<T>();
         // Statistics; NULL updates are handled by the validity column.
         let mut rows: Vec<u32> = Vec::with_capacity(ids.len());
         {
-            let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut writer = T::stats_writer(stats);
             for row in 0..ids.len() {
                 if let Some(value) = source.get(row) {
                     stats.set_has_no_null_fast();
-                    T::update_stats(&mut stats, value, update)?;
+                    T::update_stats(stats, writer.as_mut(), value, update)?;
                     rows.push(row as u32);
                 } else {
                     stats.set_has_null_fast();
                 }
+            }
+            if let Some(writer) = writer {
+                writer.merge_into(stats);
             }
         }
         if rows.is_empty() {
@@ -604,120 +692,23 @@ impl UpdateSegment {
         if vectors.len() <= vector_index {
             vectors.resize_with(vector_index + 1, || None);
         }
-        let Some(updates) = &mut vectors[vector_index] else {
-            // First update of this vector: the base node holds the new values, the
-            // transaction node the old ones.
-            let tuples: Vec<u16> = new_values.iter().map(|(tuple, _)| *tuple).collect();
-            let old: Vec<T> = tuples.iter().map(|&tuple| base_value(tuple, &mut heap)).collect();
-            let base_node = UpdateNode {
-                tuples: tuples.clone(),
-                values: T::wrap(new_values.iter().map(|(_, value)| *value).collect()),
-            };
-            let mut chain = Vec::new();
-            let version =
-                (transaction.transaction_id != 0).then(|| UpdateVersion::new(transaction.transaction_id));
-            if let Some(version) = &version {
-                chain.push(TransactionNode {
-                    version: Arc::clone(version),
-                    node: UpdateNode {
-                        tuples,
-                        values: T::wrap(old),
-                    },
-                });
-            }
-            vectors[vector_index] = Some(VectorUpdates {
-                base: base_node,
-                chain,
-            });
-            return Ok(version);
-        };
-        // Check for conflicts with transactions we cannot see, and find our own node.
-        let mut own_node = None;
-        for (index, node) in updates.chain.iter().enumerate() {
-            let version = node.version.get();
-            if version == transaction.transaction_id {
-                own_node = Some(index);
-            } else if version > transaction.start_time
-                && new_values
-                    .iter()
-                    .any(|(tuple, _)| node.node.tuples.binary_search(tuple).is_ok())
-            {
-                return Err(conflict_on_update());
-            }
-        }
-        let mut created = None;
-        let own_index = if let Some(index) = own_node {
-            index
-        } else {
-            let version = UpdateVersion::new(transaction.transaction_id);
-            if transaction.transaction_id != 0 {
-                created = Some(Arc::clone(&version));
-                updates.chain.insert(
-                    0,
-                    TransactionNode {
-                        version,
-                        node: UpdateNode {
-                            tuples: Vec::new(),
-                            values: T::wrap(Vec::new()),
-                        },
-                    },
-                );
-                0
-            } else {
-                // Transaction-local updates keep no undo information.
-                usize::MAX
-            }
-        };
-        // Old values: keep what our node already saved, otherwise take the current value
-        // from the base node or the segment (`MergeUpdateLoopInternal`).
-        if own_index != usize::MAX {
-            let base_tuples = &updates.base.tuples;
-            let base_values = T::values(&updates.base.values).cloned().unwrap_or_default();
-            let own = &mut updates.chain[own_index].node;
-            let own_values = T::values(&own.values).cloned().unwrap_or_default();
-            let mut merged: Vec<(u16, T)> = own.tuples.iter().copied().zip(own_values).collect();
-            for (tuple, _) in &new_values {
-                if merged.binary_search_by_key(tuple, |(t, _)| *t).is_ok() {
-                    continue;
-                }
-                let old = match base_tuples.binary_search(tuple) {
-                    Ok(position) => base_values[position],
-                    Err(_) => base_value(*tuple, &mut heap),
-                };
-                let position = merged.partition_point(|(t, _)| t < tuple);
-                merged.insert(position, (*tuple, old));
-            }
-            own.tuples = merged.iter().map(|(tuple, _)| *tuple).collect();
-            own.values = T::wrap(merged.into_iter().map(|(_, value)| value).collect());
-        }
-        // New values go into the base node.
-        let base_values = T::values(&updates.base.values).cloned().unwrap_or_default();
-        let mut merged: Vec<(u16, T)> = updates.base.tuples.iter().copied().zip(base_values).collect();
-        for (tuple, value) in new_values {
-            match merged.binary_search_by_key(&tuple, |(t, _)| *t) {
-                Ok(position) => merged[position].1 = value,
-                Err(position) => merged.insert(position, (tuple, value)),
-            }
-        }
-        updates.base.tuples = merged.iter().map(|(tuple, _)| *tuple).collect();
-        updates.base.values = T::wrap(merged.into_iter().map(|(_, value)| value).collect());
-        Ok(created)
+        self.merge_update(context, &mut vectors[vector_index], new_values, |tuple| base_value(tuple, &mut heap))
     }
 
     fn update_validity(
         &self,
-        transaction: TransactionData,
+        context: UpdateContext<'_>,
         update: &Vector,
         ids: &[i64],
         base: &Vector,
         row_group_start: u64,
+        stats: &mut BaseStatistics,
     ) -> Result<Option<Arc<UpdateVersion>>> {
         let mut vectors = self.write();
         let count = ids.len();
         let update_sel = update.sel();
         let update_validity = update.validity();
         {
-            let mut stats = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
             for row in 0..count {
                 if update_validity.is_valid(update_sel.slot(row)) {
                     stats.set_has_no_null_fast();
@@ -747,133 +738,136 @@ impl UpdateSegment {
         if vectors.len() <= vector_index {
             vectors.resize_with(vector_index + 1, || None);
         }
-        let Some(updates) = &mut vectors[vector_index] else {
-            let tuples: Vec<u16> = new_values.iter().map(|(tuple, _)| *tuple).collect();
-            let old = tuples
-                .iter()
-                .map(|&tuple| base_validity.is_valid(usize::from(tuple)))
-                .collect();
-            let base_node = UpdateNode {
-                tuples: tuples.clone(),
-                values: Values::Validity(new_values.iter().map(|(_, valid)| *valid).collect()),
-            };
-            let version =
-                (transaction.transaction_id != 0).then(|| UpdateVersion::new(transaction.transaction_id));
-            let mut chain = Vec::new();
-            if let Some(version) = &version {
-                chain.push(TransactionNode {
-                    version: Arc::clone(version),
-                    node: UpdateNode {
-                        tuples,
-                        values: Values::Validity(old),
-                    },
-                });
-            }
-            vectors[vector_index] = Some(VectorUpdates {
-                base: base_node,
-                chain,
-            });
-            return Ok(version);
-        };
-        let mut own_node = None;
-        for (index, node) in updates.chain.iter().enumerate() {
-            let version = node.version.get();
-            if version == transaction.transaction_id {
-                own_node = Some(index);
-            } else if version > transaction.start_time
-                && new_values
-                    .iter()
-                    .any(|(tuple, _)| node.node.tuples.binary_search(tuple).is_ok())
-            {
-                return Err(conflict_on_update());
-            }
-        }
-        let mut created = None;
-        let own_index = match own_node {
-            Some(index) => Some(index),
-            None if transaction.transaction_id != 0 => {
-                let version = UpdateVersion::new(transaction.transaction_id);
-                created = Some(Arc::clone(&version));
-                updates.chain.insert(
-                    0,
-                    TransactionNode {
-                        version,
-                        node: UpdateNode {
-                            tuples: Vec::new(),
-                            values: Values::Validity(Vec::new()),
-                        },
-                    },
-                );
-                Some(0)
-            }
-            None => None,
-        };
-        let Values::Validity(base_values) = updates.base.values.clone() else {
-            return Err(Error::internal(
-                "validity update segment holds non-validity values",
-            ));
-        };
-        if let Some(own_index) = own_index {
-            let base_tuples = updates.base.tuples.clone();
-            let own = &mut updates.chain[own_index].node;
-            let Values::Validity(own_values) = own.values.clone() else {
-                return Err(Error::internal("validity update node holds non-validity values"));
-            };
-            let mut merged: Vec<(u16, bool)> = own.tuples.iter().copied().zip(own_values).collect();
-            for (tuple, _) in &new_values {
-                if merged.binary_search_by_key(tuple, |(t, _)| *t).is_ok() {
-                    continue;
+        self.merge_update(context, &mut vectors[vector_index], new_values, |tuple| {
+            base_validity.is_valid(usize::from(tuple))
+        })
+    }
+
+    /// Install a sorted vector of new values and keep the first old value
+    /// per tuple in the transaction's undo record. Reading or pinning a
+    /// page can fail, so finish all fallible work before modifying either.
+    fn merge_update<T: UpdateType>(
+        &self,
+        context: UpdateContext<'_>,
+        slot: &mut Option<VectorUpdates>,
+        new_values: Vec<(u16, T)>,
+        mut original: impl FnMut(u16) -> T,
+    ) -> Result<Option<Arc<UpdateVersion>>> {
+        let tx = context.data;
+        let physical = self.physical();
+        let mut own = None;
+        let existing = slot.as_ref();
+        if let Some(updates) = existing {
+            for (index, node) in updates.chain.iter().enumerate() {
+                let version = node.version.get();
+                if version == tx.transaction_id {
+                    own = Some(index);
+                } else if version > tx.start_time {
+                    let old = node.node.load(physical)?;
+                    if new_values
+                        .iter()
+                        .any(|(tuple, _)| old.tuples.binary_search(tuple).is_ok())
+                    {
+                        return Err(conflict_on_update());
+                    }
                 }
-                let old = match base_tuples.binary_search(tuple) {
-                    Ok(position) => base_values[position],
-                    Err(_) => base_validity.is_valid(usize::from(*tuple)),
-                };
-                let position = merged.partition_point(|(t, _)| t < tuple);
-                merged.insert(position, (*tuple, old));
-            }
-            own.tuples = merged.iter().map(|(tuple, _)| *tuple).collect();
-            own.values = Values::Validity(merged.into_iter().map(|(_, valid)| valid).collect());
-        }
-        let mut merged: Vec<(u16, bool)> = updates.base.tuples.iter().copied().zip(base_values).collect();
-        for (tuple, valid) in new_values {
-            match merged.binary_search_by_key(&tuple, |(t, _)| *t) {
-                Ok(position) => merged[position].1 = valid,
-                Err(position) => merged.insert(position, (tuple, valid)),
             }
         }
-        updates.base.tuples = merged.iter().map(|(tuple, _)| *tuple).collect();
-        updates.base.values = Values::Validity(merged.into_iter().map(|(_, valid)| valid).collect());
+
+        let prior = existing.map_or(0, |updates| updates.capacity);
+        let required = (existing.map_or(0, |u| u.base.count()) + new_values.len()).min(STANDARD_VECTOR_SIZE);
+        let capacity = prior.max(required.next_power_of_two().max(8));
+        let base_pin = match (&self.manager, existing) {
+            (_, Some(updates)) if prior == capacity => updates.base.pin()?,
+            (Some(manager), _) => Some(
+                self.pages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reserve(manager, update_info_size(self.type_size(), capacity))?,
+            ),
+            _ => None,
+        };
+        let own_node = own.and_then(|index| existing.map(|updates| &updates.chain[index].node));
+        let undo_pin = match (own_node, context.owner, &self.manager) {
+            (Some(node), _, _) => node.pin()?,
+            (_, Some(owner), Some(manager)) => Some(owner.reserve_update(manager, self.type_size())?),
+            _ => None,
+        };
+
+        let read = |node: &StoredNode| -> Result<Vec<(u16, T)>> {
+            let node = node.load(physical)?;
+            let values =
+                T::values(&node.values).ok_or_else(|| Error::internal("wrong type in update node"))?;
+            Ok(node.tuples.into_iter().zip(values.iter().copied()).collect())
+        };
+        let pack = |pairs: Vec<(u16, T)>| {
+            let (tuples, values) = pairs.into_iter().unzip();
+            UpdateNode { tuples, values: T::wrap(values) }
+        };
+        let base = existing
+            .map(|updates| read(&updates.base))
+            .transpose()?
+            .unwrap_or_default();
+        let undo = if tx.transaction_id == 0 {
+            None
+        } else {
+            // What the transaction saved first stays; the current value of the other tuples
+            // comes from the base node or the segment.
+            let saved = own_node.map(read).transpose()?.unwrap_or_default();
+            let mut current = base.iter().peekable();
+            let old = merge_sorted(saved, &new_values, |(tuple, _)| {
+                while current.next_if(|pair| pair.0 < tuple).is_some() {}
+                current
+                    .next_if(|pair| pair.0 == tuple)
+                    .map_or_else(|| original(tuple), |pair| pair.1)
+            });
+            Some(StoredNode::store(undo_pin, pack(old)))
+        };
+        let base = merge_sorted(new_values, &base, |(_, value)| value);
+        let base = StoredNode::store(base_pin, pack(base));
+        let mut chain = slot.take().map_or_else(Vec::new, |updates| updates.chain);
+        let mut created = None;
+        if let Some(node) = undo {
+            if let Some(index) = own {
+                chain[index].node = node;
+            } else {
+                let version = UpdateVersion::new(tx.transaction_id);
+                created = Some(Arc::clone(&version));
+                chain.insert(0, TransactionNode { version, node });
+            }
+        }
+        *slot = Some(VectorUpdates { capacity, base, chain });
         Ok(created)
     }
 
     /// Restores the values overwritten by the transaction owning `version` and removes
     /// its node (`RollbackUpdate`).
-    pub fn rollback_update(&self, vector_index: usize, version: &Arc<UpdateVersion>) {
+    pub fn rollback_update(&self, vector_index: usize, version: &Arc<UpdateVersion>) -> Result<()> {
         let mut vectors = self.write();
         let Some(Some(updates)) = vectors.get_mut(vector_index) else {
-            return;
+            return Ok(());
         };
         let Some(position) = updates
             .chain
             .iter()
             .position(|node| Arc::ptr_eq(&node.version, version))
         else {
-            return;
+            return Ok(());
         };
-        let removed = updates.chain.remove(position);
-        let base = &mut updates.base;
+        let removed = updates.chain[position].node.load(self.physical())?;
+        let pin = updates.base.pin()?;
+        let mut base = updates.base.load(self.physical())?;
         macro_rules! restore {
             ($old:expr, $current:expr) => {
-                for (tuple, value) in removed.node.tuples.iter().zip($old) {
+                for (tuple, value) in removed.tuples.iter().zip($old) {
                     if let Ok(index) = base.tuples.binary_search(tuple) {
                         $current[index] = *value;
                     }
                 }
             };
         }
-        match (&removed.node.values, &mut base.values) {
-            (Values::Validity(old), Values::Validity(current))
-            | (Values::Bool(old), Values::Bool(current)) => {
+        match (&removed.values, &mut base.values) {
+            (Values::Bool(old), Values::Bool(current)) => {
                 restore!(old, current);
             }
             (Values::I8(old), Values::I8(current)) => restore!(old, current),
@@ -890,8 +884,11 @@ impl UpdateSegment {
             (Values::F64(old), Values::F64(current)) => restore!(old, current),
             (Values::Interval(old), Values::Interval(current)) => restore!(old, current),
             (Values::Str(old), Values::Str(current)) => restore!(old, current),
-            _ => {}
+            _ => return Err(Error::internal("wrong type in rollback node")),
         }
+        updates.base = StoredNode::store(pin, base);
+        updates.chain.remove(position);
+        Ok(())
     }
 
     /// Unlinks the node of a transaction that no reader needs any more
@@ -912,10 +909,10 @@ impl UpdateSegment {
         vector_index: usize,
         version: &Arc<UpdateVersion>,
         row_group_start: u64,
-    ) -> Option<DataChunk> {
-        let tuples = self.updated_tuples(vector_index, version);
+    ) -> Result<Option<DataChunk>> {
+        let tuples = self.updated_tuples(vector_index, version)?;
         if tuples.is_empty() {
-            return None;
+            return Ok(None);
         }
         let ty = if self.physical() == PhysicalType::Bit {
             LogicalType::BOOLEAN
@@ -923,7 +920,7 @@ impl UpdateSegment {
             self.ty.clone()
         };
         let mut values = Vector::flat(ty, STANDARD_VECTOR_SIZE);
-        self.fetch_committed(vector_index, &mut values);
+        self.fetch_committed(vector_index, &mut values)?;
         let count = tuples.len();
         let sel = SelectionVector::new(tuples.iter().map(|&tuple| u32::from(tuple)).collect::<Vec<_>>());
         let values = values.slice(&sel).flattened(count);
@@ -932,22 +929,24 @@ impl UpdateSegment {
         for (slot, &tuple) in row_ids.values_mut::<i64>().iter_mut().zip(&tuples) {
             *slot = (start + u64::from(tuple)) as i64;
         }
-        Some(DataChunk::new(vec![values, row_ids], count))
+        Ok(Some(DataChunk::new(vec![values, row_ids], count)))
     }
 
     /// The tuples (within the vector) updated by the transaction owning `version`; the WAL
     /// logs their current values.
-    pub fn updated_tuples(&self, vector_index: usize, version: &Arc<UpdateVersion>) -> Vec<u16> {
+    pub fn updated_tuples(&self, vector_index: usize, version: &Arc<UpdateVersion>) -> Result<Vec<u16>> {
         let vectors = self.read();
         let Some(Some(updates)) = vectors.get(vector_index) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         updates
             .chain
             .iter()
             .find(|node| Arc::ptr_eq(&node.version, version))
-            .map(|node| node.node.tuples.clone())
-            .unwrap_or_default()
+            .map_or_else(
+                || Ok(Vec::new()),
+                |node| Ok(node.node.load(self.physical())?.tuples),
+            )
     }
 }
 
@@ -955,6 +954,24 @@ impl UpdateSegment {
 mod tests {
     use super::*;
     use crate::transaction::TRANSACTION_ID_START;
+
+    #[test]
+    fn sorted_values_merge_with_the_first_list_winning() {
+        let mut asked = Vec::new();
+        let merged = merge_sorted(
+            vec![(1, 'a'), (4, 'b'), (9, 'c')],
+            &[(0, 'x'), (4, 'y'), (5, 'z')],
+            |pair| {
+                asked.push(pair.0);
+                pair.1
+            },
+        );
+        assert_eq!(merged, [(0, 'x'), (1, 'a'), (4, 'b'), (5, 'z'), (9, 'c')]);
+        assert_eq!(asked, [0, 5]);
+        assert_eq!(merge_sorted(vec![(1, 'a')], &[], |pair| pair.1), [(1, 'a')]);
+        assert_eq!(merge_sorted(Vec::new(), &[(7, 'x')], |pair| pair.1), [(7, 'x')]);
+    }
+
     use roastedduck_types::Value;
 
     const T1: u64 = TRANSACTION_ID_START + 1;
@@ -968,7 +985,7 @@ mod tests {
 
     fn read(segment: &UpdateSegment, transaction: TransactionData, base: &[i32]) -> Vec<i32> {
         let mut result = ints(base);
-        segment.fetch_updates(transaction, 0, &mut result);
+        segment.fetch_updates(transaction, 0, &mut result).unwrap();
         result.values::<i32>()[..base.len()].to_vec()
     }
 
@@ -1001,7 +1018,7 @@ mod tests {
             read(&segment, TransactionData::new(T2 + 1, 7), &base),
             [1, 20, 3, 40]
         );
-        segment.rollback_update(0, &v2);
+        segment.rollback_update(0, &v2).unwrap();
         assert_eq!(
             read(&segment, TransactionData::new(T2 + 1, 7), &base),
             [1, 20, 3, 40]
@@ -1030,12 +1047,12 @@ mod tests {
         let version = segment.update(t1, &update, &[0], &base, 0).unwrap().unwrap();
         drop(update);
         let mut result = base.clone();
-        segment.fetch_updates(t1, 0, &mut result);
+        segment.fetch_updates(t1, 0, &mut result).unwrap();
         assert_eq!(result.get_value(0), Value::varchar("a long replacement string"));
-        segment.rollback_update(0, &version);
+        segment.rollback_update(0, &version).unwrap();
         let mut result = base.clone();
         drop(base);
-        segment.fetch_updates(t1, 0, &mut result);
+        segment.fetch_updates(t1, 0, &mut result).unwrap();
         assert_eq!(result.get_value(0), Value::varchar("a long original string"));
     }
 }

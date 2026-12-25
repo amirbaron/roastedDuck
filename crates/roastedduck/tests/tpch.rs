@@ -1,6 +1,6 @@
 //! The TPC-H extension: `dbgen` generates DuckDB's data, row for row.
 //!
-//! The fingerprints are DuckDB 1.5.6's `bit_xor(hash(rowid, *COLUMNS(*)))` of each table,
+//! The fingerprints are DuckDB 2.0.1's `bit_xor(hash(rowid, *COLUMNS(*)))` of each table,
 //! which covers every value and its row position.
 #![allow(clippy::unwrap_used)]
 
@@ -44,14 +44,14 @@ fn dbgen_matches_duckdb() {
         &mut con,
         "",
         &[
-            ("region", "5", "17193118495966993841"),
-            ("nation", "25", "2391927269044735039"),
-            ("supplier", "100", "6822349637792386231"),
-            ("customer", "1500", "4900622174294079424"),
-            ("part", "2000", "798918736189659585"),
-            ("partsupp", "8000", "12940039762105302986"),
-            ("orders", "15000", "15107791644896840936"),
-            ("lineitem", "60175", "5470441481022755637"),
+            ("region", "5", "6839646406680276875"),
+            ("nation", "25", "2695432270873647441"),
+            ("supplier", "100", "55646365525742615"),
+            ("customer", "1500", "11145079190855480461"),
+            ("part", "2000", "2777162678021800452"),
+            ("partsupp", "8000", "5401792040738438722"),
+            ("orders", "15000", "8072540900608871615"),
+            ("lineitem", "60175", "16206556262012141977"),
         ],
     );
 }
@@ -65,12 +65,12 @@ fn dbgen_generates_one_part_of_the_tables() {
         &mut con,
         "_part",
         &[
-            ("supplier", "100", "6080066733237027428"),
-            ("customer", "1500", "1717888789557382024"),
-            ("part", "2000", "1477969532075503141"),
-            ("partsupp", "8000", "8253277148567273377"),
-            ("orders", "15000", "6896046611359162624"),
-            ("lineitem", "60401", "6266490477032850154"),
+            ("supplier", "100", "12960955480521245293"),
+            ("customer", "1500", "3006640059148349169"),
+            ("part", "2000", "9535452729868231496"),
+            ("partsupp", "8000", "7608765814521868643"),
+            ("orders", "15000", "16602433838661056114"),
+            ("lineitem", "60401", "11978258456326640024"),
         ],
     );
 }

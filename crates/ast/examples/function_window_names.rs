@@ -23,8 +23,13 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
         )
         .collect()
 }
+/// The frozen wires are DuckDB 1.5.6's, which DuckDB 2.0.1 reproduces at storage version
+/// v1.5.0.
 fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(SerializationOptions {
+        compatibility: roastedduck_serde::StorageCompatibility::from_version_name("v1.5.0")?,
+        ..SerializationOptions::default()
+    });
     writer.begin();
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", value)?;
     writer.end();
@@ -45,6 +50,12 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
             version: "v1".into(),
             load_type: LoadType::Install,
             repo_is_alias: false,
+            alias: roastedduck_common::ByteString::new(),
+            repository_url: String::new(),
+            public_keys: Vec::new(),
+            on_conflict: roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+            missing_ok: false,
+            load_after_install: false,
         };
         match mode {
             "load-file" => load.filename = name,
@@ -57,31 +68,33 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
         return Ok((wire(&info)?, sql));
     }
     let expr = if mode.starts_with("window-") {
-        let mut window = WindowExpression {
-            function_name: "fn".into(),
-            schema: ByteString::new(),
-            catalog: ByteString::new(),
-            children: Vec::new(),
+        let qualified_name = match mode {
+            "window-name" => roastedduck_ast::QualifiedName::new(name),
+            "window-catalog" => {
+                roastedduck_ast::QualifiedName::from_parts(name, &roastedduck_ast::SchemaKey::default(), "fn")
+            }
+            "window-schema" => {
+                roastedduck_ast::QualifiedName::from_parts("", &roastedduck_ast::SchemaKey::new(&name), "fn")
+            }
+            _ => return Err(Error::invalid_input("unknown window mode")),
+        };
+        let window = WindowExpression {
+            qualified_name,
+            arguments: Vec::new(),
             partitions: Vec::new(),
             orders: Vec::new(),
             start: WindowBoundary::UnboundedPreceding,
             end: WindowBoundary::CurrentRowRange,
             start_expr: None,
             end_expr: None,
-            offset_expr: None,
-            default_expr: None,
+            has_ignore_nulls: false,
             ignore_nulls: false,
             filter_expr: None,
             exclude_clause: WindowExcludeMode::NoOther,
             distinct: false,
             arg_orders: Vec::new(),
+            is_legacy_function_call: false,
         };
-        match mode {
-            "window-name" => window.function_name = name,
-            "window-catalog" => window.catalog = name,
-            "window-schema" => window.schema = name,
-            _ => return Err(Error::invalid_input("unknown window mode")),
-        }
         ParsedExpression::new(
             ExpressionType::WindowAggregate,
             ParsedExpressionKind::Window(Box::new(window)),
@@ -95,24 +108,39 @@ fn outcome(mode: &str, name: ByteString) -> Result<(Vec<u8>, ByteString)> {
             }),
         )
     } else {
+        let arguments = vec![roastedduck_ast::FunctionArgument::new(
+            ParsedExpression::constant(Value::integer(1)),
+        )];
         let mut function = FunctionExpression {
-            function_name: "fn".into(),
-            schema: ByteString::new(),
-            catalog: ByteString::new(),
-            children: vec![ParsedExpression::constant(Value::integer(1))],
+            qualified_name: roastedduck_ast::QualifiedName::new("fn"),
+            arguments,
             filter: None,
             order_bys: OrderModifier { orders: Vec::new() },
             distinct: false,
             is_operator: false,
             export_state: false,
+            is_legacy_function_call: false,
         };
         match mode {
-            "function-name" => function.function_name = name,
-            "function-catalog" => function.catalog = name,
-            "function-schema" => function.schema = name,
+            "function-name" => function.qualified_name = roastedduck_ast::QualifiedName::new(name),
+            "function-catalog" => {
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                    name,
+                    &roastedduck_ast::SchemaKey::default(),
+                    "fn",
+                );
+            }
+            "function-schema" => {
+                function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
+                    "",
+                    &roastedduck_ast::SchemaKey::new(&name),
+                    "fn",
+                );
+            }
             "postfix" => {
-                function.function_name = name;
-                function.function_name.push_bytes("__postfix__postfix");
+                let mut name = name;
+                name.push_bytes("__postfix__postfix");
+                function.qualified_name = roastedduck_ast::QualifiedName::new(name);
                 function.is_operator = true;
             }
             _ => return Err(Error::invalid_input("unknown function mode")),

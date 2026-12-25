@@ -6,7 +6,7 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{BindInput, FunctionData, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionErrors, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::kernels::try_binary;
 use roastedduck_types::{
     DataChunk, Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Time, TimeTz, Timestamp,
@@ -160,8 +160,12 @@ fn decimal_properties(ty: &LogicalType) -> Result<(u8, u8)> {
     if ty.id() == LogicalTypeId::SqlNull {
         return Ok((0, 0));
     }
-    ty.numeric_decimal_properties()
-        .ok_or_else(|| Error::internal(format!("Could not convert type {ty} to a decimal.")))
+    // 2.0.1's `DecimalArithmeticResultType` / `DecimalMultiplyResultType`.
+    ty.numeric_decimal_properties().ok_or_else(|| {
+        Error::binder(format!(
+            "Could not convert type {ty} to a decimal for the arithmetic operator - add an explicit cast"
+        ))
+    })
 }
 
 /// DuckDB's `BindDecimalArithmetic`: the result width and scale of `+`, `-` and `%`.
@@ -183,11 +187,10 @@ fn bind_decimal_arithmetic(
     }
     let mut required_width = (max_scale + max_width_over_scale).max(max_width);
     if !is_modulo {
+        // For addition and subtraction one more digit holds the carry. 2.0.1
+        // (`DecimalArithmeticResultType`) no longer caps the result at 18 digits when the
+        // inputs fit in 64 bits: DECIMAL(18,3) + DECIMAL(2,1) is DECIMAL(19,3).
         required_width += 1;
-        if required_width > 18 && max_width <= 18 {
-            check_overflow = true;
-            required_width = 18;
-        }
     }
     if required_width > LogicalType::MAX_DECIMAL_WIDTH {
         check_overflow = true;
@@ -213,29 +216,72 @@ enum DecimalOp {
     Subtract,
 }
 
+/// Reuse the selected physical width and overflow check when reading a bound
+/// call. Recomputing the result from already widened inputs adds a carry twice.
+fn configure_decimal_arithmetic(function: &mut ScalarFunction, op: Arith, check_overflow: bool) {
+    macro_rules! kernel {
+        ($T:ty) => {
+            match (op, check_overflow) {
+                (Arith::Add, true) => binary_kernel::<$T>(decimal_add_checked::<$T>),
+                (Arith::Add, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_add(r))),
+                (Arith::Subtract, true) => binary_kernel::<$T>(decimal_subtract_checked::<$T>),
+                (Arith::Subtract, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_sub(r))),
+                (Arith::Multiply, true) => binary_kernel::<$T>(decimal_multiply_checked::<$T>),
+                (Arith::Multiply, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_mul(r))),
+            }
+        };
+    }
+    let kernel = match function.return_type.physical_type() {
+        PhysicalType::Int16 => kernel!(i16),
+        PhysicalType::Int32 => kernel!(i32),
+        PhysicalType::Int64 => kernel!(i64),
+        _ => kernel!(i128),
+    };
+    set_kernel(function, kernel);
+    if !check_overflow {
+        function.errors = FunctionErrors::CannotError;
+    }
+}
+
+fn deserialize_decimal_arithmetic(
+    d: &mut dyn roastedduck_serde::Deserializer,
+    function: &mut ScalarFunction,
+    _: &dyn std::any::Any,
+) -> Result<Option<Arc<dyn FunctionData>>> {
+    let check_overflow = d.read_property(100, "check_overflow")?;
+    let target: LogicalType = d.read_property(101, "return_type")?;
+    let arguments: Vec<LogicalType> = d.read_property(102, "arguments")?;
+    if target != function.return_type
+        || target.id() != LogicalTypeId::Decimal
+        || arguments.len() != 2
+        || arguments
+            .iter()
+            .any(|arg| arg.physical_type() != target.physical_type())
+    {
+        return Err(Error::serialization("Inconsistent decimal arithmetic types"));
+    }
+    let operation = match function.name.as_bytes() {
+        b"+" => Arith::Add,
+        b"-" => Arith::Subtract,
+        b"*" => Arith::Multiply,
+        _ => return Err(Error::serialization("Unknown decimal arithmetic operation")),
+    };
+    function.arguments = arguments;
+    configure_decimal_arithmetic(function, operation, check_overflow);
+    Ok(Some(Arc::new(DecimalArithmetic { check_overflow })))
+}
+
 /// DuckDB's `BindDecimalAddSubtract`.
 fn bind_decimal_add_subtract(
     op: DecimalOp,
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
     move |function, input| {
         let data = bind_decimal_arithmetic(function, input, false)?;
-        macro_rules! kernel {
-            ($T:ty) => {
-                match (op, data.check_overflow) {
-                    (DecimalOp::Add, true) => binary_kernel::<$T>(decimal_add_checked::<$T>),
-                    (DecimalOp::Add, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_add(r))),
-                    (DecimalOp::Subtract, true) => binary_kernel::<$T>(decimal_subtract_checked::<$T>),
-                    (DecimalOp::Subtract, false) => binary_kernel::<$T>(|l, r| Ok(l.wrapping_sub(r))),
-                }
-            };
-        }
-        let kernel = match function.return_type.physical_type() {
-            PhysicalType::Int16 => kernel!(i16),
-            PhysicalType::Int32 => kernel!(i32),
-            PhysicalType::Int64 => kernel!(i64),
-            _ => kernel!(i128),
+        let operation = match op {
+            DecimalOp::Add => Arith::Add,
+            DecimalOp::Subtract => Arith::Subtract,
         };
-        set_kernel(function, kernel);
+        configure_decimal_arithmetic(function, operation, data.check_overflow);
         Ok(Some(Arc::new(data)))
     }
 }
@@ -251,8 +297,8 @@ fn bind_decimal_multiply(
         if ty.id() == LogicalTypeId::Unknown {
             continue;
         }
-        let (width, scale) = decimal_properties(ty)
-            .map_err(|_| Error::internal(format!("Could not convert type {ty} to a decimal?")))?;
+        // 2.0.1 `DecimalMultiplyResultType` raises the arithmetic operator's Binder Error.
+        let (width, scale) = decimal_properties(ty)?;
         max_width = max_width.max(width);
         result_width = result_width.saturating_add(width);
         result_scale = result_scale.saturating_add(scale);
@@ -281,23 +327,8 @@ fn bind_decimal_multiply(
             LogicalType::decimal(result_width, scale)
         };
     }
-    macro_rules! kernel {
-        ($T:ty) => {
-            if check_overflow {
-                binary_kernel::<$T>(decimal_multiply_checked::<$T>)
-            } else {
-                binary_kernel::<$T>(|l, r| Ok(l.wrapping_mul(r)))
-            }
-        };
-    }
-    let kernel = match result_type.physical_type() {
-        PhysicalType::Int16 => kernel!(i16),
-        PhysicalType::Int32 => kernel!(i32),
-        PhysicalType::Int64 => kernel!(i64),
-        _ => kernel!(i128),
-    };
     function.return_type = result_type;
-    set_kernel(function, kernel);
+    configure_decimal_arithmetic(function, Arith::Multiply, check_overflow);
     Ok(Some(Arc::new(DecimalArithmetic { check_overflow })))
 }
 
@@ -318,6 +349,7 @@ fn unary_plus(ty: &LogicalType) -> ScalarFunction {
             Ok(None)
         });
     }
+    function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
     function
 }
 
@@ -373,9 +405,36 @@ fn unary_minus(ty: &LogicalType) -> ScalarFunction {
         );
     }
     let kernel = negate_kernel(ty.physical_type());
-    function("-", vec![ty.clone()], ty.clone(), move |args, result| {
+    let mut negate = function("-", vec![ty.clone()], ty.clone(), move |args, result| {
         kernel(args, result)
-    })
+    });
+    // Resolve types before casting arguments. A folded minimum can be
+    // widened, but the type of a column cannot depend on a row's value.
+    let promotion = match ty.id() {
+        LogicalTypeId::TinyInt => Some((i128::from(i8::MIN), LogicalType::SMALLINT)),
+        LogicalTypeId::SmallInt => Some((i128::from(i16::MIN), LogicalType::INTEGER)),
+        LogicalTypeId::Integer => Some((i128::from(i32::MIN), LogicalType::BIGINT)),
+        LogicalTypeId::BigInt => Some((i128::from(i64::MIN), LogicalType::HUGEINT)),
+        _ => None,
+    };
+    if let Some((minimum, wider)) = promotion {
+        negate = negate
+            .with_bind(move |function, input| {
+                if input.constants[0]
+                    .as_ref()
+                    .and_then(roastedduck_types::Value::as_i128)
+                    == Some(minimum)
+                {
+                    function.arguments[0] = wider.clone();
+                    function.return_type = wider.clone();
+                    set_kernel(function, negate_kernel(wider.physical_type()));
+                }
+                Ok(None)
+            })
+            .resolving_types();
+    }
+    negate.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonIncreasing);
+    negate.fallible()
 }
 
 fn unbound() -> Error {
@@ -413,9 +472,11 @@ fn numeric_binary(op: Arith, ty: &LogicalType) -> ScalarFunction {
             Arith::Subtract => Box::new(bind_decimal_add_subtract(DecimalOp::Subtract)),
             Arith::Multiply => Box::new(bind_decimal_multiply),
         };
-        let mut function =
-            function(name, args, ty.clone(), |_, _| Err(unbound())).with_bind(move |f, i| bind(f, i));
+        let mut function = function(name, args, ty.clone(), |_, _| Err(unbound()))
+            .with_bind(move |f, i| bind(f, i))
+            .resolving_types();
         function.serialize = Some(Arc::new(serialize_decimal_arithmetic));
+        function.deserialize = Some(deserialize_decimal_arithmetic);
         return function;
     }
     let kernel: Kernel = match ty.physical_type() {
@@ -500,6 +561,19 @@ pub fn add_functions() -> ScalarFunctionSet {
         T::TIME,
         |i: Interval, t: Time| Ok(temporal::time_add_interval(t, i).0),
     ));
+    // 2.0.1: TIMESTAMP_S and TIMESTAMP_MS add as TIMESTAMPs (`AddOperator<timestamp_sec_t,
+    // interval_t, timestamp_t>`), rather than through TIMESTAMP_NS.
+    for (ty, precision) in [
+        (T::TIMESTAMP_S, roastedduck_types::timestamp::SEC_PRECISION),
+        (T::TIMESTAMP_MS, roastedduck_types::timestamp::MS_PRECISION),
+    ] {
+        set.add(typed("+", ty.clone(), T::INTERVAL, T::TIMESTAMP, move |t: i64, i: Interval| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i)
+        }));
+        set.add(typed("+", T::INTERVAL, ty, T::TIMESTAMP, move |i: Interval, t: i64| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i)
+        }));
+    }
     set.add(typed(
         "+",
         T::TIMESTAMP,
@@ -513,6 +587,21 @@ pub fn add_functions() -> ScalarFunctionSet {
         T::TIMESTAMP,
         T::TIMESTAMP,
         |i: Interval, t: Timestamp| temporal::timestamp_add_interval(t, i),
+    ));
+    // 2.0.1: TIMESTAMP_NS keeps its nanoseconds.
+    set.add(typed(
+        "+",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        temporal::timestamp_ns_add_interval,
+    ));
+    set.add(typed(
+        "+",
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        T::TIMESTAMP_NS,
+        |i: Interval, t: i64| temporal::timestamp_ns_add_interval(t, i),
     ));
     set.add(typed(
         "+",
@@ -568,6 +657,13 @@ pub fn add_functions() -> ScalarFunctionSet {
         set.add(function);
     }
     set.add(bignum_binary("+", false));
+    // Every binary `+` can throw (`AddFunction::GetFunction` calls `SetFallible`); the
+    // unary `+` (`NopFunction`) and list concatenation cannot.
+    for function in &mut set.functions {
+        if function.arguments.len() == 2 && function.varargs.is_none() {
+            function.set_fallible();
+        }
+    }
     set
 }
 
@@ -649,7 +745,7 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::DATE,
         T::INTERVAL,
         T::TIMESTAMP,
-        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, temporal::interval_invert(i)),
+        |d: Date, i: Interval| temporal::date_add_interval_timestamp(d, i.try_invert()?),
     ));
     set.add(typed(
         "-",
@@ -657,16 +753,35 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         T::TIME,
         |t: Time, mut i: Interval| {
-            i.micros = i.micros.wrapping_neg();
+            i.micros = i
+                .micros
+                .checked_neg()
+                .ok_or_else(|| Error::out_of_range("Interval micros value out of range"))?;
             Ok(temporal::time_add_interval(t, i).0)
         },
     ));
+    // 2.0.1 `Interval::Invert` refuses an interval whose negation overflows.
     set.add(typed(
         "-",
         T::TIMESTAMP,
         T::INTERVAL,
         T::TIMESTAMP,
-        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, temporal::interval_invert(i)),
+        |t: Timestamp, i: Interval| temporal::timestamp_add_interval(t, i.try_invert()?),
+    ));
+    for (ty, precision) in [
+        (T::TIMESTAMP_S, roastedduck_types::timestamp::SEC_PRECISION),
+        (T::TIMESTAMP_MS, roastedduck_types::timestamp::MS_PRECISION),
+    ] {
+        set.add(typed("-", ty, T::INTERVAL, T::TIMESTAMP, move |t: i64, i: Interval| {
+            temporal::timestamp_add_interval(temporal::timestamp_from_precision(t, precision)?, i.try_invert()?)
+        }));
+    }
+    set.add(typed(
+        "-",
+        T::TIMESTAMP_NS,
+        T::INTERVAL,
+        T::TIMESTAMP_NS,
+        |t: i64, i: Interval| temporal::timestamp_ns_add_interval(t, i.try_invert()?),
     ));
     set.add(typed(
         "-",
@@ -674,7 +789,10 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         T::TIME_TZ,
         |t: TimeTz, mut i: Interval| {
-            i.micros = i.micros.wrapping_neg();
+            i.micros = i
+                .micros
+                .checked_neg()
+                .ok_or_else(|| Error::out_of_range("Interval micros value out of range"))?;
             Ok(TimeTz::new(
                 temporal::time_add_interval(t.time(), i).0,
                 t.offset(),
@@ -682,6 +800,19 @@ pub fn subtract_functions() -> ScalarFunctionSet {
         },
     ));
     set.add(unary_minus(&T::INTERVAL));
+    // `SubtractFunction::GetFunction` marks every overload fallible but the BIGNUM ones
+    // and the negation of a DECIMAL.
+    for function in &mut set.functions {
+        let decimal_negate =
+            function.arguments.len() == 1 && function.arguments[0].id() == LogicalTypeId::Decimal;
+        let bignum = function
+            .arguments
+            .iter()
+            .any(|ty| ty.id() == LogicalTypeId::Bignum);
+        if !decimal_negate && !bignum {
+            function.set_fallible();
+        }
+    }
     set
 }
 
@@ -720,7 +851,7 @@ pub fn multiply_functions() -> ScalarFunctionSet {
         T::INTERVAL,
         temporal::interval_multiply_bigint,
     ));
-    set
+    set.fallible()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -756,18 +887,39 @@ macro_rules! integer_divide {
 integer_divide!(signed: i8, i16, i32, i64, i128);
 integer_divide!(unsigned: u8, u16, u32, u64, u128);
 
-/// `left / right` or `left % right` of integers: division by zero is NULL, `MIN / -1`
-/// overflows (DuckDB's `BinaryNumericDivideWrapper`; unsigned types use
-/// `BinaryZeroIsNullWrapper`).
-fn integer_division<T: IntegerDivide>(remainder: bool) -> Kernel {
+/// `left / right` or `left % right` of integers (DuckDB 2.0.1's
+/// `BinaryNumericDivideWrapper`; unsigned types use `BinaryZeroCheckWrapper`): a division
+/// by zero raises, or is NULL with `null_on_zero`; `MIN / -1` overflows and `MIN % -1` is 0.
+fn integer_division<T: IntegerDivide>(remainder: bool, null_on_zero: bool) -> Kernel {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
+        if let Some(divisor) = constant_divisor::<T>(args.column(1)) {
+            return if remainder {
+                binary::<T, T, T>(args, result, |left, _, out| {
+                    *out = left.rem(divisor);
+                    Ok(true)
+                })
+            } else {
+                binary::<T, T, T>(args, result, |left, _, out| {
+                    *out = left.div(divisor);
+                    Ok(true)
+                })
+            };
+        }
         binary::<T, T, T>(args, result, |left, right, out| {
             if Some(left) == T::SIGNED_MIN && Some(right) == T::minus_one() {
+                if remainder {
+                    // The remainder of MIN / -1 is 0: only the division itself overflows.
+                    *out = T::ZERO;
+                    return Ok(true);
+                }
                 return Err(Error::out_of_range(format!(
                     "Overflow in division of {left} / {right}"
                 )));
             }
             if right == T::ZERO {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
                 return Ok(false);
             }
             *out = if remainder {
@@ -778,6 +930,15 @@ fn integer_division<T: IntegerDivide>(remainder: bool) -> Kernel {
             Ok(true)
         })
     })
+}
+
+/// The one divisor of a vector if dividing by it cannot fail: it is neither 0 nor -1.
+fn constant_divisor<T: IntegerDivide>(divisors: &Vector) -> Option<T> {
+    if !divisors.is_constant() || divisors.is_null(0) {
+        return None;
+    }
+    let divisor = *divisors.values::<T>().first()?;
+    (divisor != T::ZERO && Some(divisor) != T::minus_one()).then_some(divisor)
 }
 
 /// `/` or `%` of floating point values; with `ieee` division by zero follows IEEE 754,
@@ -795,47 +956,76 @@ where
     }
 }
 
-/// DuckDB's `BindBinaryFloatingPoint`: without `ieee_floating_point_ops`, division and
-/// modulo by zero give NULL.
+/// A boolean setting of the calling connection (true when there is none).
+fn bool_setting(input: &BindInput<'_>, name: &str) -> Result<bool> {
+    Ok(match input.client.settings() {
+        Some(settings) => settings.current_setting(name)?.as_bool().unwrap_or(true),
+        None => true,
+    })
+}
+
+/// `!error_on_division_by_zero`: whether a division by zero gives NULL instead of raising
+/// (DuckDB 2.0.1's `ErrorOnDivisionByZeroSetting`, deprecated, default true).
+fn null_on_zero(input: &BindInput<'_>) -> Result<bool> {
+    Ok(!bool_setting(input, "error_on_division_by_zero")?)
+}
+
+/// DuckDB 2.0.1's `BindBinaryFloatingPoint`: with `ieee_floating_point_ops` (default) the
+/// IEEE 754 result; otherwise a zero divisor raises, or gives NULL with
+/// `error_on_division_by_zero=false`.
 fn bind_float_division(
     remainder: bool,
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
     move |function, input| {
-        let ieee = match input.client.settings() {
-            Some(settings) => settings
-                .current_setting("ieee_floating_point_ops")?
-                .as_bool()
-                .unwrap_or(true),
-            None => true,
-        };
+        let ieee = bool_setting(input, "ieee_floating_point_ops")?;
+        let null_on_zero = null_on_zero(input)?;
         if !ieee {
             let kernel = match function.return_type.physical_type() {
-                PhysicalType::Float => zero_is_null_float::<f32>(remainder),
-                _ => zero_is_null_float::<f64>(remainder),
+                PhysicalType::Float => zero_check_float::<f32>(remainder, null_on_zero),
+                _ => zero_check_float::<f64>(remainder, null_on_zero),
             };
             set_kernel(function, kernel);
+        }
+        if !remainder && (ieee || null_on_zero) {
+            // A division by zero yields inf, NaN or NULL instead of raising an error.
+            function.errors = FunctionErrors::CannotError;
         }
         Ok(None)
     }
 }
 
-fn division_kernel(physical: PhysicalType, remainder: bool) -> Kernel {
-    match physical {
-        PhysicalType::Float => float_division::<f32>(remainder),
-        PhysicalType::Double => float_division::<f64>(remainder),
-        physical => with_int!(physical, T => integer_division::<T>(remainder)),
+/// DuckDB 2.0.1's `BindDivisionByZero`: the zero-checking kernel of the return type.
+fn bind_division_by_zero(
+    remainder: bool,
+) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> + Send + Sync {
+    move |function, input| {
+        let kernel = division_kernel(function.return_type.physical_type(), remainder, null_on_zero(input)?);
+        set_kernel(function, kernel);
+        Ok(None)
     }
 }
 
-/// Integer division by zero is NULL even for floats in `//` (DuckDB's
-/// `GetBinaryFunctionIgnoreZero`).
-fn zero_is_null_float<T>(remainder: bool) -> Kernel
+/// `GetBinaryFunctionZeroCheck` of a physical type.
+fn division_kernel(physical: PhysicalType, remainder: bool, null_on_zero: bool) -> Kernel {
+    match physical {
+        PhysicalType::Float => zero_check_float::<f32>(remainder, null_on_zero),
+        PhysicalType::Double => zero_check_float::<f64>(remainder, null_on_zero),
+        physical => with_int!(physical, T => integer_division::<T>(remainder, null_on_zero)),
+    }
+}
+
+/// `BinaryZeroCheckWrapper` of floating point values: a zero divisor raises, or is NULL
+/// with `null_on_zero`.
+fn zero_check_float<T>(remainder: bool, null_on_zero: bool) -> Kernel
 where
     T: NativeType + PartialEq + Default + std::ops::Div<Output = T> + std::ops::Rem<Output = T>,
 {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
         binary::<T, T, T>(args, result, |left, right, out| {
             if right == T::default() {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
                 return Ok(false);
             }
             *out = if remainder { left % right } else { left / right };
@@ -849,7 +1039,10 @@ pub fn divide_functions() -> ScalarFunctionSet {
     use LogicalType as T;
     let mut set = ScalarFunctionSet::new("/");
     for ty in [T::FLOAT, T::DOUBLE] {
-        let kernel = division_kernel(ty.physical_type(), false);
+        let kernel = match ty.physical_type() {
+            PhysicalType::Float => float_division::<f32>(false),
+            _ => float_division::<f64>(false),
+        };
         set.add(
             function("/", vec![ty.clone(), ty.clone()], ty, move |args, result| {
                 kernel(args, result)
@@ -857,42 +1050,48 @@ pub fn divide_functions() -> ScalarFunctionSet {
             .with_bind(bind_float_division(false)),
         );
     }
-    set.add(function(
-        "/",
-        vec![T::INTERVAL, T::DOUBLE],
-        T::INTERVAL,
-        |args, result| {
+    // `BindIntervalDivide`: a zero divisor raises, or is NULL with
+    // `error_on_division_by_zero=false`.
+    let interval_division = |null_on_zero: bool| -> Kernel {
+        Arc::new(move |args: &DataChunk, result: &mut Vector| {
             binary::<Interval, f64, Interval>(args, result, |interval, divisor, out| {
                 if divisor == 0.0 {
+                    if !null_on_zero {
+                        return Err(roastedduck_function::division_by_zero());
+                    }
                     return Ok(false);
                 }
                 *out = temporal::interval_multiply_double(interval, 1.0 / divisor)
                     .ok_or_else(|| Error::out_of_range("Overflow in INTERVAL division"))?;
                 Ok(true)
             })
-        },
-    ));
-    set
+        })
+    };
+    set.add(
+        function("/", vec![T::INTERVAL, T::DOUBLE], T::INTERVAL, |_, _| Err(unbound())).with_bind(
+            move |function, input| {
+                set_kernel(function, interval_division(null_on_zero(input)?));
+                Ok(None)
+            },
+        ),
+    );
+    set.fallible()
 }
 
 /// The `//` set (DuckDB's `OperatorIntegerDivideFun`).
 pub fn integer_divide_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("//");
     for ty in numeric_types() {
-        let kernel = match ty.id() {
-            LogicalTypeId::Decimal => continue,
-            LogicalTypeId::Float => zero_is_null_float::<f32>(false),
-            LogicalTypeId::Double => zero_is_null_float::<f64>(false),
-            _ => division_kernel(ty.physical_type(), false),
-        };
-        set.add(function(
-            "//",
-            vec![ty.clone(), ty.clone()],
-            ty,
-            move |args, result| kernel(args, result),
-        ));
+        if ty.id() == LogicalTypeId::Decimal {
+            continue;
+        }
+        // `BindDivisionByZero<DivideOperator>`.
+        set.add(
+            function("//", vec![ty.clone(), ty.clone()], ty, |_, _| Err(unbound()))
+                .with_bind(bind_division_by_zero(false)),
+        );
     }
-    set
+    set.fallible()
 }
 
 /// DuckDB's `BindDecimalModulo`: DECIMAL modulo, through DOUBLE when it could overflow.
@@ -902,14 +1101,82 @@ fn bind_decimal_modulo(
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     let data = bind_decimal_arithmetic(function, input, true)?;
     if data.check_overflow {
+        // Through DOUBLE when the DECIMAL may not fit the maximum width.
         function.arguments.fill(LogicalType::DOUBLE);
         function.return_type = LogicalType::DOUBLE;
-        set_kernel(function, zero_is_null_float::<f64>(true));
-    } else {
-        let kernel = division_kernel(function.return_type.physical_type(), true);
-        set_kernel(function, kernel);
     }
+    // `DecimalModuloResolveTypes`: the zero-checking kernel of the result type.
+    let kernel = division_kernel(function.return_type.physical_type(), true, null_on_zero(input)?);
+    set_kernel(function, kernel);
     Ok(Some(Arc::new(data)))
+}
+
+/// DuckDB 2.0.1's `FlooredModuloOperator`: the remainder with the sign of the divisor
+/// (`fmod` returns a zero remainder as a positive zero).
+fn floored_modulo<T>(left: T, right: T) -> T
+where
+    T: NativeType + PartialOrd + Default + std::ops::Rem<Output = T> + std::ops::Add<Output = T>,
+{
+    let result = left % right;
+    let zero = T::default();
+    if result == zero {
+        return zero;
+    }
+    if (result < zero) != (right < zero) {
+        return result + right;
+    }
+    result
+}
+
+/// `fmod`'s kernel; `zero_check` is `Some(null_on_zero)` without IEEE semantics
+/// (`GetBinaryFunctionZeroCheck`).
+fn fmod_kernel<T>(zero_check: Option<bool>) -> Kernel
+where
+    T: NativeType + PartialOrd + Default + std::ops::Rem<Output = T> + std::ops::Add<Output = T>,
+{
+    Arc::new(move |args: &DataChunk, result: &mut Vector| {
+        binary::<T, T, T>(args, result, |left, right, out| {
+            if let Some(null_on_zero) = zero_check
+                && right == T::default()
+            {
+                if !null_on_zero {
+                    return Err(roastedduck_function::division_by_zero());
+                }
+                return Ok(false);
+            }
+            *out = floored_modulo(left, right);
+            Ok(true)
+        })
+    })
+}
+
+/// `fmod(x, y)` (DuckDB 2.0.1's `FmodFun`, a macro before): the floored modulo of FLOAT
+/// or DOUBLE values, bound like `%` (`BindBinaryFloatingPoint`: without
+/// `ieee_floating_point_ops` a zero divisor gives NULL).
+pub fn fmod_functions() -> ScalarFunctionSet {
+    let mut set = ScalarFunctionSet::new("fmod");
+    for ty in [LogicalType::FLOAT, LogicalType::DOUBLE] {
+        let kernel = match ty.physical_type() {
+            PhysicalType::Float => fmod_kernel::<f32>(None),
+            _ => fmod_kernel::<f64>(None),
+        };
+        set.add(
+            function("fmod", vec![ty.clone(), ty.clone()], ty, move |args, result| kernel(args, result)).with_bind(
+                |function, input| {
+                    if !bool_setting(input, "ieee_floating_point_ops")? {
+                        let zero_check = Some(null_on_zero(input)?);
+                        let kernel = match function.return_type.physical_type() {
+                            PhysicalType::Float => fmod_kernel::<f32>(zero_check),
+                            _ => fmod_kernel::<f64>(zero_check),
+                        };
+                        set_kernel(function, kernel);
+                    }
+                    Ok(None)
+                },
+            ),
+        );
+    }
+    set.fallible()
 }
 
 /// The `%` set (DuckDB's `OperatorModuloFun`).
@@ -918,19 +1185,27 @@ pub fn modulo_functions() -> ScalarFunctionSet {
     for ty in numeric_types() {
         let args = vec![ty.clone(), ty.clone()];
         if ty.id() == LogicalTypeId::Decimal {
-            set.add(function("%", args, ty, |_, _| Err(unbound())).with_bind(bind_decimal_modulo));
+            set.add(
+                function("%", args, ty, |_, _| Err(unbound()))
+                    .with_bind(bind_decimal_modulo)
+                    .resolving_types(),
+            );
             continue;
         }
         let float = matches!(ty.id(), LogicalTypeId::Float | LogicalTypeId::Double);
-        let kernel = division_kernel(ty.physical_type(), true);
-        let modulo = function("%", args, ty, move |args, result| kernel(args, result));
-        set.add(if float {
-            modulo.with_bind(bind_float_division(true))
+        if float {
+            let kernel = match ty.physical_type() {
+                PhysicalType::Float => float_division::<f32>(true),
+                _ => float_division::<f64>(true),
+            };
+            let modulo = function("%", args, ty, move |args, result| kernel(args, result));
+            set.add(modulo.with_bind(bind_float_division(true)));
         } else {
-            modulo
-        });
+            // `BindDivisionByZero<ModuloOperator>`.
+            set.add(function("%", args, ty, |_, _| Err(unbound())).with_bind(bind_division_by_zero(true)));
+        }
     }
-    set
+    set.fallible()
 }
 
 #[cfg(test)]
@@ -967,8 +1242,8 @@ mod tests {
     }
 
     #[test]
-    fn division_by_zero_is_null() {
-        let kernel = division_kernel(PhysicalType::Int32, false);
+    fn division_by_zero_is_null_without_error_on_division_by_zero() {
+        let kernel = division_kernel(PhysicalType::Int32, false, true);
         let args = DataChunk::new(
             vec![
                 Vector::constant(&Value::integer(7)).unwrap(),

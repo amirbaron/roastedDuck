@@ -2,10 +2,10 @@
 
 use std::alloc::Layout;
 use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_crypto::ENCRYPTED_BUFFER_HEADER_SIZE;
@@ -42,6 +42,31 @@ pub struct BufferManagerConfig {
 }
 
 /// The default memory limit: 80% of process-available memory (`DBConfig::SetDefaultMaxMemory`).
+/// The memory available to the process (`DBConfig::GetSystemAvailableMemory`), 8 GiB
+/// when unknown.
+pub fn system_available_memory() -> u64 {
+    os::available_memory().unwrap_or(8 << 30)
+}
+
+/// `ParseMemoryLimitOrPercentage`: a byte size, or a percentage of `base` (computed only
+/// for a percentage).
+pub fn parse_memory_limit_or_percentage(input: &str, base: impl FnOnce() -> u64) -> roastedduck_common::Result<u64> {
+    let Some(number) = input.strip_suffix('%') else {
+        return crate::parse_memory_limit(input);
+    };
+    // `TryDoubleCast` (strict): leading and trailing spaces are allowed.
+    let percentage = number.trim().parse::<f64>().ok().filter(|value| !number.trim().is_empty() && value.is_finite());
+    let Some(percentage) = percentage.filter(|percentage| (0.0..=100.0).contains(percentage)) else {
+        return Err(roastedduck_common::Error::invalid_input(format!(
+            "Unable to parse valid percentage (input: {input})"
+        )));
+    };
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "LossyNumericCast")]
+    let result = percentage * base() as f64 / 100.0;
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "LossyNumericCast")]
+    Ok(if result >= u64::MAX as f64 { u64::MAX } else { result as u64 })
+}
+
 pub fn default_memory_limit() -> u64 {
     // DuckDB falls back to 8 GiB when the physical memory is unknown.
     os::available_memory().map_or(8 << 30, |memory| (u128::from(memory) * 8 / 10) as u64)
@@ -62,8 +87,14 @@ const IN_MEMORY_WARNING: &str = "\nDatabase is launched in in-memory mode and no
                                  \n\nLaunch the database with a persistent storage back-end\
                                  \nOr set SET temp_directory='/path/to/tmp.tmp'";
 
+/// Whether temporary files may be created, as the database's file system decides.
+pub type TemporaryFileAccess = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 /// The temporary directory: configured lazily and created on first use.
 struct TemporaryDirectory {
+    /// Checked before the directory or a file in it is created; everything is allowed
+    /// without it.
+    access: Arc<OnceLock<TemporaryFileAccess>>,
     path: RwLock<PathBuf>,
     size_on_disk: Arc<AtomicU64>,
     handle: Mutex<Option<Arc<TemporaryDirectoryHandle>>>,
@@ -80,7 +111,16 @@ pub(crate) struct ManagerShared {
     /// its object cache (`EncryptionKeyManager`): the keys of encrypted database files
     /// and of encrypted temporary files.
     encryption: Arc<TemporaryFileEncryption>,
+    /// `initial_column_segment_size` of the database instance: the bytes of the first
+    /// transient segment of a column (`ColumnData::AppendTransientSegment`).
+    initial_column_segment_size: AtomicU64,
+    /// `enable_fsst_vectors` of the database instance: scans of FSST segments produce
+    /// FSST vectors, decoded into buffers of the string block limit.
+    enable_fsst_vectors: AtomicBool,
 }
+
+/// The default `initial_column_segment_size`.
+pub const DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE: u64 = 2048;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -182,9 +222,11 @@ impl ManagerShared {
         if let Some(handle) = &*handle {
             return Ok(Arc::clone(handle));
         }
+        self.verify_temporary_file_access()?;
         let max_swap = *lock(&self.temporary_directory.max_swap_space);
         let created = Arc::new(TemporaryDirectoryHandle::new(
             path,
+            Arc::clone(&self.temporary_directory.access),
             Arc::clone(&self.temporary_directory.size_on_disk),
             max_swap,
             Arc::clone(&self.encryption),
@@ -193,12 +235,15 @@ impl ManagerShared {
         Ok(created)
     }
 
-    fn temporary_handle(&self) -> Option<Arc<TemporaryDirectoryHandle>> {
-        lock(&self.temporary_directory.handle).clone()
+    fn verify_temporary_file_access(&self) -> Result<()> {
+        self.temporary_directory
+            .access
+            .get()
+            .map_or(Ok(()), |access| access())
     }
 
-    fn temporary_block_path(&self, block_id: BlockId) -> PathBuf {
-        Path::new(&self.temp_path()).join(format!("duckdb_temp_block-{block_id}.block"))
+    fn temporary_handle(&self) -> Option<Arc<TemporaryDirectoryHandle>> {
+        lock(&self.temporary_directory.handle).clone()
     }
 
     fn evicted(&self, tag: MemoryTag) -> &AtomicU64 {
@@ -216,13 +261,13 @@ impl ManagerShared {
         if buffer.alloc_size() == DEFAULT_BLOCK_ALLOC_SIZE {
             let size = handle.manager.write_buffer(block_id, buffer)?;
             self.evicted(tag).fetch_add(size, Ordering::Relaxed);
+            roastedduck_common::profiling::track_spill(size);
             return Ok(());
         }
         // Other sizes go into a file of their own: [size][header size][buffer], with the
-        // buffer's nonce and tag in front of it when encrypted. As in DuckDB, the file is
-        // created before the disk space is reserved: when the reservation fails, the
-        // empty file stays until the block is destroyed.
-        let path = self.temporary_block_path(block_id);
+        // buffer's nonce and tag in front of it when encrypted. Only a
+        // completed write counts as evicted data.
+        let path = handle.block_path(block_id);
         let encrypted = self.encryption.enabled();
         let offset = if encrypted {
             16 + ENCRYPTED_BUFFER_HEADER_SIZE as u64
@@ -237,17 +282,20 @@ impl ManagerShared {
         } else {
             None
         };
-        self.evicted(tag)
-            .fetch_add(buffer.alloc_size() as u64, Ordering::Relaxed);
         let write_error =
             |err: std::io::Error| io_error(format!("Could not write file \"{}\": {err}", path.display()));
+        self.verify_temporary_file_access()?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&path)
             .map_err(write_error)?;
-        handle.manager.disk.increase(file_size)?;
+        if let Err(error) = handle.manager.disk.increase(file_size) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
         let write = || -> std::io::Result<()> {
             write_all_at(&file, &(buffer.size() as u64).to_le_bytes(), 0)?;
             write_all_at(&file, &(buffer.header_size() as u64).to_le_bytes(), 8)?;
@@ -255,12 +303,13 @@ impl ManagerShared {
         };
         if let Err(err) = write() {
             handle.manager.disk.decrease(file_size);
-            self.evicted(tag)
-                .fetch_sub(buffer.alloc_size() as u64, Ordering::Relaxed);
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err(write_error(err));
         }
+        self.evicted(tag)
+            .fetch_add(buffer.alloc_size() as u64, Ordering::Relaxed);
+        roastedduck_common::profiling::track_spill(file_size);
         Ok(())
     }
 
@@ -284,7 +333,7 @@ impl ManagerShared {
             self.evicted(tag).fetch_sub(size, Ordering::Relaxed);
             return Ok(buffer);
         }
-        let path = self.temporary_block_path(block_id);
+        let path = handle.block_path(block_id);
         let read_error =
             |err: std::io::Error| io_error(format!("Could not read from file \"{}\": {err}", path.display()));
         let file = OpenOptions::new().read(true).open(&path).map_err(read_error)?;
@@ -349,7 +398,7 @@ impl ManagerShared {
             self.evicted(tag).fetch_sub(size, Ordering::Relaxed);
             return Ok(());
         }
-        let path = self.temporary_block_path(block_id);
+        let path = handle.block_path(block_id);
         if let Ok(metadata) = std::fs::metadata(&path) {
             self.evicted(tag).fetch_sub(memory_usage, Ordering::Relaxed);
             std::fs::remove_file(&path)
@@ -395,6 +444,57 @@ impl ManagerShared {
     }
 }
 
+/// One contiguous read from one database file. Retaining the handles
+/// prevents the checkpoint allocator from reusing these blocks mid-read.
+#[derive(Debug)]
+pub struct PrefetchRun {
+    blocks: Vec<Arc<BlockHandle>>,
+    block_size: usize,
+}
+
+impl PrefetchRun {
+    /// Plan cold blocks of one table in file order. A single trailing
+    /// block may extend a 32 MiB run instead of requiring another I/O.
+    pub fn plan(blocks: Vec<Arc<BlockHandle>>) -> Vec<Self> {
+        const MAX_RUN: usize = 32 * 1024 * 1024;
+        let mut cold: Vec<_> = blocks
+            .into_iter()
+            .filter(|block| block.block_manager().is_some() && !block.memory.is_loaded())
+            .collect();
+        cold.sort_unstable_by_key(|block| (block.block_id(), Arc::as_ptr(block)));
+        cold.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let mut cold = cold.into_iter().peekable();
+        let mut runs: Vec<Self> = Vec::new();
+        while let Some(block) = cold.next() {
+            let Some(manager) = block.block_manager() else { continue };
+            let block_size = manager.block_alloc_size();
+            let adjacent = |a: &BlockHandle, b: &BlockHandle| {
+                a.block_id().checked_add(1) == Some(b.block_id())
+                    && matches!((a.block_manager(), b.block_manager()), (Some(x), Some(y)) if Arc::ptr_eq(x, y))
+            };
+            if let Some(run) = runs.last_mut()
+                && run.blocks.last().is_some_and(|last| adjacent(last, &block))
+            {
+                let last = cold.peek().is_none_or(|next| !adjacent(&block, next));
+                if run.bytes() + block_size <= MAX_RUN || (last && run.bytes() <= MAX_RUN) {
+                    run.blocks.push(block);
+                    continue;
+                }
+            }
+            runs.push(Self { blocks: vec![block], block_size });
+        }
+        runs
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.block_size * self.blocks.len()
+    }
+
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
 /// The buffer manager of a database: allocates, pins and evicts buffer-managed memory.
 /// Cheap to clone; clones share the same state.
 #[derive(Clone)]
@@ -435,6 +535,7 @@ impl BufferManager {
             shared: Arc::new(ManagerShared {
                 pool,
                 temporary_directory: TemporaryDirectory {
+                    access: Arc::default(),
                     path: RwLock::new(path),
                     size_on_disk: Arc::new(AtomicU64::new(0)),
                     handle: Mutex::new(None),
@@ -443,8 +544,38 @@ impl BufferManager {
                 temporary_id: AtomicI64::new(MAXIMUM_BLOCK),
                 evicted_data_per_tag: std::array::from_fn(|_| AtomicU64::new(0)),
                 encryption: Arc::default(),
+                initial_column_segment_size: AtomicU64::new(DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE),
+                enable_fsst_vectors: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Sets the check made before a temporary file is created, once.
+    pub fn set_temporary_file_access(&self, access: TemporaryFileAccess) {
+        let _ = self.shared.temporary_directory.access.set(access);
+    }
+
+    /// `initial_column_segment_size`: the bytes of the first transient segment of a
+    /// column, which the following ones double.
+    pub fn initial_column_segment_size(&self) -> u64 {
+        self.shared.initial_column_segment_size.load(Ordering::Relaxed)
+    }
+
+    /// Sets `initial_column_segment_size` (validated by the setting).
+    pub fn set_initial_column_segment_size(&self, size: u64) {
+        self.shared
+            .initial_column_segment_size
+            .store(size, Ordering::Relaxed);
+    }
+
+    /// `enable_fsst_vectors`.
+    pub fn enable_fsst_vectors(&self) -> bool {
+        self.shared.enable_fsst_vectors.load(Ordering::Relaxed)
+    }
+
+    /// Sets `enable_fsst_vectors`.
+    pub fn set_enable_fsst_vectors(&self, enable: bool) {
+        self.shared.enable_fsst_vectors.store(enable, Ordering::Relaxed);
     }
 
     pub fn pool(&self) -> &Arc<BufferPool> {
@@ -686,6 +817,11 @@ impl BufferManager {
             alloc_size as u64,
             reservation,
         );
+        // `ClientBufferManager::TrackMemoryAllocation`: the block's memory usage counts
+        // toward the running query's `system.total_memory_allocated`.
+        if tag.counts_toward_query() {
+            roastedduck_common::profiling::track_memory_allocated(alloc_size as u64);
+        }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }
 
@@ -706,6 +842,9 @@ impl BufferManager {
             size as u64,
             reservation,
         );
+        if tag.counts_toward_query() {
+            roastedduck_common::profiling::track_memory_allocated(size as u64);
+        }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }
 
@@ -765,6 +904,65 @@ impl BufferManager {
         }
         drop(inner);
         Ok(Some(BufferHandle::new(Arc::clone(block), ptr, len)))
+    }
+
+    /// Reserve the staging area and each installed buffer independently.
+    /// If memory runs short, the scan will pin the remaining blocks on demand.
+    pub fn prefetch_run(&self, run: &PrefetchRun) -> Result<()> {
+        let Some(first) = run.blocks.first() else { return Ok(()) };
+        let Some(manager) = first.block_manager() else { return Ok(()) };
+        if run.blocks.iter().any(|block| !Arc::ptr_eq(&self.shared, &block.memory.shared)) {
+            return Err(Error::internal("prefetch through a different buffer manager"));
+        }
+        if run.blocks.iter().all(|block| block.memory.is_loaded()) {
+            return Ok(());
+        }
+        let pool = &self.shared.pool;
+        let bytes = run.bytes();
+        if bytes as u64 > pool.max_memory() {
+            return Ok(());
+        }
+        let staging = pool.evict_blocks(MemoryTag::BaseTable, bytes as u64, pool.max_memory(), true)?;
+        if !staging.success {
+            return Ok(());
+        }
+        let _charge = staging.reservation;
+        let mut buffer = self.shared.construct_managed_buffer(
+            bytes,
+            0,
+            staging.reusable,
+            FileBufferType::ManagedBuffer,
+        )?;
+        if !manager.read_contiguous(first.block_id(), buffer.internal_mut())? {
+            return Ok(());
+        }
+        for (block, data) in run
+            .blocks
+            .iter()
+            .zip(buffer.internal_mut().chunks_exact(run.block_size))
+        {
+            let memory = &block.memory;
+            if memory.is_loaded() {
+                continue;
+            }
+            let eviction = pool.evict_blocks(memory.tag(), data.len() as u64, pool.max_memory(), true)?;
+            if !eviction.success {
+                break;
+            }
+            let purge = {
+                let mut inner = memory.lock();
+                if memory.is_loaded() {
+                    continue;
+                }
+                block.install_prefetched(&mut inner, data, eviction.reusable)?;
+                inner.charge = eviction.reservation;
+                pool.add_to_eviction_queue(memory, &mut inner)
+            };
+            if purge {
+                pool.purge_queue(memory);
+            }
+        }
+        Ok(())
     }
 
     /// Loads unloaded persistent blocks ahead of use (`Prefetch`); a hint only.
@@ -1103,6 +1301,7 @@ impl AllocatedData {
     }
 
     /// Start of the memory (uninitialised unless allocated zeroed), 16-byte aligned.
+    #[inline]
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }

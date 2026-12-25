@@ -51,7 +51,7 @@ fn main() -> Result<()> {
             "INSTALL '{origin}/{mode}/c_only_probe.duckdb_extension.gz'"
         ))?;
         let installed = std::path::Path::new(out)
-            .join("v1.5.6")
+            .join(roastedduck::Database::library_version())
             .join(roastedduck::external_extensions::platform())
             .join("c_only_probe.duckdb_extension");
         let read = |p| std::fs::read(p).map_err(|e| Error::new(ErrorKind::Io, e.to_string()));

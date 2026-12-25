@@ -1,0 +1,50 @@
+# name: conformance/regressions/mark_groups.test
+# description: Reconstruct grouped MARK conditions and keep NULLs specific to each group.
+# group: [regressions]
+
+statement ok
+CREATE TABLE p AS SELECT * FROM (VALUES (1,1,10),(2,2,20),(3,NULL,30),(4,4,NULL::INTEGER),(5,2,NULL)) t(id,g,v);
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1,10),(1,NULL),(2,19),(NULL,30)) t(g,v);
+
+foreach verify false true
+
+statement ok
+SET debug_verify_serializer={verify};
+
+query II
+SELECT id,__mark_join_marker FROM p JOIN BY (TYPE MARK) b
+ON p.g IS NOT DISTINCT FROM b.g AND p.v=b.v ORDER BY id;
+----
+1	true
+2	false
+3	true
+4	false
+5	NULL
+
+query II
+SELECT id,v=ANY(SELECT v FROM b WHERE b.g IS NOT DISTINCT FROM p.g) FROM p ORDER BY id;
+----
+1	true
+2	false
+3	true
+4	false
+5	NULL
+
+query II
+SELECT id,__mark_join_marker FROM p JOIN BY (TYPE MARK) b
+ON p.g IS NOT DISTINCT FROM b.g AND p.v>b.v ORDER BY id;
+----
+1	NULL
+2	true
+3	false
+4	false
+5	NULL
+
+endloop
+
+statement error
+SELECT __mark_join_marker FROM p JOIN BY (TYPE MARK) b ON p.g=b.g AND p.v>b.v;
+----
+Unsupported explicit MARK join conditions

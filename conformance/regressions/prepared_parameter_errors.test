@@ -1,0 +1,21 @@
+# name: conformance/regressions/prepared_parameter_errors.test
+# description: Values for unknown parameters are reported before missing values.
+# group: [regressions]
+
+statement ok
+PREPARE p AS SELECT $a + $b;
+
+statement error
+EXECUTE p(a := 1);
+----
+Values were not provided for the following parameters: b
+
+statement error
+EXECUTE p(a := 1, c := 2);
+----
+Parameter argument/count mismatch, identifiers of the excess parameters: c
+
+statement error
+EXECUTE p(a := 1, b := 2, c := 3);
+----
+Parameter argument/count mismatch, identifiers of the excess parameters: c

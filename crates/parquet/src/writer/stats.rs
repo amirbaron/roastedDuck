@@ -1,8 +1,11 @@
 //! Column statistics collected while writing (DuckDB's `ColumnWriterStatistics` and its
 //! numeric, floating-point, string, UUID, boolean and fixed-decimal subclasses).
 
-/// The statistics of a column chunk as they are stored in the footer.
-pub trait WriterStatistics: Send {
+use std::any::Any;
+use std::cmp::Ordering;
+
+/// The statistics of a column chunk (or, with the page index, of a page) as they are stored.
+pub trait WriterStatistics: Send + Any + std::fmt::Debug {
     /// `HasStats`.
     fn has_stats(&self) -> bool {
         false
@@ -36,11 +39,50 @@ pub trait WriterStatistics: Send {
     fn geo_stats(&self) -> Option<&crate::geo::GeoStats> {
         None
     }
+    /// The NaN values seen (`GetNaNCount`).
+    fn nan_count(&self) -> u64 {
+        0
+    }
+    /// Folds the statistics of another accumulator of the same type into this one (page
+    /// statistics into the column chunk's, `Merge`).
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        let _ = other;
+    }
+    /// `CompareMin` / `CompareMax` of two accumulators of the same type that both have
+    /// statistics (the boundary order of the page index).
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        let _ = other;
+        Ordering::Equal
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        let _ = other;
+        Ordering::Equal
+    }
+    fn as_any(&self) -> &dyn Any;
+    /// A copy, to keep the statistics of a finished page.
+    fn boxed(&self) -> Box<dyn WriterStatistics>;
+}
+
+/// The concrete statistics behind `other` (`Cast<T>`).
+fn same<T: 'static>(other: &dyn WriterStatistics) -> Option<&T> {
+    other.as_any().downcast_ref::<T>()
+}
+
+/// `as_any` and `boxed` of a statistics type.
+macro_rules! any_stats {
+    () => {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn boxed(&self) -> Box<dyn WriterStatistics> {
+            Box::new(self.clone())
+        }
+    };
 }
 
 /// The statistics of GEOMETRY values (`GeoStatisticsState`): no min/max, but the types
 /// and the bounding box.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GeoStatistics {
     pub has_stats: bool,
     pub stats: crate::geo::GeoStats,
@@ -50,16 +92,31 @@ impl WriterStatistics for GeoStatistics {
     fn geo_stats(&self) -> Option<&crate::geo::GeoStats> {
         self.has_stats.then_some(&self.stats)
     }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        if let Some(other) = same::<Self>(other)
+            && other.has_stats
+        {
+            if self.has_stats {
+                self.stats.merge(&other.stats);
+            } else {
+                self.stats = other.stats;
+            }
+            self.has_stats = true;
+        }
+    }
+    any_stats!();
 }
 
 /// Statistics that are never written (`ColumnWriterStatistics` itself).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NoStatistics;
 
-impl WriterStatistics for NoStatistics {}
+impl WriterStatistics for NoStatistics {
+    any_stats!();
+}
 
 /// A Parquet value with an order and a byte representation in statistics.
-pub trait StatValue: Copy + PartialOrd + Send {
+pub trait StatValue: Copy + PartialOrd + Send + std::fmt::Debug + 'static {
     /// `NumericLimits<T>::Maximum()` / `Minimum()`.
     const MAX: Self;
     const MIN: Self;
@@ -94,14 +151,15 @@ macro_rules! stat_value_float {
 stat_value_float!(f32, f64);
 
 /// `NumericStatisticsState<SRC, T>`: min/max of the Parquet values; the deprecated
-/// `min`/`max` are only written for signed source types.
-#[derive(Debug)]
+/// `min`/`max` are only written for signed source types. Floating-point values count their
+/// NaNs (`FloatingPointStatisticsState::nan_count`).
+#[derive(Clone, Debug)]
 pub struct NumericStatistics<T> {
     pub min: T,
     pub max: T,
     pub signed: bool,
     pub floating: bool,
-    pub has_nan: bool,
+    pub nan_count: u64,
 }
 
 impl<T: StatValue> NumericStatistics<T> {
@@ -112,7 +170,7 @@ impl<T: StatValue> NumericStatistics<T> {
             max: T::MIN,
             signed,
             floating,
-            has_nan: false,
+            nan_count: 0,
         }
     }
 
@@ -121,7 +179,7 @@ impl<T: StatValue> NumericStatistics<T> {
     #[allow(clippy::eq_op, reason = "NaN check")]
     pub fn update(&mut self, value: T) {
         if self.floating && value != value {
-            self.has_nan = true;
+            self.nan_count += 1;
             return;
         }
         if value < self.min {
@@ -130,6 +188,21 @@ impl<T: StatValue> NumericStatistics<T> {
         if value > self.max {
             self.max = value;
         }
+    }
+
+    /// `update` with every one of `values`.
+    #[allow(clippy::eq_op, reason = "NaN check")]
+    pub fn update_all(&mut self, values: &[T]) {
+        if self.floating {
+            self.nan_count += values.iter().filter(|&&value| value != value).count() as u64;
+        }
+        // A NaN is neither below the minimum nor above the maximum.
+        let (mut min, mut max) = (self.min, self.max);
+        for &value in values {
+            min = if value < min { value } else { min };
+            max = if value > max { value } else { max };
+        }
+        (self.min, self.max) = (min, max);
     }
 }
 
@@ -161,15 +234,59 @@ impl<T: StatValue> WriterStatistics for NumericStatistics<T> {
         self.floating
     }
     fn has_nan(&self) -> bool {
-        self.has_nan
+        self.nan_count != 0
     }
+    fn nan_count(&self) -> u64 {
+        self.nan_count
+    }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        let Some(other) = same::<Self>(other) else {
+            return;
+        };
+        self.nan_count += other.nan_count;
+        // No value seen (the initial min is above the max), or NaN bounds.
+        if other.min.partial_cmp(&other.max).is_none_or(std::cmp::Ordering::is_gt) {
+            return;
+        }
+        if other.min < self.min {
+            self.min = other.min;
+        }
+        if other.max > self.max {
+            self.max = other.max;
+        }
+    }
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other)
+            .and_then(|other| self.min.partial_cmp(&other.min))
+            .unwrap_or(Ordering::Equal)
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other)
+            .and_then(|other| self.max.partial_cmp(&other.max))
+            .unwrap_or(Ordering::Equal)
+    }
+    any_stats!();
 }
 
 /// The longest min/max string kept (`MAX_STRING_STATISTICS_SIZE`).
 const MAX_STRING_STATISTICS_SIZE: usize = 256;
 
+/// The first eight bytes of a string as a number that orders as they do, with zeros after the
+/// end of a shorter one: strings with different prefixes compare like these.
+#[inline]
+fn string_prefix(string: &[u8]) -> u64 {
+    if let Some(prefix) = string.first_chunk::<8>() {
+        return u64::from_be_bytes(*prefix);
+    }
+    let mut prefix = [0; 8];
+    for (slot, byte) in prefix.iter_mut().zip(string) {
+        *slot = *byte;
+    }
+    u64::from_be_bytes(prefix)
+}
+
 /// `StringStatisticsState`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "the flags of DuckDB's StringStatisticsState"
@@ -182,6 +299,9 @@ pub struct StringStatistics {
     failed_truncate: bool,
     min: Vec<u8>,
     max: Vec<u8>,
+    /// The first bytes of the bounds (`string_prefix`), which decide most comparisons.
+    min_prefix: u64,
+    max_prefix: u64,
     /// Enum statistics are never exact (`EnumStatisticsState`).
     pub inexact: bool,
 }
@@ -197,6 +317,10 @@ impl StringStatistics {
     /// `StringStatisticsState::Update`.
     pub fn update(&mut self, value: &[u8]) {
         if self.failed_truncate {
+            return;
+        }
+        let prefix = string_prefix(value);
+        if self.has_stats && self.min_prefix < prefix && prefix < self.max_prefix {
             return;
         }
         if !self.has_stats || value < self.min.as_slice() {
@@ -225,6 +349,12 @@ impl StringStatistics {
             }
         }
         self.has_stats = true;
+        self.set_prefixes();
+    }
+
+    fn set_prefixes(&mut self) {
+        self.min_prefix = string_prefix(&self.min);
+        self.max_prefix = string_prefix(&self.max);
     }
 
     /// `TruncateMin`: a prefix (at a UTF-8 character boundary for VARCHAR).
@@ -284,10 +414,43 @@ impl WriterStatistics for StringStatistics {
     fn max_is_exact(&self) -> bool {
         !self.inexact && !self.max_truncated
     }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        let Some(other) = same::<Self>(other) else {
+            return;
+        };
+        if other.failed_truncate {
+            self.failed_truncate = true;
+            self.has_stats = false;
+            self.min.clear();
+            self.max.clear();
+            return;
+        }
+        if self.failed_truncate || !other.has_stats {
+            return;
+        }
+        // A truncated bound stays a valid bound of the merged range, only its exactness is lost.
+        if !self.has_stats || other.min < self.min {
+            self.min.clone_from(&other.min);
+            self.min_truncated = other.min_truncated;
+        }
+        if !self.has_stats || other.max > self.max {
+            self.max.clone_from(&other.max);
+            self.max_truncated = other.max_truncated;
+        }
+        self.has_stats = true;
+        self.set_prefixes();
+    }
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.min.cmp(&other.min))
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.max.cmp(&other.max))
+    }
+    any_stats!();
 }
 
 /// Statistics of fixed-length byte values ordered by `memcmp` (`UUIDStatisticsState`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BytesStatistics {
     has_stats: bool,
     min: Vec<u8>,
@@ -330,10 +493,32 @@ impl WriterStatistics for BytesStatistics {
             Vec::new()
         }
     }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        let Some(other) = same::<Self>(other) else {
+            return;
+        };
+        if !other.has_stats {
+            return;
+        }
+        if !self.has_stats || other.min < self.min {
+            self.min.clone_from(&other.min);
+        }
+        if !self.has_stats || other.max > self.max {
+            self.max.clone_from(&other.max);
+        }
+        self.has_stats = true;
+    }
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.min.cmp(&other.min))
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.max.cmp(&other.max))
+    }
+    any_stats!();
 }
 
 /// `BooleanStatisticsState`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BooleanStatistics {
     pub min: bool,
     pub max: bool,
@@ -372,6 +557,19 @@ impl WriterStatistics for BooleanStatistics {
             Vec::new()
         }
     }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        if let Some(other) = same::<Self>(other) {
+            self.min = self.min && other.min;
+            self.max = self.max || other.max;
+        }
+    }
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.min.cmp(&other.min))
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.max.cmp(&other.max))
+    }
+    any_stats!();
 }
 
 /// `WriteParquetDecimal`: a 128-bit decimal as 16 big-endian two's complement bytes.
@@ -380,7 +578,7 @@ pub fn decimal_to_bytes(value: i128) -> [u8; 16] {
 }
 
 /// `FixedDecimalStatistics`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DecimalStatistics {
     pub min: i128,
     pub max: i128,
@@ -419,6 +617,23 @@ impl WriterStatistics for DecimalStatistics {
             Vec::new()
         }
     }
+    fn merge(&mut self, other: &dyn WriterStatistics) {
+        let Some(other) = same::<Self>(other) else {
+            return;
+        };
+        if other.min > other.max {
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+    }
+    fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.min.cmp(&other.min))
+    }
+    fn compare_max(&self, other: &dyn WriterStatistics) -> Ordering {
+        same::<Self>(other).map_or(Ordering::Equal, |other| self.max.cmp(&other.max))
+    }
+    any_stats!();
 }
 
 #[cfg(test)]

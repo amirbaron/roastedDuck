@@ -274,50 +274,109 @@ impl DialectOptions {
 }
 
 /// How a file is compressed (DuckDB's `FileCompressionType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum FileCompressionType {
     #[default]
     AutoDetect,
     Uncompressed,
     Gzip,
     Zstd,
+    /// Keep the name until the file is opened, like `FileCompressionType` in 2.0.
+    Named(String),
 }
 
 impl FileCompressionType {
-    /// `FileCompressionTypeFromString`.
     pub fn from_string(input: &str) -> Result<Self> {
-        Ok(match input.to_lowercase().as_str() {
-            "infer" | "auto" => Self::AutoDetect,
+        Ok(match input.to_ascii_lowercase().as_str() {
+            "infer" | "auto" | "auto_detect" => Self::AutoDetect,
             "gzip" => Self::Gzip,
             "zstd" => Self::Zstd,
             "uncompressed" | "none" | "" => Self::Uncompressed,
-            _ => {
-                return Err(Error::parser(format!(
-                    "Unrecognized file compression type \"{input}\""
-                )));
-            }
+            name => Self::Named(name.to_owned()),
         })
     }
 
-    /// The compression of `path` under `self` (`VirtualFileSystem::OpenFileExtended`).
-    #[must_use]
-    pub fn resolve(self, path: impl AsRef<[u8]>) -> Self {
-        if self != Self::AutoDetect {
-            return self;
+    /// Use only the path component of a URL. An extension on a host,
+    /// query parameter or fragment does not identify the file's format.
+    fn extension(mut path: &[u8]) -> &[u8] {
+        if path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(b".tmp") {
+            path = &path[..path.len() - 4];
         }
-        let path = path.as_ref();
-        let path = path.split(|byte| *byte == b'?').next().unwrap_or(path);
-        let extension = path
-            .iter()
-            .rposition(|byte| *byte == b'.')
-            .map(|dot| &path[dot + 1..]);
-        if extension.is_some_and(|extension| extension == b"gz") {
+        if let Some(scheme) = path.windows(3).position(|s| s == b"://") {
+            let host = &path[scheme + 3..];
+            let Some(start) = host.iter().position(|b| matches!(b, b'/' | b'?' | b'#')) else {
+                return &[];
+            };
+            if host[start] != b'/' {
+                return &[];
+            }
+            path = host[start..]
+                .split(|b| matches!(b, b'?' | b'#'))
+                .next()
+                .unwrap_or_default();
+        } else if !path.starts_with(b"\\\\?\\") {
+            path = path.split(|b| *b == b'?').next().unwrap_or_default();
+        }
+        path.iter()
+            .rposition(|&b| b == b'.')
+            .map_or(&[], |dot| &path[dot + 1..])
+    }
+
+    /// Writers infer only registered formats. A BLOB named `archive.zip`
+    /// can already contain compressed bytes.
+    #[must_use]
+    pub fn resolve(&self, path: impl AsRef<[u8]>) -> Self {
+        if *self != Self::AutoDetect {
+            return self.clone();
+        }
+        let ext = Self::extension(path.as_ref());
+        if ext.eq_ignore_ascii_case(b"gz") {
             Self::Gzip
-        } else if extension.is_some_and(|extension| extension == b"zst") {
+        } else if ext.eq_ignore_ascii_case(b"zst") {
             Self::Zstd
         } else {
             Self::Uncompressed
         }
+    }
+
+    /// `VirtualFileSystem::FindCompressionFileSystem` distinguishes an
+    /// unsupported explicit request from a name-based guess on reads.
+    pub fn for_open(&self, path: &[u8], writing: bool) -> Result<Self> {
+        let resolved = self.resolve(path);
+        let name = match &resolved {
+            Self::Named(name) => name,
+            Self::Uncompressed if *self == Self::AutoDetect && !writing => {
+                let ext = Self::extension(path);
+                let Some((_, name)) = [
+                    ("bz2", "bzip2"),
+                    ("xz", "xz"),
+                    ("lz4", "lz4"),
+                    ("br", "brotli"),
+                    ("lzma", "lzma"),
+                    ("zip", "zip"),
+                ]
+                .into_iter()
+                .find(|(suffix, _)| ext.eq_ignore_ascii_case(suffix.as_bytes())) else {
+                    return Ok(resolved);
+                };
+                name
+            }
+            Self::Zstd if roastedduck_function::file_system::verify_zstd_file_system().is_err() => "zstd",
+            _ => return Ok(resolved),
+        };
+        let mut error = roastedduck_common::byte_format!(
+            "Attempting to open a compressed file, but the compression type is not supported (compression type \"{name}\")"
+        );
+        if name == "zstd" {
+            error +=
+                "\nConsider explicitly \"INSTALL parquet; LOAD parquet;\" to support this compression scheme";
+        }
+        if *self == Self::AutoDetect {
+            error.push_bytes(roastedduck_common::byte_format!(
+                "\nThe compression was detected from the name of \"{path}\"; set compression = 'none' to treat it as uncompressed"
+            ));
+        }
+        Err(Error::not_implemented(error))
     }
 }
 
@@ -335,6 +394,8 @@ pub struct CsvReaderOptions {
     pub rejects_scan_name: CsvOption<String>,
     /// 0 = no limit.
     pub rejects_limit: u64,
+    /// `rejects_line_size_limit`: rejected rows are cut to this many bytes (0 keeps all).
+    pub rejects_line_size_limit: u64,
     pub buffer_sample_size: u64,
     pub null_str: Vec<String>,
     pub compression: FileCompressionType,
@@ -389,6 +450,7 @@ impl Default for CsvReaderOptions {
             rejects_table_name: CsvOption::new("reject_errors".to_owned()),
             rejects_scan_name: CsvOption::new("reject_scans".to_owned()),
             rejects_limit: 0,
+            rejects_line_size_limit: 10000,
             buffer_sample_size: STANDARD_VECTOR_SIZE as u64 * 50,
             null_str: vec![String::new()],
             compression: FileCompressionType::AutoDetect,
@@ -402,6 +464,8 @@ impl Default for CsvReaderOptions {
             auto_type_candidates: vec![
                 LogicalType::VARCHAR,
                 LogicalType::DOUBLE,
+                LogicalType::BIGNUM,
+                LogicalType::HUGEINT,
                 LogicalType::BIGINT,
                 LogicalType::TIMESTAMP_TZ,
                 LogicalType::TIMESTAMP,
@@ -604,16 +668,18 @@ fn candidate_specificity(ty: &LogicalType) -> Result<u8> {
         LogicalTypeId::Double => 1,
         LogicalTypeId::Float => 2,
         LogicalTypeId::Decimal => 3,
-        LogicalTypeId::BigInt => 4,
-        LogicalTypeId::Integer => 5,
-        LogicalTypeId::SmallInt => 6,
-        LogicalTypeId::TinyInt => 7,
-        LogicalTypeId::TimestampTz => 8,
-        LogicalTypeId::Timestamp => 9,
-        LogicalTypeId::Date => 10,
-        LogicalTypeId::Time => 11,
-        LogicalTypeId::Boolean => 12,
-        LogicalTypeId::SqlNull => 13,
+        LogicalTypeId::Bignum => 4,
+        LogicalTypeId::HugeInt => 5,
+        LogicalTypeId::BigInt => 6,
+        LogicalTypeId::Integer => 7,
+        LogicalTypeId::SmallInt => 8,
+        LogicalTypeId::TinyInt => 9,
+        LogicalTypeId::TimestampTz => 10,
+        LogicalTypeId::Timestamp => 11,
+        LogicalTypeId::Date => 12,
+        LogicalTypeId::Time => 13,
+        LogicalTypeId::Boolean => 14,
+        LogicalTypeId::SqlNull => 15,
         other => {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Auto Type Candidate of type {} is not accepted as a valid input",
@@ -621,6 +687,26 @@ fn candidate_specificity(ty: &LogicalType) -> Result<u8> {
             )));
         }
     })
+}
+
+/// `VerifyTypeListsMatch`: `columns` and `types`/`dtypes`/`column_types` must agree.
+fn verify_type_lists_match(columns_types: &[LogicalType], override_types: &[LogicalType]) -> Result<()> {
+    if columns_types.len() != override_types.len() {
+        return Err(Error::binder(format!(
+            "read_csv: the 'columns' option specifies {} column(s), but 'types'/'dtypes'/'column_types' specifies {} type(s). When both are provided they must agree. Consider removing the 'type' option.",
+            columns_types.len(),
+            override_types.len()
+        )));
+    }
+    for (index, (column, override_type)) in columns_types.iter().zip(override_types).enumerate() {
+        if column != override_type {
+            return Err(Error::binder(format!(
+                "read_csv: column type mismatch at position {}: 'columns' specifies '{column}' but 'types'/'dtypes'/'column_types' specifies '{override_type}'. When both are provided they must agree. Consider removing the 'type' option.",
+                index + 1
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// `StoreUserDefinedParameter`.
@@ -861,8 +947,11 @@ impl CsvReaderOptions {
             }
             b"ignore_errors" => self.ignore_errors.set(parse_boolean(value, loption)?, true),
             b"buffer_size" => {
-                self.buffer_size_option
-                    .set(parse_integer(value, loption)? as u64, true);
+                let buffer_size = parse_integer(value, loption)?;
+                if buffer_size < 0 {
+                    return Err(Error::invalid_input("Buffer Size option must be higher than 0"));
+                }
+                self.buffer_size_option.set(buffer_size as u64, true);
                 if self.buffer_size_option.value() == 0 {
                     return Err(Error::invalid_input("Buffer Size option must be higher than 0"));
                 }
@@ -892,7 +981,7 @@ impl CsvReaderOptions {
             b"force_not_null" => {
                 if expected_names.is_empty() {
                     if value.is_null() {
-                        return Err(Error::binder("Invalid value for 'force_not_null' paramenter"));
+                        return Err(Error::binder("Invalid value for 'force_not_null' parameter"));
                     }
                     for child in list_children(value) {
                         self.force_not_null_names.insert(child.to_varchar_bytes()?);
@@ -941,6 +1030,15 @@ impl CsvReaderOptions {
                     ));
                 }
                 self.rejects_limit = limit as u64;
+            }
+            b"rejects_line_size_limit" => {
+                let limit = parse_integer(value, loption)?;
+                if limit < 0 {
+                    return Err(Error::binder(
+                        "Unsupported parameter for REJECTS_LINE_SIZE_LIMIT: cannot be negative",
+                    ));
+                }
+                self.rejects_line_size_limit = limit as u64;
             }
             b"encoding" => self.encoding = parse_string(value, loption)?,
             b"thousands" => {
@@ -1021,7 +1119,7 @@ impl CsvReaderOptions {
             let ty = value.logical_type();
             if ty.id() != LogicalTypeId::List && ty.id() != LogicalTypeId::Varchar {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "CSV Reader function option {loption} requires a string or a list as input"
+                    "CSV Reader function option \"{loption}\" requires a string or a list as input"
                 )));
             }
             if ty.id() == LogicalTypeId::List {
@@ -1032,19 +1130,24 @@ impl CsvReaderOptions {
                     let outer = list_children(value);
                     if grandchild.id() != LogicalTypeId::Varchar || outer.len() != 1 {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "CSV Reader function option {loption} requires a non-empty list of possible null strings (varchar) as input"
+                            "CSV Reader function option \"{loption}\" requires a non-empty list of possible null strings (varchar) as input"
                         )));
                     }
                     children = list_children(&outer[outer.len() - 1]);
                 } else if list_child.id() != LogicalTypeId::Varchar {
                     return Err(Error::binder(roastedduck_common::byte_format!(
-                        "CSV Reader function option {loption} requires a non-empty list of possible null strings (varchar) as input"
+                        "CSV Reader function option \"{loption}\" requires a non-empty list of possible null strings (varchar) as input"
+                    )));
+                }
+                if children.is_empty() {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "CSV Reader function option \"{loption}\" requires a non-empty list of possible null strings (varchar) as input"
                     )));
                 }
                 for child in children {
                     if child.is_null() {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "CSV Reader function option {loption} does not accept NULL values as a valid nullstr option"
+                            "CSV Reader function option \"{loption}\" does not accept NULL values as a valid nullstr option"
                         )));
                     }
                     self.null_str.push(child.as_str().unwrap_or_default().to_owned());
@@ -1054,7 +1157,7 @@ impl CsvReaderOptions {
             }
             if self.null_str.len() > 1 && write_option {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "CSV Writer function option {loption} only accepts one nullstr value."
+                    "CSV Writer function option \"{loption}\" only accepts one nullstr value."
                 )));
             }
         } else if loption == b"compression" {
@@ -1161,8 +1264,13 @@ impl CsvReaderOptions {
         } else if self.maximum_line_size.is_set_by_user()
             && self.maximum_line_size.value() > MAX_LINE_SIZE_DEFAULT
         {
-            self.buffer_size_option
-                .set(ROWS_PER_BUFFER * self.maximum_line_size.value(), false);
+            let Some(buffer_size) = ROWS_PER_BUFFER.checked_mul(self.maximum_line_size.value()) else {
+                return Err(Error::binder(format!(
+                    "MAX_LINE_SIZE option was set to {}, which is too large",
+                    self.maximum_line_size.value()
+                )));
+            };
+            self.buffer_size_option.set(buffer_size, false);
         }
         Ok(())
     }
@@ -1278,22 +1386,38 @@ impl CsvReaderOptions {
                 if ty.id() != LogicalTypeId::Struct {
                     return Err(Error::binder("read_csv columns requires a struct as input"));
                 }
+                if value.is_null() {
+                    return Err(Error::binder("read_csv columns cannot be NULL"));
+                }
+                // Parse into temporary lists first.
                 let fields = ty.struct_children().unwrap_or_default();
                 let children = value.children().unwrap_or(&[]);
+                let mut parsed_names = Vec::with_capacity(fields.len());
+                let mut parsed_types = Vec::with_capacity(fields.len());
+                let mut parsed_types_per_column = CaseInsensitiveMap::default();
                 for (index, ((name, _), child)) in fields.iter().zip(children).enumerate() {
-                    self.name_list.push(name.clone());
+                    parsed_names.push(name.clone());
                     if child.logical_type().id() != LogicalTypeId::Varchar {
                         return Err(Error::binder("read_csv requires a type specification as string"));
                     }
-                    self.sql_types_per_column.insert(name.clone(), index);
-                    self.sql_type_list
-                        .push(parse_type(child.as_str().unwrap_or_default())?);
+                    if child.is_null() {
+                        return Err(Error::binder("read_csv columns cannot have a NULL type"));
+                    }
+                    parsed_types_per_column.insert(name.clone(), index);
+                    parsed_types.push(parse_type(child.as_str().unwrap_or_default())?);
                 }
-                if self.name_list.is_empty() {
+                if parsed_names.is_empty() {
                     return Err(Error::binder(
                         "read_csv requires at least a single column as input!",
                     ));
                 }
+                // Types set by 'types'/'dtypes'/'column_types' must match.
+                if !self.sql_type_list.is_empty() {
+                    verify_type_lists_match(&parsed_types, &self.sql_type_list)?;
+                }
+                self.name_list = parsed_names;
+                self.sql_type_list = parsed_types;
+                self.sql_types_per_column = parsed_types_per_column;
             }
             "auto_type_candidates" => {
                 self.auto_type_candidates.clear();
@@ -1309,6 +1433,9 @@ impl CsvReaderOptions {
                 if value.logical_type().id() != LogicalTypeId::List {
                     return Err(Error::binder("read_csv auto_types requires a list as input"));
                 }
+                if value.is_null() {
+                    return Err(Error::binder("auto_type_candidates cannot be NULL"));
+                }
                 let children = list_children(value);
                 if children.is_empty() {
                     return Err(Error::binder("auto_type_candidates requires at least one type"));
@@ -1318,6 +1445,9 @@ impl CsvReaderOptions {
                         return Err(Error::binder(
                             "auto_type_candidates requires a type specification as string",
                         ));
+                    }
+                    if child.is_null() {
+                        return Err(Error::binder("auto_type_candidates cannot contain NULL types"));
                     }
                     let candidate = parse_type(child.as_str().unwrap_or_default())?;
                     candidates.insert(candidate_specificity(&candidate)?, candidate);
@@ -1331,12 +1461,12 @@ impl CsvReaderOptions {
                     ));
                 }
                 if value.is_null() {
-                    return Err(Error::binder(format!("read_csv {key} cannot be NULL")));
+                    return Err(Error::binder(format!("read_csv \"{loption}\" cannot be NULL")));
                 }
                 for child in list_children(value) {
                     if child.is_null() {
                         return Err(Error::binder(format!(
-                            "read_csv {key} parameter cannot have a NULL value"
+                            "read_csv \"{loption}\" parameter cannot have a NULL value"
                         )));
                     }
                     self.name_list.push(child.to_varchar_bytes()?);
@@ -1345,12 +1475,12 @@ impl CsvReaderOptions {
                 for name in &self.name_list {
                     if name.iter().all(u8::is_ascii_whitespace) {
                         return Err(Error::binder(format!(
-                            "read_csv {key} cannot have empty (or all whitespace) value"
+                            "read_csv \"{loption}\" cannot have empty (or all whitespace) value"
                         )));
                     }
                     if !seen.insert(name.clone()) {
                         return Err(Error::binder(roastedduck_common::byte_format!(
-                            "read_csv {key} must have unique values. \"{name}\" is repeated."
+                            "read_csv \"{loption}\" must have unique values. \"{name}\" is repeated."
                         )));
                     }
                 }
@@ -1359,46 +1489,71 @@ impl CsvReaderOptions {
                 let ty = value.logical_type().clone();
                 if ty.id() != LogicalTypeId::Struct && ty.id() != LogicalTypeId::List {
                     return Err(Error::binder(format!(
-                        "read_csv {key} requires a struct or list as input"
+                        "read_csv \"{loption}\" requires a struct or list as input"
                     )));
                 }
-                if !self.sql_type_list.is_empty() {
+                if !self.columns_set && !self.sql_type_list.is_empty() {
                     return Err(Error::binder(
                         "read_csv column_types/types/dtypes can only be supplied once",
                     ));
                 }
+                if value.is_null() {
+                    return Err(Error::binder(format!("read_csv \"{loption}\" cannot be NULL")));
+                }
+                // Parse into temporary lists first.
                 let mut names = Vec::new();
+                let mut parsed_types_per_column = CaseInsensitiveMap::default();
                 if ty.id() == LogicalTypeId::Struct {
                     let fields = ty.struct_children().unwrap_or_default();
                     let children = value.children().unwrap_or(&[]);
                     for (index, ((name, _), child)) in fields.iter().zip(children).enumerate() {
                         if child.logical_type().id() != LogicalTypeId::Varchar {
                             return Err(Error::binder(format!(
-                                "read_csv {key} requires a type specification as string"
+                                "read_csv \"{loption}\" requires a type specification as string"
+                            )));
+                        }
+                        if child.is_null() {
+                            return Err(Error::binder(format!(
+                                "read_csv \"{loption}\" cannot have a NULL type"
                             )));
                         }
                         names.push(child.as_str().unwrap_or_default().to_owned());
-                        self.sql_types_per_column.insert(name.clone(), index);
+                        parsed_types_per_column.insert(name.clone(), index);
                     }
                 } else {
                     let child = ty.child_type().cloned().unwrap_or_default();
                     if child.id() != LogicalTypeId::Varchar {
                         return Err(Error::binder(format!(
-                            "read_csv {key} requires a list of types (varchar) as input"
+                            "read_csv \"{loption}\" requires a list of types (varchar) as input"
                         )));
                     }
                     for child in list_children(value) {
+                        if child.is_null() {
+                            return Err(Error::binder(format!(
+                                "read_csv \"{loption}\" cannot have a NULL type"
+                            )));
+                        }
                         names.push(child.as_str().unwrap_or_default().to_owned());
                     }
                 }
+                let mut parsed_types = Vec::with_capacity(names.len());
                 for name in names {
                     let ty = parse_type(&name)?;
                     if ty.id() == LogicalTypeId::Unbound {
                         return Err(Error::binder(format!(
-                            "Unrecognized type \"{name}\" for read_csv {key} definition"
+                            "Unrecognized type \"{name}\" for read_csv \"{loption}\" definition"
                         )));
                     }
-                    self.sql_type_list.push(ty);
+                    parsed_types.push(ty);
+                }
+                // With `columns`, the types must match; its mappings stay.
+                if self.columns_set && !self.sql_type_list.is_empty() {
+                    verify_type_lists_match(&self.sql_type_list, &parsed_types)?;
+                } else {
+                    self.sql_type_list = parsed_types;
+                    if !parsed_types_per_column.is_empty() {
+                        self.sql_types_per_column = parsed_types_per_column;
+                    }
                 }
             }
             "all_varchar" => self.all_varchar = boolean_value(loption.as_bytes(), value)?,
@@ -1490,12 +1645,12 @@ impl CsvReaderOptions {
 fn boolean_value(loption: &[u8], value: &Value) -> Result<bool> {
     if value.is_null() {
         return Err(Error::binder(roastedduck_common::byte_format!(
-            "read_csv {loption} cannot be NULL"
+            "read_csv \"{loption}\" cannot be NULL"
         )));
     }
     value.as_bool().ok_or_else(|| {
         Error::binder(roastedduck_common::byte_format!(
-            "read_csv {loption} expects a boolean"
+            "read_csv \"{loption}\" expects a boolean"
         ))
     })
 }

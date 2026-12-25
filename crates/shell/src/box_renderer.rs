@@ -3,6 +3,8 @@
 //! footer that counts the rows and columns.
 
 use roastedduck_common::ByteString;
+use roastedduck_types::SelectionVector;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -549,10 +551,16 @@ impl BoxRendererState {
         let mut rows: Vec<Vec<RenderCell>> = (0..count)
             .map(|_| Vec::with_capacity(chunk.column_count()))
             .collect();
+        let shown = (offset > 0)
+            .then(|| SelectionVector::new((offset as u32..(offset + count) as u32).collect::<Vec<_>>()));
         for c in 0..chunk.column_count() {
-            let source = chunk.column(c);
-            let strings = context.cast_to_varchar(source, offset + count)?;
-            for (row, value) in rows.iter_mut().zip(strings.into_iter().skip(offset)) {
+            // Only the rows shown are cast.
+            let source = match &shown {
+                Some(shown) => Cow::Owned(chunk.column(c).slice(shown).flattened(count)),
+                None => Cow::Borrowed(chunk.column(c)),
+            };
+            let strings = context.cast_to_varchar(&source, count)?;
+            for (row, value) in rows.iter_mut().zip(strings) {
                 row.push(match value {
                     None => RenderCell {
                         text: None,
@@ -1670,7 +1678,20 @@ fn render_type(ty: &LogicalType) -> String {
             Some(child) => format!("{}[]", render_type(child)),
             None => ty.to_string().to_lowercase(),
         },
-        _ => ty.to_string().to_lowercase(),
+        _ => {
+            // Quoted ENUM labels are case-sensitive. Doubled apostrophes toggle
+            // twice and leave the rest of a quoted label untouched.
+            let name = ty.to_string();
+            let mut quoted = false;
+            name.chars()
+                .map(|ch| {
+                    if ch == '\'' {
+                        quoted = !quoted;
+                    }
+                    if quoted { ch } else { ch.to_ascii_lowercase() }
+                })
+                .collect()
+        }
     }
 }
 

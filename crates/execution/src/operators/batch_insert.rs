@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_storage::{
-    DataTable, OptimisticCollection, OptimisticDataWriter, TableConstraints, Transaction,
+    DataTable, OptimisticCollection, OptimisticDataWriter, PartialBlocks, TableConstraints, Transaction,
 };
 use roastedduck_types::{DataChunk, LogicalType};
 
@@ -40,6 +40,13 @@ pub struct PhysicalBatchInsert {
 }
 
 impl PhysicalBatchInsert {
+    pub(crate) fn preferred_batch_size(&self) -> u64 {
+        match &self.target {
+            InsertTarget::Table(table) => table.row_groups().row_group_size(),
+            InsertTarget::Create(_) => roastedduck_storage::DEFAULT_ROW_GROUP_SIZE,
+        }
+    }
+
     pub fn new(
         child: PhysicalRef,
         target: InsertTarget,
@@ -303,7 +310,7 @@ impl BatchInsertGlobal {
 /// Appends every collection after the first to the first and writes the rows of the
 /// result not written yet with `writer`, unless it is a single collection that was
 /// `flushed` already (`CollectionMerger::Flush`).
-fn merge(
+pub(super) fn merge(
     collections: Vec<OptimisticCollection>,
     flushed: bool,
     writer: &mut OptimisticDataWriter,
@@ -373,7 +380,7 @@ impl Sink for PhysicalBatchInsert {
             minimum_memory_per_thread,
             state: Mutex::default(),
             tasks: Mutex::default(),
-            result: ModifyResult::default(),
+            result: ModifyResult::new(&ctx.env.buffer_manager),
         })
     }
 
@@ -392,7 +399,7 @@ impl Sink for PhysicalBatchInsert {
             if local.current_index == partition.batch_index {
                 return Err(Error::internal("NextBatch called with the same batch index?"));
             }
-            collection.finalize();
+            collection.finalize()?;
             let current_index = local.current_index;
             let writer = local.writer(table, &self.transaction)?;
             global.add_collection(
@@ -447,9 +454,10 @@ impl Sink for PhysicalBatchInsert {
                 "Current batch differs from batch - but NextBatch was not called!?",
             ));
         }
-        table.verify_append_constraints(&self.constraints, chunk)?;
+        table.verify_append(&self.transaction, &self.constraints, chunk)?;
         if local.collection.is_none() {
-            local.collection = Some(table.create_optimistic_collection(&self.transaction)?);
+            local.collection =
+                Some(table.create_optimistic_collection(&self.transaction, PartialBlocks::PerColumn)?);
         }
         local.writer(table, &self.transaction)?;
         if let (Some(collection), Some(writer)) = (&mut local.collection, &mut local.writer) {
@@ -462,7 +470,7 @@ impl Sink for PhysicalBatchInsert {
         let min_batch_index = ctx.partition_info.min_batch_index;
         global.memory_manager.update_min_batch_index(min_batch_index);
         if let Some(mut collection) = local.collection {
-            collection.finalize();
+            collection.finalize()?;
             if collection.total_rows() > 0 {
                 global.add_collection(local.current_index, min_batch_index, collection, None)?;
             }

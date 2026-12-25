@@ -1,0 +1,49 @@
+# name: conformance/regressions/parquet_bound_columns.test
+# description: Bound scan statistics refer to the requested type and position.
+# group: [regressions]
+
+require parquet
+
+statement ok
+COPY (SELECT '9' v, 'longer' b, 'x' a UNION ALL SELECT '10', 'yy', 'abc') TO '{TEST_DIR}/stats.parquet';
+
+query II
+SELECT min(v),max(v) FROM read_parquet('{TEST_DIR}/stats.parquet',bound_schema={'v':'BIGINT'},hive_partitioning=false);
+----
+9	10
+
+query III
+SELECT v,strlen(a),strlen(b) FROM read_parquet('{TEST_DIR}/stats.parquet',
+    bound_schema={'a':'VARCHAR','v':'BIGINT','b':'VARCHAR'}, hive_partitioning=false)
+WHERE v>9;
+----
+10	3	2
+
+query II
+SELECT count(*),sum(v) FROM read_parquet('{TEST_DIR}/stats.parquet',
+  bound_schema={'v':'BIGINT'},hive_partitioning=false,
+  column_statistics=MAP {'v':MAP {'min':'9','max':'10','null_count':'0','count':'2'}}) WHERE v>=9;
+----
+2	19
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/stats.parquet',column_statistics=MAP {'a':MAP {'null_count':'many'}});
+----
+must be a count
+
+statement error
+SELECT count(*) FROM read_parquet('{TEST_DIR}/stats.parquet',bound_schema={'v':'INTEGER'});
+----
+requires explicit hive_partitioning
+
+statement ok
+COPY (SELECT 1::INTEGER v) TO '{TEST_DIR}/first.parquet';
+
+statement ok
+COPY (SELECT 1.4::DOUBLE V) TO '{TEST_DIR}/second.parquet';
+
+query R
+SELECT sum(v) FROM read_parquet(['{TEST_DIR}/first.parquet','{TEST_DIR}/second.parquet'],
+ bound_schema={'v':'DOUBLE'},hive_partitioning=false);
+----
+2.4

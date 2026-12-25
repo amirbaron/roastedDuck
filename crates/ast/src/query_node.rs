@@ -1,5 +1,6 @@
 //! Hand-written query nodes: `SetOperationNode`, whose serialized form depends on the
-//! target version, and the legacy `CTENode`.
+//! target version, the legacy `CTENode`, and `CommonTableExpressionInfo`, whose body is a
+//! `query_node` from v2.0.0 and a `query` select statement before.
 
 use roastedduck_serde::{
     DeserializeObject, Deserializer, Error, Result, SerializeObject, Serializer, required,
@@ -7,12 +8,14 @@ use roastedduck_serde::{
 
 use crate::visit::{VisitorMut, walk_table_ref};
 use crate::{
-    CommonTableExpressionMap, CteMaterialize, QueryNode, QueryNodeKind, SetOperationType, TableRef,
-    TableRefKind,
+    CommonTableExpressionMap, CteMaterialize, ParsedExpression, QueryNode, QueryNodeKind, SelectStatement,
+    SetOperationType, TableRef, TableRefKind,
 };
+use roastedduck_common::{ByteString, CaseInsensitiveMap};
+use roastedduck_serde::StorageVersion;
 
 /// The serialization version that writes all children of a set operation in one list.
-const CHILD_LIST_VERSION: u64 = 7;
+const CHILD_LIST_VERSION: roastedduck_serde::StorageVersion = roastedduck_serde::StorageVersion::V1_5_0;
 
 /// `UNION`, `EXCEPT`, `INTERSECT` (and `UNION BY NAME`) over two or more queries
 /// (DuckDB's `SetOperationNode`).
@@ -120,7 +123,11 @@ impl DeserializeObject for SetOperationNode {
         let left: Option<Box<QueryNode>> = deserializer.read_property_with_default(201, "left")?;
         let right: Option<Box<QueryNode>> = deserializer.read_property_with_default(202, "right")?;
         let setop_all = deserializer.read_property_with_explicit_default(203, "setop_all", true)?;
-        let children: Vec<QueryNode> = deserializer.read_property_with_default(204, "children")?;
+        let children: Vec<Option<QueryNode>> = deserializer.read_property_with_default(204, "children")?;
+        let children = children
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::serialization("SetOperationNode children cannot be NULL"))?;
         let children = match (left, right, children.is_empty()) {
             (Some(left), Some(right), true) => vec![*left, *right],
             (None, None, false) => children,
@@ -133,6 +140,21 @@ impl DeserializeObject for SetOperationNode {
         if children.len() < 2 {
             return Err(Error::serialization(
                 "SetOperationNode must have at least two children",
+            ));
+        }
+        if children.len() > 2
+            && !matches!(
+                setop_type,
+                SetOperationType::Union | SetOperationType::UnionByName
+            )
+        {
+            return Err(Error::serialization(
+                "SetOperationNode must have exactly two children, except for UNION",
+            ));
+        }
+        if setop_type == SetOperationType::None {
+            return Err(Error::serialization(
+                "SetOperationNode must have a set operation type",
             ));
         }
         Ok(Self {
@@ -157,3 +179,95 @@ pub(crate) fn read_legacy_cte_node(deserializer: &mut dyn Deserializer) -> Resul
     )?;
     required::<Box<QueryNode>>(child, "CTENode", "child").map(|child| *child)
 }
+
+/// A common table expression (DuckDB's `CommonTableExpressionInfo`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommonTableExpressionInfo {
+    /// `aliases` (property 100): the column names.
+    pub aliases: Vec<ByteString>,
+    /// The body (`query_node`, property 105, from v2.0.0; the node of the `query` select
+    /// statement, property 101, before). A data-modifying CTE has a DML query node.
+    pub query_node: Box<QueryNode>,
+    /// `materialized` (property 102).
+    pub materialized: CteMaterialize,
+    /// `key_targets` (property 103): `USING KEY (...)` of a recursive CTE.
+    pub key_targets: Vec<ParsedExpression>,
+    /// `payload_aggregates` (property 104): aggregates of a `USING KEY` recursive CTE.
+    pub payload_aggregates: Vec<ParsedExpression>,
+    /// `is_trigger_generated` (not serialized): a CTE of a trigger expansion, which may
+    /// modify data below the top level.
+    pub is_trigger_generated: bool,
+}
+
+impl CommonTableExpressionInfo {
+    /// `GetQueryForSerialization`: the body as the select statement older versions store;
+    /// data-modifying CTEs need v2.0.0.
+    fn query_for_serialization(&self) -> Result<Option<Box<SelectStatement>>> {
+        if !matches!(
+            self.query_node.kind,
+            QueryNodeKind::Select(_) | QueryNodeKind::SetOperation(_) | QueryNodeKind::RecursiveCte(_)
+        ) {
+            return Err(Error::serialization(
+                "Side-effecting CTEs require storage version v2.0.0 or higher and cannot be serialized to older \
+                 storage formats",
+            ));
+        }
+        Ok(Some(Box::new(SelectStatement {
+            node: self.query_node.clone(),
+            named_param_map: CaseInsensitiveMap::default(),
+        })))
+    }
+}
+
+impl SerializeObject for CommonTableExpressionInfo {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_property_with_default(100, "aliases", &self.aliases)?;
+        let v2 = serializer.should_serialize(StorageVersion::V2_0_0);
+        if !v2 {
+            serializer.write_property_with_default(101, "query", &self.query_for_serialization()?)?;
+        }
+        let materialized = if serializer.should_serialize(StorageVersion::V1_5_0) {
+            self.materialized
+        } else {
+            CteMaterialize::CteMaterializeDefault
+        };
+        serializer.write_property(102, "materialized", &materialized)?;
+        serializer.write_property_with_default(103, "key_targets", &self.key_targets)?;
+        serializer.write_property_with_default(104, "payload_aggregates", &self.payload_aggregates)?;
+        if v2 {
+            serializer.write_property_with_default(105, "query_node", &Some(self.query_node.clone()))?;
+        }
+        Ok(())
+    }
+}
+
+impl DeserializeObject for CommonTableExpressionInfo {
+    fn deserialize_fields(deserializer: &mut dyn Deserializer) -> Result<Self> {
+        let aliases = deserializer.read_property_with_default(100, "aliases")?;
+        let query: Option<Box<SelectStatement>> = deserializer.read_property_with_default(101, "query")?;
+        let materialized = deserializer.read_property(102, "materialized")?;
+        let key_targets = deserializer.read_property_with_default(103, "key_targets")?;
+        let payload_aggregates = deserializer.read_property_with_default(104, "payload_aggregates")?;
+        let query_node: Option<Box<QueryNode>> =
+            deserializer.read_property_with_default(105, "query_node")?;
+        let query_node = match (query_node, query) {
+            (Some(node), _) => node,
+            (None, Some(query)) => query.node,
+            (None, None) => {
+                return Err(Error::serialization(
+                    "Failed to deserialize CommonTableExpressionInfo: no query",
+                ));
+            }
+        };
+        Ok(Self {
+            aliases,
+            query_node,
+            materialized,
+            key_targets,
+            payload_aggregates,
+            is_trigger_generated: false,
+        })
+    }
+}
+
+roastedduck_serde::impl_pointee_serde!(CommonTableExpressionInfo);

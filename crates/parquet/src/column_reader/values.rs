@@ -81,10 +81,18 @@ pub fn valid_count(defines: Option<&[u8]>, max_define: u8, count: usize) -> usiz
 /// Marks `rows` of `result` NULL where the definition level is below the maximum.
 fn set_nulls(result: &mut Vector, defines: &[u8], max_define: u8, offset: usize, num_values: usize) {
     let capacity = result.capacity().max(offset + num_values);
-    for (row, &level) in defines.iter().enumerate().skip(offset).take(num_values) {
-        if level != max_define {
-            result.validity_mut().set_invalid(row, capacity);
+    let levels = &defines[offset..offset + num_values];
+    // The rows up to a multiple of 64, then 64 at a time: one word of the mask each.
+    let (head, words) = levels.split_at(offset.next_multiple_of(64).min(offset + num_values) - offset);
+    let mut row = offset;
+    for levels in std::iter::once(head).chain(words.chunks(64)) {
+        let nulls = (levels.iter().enumerate()).fold(0u64, |nulls, (bit, &level)| {
+            nulls | u64::from(level != max_define) << bit
+        });
+        if nulls != 0 {
+            result.validity_mut().set_word_invalid(row, nulls, capacity);
         }
+        row += levels.len();
     }
 }
 
@@ -194,6 +202,21 @@ fn conversion_error(message: &'static str) -> Error {
     Error::conversion(message)
 }
 
+/// `ParquetTimeIsValid`: a time of day lies within one day (its end included).
+pub fn time_is_valid(raw: i64, day: i64) -> bool {
+    (0..=day).contains(&raw)
+}
+
+/// `CheckParquetTime`.
+fn check_time(raw: i64, day: i64) -> Result<()> {
+    if !time_is_valid(raw, day) {
+        return Err(Error::invalid_input(format!(
+            "Invalid TIME value {raw} in Parquet file - TIME values must be within a day"
+        )));
+    }
+    Ok(())
+}
+
 callback_conversion!(
     /// `ParquetTimestampMsToTimestamp`.
     TimestampMsToUs, i64 => i64, |raw| {
@@ -235,7 +258,24 @@ callback_conversion!(
 );
 callback_conversion!(
     /// `ParquetMsIntToTime`.
-    TimeMsToUs, i32 => i64, |raw| Ok(i64::from(raw) * 1000)
+    TimeMsToUs, i32 => i64, |raw| {
+        check_time(i64::from(raw), i64::from(MILLIS_PER_DAY))?;
+        Ok(i64::from(raw) * 1000)
+    }
+);
+callback_conversion!(
+    /// `ParquetIntToTime`.
+    IntToTime, i64 => i64, |raw| {
+        check_time(raw, MICROS_PER_DAY)?;
+        Ok(raw)
+    }
+);
+callback_conversion!(
+    /// `ParquetIntToTimeNs`.
+    IntToTimeNs, i64 => i64, |raw| {
+        check_time(raw, NANOS_PER_DAY)?;
+        Ok(raw)
+    }
 );
 callback_conversion!(
     /// `ParquetNsIntToTime`.
@@ -282,6 +322,23 @@ fn impala_parts(bytes: &[u8]) -> (i64, i64) {
     (day - JULIAN_TO_UNIX_EPOCH_DAYS, nanos)
 }
 
+/// `ImpalaTimestampToDate`: the day of an INT96 value.
+pub fn impala_to_date(bytes: &[u8]) -> Result<i32> {
+    let (days, _) = impala_parts(bytes);
+    // The Julian day is unsigned, so the day count can lie outside the finite DATE range.
+    if days <= -i64::from(i32::MAX) || days >= i64::from(i32::MAX) {
+        return Err(Error::invalid_input("Int96 timestamp is out of range"));
+    }
+    Ok(days as i32)
+}
+
+/// `ImpalaTimestampToTimeNs`: the time of day of an INT96 value.
+pub fn impala_to_time_ns(bytes: &[u8]) -> Result<i64> {
+    let (_, nanos) = impala_parts(bytes);
+    check_time(nanos, NANOS_PER_DAY)?;
+    Ok(nanos)
+}
+
 /// `ImpalaTimestampToTimestamp`.
 #[derive(Debug)]
 pub struct ImpalaToUs;
@@ -293,7 +350,9 @@ impl FixedConversion for ImpalaToUs {
     #[inline]
     fn convert(bytes: &[u8]) -> Result<i64> {
         let (days, nanos) = impala_parts(bytes);
-        Ok(days.wrapping_mul(MICROS_PER_DAY).wrapping_add(nanos / 1000))
+        days.checked_mul(MICROS_PER_DAY)
+            .and_then(|micros| micros.checked_add(nanos / 1000))
+            .ok_or_else(|| Error::invalid_input("Int96 timestamp is out of range"))
     }
 }
 
@@ -308,7 +367,20 @@ impl FixedConversion for ImpalaToNs {
     #[inline]
     fn convert(bytes: &[u8]) -> Result<i64> {
         let (days, nanos) = impala_parts(bytes);
-        Ok(days.wrapping_mul(NANOS_PER_DAY).wrapping_add(nanos))
+        if days < 0 {
+            // Don't saturate the minimum value by going past it.
+            return Ok((days + 1)
+                .checked_mul(NANOS_PER_DAY)
+                .zip(nanos.checked_sub(NANOS_PER_DAY))
+                .and_then(|(day_nanos, nanos)| day_nanos.checked_add(nanos))
+                // Out of range for TIMESTAMP_NS: -infinity.
+                .unwrap_or(-i64::MAX));
+        }
+        Ok(days
+            .checked_mul(NANOS_PER_DAY)
+            .and_then(|day_nanos| day_nanos.checked_add(nanos))
+            // Out of range for TIMESTAMP_NS: infinity.
+            .unwrap_or(i64::MAX))
     }
 }
 
@@ -539,10 +611,12 @@ pub struct StringDecoder {
     pub fixed_length: usize,
     pub kind: StringKind,
     pub file_name: Arc<[u8]>,
+    /// What happens to invalid UTF-8 (`utf8_validation`).
+    pub utf8: crate::schema::Utf8Validation,
 }
 
 impl StringDecoder {
-    pub fn new(schema: &ColumnSchema, file_name: Arc<[u8]>) -> Self {
+    pub fn new(schema: &ColumnSchema, file_name: Arc<[u8]>, utf8: crate::schema::Utf8Validation) -> Self {
         let kind = if schema
             .logical_type
             .alias()
@@ -555,13 +629,15 @@ impl StringDecoder {
             StringKind::Other
         };
         Self {
-            fixed_length: if schema.parquet_type == Type::FIXED_LEN_BYTE_ARRAY {
-                schema.type_length as usize
-            } else {
-                0
+            fixed_length: match schema.parquet_type {
+                Type::FIXED_LEN_BYTE_ARRAY => schema.type_length as usize,
+                // INT96 is read as a raw 12-byte blob for `int96_as='struct'`.
+                Type::INT96 => 12,
+                _ => 0,
             },
             kind,
             file_name,
+            utf8,
         }
     }
 
@@ -574,6 +650,26 @@ impl StringDecoder {
         }
     }
 
+    /// Whether every string is checked on its own (JSON, or invalid UTF-8 repaired).
+    pub fn validates_each(&self) -> bool {
+        self.kind == StringKind::Json
+            || (self.kind == StringKind::Varchar && self.utf8 != crate::schema::Utf8Validation::Strict)
+    }
+
+    /// `VerifyString` with the repair of `utf8_validation`: `None` when the string stays as
+    /// it is, else the repaired bytes.
+    pub fn verify_or_repair(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+        use crate::schema::Utf8Validation as V;
+        if self.kind != StringKind::Varchar || std::str::from_utf8(bytes).is_ok() {
+            return self.verify(bytes).map(|()| None);
+        }
+        match self.utf8 {
+            V::Strict => verify_utf8(bytes, &self.file_name).map(|()| None),
+            V::Replace => Ok(Some(make_valid_utf8(bytes))),
+            V::Ignore => Ok(Some(remove_invalid_utf8(bytes))),
+        }
+    }
+
     #[inline]
     fn next<'a>(&self, buffer: &mut ByteBuffer<'a>) -> Result<&'a [u8]> {
         let len = if self.fixed_length == 0 {
@@ -583,6 +679,91 @@ impl StringDecoder {
         };
         buffer.take(len)
     }
+}
+
+/// How a byte sequence starting with a non-ASCII byte decodes (`UTF8ExtraByteLoop`).
+enum Utf8Sequence {
+    /// A well-formed character ending at the index.
+    Valid(usize),
+    /// Not a lead byte.
+    BadStart,
+    /// The input ends inside the character.
+    Incomplete,
+    /// The byte at the index is not a continuation byte.
+    Mismatch(usize),
+    /// An overlong, out-of-range or surrogate code point ending at the index.
+    BadCodePoint(usize),
+}
+
+fn utf8_sequence(input: &[u8], start: usize) -> Utf8Sequence {
+    let lead = input[start];
+    let (extra, mut code, mask) = if lead & 0xE0 == 0xC0 {
+        (1, u32::from(lead & 0x1F), 0x0000_0780)
+    } else if lead & 0xF0 == 0xE0 {
+        (2, u32::from(lead & 0x0F), 0x0000_F800)
+    } else if lead & 0xF8 == 0xF0 {
+        (3, u32::from(lead & 0x07), 0x001F_0000)
+    } else {
+        return Utf8Sequence::BadStart;
+    };
+    if input.len() - start < extra + 1 {
+        return Utf8Sequence::Incomplete;
+    }
+    for (i, &byte) in input.iter().enumerate().take(start + extra + 1).skip(start + 1) {
+        if byte & 0xC0 != 0x80 {
+            return Utf8Sequence::Mismatch(i);
+        }
+        code = (code << 6) | u32::from(byte & 0x3F);
+    }
+    let end = start + extra;
+    if code & mask == 0 || code > 0x0010_FFFF || code & 0x01FF_F800 == 0xD800 {
+        return Utf8Sequence::BadCodePoint(end);
+    }
+    Utf8Sequence::Valid(end)
+}
+
+/// `Utf8Proc::MakeValid`: every byte of an invalid sequence becomes `?`.
+pub fn make_valid_utf8(input: &[u8]) -> Vec<u8> {
+    let mut out = input.to_vec();
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] & 0x80 != 0 {
+            match utf8_sequence(input, i) {
+                Utf8Sequence::Valid(end) => i = end,
+                Utf8Sequence::BadStart | Utf8Sequence::Incomplete => out[i] = b'?',
+                Utf8Sequence::Mismatch(end) | Utf8Sequence::BadCodePoint(end) => {
+                    out[i..=end].fill(b'?');
+                    i = end;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// `Utf8Proc::RemoveInvalid`: invalid sequences are dropped; a byte that broke a sequence
+/// is looked at again on its own.
+pub fn remove_invalid_utf8(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] & 0x80 == 0 {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        match utf8_sequence(input, i) {
+            Utf8Sequence::Valid(end) => {
+                out.extend_from_slice(&input[i..=end]);
+                i = end + 1;
+            }
+            Utf8Sequence::BadStart | Utf8Sequence::Incomplete => i += 1,
+            Utf8Sequence::Mismatch(position) => i = position,
+            Utf8Sequence::BadCodePoint(end) => i = end + 1,
+        }
+    }
+    out
 }
 
 /// Fails unless `bytes` is valid UTF-8 (`Utf8Proc::Analyze`).
@@ -609,6 +790,45 @@ fn store_string(values: &mut [StringT], row: usize, bytes: &[u8]) {
     // SAFETY: `bytes` lies in the page block the caller registers with the result
     // vector (`add_keep_alive`), so it outlives every read of the string.
     values[row] = unsafe { StringT::from_raw(bytes) };
+}
+
+/// Read a byte array's length directly from the page. No string heap,
+/// UTF-8 conversion or materialized string is needed for this projection.
+pub(super) struct ByteLengthDecoder(pub StringDecoder);
+
+impl PlainDecoder for ByteLengthDecoder {
+    fn plain(
+        &mut self,
+        source: &mut PlainSource<'_>,
+        defines: Option<&[u8]>,
+        max_define: u8,
+        num_values: usize,
+        offset: usize,
+        result: &mut Vector,
+    ) -> Result<()> {
+        if let Some(defines) = defines {
+            set_nulls(result, defines, max_define, offset, num_values);
+        }
+        let values = result.values_mut::<i64>();
+        for row in offset..offset + num_values {
+            if defines.is_none_or(|levels| levels[row] == max_define) {
+                values[row] = self.0.next(&mut source.buffer)?.len() as i64;
+            }
+        }
+        Ok(())
+    }
+    fn skip(
+        &mut self,
+        source: &mut PlainSource<'_>,
+        defines: Option<&[u8]>,
+        max_define: u8,
+        num_values: usize,
+    ) -> Result<()> {
+        self.0.skip(source, defines, max_define, num_values)
+    }
+    fn fixed_width(&self) -> Option<usize> {
+        self.0.fixed_width()
+    }
 }
 
 impl PlainDecoder for StringDecoder {
@@ -649,9 +869,18 @@ impl PlainDecoder for StringDecoder {
             let consumed = &start[..start.len() - source.buffer.remaining().len()];
             if !consumed.is_ascii() {
                 let mut again = ByteBuffer::new(consumed);
-                while !again.is_empty() {
+                for row in offset..offset + num_values {
+                    if defines.is_some_and(|defines| defines[row] != max_define) {
+                        continue;
+                    }
+                    if again.is_empty() {
+                        break;
+                    }
                     let bytes = self.next(&mut again)?;
-                    self.verify(bytes)?;
+                    if let Some(repaired) = self.verify_or_repair(bytes)? {
+                        let stored = result.add_string(&repaired);
+                        result.values_mut::<StringT>()[row] = stored;
+                    }
                 }
             }
         }
@@ -694,17 +923,26 @@ macro_rules! decimal_target {
                     let byte = bytes[size - i - 1];
                     le[i] = if positive { byte } else { byte ^ 0xff };
                 }
+                // `ParquetDecimalUtils::ReadDecimalValue`: the bytes beyond the type must be
+                // sign extension, and the magnitude must fit the signed type.
+                let mut invalid = false;
                 for i in SIZE..size {
                     let mut byte = bytes[size - i - 1];
                     if !positive {
                         byte ^= 0xff;
                     }
-                    if byte != 0 {
-                        return Err(Error::invalid_input("Invalid decimal encoding in Parquet file"));
-                    }
+                    invalid |= byte != 0;
                 }
                 let value = <$ty>::from_le_bytes(le);
-                Ok(if positive { value } else { (value.wrapping_add(1)).wrapping_neg() })
+                invalid |= value < 0;
+                if invalid {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::DataCorruption,
+                        "Invalid decimal encoding in Parquet file",
+                    ));
+                }
+                // Negate before subtracting one to keep the minimum signed value representable.
+                Ok(if positive { value } else { -value - 1 })
             }
         }
     )*};
@@ -720,17 +958,19 @@ impl DecimalTarget for f64 {
         let mut result = 0.0f64;
         let mut i = 0;
         while i < bytes.len() {
+            // The trailing chunk can hold fewer than 8 bytes: scale by the bytes actually
+            // consumed (`decimal_column_reader.cpp`, `std::ldexp(res, 8 * byte_size)`).
             let byte_size = 8.min(bytes.len() - i);
-            let mut input = [0u8; 8];
-            for k in 0..byte_size {
-                let byte = bytes[i + k];
-                input[8 - k - 1] = if positive { byte } else { byte ^ 0xff };
+            let mut input = 0u64;
+            for &byte in &bytes[i..i + byte_size] {
+                input = (input << 8) | u64::from(if positive { byte } else { byte ^ 0xff });
             }
-            result *= u64::MAX as f64 + 1.0;
-            result += u64::from_le_bytes(input) as f64;
+            result *= 2f64.powi(8 * byte_size as i32);
+            result += input as f64;
             i += 8;
         }
-        let divisor = 10f64.powi(scale as i32);
+        // `pow(10, type_scale)`: the C library's pow, as in C++.
+        let divisor = 10f64.powf(f64::from(scale));
         if positive {
             Ok(result / divisor)
         } else {
@@ -915,7 +1155,11 @@ fn type_info_error(what: &str) -> Error {
 }
 
 /// The plain decoder of a leaf (`ColumnReader::CreateReader`).
-pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Box<dyn PlainDecoder>> {
+pub fn create_decoder(
+    schema: &ColumnSchema,
+    file_name: &Arc<[u8]>,
+    utf8: crate::schema::Utf8Validation,
+) -> Result<Box<dyn PlainDecoder>> {
     use LogicalTypeId as L;
     let info = schema.type_info;
     let ty: &LogicalType = &schema.logical_type;
@@ -940,7 +1184,7 @@ pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Bo
             ExtraTypeInfo::UnitNs => fixed::<TimestampNsToUs>(),
             _ => return Err(type_info_error("TIMESTAMP")),
         },
-        L::TimestampNs => match info {
+        L::TimestampNs | L::TimestampTzNs => match info {
             ExtraTypeInfo::ImpalaTimestamp => fixed::<ImpalaToNs>(),
             ExtraTypeInfo::UnitMs => fixed::<TimestampMsToNs>(),
             ExtraTypeInfo::UnitMicros => fixed::<TimestampUsToNs>(),
@@ -949,14 +1193,14 @@ pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Bo
         },
         L::Time => match info {
             ExtraTypeInfo::UnitMs => fixed::<TimeMsToUs>(),
-            ExtraTypeInfo::UnitMicros => fixed::<Copy<i64>>(),
+            ExtraTypeInfo::UnitMicros => fixed::<IntToTime>(),
             ExtraTypeInfo::UnitNs => fixed::<TimeNsToUs>(),
             _ => return Err(type_info_error("TIME")),
         },
         L::TimeNs => match info {
             ExtraTypeInfo::UnitMs => fixed::<TimeMsToNs>(),
             ExtraTypeInfo::UnitMicros => fixed::<TimeUsToNs>(),
-            ExtraTypeInfo::UnitNs => fixed::<Copy<i64>>(),
+            ExtraTypeInfo::UnitNs => fixed::<IntToTimeNs>(),
             _ => return Err(type_info_error("TIME")),
         },
         L::TimeTz => match info {
@@ -965,7 +1209,7 @@ pub fn create_decoder(schema: &ColumnSchema, file_name: &Arc<[u8]>) -> Result<Bo
             ExtraTypeInfo::UnitNs => fixed::<TimeTzFromNs>(),
             _ => return Err(type_info_error("TIME_TZ")),
         },
-        L::Blob | L::Varchar => boxed(StringDecoder::new(schema, Arc::clone(file_name))),
+        L::Blob | L::Varchar => boxed(StringDecoder::new(schema, Arc::clone(file_name), utf8)),
         L::Decimal => {
             use roastedduck_types::PhysicalType as P;
             let physical = ty.physical_type();
@@ -1021,6 +1265,19 @@ mod tests {
         assert!(
             (f64::read(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb, 0x2e], 2).unwrap() + 12.34).abs() < 1e-9
         );
+        // A trailing group of fewer than 8 bytes scales by the bytes it holds: 225 in 9 and
+        // in 16 + 5 bytes (`fixed_length_decimal_gt38*.parquet`).
+        let mut nine = [0u8; 9];
+        nine[8] = 225;
+        assert_eq!(f64::read(&nine, 2).unwrap(), 2.25);
+        let mut twenty_one = [0u8; 21];
+        twenty_one[20] = 225;
+        assert_eq!(f64::read(&twenty_one, 2).unwrap(), 2.25);
+        let negative: Vec<u8> = twenty_one.iter().map(|byte| !byte).collect();
+        assert_eq!(f64::read(&negative, 2).unwrap(), -2.26);
+        // The magnitude must fit the signed type (`invalid |= res < 0`).
+        let error = i16::read(&[0x00, 0x80, 0x00], 0).unwrap_err();
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::DataCorruption);
     }
 
     #[test]

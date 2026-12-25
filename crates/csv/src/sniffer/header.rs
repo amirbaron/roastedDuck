@@ -38,13 +38,13 @@ fn is_space_separator(c: char) -> bool {
 }
 
 /// `TrimWhitespace`: trims Unicode space separators.
-fn trim_whitespace(col_name: &str) -> String {
+pub fn trim_whitespace(col_name: &str) -> String {
     col_name.trim_matches(is_space_separator).to_owned()
 }
 
 /// `NormalizeColumnName`: ASCII letters, digits and underscores, lowercase, prefixed with
-/// `_` when starting with a digit or being a keyword.
-pub fn normalize_column_name(col_name: &str) -> String {
+/// `_` when starting with a digit or being a keyword of one of the categories `keywords`.
+pub fn normalize_column_name(col_name: &str, keywords: &[KeywordCategory]) -> String {
     let nfkd: String = col_name.nfkd().collect();
     let mut ascii = String::new();
     for byte in nfkd.bytes() {
@@ -73,12 +73,7 @@ pub fn normalize_column_name(col_name: &str) -> String {
     } else {
         cleaned = cleaned.to_lowercase();
     }
-    let category = keyword_category(&cleaned);
-    let is_keyword = matches!(
-        category,
-        KeywordCategory::Unreserved | KeywordCategory::TypeFunc | KeywordCategory::Reserved
-    );
-    if is_keyword || cleaned.as_bytes()[0].is_ascii_digit() {
+    if keywords.contains(&keyword_category(&cleaned)) || cleaned.as_bytes()[0].is_ascii_digit() {
         cleaned = format!("_{cleaned}");
     }
     cleaned
@@ -335,7 +330,14 @@ pub(super) fn detect_header_internal(
                 value.clone().unwrap_or_default()
             };
             col_name = if options.normalize_names {
-                normalize_column_name(&col_name)
+                normalize_column_name(
+                    &col_name,
+                    &[
+                        KeywordCategory::Unreserved,
+                        KeywordCategory::TypeFunc,
+                        KeywordCategory::Reserved,
+                    ],
+                )
             } else {
                 trim_whitespace(&col_name)
             };

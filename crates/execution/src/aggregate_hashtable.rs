@@ -12,12 +12,13 @@ use std::sync::Arc;
 use roastedduck_buffer::{AllocatedData, BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::AggregateFunction;
+use roastedduck_function::aggregate::StateMemory;
 use roastedduck_function::FunctionData;
 use roastedduck_row::{
     ChunkFormat, GroupedUpdate, MatchPredicate, PartitionedAppendState, PartitionedTupleData, PinProperties,
     RowAggregate, RowMatcher, RowOperationsState, RowPtr, TupleDataCollection, TupleDataLayout, ValidityType,
-    combine_states, destroy_states, finalize_states, initialize_states, supports_update_selection,
-    update_states,
+    combine_states, destroy_states, finalize_states, initialize_states,
+
 };
 use roastedduck_storage::statistics::{HLL_REGISTERS, HyperLogLog};
 use roastedduck_types::{
@@ -36,6 +37,11 @@ const fn extract_salt(hash: u64) -> u64 {
     hash | POINTER_MASK
 }
 
+/// The group row an entry points at (`ht_entry_t::GetPointer`).
+fn row_pointer(entry: u64) -> RowPtr {
+    RowPtr::from_ptr((entry & POINTER_MASK) as *mut u8)
+}
+
 /// Advances a probe position by an odd, salt-derived stride (`SaltIncrementAndWrap`).
 const fn next_offset(offset: u64, salt: u64, bitmask: u64) -> u64 {
     const INCREMENT_BITS: u32 = 5;
@@ -45,7 +51,8 @@ const fn next_offset(offset: u64, salt: u64, bitmask: u64) -> u64 {
 /// Finds the entry of each row in `remaining` (DuckDB's
 /// `GroupedAggregateHashTableInnerLoop`): rows whose probe reaches an empty entry claim it
 /// with their salt and go to `empty`; rows reaching an entry with their salt go to
-/// `compare`. `offsets[row]` is left at the entry found.
+/// `compare`, with the row it points at in `addresses`. An entry claimed by this very call
+/// has no row yet. `offsets[row]` is left at the entry found.
 ///
 /// The slices are locals so that their lengths stay in registers, and every probe position
 /// is masked, which lets the compiler drop the bounds checks.
@@ -55,10 +62,12 @@ fn probe(
     bitmask: u64,
     salts: &[u64],
     offsets: &mut [u64],
+    addresses: &mut [RowPtr],
     remaining: &[u32],
     empty: &mut Vec<u32>,
     compare: &mut Vec<u32>,
 ) {
+    let (salts, offsets) = (&salts[..addresses.len()], &mut offsets[..addresses.len()]);
     let mask = (entries.len() - 1) & usize::try_from(bitmask).unwrap_or(usize::MAX);
     // Written by index like DuckDB's selection vectors, into the spare capacity.
     empty.clear();
@@ -82,6 +91,7 @@ fn probe(
                 break;
             }
             if (*entry | POINTER_MASK) == salt {
+                addresses[row] = row_pointer(*entry);
                 compare_out[compare_count].write(index);
                 compare_count += 1;
                 break;
@@ -202,10 +212,7 @@ pub struct GroupedAggregateHashTable {
     count: usize,
     matcher: RowMatcher,
     row_state: RowOperationsState,
-    /// Whether every aggregate can add a selection of rows to one state, so chunks with
-    /// few groups are added one group at a time ([`GroupedUpdate`]).
-    selection_update: bool,
-    grouped_update: GroupedUpdate,
+    grouped_update: GroupedUpdate<RowPtr>,
     /// Row of the group of each input row of the last `find_or_create_groups`.
     addresses: Vec<RowPtr>,
     /// Input rows of the last `find_or_create_groups` that created a group, in creation
@@ -217,8 +224,6 @@ pub struct GroupedAggregateHashTable {
     /// claimed an empty entry, those to compare with an entry's group, and those that
     /// differed.
     probe_buffers: [Vec<u32>; 4],
-    /// Whether rows still hold aggregate states that need destroying.
-    states_live: bool,
     /// Rows added with `add_chunk` (`sink_count`).
     sink_count: usize,
     /// Whether new rows are appended without looking up their groups (`skip_lookups`);
@@ -283,6 +288,8 @@ impl GroupedAggregateHashTable {
             group_validity,
         )?);
         let hash_column = group_types.len();
+        // The memory the table's states grow in (DuckDB's `aggregate_allocator`).
+        let state_memory = Arc::new(StateMemory::new(buffer_manager.clone()));
         let mut partitioned = PartitionedTupleData::new(
             buffer_manager,
             Arc::clone(&layout),
@@ -297,7 +304,6 @@ impl GroupedAggregateHashTable {
             MatchPredicate::NotDistinctFrom
         };
         let matcher = RowMatcher::new(&layout, &vec![predicate; group_types.len()], None)?;
-        let selection_update = supports_update_selection(&layout);
         let mut table = Self {
             layout,
             group_types,
@@ -307,15 +313,13 @@ impl GroupedAggregateHashTable {
             bitmask: 0,
             count: 0,
             matcher,
-            row_state: RowOperationsState::default(),
-            selection_update,
+            row_state: RowOperationsState::with_memory(Some(state_memory)),
             grouped_update: GroupedUpdate::default(),
             addresses: Vec::new(),
             new_group_rows: Vec::new(),
             ht_offsets: Vec::new(),
             salts: Vec::new(),
             probe_buffers: Default::default(),
-            states_live: false,
             sink_count: 0,
             skip_lookups: false,
             hll: None,
@@ -335,9 +339,16 @@ impl GroupedAggregateHashTable {
         self.count
     }
 
-    /// Bytes held by the groups and the pointer table.
+    /// Bytes held by the blocks of the groups, which many partitions fill only partly, and by
+    /// the pointer table.
     pub fn size_in_bytes(&self) -> usize {
-        self.partitioned.size_in_bytes() + self.entries.len() * size_of::<u64>()
+        self.partitioned.allocated_size_in_bytes() + self.entries.len() * size_of::<u64>()
+    }
+
+    /// Whether the rows, which can be spilled, take a good part of the table's memory rather
+    /// than the pointer table, which cannot.
+    pub fn has_rows_to_spill(&self) -> bool {
+        self.partitioned.size_in_bytes() >= self.entries.len() * size_of::<u64>() / 2
     }
 
     /// The input rows of the last `find_or_create_groups` that created a new group.
@@ -478,24 +489,20 @@ impl GroupedAggregateHashTable {
         let formats = ChunkFormat::new(&group_chunk)?;
 
         let hash_values = hashes.unified::<u64>();
-        if let Some(hll) = &mut self.hll {
-            for row in 0..count {
-                hll.insert_element(hash_values.values[hash_values.slot(row)]);
-            }
-        }
         self.addresses.clear();
         self.addresses.resize(count, RowPtr::NULL);
         self.new_group_rows.clear();
 
         if self.skip_lookups {
+            if let Some(hll) = &mut self.hll {
+                for row in 0..count {
+                    hll.insert_element(hash_values.values[hash_values.slot(row)]);
+                }
+            }
             // Just appending: every row becomes a group of its own.
             let rows: Vec<u32> = (0..count as u32).collect();
-            self.partitioned
-                .append_formatted(&mut self.append, &formats, Some(&rows), count)?;
+            self.append_groups(&formats, &rows)?;
             let locations = self.append.chunk_state.row_locations();
-            // SAFETY: the rows were just appended and are pinned; their states are fresh.
-            unsafe { initialize_states(&self.layout, locations, None, count)? };
-            self.states_live = true;
             let reverse = self.append.reverse_partition_sel();
             for row in 0..count {
                 self.addresses[row] = locations[reverse[row] as usize];
@@ -507,30 +514,29 @@ impl GroupedAggregateHashTable {
 
         self.ht_offsets.resize(count, 0);
         self.salts.resize(count, 0);
-        // Looking up every row's first entry in a branchless loop lets the cache misses
-        // overlap before the branchy probing loop below (DuckDB's `occupied_count`).
-        let mut occupied = 0usize;
-        {
-            let entries = &self.entries[..];
-            let mask = (entries.len() - 1) & usize::try_from(self.bitmask).unwrap_or(usize::MAX);
-            let offsets = self.ht_offsets[..count].iter_mut();
-            let salts = self.salts[..count].iter_mut();
-            let mut lookup = |offset: &mut u64, salt: &mut u64, hash: u64| {
-                let position = hash as usize & mask;
-                occupied += usize::from(entries[position] != 0);
-                *offset = position as u64;
-                *salt = extract_salt(hash);
-            };
-            if let Sel::Identity = hash_values.sel {
-                for ((offset, salt), &hash) in offsets.zip(salts).zip(&hash_values.values[..count]) {
-                    lookup(offset, salt, hash);
-                }
-            } else {
-                for (row, (offset, salt)) in offsets.zip(salts).enumerate() {
-                    lookup(offset, salt, hash_values.values[hash_values.slot(row)]);
-                }
+        let mask = (self.entries.len() - 1) as u64 & self.bitmask;
+        let offsets = &mut self.ht_offsets[..count];
+        let salts = self.salts[..count].iter_mut();
+        let place = |offset: &mut u64, salt: &mut u64, hash: u64| {
+            *offset = hash & mask;
+            *salt = extract_salt(hash);
+        };
+        if let Sel::Identity = hash_values.sel {
+            for ((offset, salt), &hash) in offsets.iter_mut().zip(salts).zip(&hash_values.values[..count]) {
+                place(offset, salt, hash);
+            }
+        } else {
+            for (row, (offset, salt)) in offsets.iter_mut().zip(salts).enumerate() {
+                place(offset, salt, hash_values.values[hash_values.slot(row)]);
             }
         }
+        // Looking up every row's first entry in a branchless loop lets the cache misses
+        // overlap before the branchy probing loop below (DuckDB's `occupied_count`).
+        let entries = &self.entries[..];
+        let occupied: usize = offsets
+            .iter()
+            .map(|&offset| usize::from(entries[offset as usize & (entries.len() - 1)] != 0))
+            .sum();
         std::hint::black_box(occupied);
 
         let [mut remaining, mut empty, mut compare, mut no_match] = std::mem::take(&mut self.probe_buffers);
@@ -552,6 +558,7 @@ impl GroupedAggregateHashTable {
                 self.bitmask,
                 &self.salts,
                 &mut self.ht_offsets,
+                &mut self.addresses,
                 &remaining,
                 &mut empty,
                 &mut compare,
@@ -560,13 +567,14 @@ impl GroupedAggregateHashTable {
                 self.append_new_groups(&formats, &empty)?;
                 self.new_group_rows.extend_from_slice(&empty);
                 new_groups += empty.len();
+                // The rows may have met entries of the groups that were just made.
+                for &index in &compare {
+                    let entry = self.entries[self.ht_offsets[index as usize] as usize];
+                    self.addresses[index as usize] = row_pointer(entry);
+                }
             }
             no_match.clear();
             if !compare.is_empty() {
-                for &index in &compare {
-                    let entry = self.entries[self.ht_offsets[index as usize] as usize];
-                    self.addresses[index as usize] = RowPtr::from_ptr((entry & POINTER_MASK) as *mut u8);
-                }
                 let compare_count = compare.len();
                 // SAFETY: every compared address is a pinned row of this table's layout.
                 unsafe {
@@ -588,6 +596,12 @@ impl GroupedAggregateHashTable {
         }
         self.probe_buffers = [remaining, empty, compare, no_match];
         self.count += new_groups;
+        // The hash of a known group was observed when the group was made.
+        if let Some(hll) = &mut self.hll {
+            for &row in &self.new_group_rows {
+                hll.insert_element(hash_values.values[hash_values.slot(row as usize)]);
+            }
+        }
         Ok(new_groups)
     }
 
@@ -659,14 +673,24 @@ impl GroupedAggregateHashTable {
         Ok(Some(new_groups))
     }
 
-    /// Appends the groups of input rows `rows` and points their claimed entries at them.
-    fn append_new_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
+    /// Appends the groups of input rows `rows` with empty states. An error may leave some of
+    /// them behind, whose states can be destroyed.
+    fn append_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
         self.partitioned
             .append_formatted(&mut self.append, formats, Some(rows), rows.len())?;
+        // States with a destructor were initialised when the rows were added.
+        if !self.layout.has_destructor() {
+            let locations = self.append.chunk_state.row_locations();
+            // SAFETY: the rows were just appended and are pinned; their states are fresh.
+            unsafe { initialize_states(&self.layout, locations, None, rows.len())? };
+        }
+        Ok(())
+    }
+
+    /// Appends the groups of input rows `rows` and points their claimed entries at them.
+    fn append_new_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
+        self.append_groups(formats, rows)?;
         let locations = self.append.chunk_state.row_locations();
-        // SAFETY: the rows were just appended and are pinned; their states are fresh.
-        unsafe { initialize_states(&self.layout, locations, None, rows.len())? };
-        self.states_live = true;
         let reverse = self.append.reverse_partition_sel();
         for &index in rows {
             let location = locations[reverse[index as usize] as usize];
@@ -692,49 +716,18 @@ impl GroupedAggregateHashTable {
             Some(new_groups) => new_groups,
             None => self.find_or_create_groups(groups, hashes)?,
         };
-        if self.selection_update && selections.iter().all(Option::is_none) {
-            // SAFETY: the addresses are pinned rows of this layout with live states.
-            let added = unsafe {
-                self.grouped_update
-                    .update(&self.layout, &self.addresses[..groups.len()], inputs)?
-            };
-            if added {
-                return Ok(new_groups);
-            }
-        }
-        for (index, columns) in inputs.iter().enumerate() {
-            match selections.get(index).and_then(Option::as_ref) {
-                None => {
-                    // SAFETY: the addresses are pinned rows of this layout with live states.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &self.addresses,
-                            columns,
-                            groups.len(),
-                        )?;
-                    }
-                }
-                Some(selection) if !selection.is_empty() => {
-                    let rows: Vec<RowPtr> = selection.iter().map(|&i| self.addresses[i as usize]).collect();
-                    let sel = SelectionVector::new(selection.clone());
-                    let sliced: Vec<Vector> = columns.iter().map(|column| column.slice(&sel)).collect();
-                    // SAFETY: as above.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &rows,
-                            &sliced,
-                            rows.len(),
-                        )?;
-                    }
-                }
-                Some(_) => {}
-            }
+        let addresses = &self.addresses[..groups.len()];
+        // SAFETY: the addresses are pinned rows of this layout with live states.
+        unsafe {
+            self.grouped_update.update(
+                &mut self.row_state,
+                &self.layout,
+                addresses,
+                |address| address,
+                || addresses.into(),
+                inputs,
+                selections,
+            )?;
         }
         Ok(new_groups)
     }
@@ -778,25 +771,40 @@ impl GroupedAggregateHashTable {
         let columns: Vec<usize> = (0..=group_count).collect();
         let mut scan = other.initialize_scan_columns(columns, PinProperties::DestroyAfterDone);
         let mut chunk = DataChunk::default();
-        while other.scan(&mut scan, &mut chunk)? {
-            let count = chunk.len();
-            let mut columns = chunk.columns().to_vec();
-            let hashes = columns
-                .pop()
-                .ok_or_else(|| Error::internal("combine scan without hash column"))?;
-            let groups = DataChunk::new(columns, count);
-            self.find_or_create_groups(&groups, &hashes)?;
+        let states_live = other.take_states();
+        let mut outcome = Ok(());
+        // After an error the other states are still destroyed.
+        while outcome.is_ok() || states_live {
+            match other.scan(&mut scan, &mut chunk) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => return outcome.and(Err(error)),
+            }
             let sources = scan.chunk_state.row_locations();
-            // SAFETY: sources are pinned rows of `other` (same layout) with live states;
-            // targets are pinned rows of this table.
-            unsafe {
-                combine_states(&mut self.row_state, &self.layout, sources, &self.addresses, count)?;
-                if self.layout.has_destructor() {
-                    destroy_states(&mut self.row_state, &self.layout, sources, count)?;
-                }
+            if outcome.is_ok() {
+                outcome = self.combine_chunk(&chunk, sources);
+            }
+            if states_live {
+                // SAFETY: the rows are pinned, and `other` gave up their states.
+                unsafe { destroy_states(&mut self.row_state, &self.layout, sources, chunk.len())? };
             }
         }
-        Ok(())
+        outcome
+    }
+
+    /// Adds the states of the rows `sources` of another collection, whose groups and hashes
+    /// are `chunk`, to the groups of this table.
+    fn combine_chunk(&mut self, chunk: &DataChunk, sources: &[RowPtr]) -> Result<()> {
+        let count = chunk.len();
+        let mut columns = chunk.columns().to_vec();
+        let hashes = columns
+            .pop()
+            .ok_or_else(|| Error::internal("combine scan without hash column"))?;
+        let groups = DataChunk::new(columns, count);
+        self.find_or_create_groups(&groups, &hashes)?;
+        // SAFETY: sources are pinned rows of the same layout with live states; targets are
+        // pinned rows of this table.
+        unsafe { combine_states(&mut self.row_state, &self.layout, sources, &self.addresses, count) }
     }
 
     /// Takes the partitioned groups (with their states) out of the table, leaving it empty.
@@ -809,7 +817,6 @@ impl GroupedAggregateHashTable {
             .initialize_append_state(PinProperties::KeepEverythingPinned);
         self.entries.fill(0);
         self.count = 0;
-        self.states_live = false;
         self.dictionary_groups = DictionaryGroups::default();
         Ok(data)
     }
@@ -832,7 +839,6 @@ impl GroupedAggregateHashTable {
                 )?;
             }
         }
-        self.states_live = false;
         Ok(())
     }
 
@@ -885,40 +891,34 @@ unsafe fn finalize_rows(
         .collect();
     let mut scan = collection.initialize_scan_columns((0..group_count).collect(), pin);
     let mut groups = DataChunk::default();
-    while collection.scan(&mut scan, &mut groups)? {
+    let states_live = collection.take_states();
+    let mut outcome = Ok(());
+    // After an error the other states are still destroyed.
+    while outcome.is_ok() || states_live {
+        match collection.scan(&mut scan, &mut groups) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => return outcome.and(Err(error)),
+        }
         let count = groups.len();
         let rows = scan.chunk_state.row_locations();
-        let mut results: Vec<Vector> = aggregate_types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), count))
-            .collect();
-        // SAFETY: forwarded from the caller; the scan keeps the rows pinned.
-        unsafe {
-            finalize_states(row_state, layout, rows, count, &mut results, 0)?;
-            if layout.has_destructor() {
-                destroy_states(row_state, layout, rows, count)?;
-            }
-        }
         let mut columns = groups.columns().to_vec();
-        columns.extend(results);
-        emit(DataChunk::new(columns, count))?;
-    }
-    Ok(())
-}
-
-impl Drop for GroupedAggregateHashTable {
-    fn drop(&mut self) {
-        if !self.states_live || !self.layout.has_destructor() {
-            return;
+        if outcome.is_ok() {
+            let mut results: Vec<Vector> = aggregate_types
+                .iter()
+                .map(|ty| Vector::flat(ty.clone(), count))
+                .collect();
+            // SAFETY: forwarded from the caller; the scan keeps the rows pinned.
+            outcome = unsafe { finalize_states(row_state, layout, rows, count, &mut results, 0) };
+            columns.extend(results);
         }
-        for partition in self.partitioned.partitions() {
-            let mut scan = partition.initialize_scan_columns(Vec::new(), PinProperties::AlreadyPinned);
-            let mut chunk = DataChunk::default();
-            while let Ok(true) = partition.scan(&mut scan, &mut chunk) {
-                let rows = &scan.chunk_state.row_locations()[..chunk.len()];
-                // SAFETY: the rows hold states that were initialised and not yet destroyed.
-                let _ = unsafe { destroy_states(&mut self.row_state, &self.layout, rows, rows.len()) };
-            }
+        if states_live {
+            // SAFETY: the rows are pinned, and the collection gave up their states.
+            unsafe { destroy_states(row_state, layout, rows, count)? };
+        }
+        if outcome.is_ok() {
+            outcome = emit(DataChunk::new(columns, count));
         }
     }
+    outcome
 }

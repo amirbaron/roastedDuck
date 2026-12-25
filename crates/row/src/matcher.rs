@@ -8,8 +8,9 @@ use roastedduck_types::compare::SqlOrd;
 use roastedduck_types::{LogicalType, PhysicalType, StringT, Vector};
 
 use crate::compare::{Interval, compare_rows};
-use crate::format::{ChunkFormat, SlotMap, VectorFormat};
+use crate::format::{ChunkFormat, FormatKind, SlotMap, VectorFormat};
 use crate::gather::gather_column;
+use crate::heap::equals_elements;
 use crate::layout::TupleDataLayout;
 use crate::row::{RowPtr, is_valid, load};
 
@@ -384,6 +385,17 @@ unsafe fn match_column(
                 let mut match_count = compact(sel, count, no_match, |idx| {
                     let lhs_null = !lhs.row_is_valid(idx);
                     let rhs_is_null = rhs_null(idx);
+                    // An active NULL union member cannot equal any probe
+                    // under ordinary equality. Grouping remains NULL-safe.
+                    if *predicate == MatchPredicate::Equal
+                        && lhs.vector.logical_type().id() == roastedduck_types::LogicalTypeId::Union
+                        && !lhs_null
+                        && roastedduck_types::compare::union_comparison_unknown(
+                            lhs.vector, idx, lhs.vector, idx,
+                        )
+                    {
+                        return false;
+                    }
                     // Without NULLs the fields decide; with NULLs only IS NOT DISTINCT FROM
                     // can match (both NULL).
                     !(lhs_null || rhs_is_null) || (predicate.compares_null() && lhs_null && rhs_is_null)
@@ -407,6 +419,25 @@ unsafe fn match_column(
                 }
                 Ok(match_count)
             }
+            // Lists of values that are not nested are compared where they are stored.
+            MatchFunction::Nested { predicate, .. }
+                if matches!(predicate, MatchPredicate::Equal | MatchPredicate::NotDistinctFrom)
+                    && matches!(lhs.kind, FormatKind::List | FormatKind::Array(_))
+                    && matches!(lhs.children[0].kind, FormatKind::Fixed(_) | FormatKind::Varchar) =>
+            {
+                Ok(compact(sel, count, no_match, |idx| {
+                    let slot = lhs.slot(idx);
+                    let lhs_null = !lhs.slot_is_valid(slot);
+                    let rhs_is_null = rhs_null(idx);
+                    if lhs_null || rhs_is_null {
+                        return predicate.compares_null() && lhs_null && rhs_is_null;
+                    }
+                    let (start, len) = lhs.list_entry(slot);
+                    let heap = load::<u64>(rhs_rows[idx].as_ptr().add(offset)) as usize as *const u8;
+                    load::<u64>(heap) as usize == len
+                        && equals_elements(&lhs.children[0], start, len, heap.add(size_of::<u64>()))
+                }))
+            }
             MatchFunction::Nested { ty, predicate } => {
                 // Gather the stored values of the candidates into a dense vector.
                 let mut gathered = Vector::flat(ty.clone(), count.max(1));
@@ -427,6 +458,16 @@ unsafe fn match_column(
                     position += 1;
                     let lhs_null = !lhs.row_is_valid(idx);
                     let rhs_is_null = !rhs.row_is_valid(i);
+                    if ty.id() == roastedduck_types::LogicalTypeId::Union
+                        && !predicate.compares_null()
+                        && (lhs_null
+                            || rhs_is_null
+                            || roastedduck_types::compare::union_comparison_unknown(
+                                lhs.vector, idx, &gathered, i,
+                            ))
+                    {
+                        return false;
+                    }
                     predicate.evaluate_nested(compare_rows(lhs, idx, &rhs, i), lhs_null, rhs_is_null)
                 }))
             }

@@ -77,6 +77,7 @@ fn function_call(
     distinct: bool,
     filter: Option<&Expression>,
     orders: &[BoundOrderByNode],
+    export_state: bool,
 ) -> ByteString {
     if is_operator {
         match children {
@@ -112,6 +113,10 @@ fn function_call(
         out.push_bytes(order_list(orders));
     }
     out.push(b')');
+    // `BoundAggregateExpression::ToString`: an exported aggregate shows `EXPORT_STATE`
+    if export_state {
+        out.push_bytes(" EXPORT_STATE");
+    }
     if let Some(filter) = filter {
         out.push_bytes(bytes!(" FILTER (WHERE ", filter.to_bytes(), ")"));
     }
@@ -176,8 +181,13 @@ fn units(boundary: WindowBoundary, rows: WindowBoundary, range: WindowBoundary) 
 
 fn window_text(expression: &Expression, window: &super::BoundWindowExpression) -> ByteString {
     use WindowBoundary as B;
+    // DuckDB 2.0.1 binds the window functions as functions and names them by their
+    // (lower case) function name: `row_number()`, `dense_rank()`.
     let name = window.aggregate.as_ref().map_or_else(
-        || expression_type_to_string(expression.expression_type).to_owned(),
+        || match expression.expression_type {
+            ExpressionType::WindowRankDense => "dense_rank".to_owned(),
+            other => expression_type_to_string(other).to_ascii_lowercase(),
+        },
         |aggregate| aggregate.name.to_string(),
     );
     let mut result = bytes!(name, "(");
@@ -190,8 +200,19 @@ fn window_text(expression: &Expression, window: &super::BoundWindowExpression) -
         }
         result.push_bytes(child.to_bytes());
     }
-    for extra in [&window.offset_expr, &window.default_expr].into_iter().flatten() {
-        result.push_bytes(bytes!(", ", extra.to_bytes()));
+    if matches!(
+        expression.expression_type,
+        ExpressionType::WindowLead | ExpressionType::WindowLag
+    ) {
+        // Both have a default, which the text shows too.
+        match &window.offset_expr {
+            Some(offset) => result.push_bytes(bytes!(", ", offset.to_bytes())),
+            None => result.push_bytes(", 1"),
+        }
+        match &window.default_expr {
+            Some(default) => result.push_bytes(bytes!(", ", default.to_bytes())),
+            None => result.push_bytes(bytes!(", NULL::", expression.return_type.to_string())),
+        }
     }
     if !window.arg_orders.is_empty() {
         result.push_bytes(bytes!(" ORDER BY ", order_list(&window.arg_orders)));
@@ -295,7 +316,23 @@ impl Expression {
                     .order_bys
                     .as_ref()
                     .map_or(&[][..], |order| &order.orders),
+                aggregate.function.ops.is_state_export(),
             ),
+            // `BetweenToString`: only an inclusive range is spelled BETWEEN.
+            ExpressionKind::Between(between) if !(between.lower_inclusive && between.upper_inclusive) => {
+                let input = between.input.to_bytes();
+                bytes!(
+                    "((",
+                    input.clone(),
+                    if between.lower_inclusive { " >= " } else { " > " },
+                    between.lower.to_bytes(),
+                    ") AND (",
+                    input,
+                    if between.upper_inclusive { " <= " } else { " < " },
+                    between.upper.to_bytes(),
+                    "))"
+                )
+            }
             ExpressionKind::Between(between) => bytes!(
                 "(",
                 between.input.to_bytes(),
@@ -359,6 +396,7 @@ impl Expression {
                 false,
                 None,
                 &[],
+                false,
             ),
             ExpressionKind::Lambda(lambda) => lambda.lambda_expr.to_bytes(),
             ExpressionKind::LambdaRef(lambda) => {

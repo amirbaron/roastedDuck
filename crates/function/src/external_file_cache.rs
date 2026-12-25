@@ -8,10 +8,11 @@
 //! owns its map of files, which is what the object cache entries amount to.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use roastedduck_buffer::{BlockHandle, BlockState, BufferManager};
+use roastedduck_buffer::{BlockHandle, BlockState, BufferManager, DestroyBufferUpon, MemoryReservation, MemoryTag};
+use roastedduck_common::threads::{HELPER_THREADS, ThreadPermit};
 
 /// Which cached files are checked against the file before use (DuckDB's
 /// `CacheValidationMode`, the `validate_external_file_cache` setting).
@@ -59,52 +60,125 @@ impl CacheValidationMode {
     }
 }
 
-/// How a cached range covers another (`CachedFileRangeOverlap`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Overlap {
-    None,
-    Partial,
-    Full,
+/// How long the server of a file lets its data be used again without asking for it anew, as
+/// the caching headers of an HTTP response say (`cache_valid_until`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Freshness {
+    /// The data may serve the read that fetched it and no other (`-infinity`).
+    Never,
+    /// Microseconds since the epoch when the data turns stale.
+    Until(i64),
 }
 
-/// Bytes of a file held in a buffer-managed block (`CachedFileRange`); immutable once in
-/// the cache.
+impl Freshness {
+    /// Whether the data may no longer be used.
+    pub fn is_over(self) -> bool {
+        match self {
+            Self::Never => true,
+            Self::Until(deadline) => now_micros() >= deadline,
+        }
+    }
+
+    /// The stricter of two limits; a side that sets none does not count.
+    pub fn stricter(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        left.into_iter().chain(right).min()
+    }
+}
+
+/// What tells one version of a file from another (`CacheValidationInfo`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ValidationInfo {
+    pub(crate) file_size: u64,
+    /// The modification time in microseconds since the epoch.
+    pub(crate) last_modified: i64,
+    pub(crate) version_tag: String,
+    pub(crate) freshness: Option<Freshness>,
+}
+
+impl ValidationInfo {
+    pub(crate) fn reuse_prohibited(&self) -> bool {
+        self.freshness == Some(Freshness::Never)
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.freshness.is_some_and(Freshness::is_over)
+    }
+
+    /// Whether a later version can be told from this one (`HasValidationMetadata`).
+    pub(crate) fn has_validators(&self) -> bool {
+        !self.version_tag.is_empty() || !matches!(self.last_modified, 0 | i64::MAX | i64::MIN)
+    }
+
+    /// Whether data cached for this version is that of `current`, which the file has now
+    /// (`ExternalFileCache::IsValid`).
+    pub(crate) fn is_valid_for(&self, validate: bool, current: &Self) -> bool {
+        if self.reuse_prohibited() || current.reuse_prohibited() {
+            return false;
+        }
+        if !validate {
+            return true;
+        }
+        if self.has_validators() || current.has_validators() {
+            return ExternalFileCache::is_valid(
+                validate,
+                &self.version_tag,
+                self.last_modified,
+                &current.version_tag,
+                current.last_modified,
+            );
+        }
+        // Nothing tells the versions apart: the data lasts as long as the server promised
+        // when it sent it.
+        self.file_size == current.file_size && self.freshness.is_some_and(|freshness| !freshness.is_over())
+    }
+}
+
+/// One non-overlapping file block. Readers of the same missing block
+/// synchronize here, without holding the file map lock during IO.
 #[derive(Debug)]
 pub struct CachedFileRange {
-    pub(crate) block: Arc<BlockHandle>,
+    pub(crate) block: Mutex<Option<Arc<BlockHandle>>>,
     pub(crate) nr_bytes: u64,
     pub(crate) location: u64,
-    /// The file's version when the bytes were read.
-    #[allow(dead_code, reason = "DuckDB keeps it with every range")]
-    pub(crate) version_tag: String,
 }
 
 impl CachedFileRange {
-    /// How this range covers `other_nr_bytes` bytes at `other_location` (`GetOverlap`).
-    pub(crate) fn overlap(&self, other_nr_bytes: u64, other_location: u64) -> Overlap {
-        let this_end = self.location + self.nr_bytes;
-        let other_end = other_nr_bytes + other_location;
-        if self.location <= other_location && this_end >= other_end {
-            Overlap::Full
-        } else if self.location < other_end && other_location < this_end {
-            Overlap::Partial
-        } else {
-            Overlap::None
-        }
+    /// Do not wait for a fill while holding the map lock. In-flight
+    /// blocks cannot be reused as gaps or reported as loaded.
+    fn state(&self) -> Option<(bool, bool)> {
+        let guard = self.block.try_lock().ok()?;
+        let handle = guard.as_ref()?;
+        let loaded = handle.state() == BlockState::Loaded;
+        let spilled = !loaded && handle.destroy_buffer_upon() == DestroyBufferUpon::Block;
+        Some((loaded, spilled))
+    }
+
+    /// Whether a reader would find the block in memory without waiting.
+    pub(crate) fn is_loaded(&self) -> bool {
+        matches!(self.state(), Some((true, _)))
+    }
+
+    pub(crate) fn end(&self) -> u64 {
+        self.location + self.nr_bytes
     }
 }
 
 /// What the cache knows about a file (the members of `CachedFile` its lock guards).
 #[derive(Debug, Default)]
 pub(crate) struct CachedFileState {
-    /// The cached ranges by location; none fully contains another.
+    metadata: Option<MemoryReservation>,
+    /// The cached blocks, ordered by offset and never overlapping.
     pub(crate) ranges: BTreeMap<u64, Arc<CachedFileRange>>,
-    pub(crate) file_size: u64,
-    /// The modification time in microseconds since the epoch.
-    pub(crate) last_modified: i64,
-    pub(crate) version_tag: String,
+    pub(crate) validation: ValidationInfo,
     pub(crate) can_seek: bool,
     pub(crate) on_disk_file: bool,
+}
+
+impl CachedFileState {
+    pub(crate) fn drop_blocks(&mut self) {
+        self.ranges.clear();
+        self.metadata = None;
+    }
 }
 
 /// The cached ranges of one file (`CachedFile`).
@@ -135,23 +209,6 @@ impl CachedFile {
     pub(crate) fn write(&self) -> RwLockWriteGuard<'_, CachedFileState> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
-
-    /// Whether the cached data is that of the file whose version tag and modification
-    /// time are given (`CachedFile::IsValid`).
-    pub(crate) fn is_valid(
-        state: &CachedFileState,
-        validate: bool,
-        current_version_tag: &str,
-        current_last_modified: i64,
-    ) -> bool {
-        ExternalFileCache::is_valid(
-            validate,
-            &state.version_tag,
-            state.last_modified,
-            current_version_tag,
-            current_last_modified,
-        )
-    }
 }
 
 /// One cached range as `duckdb_external_file_cache()` lists it (`CachedFileInformation`).
@@ -162,6 +219,21 @@ pub struct CachedFileInformation {
     pub location: u64,
     /// Whether the range is in memory (not evicted).
     pub loaded: bool,
+    pub spilled: bool,
+}
+
+/// Leave to run one thread that fetches blocks beside a reader. A database has at most
+/// `async_threads` of them, however many reads need blocks at once.
+#[derive(Debug)]
+pub(crate) struct FetchPermit<'a> {
+    fetchers: &'a AtomicUsize,
+    _thread: ThreadPermit,
+}
+
+impl Drop for FetchPermit<'_> {
+    fn drop(&mut self) {
+        self.fetchers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The database's external file cache (`ExternalFileCache`).
@@ -170,6 +242,14 @@ pub struct ExternalFileCache {
     buffer_manager: BufferManager,
     /// `enable_external_file_cache`.
     enable: AtomicBool,
+    cache_local_files: AtomicBool,
+    local_max: AtomicU64,
+    remote_max: AtomicU64,
+    remote_min: AtomicU64,
+    sizing: AtomicU8,
+    spill: AtomicBool,
+    /// The threads that fetch blocks beside the threads that read ([`FetchPermit`]).
+    fetchers: AtomicUsize,
     /// Incremented whenever the cache is enabled or disabled.
     generation: AtomicU64,
     /// The cached files by path (the object cache entries of DuckDB's cache).
@@ -182,6 +262,13 @@ impl ExternalFileCache {
         Self {
             buffer_manager,
             enable: AtomicBool::new(enable),
+            cache_local_files: AtomicBool::new(false),
+            local_max: AtomicU64::new(16 << 10),
+            remote_max: AtomicU64::new(2 << 20),
+            remote_min: AtomicU64::new(4096),
+            sizing: AtomicU8::new(0),
+            spill: AtomicBool::new(false),
+            fetchers: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             files: Mutex::default(),
         }
@@ -194,6 +281,145 @@ impl ExternalFileCache {
     /// `IsEnabled`.
     pub fn is_enabled(&self) -> bool {
         self.enable.load(Ordering::Acquire)
+    }
+
+    /// `ExternalFileCache::ShouldCacheFile`. The OS normally caches local
+    /// files. The database cache can opt in independently of remote IO.
+    pub fn should_cache_file(&self, path: &[u8]) -> bool {
+        self.cache_local_files.load(Ordering::Acquire) || crate::file_system::is_remote_file(path)
+    }
+
+    pub fn set_cache_local_files(&self, enable: bool) {
+        self.cache_local_files.store(enable, Ordering::Release);
+    }
+
+    /// The maximum is applied to future misses. Existing blocks remain
+    /// valid when the settings change.
+    pub fn set_max_block_size(&self, remote: bool, size: u64) {
+        let setting = if remote { &self.remote_max } else { &self.local_max };
+        setting.store(size.max(1), Ordering::Release);
+    }
+
+    pub fn set_remote_min_block_size(&self, size: u64) {
+        self.remote_min.store(size.max(1), Ordering::Release);
+    }
+
+    pub fn set_request_sizing(&self, mode: &str) {
+        let setting = if mode.eq_ignore_ascii_case("GRID") {
+            1
+        } else if mode.eq_ignore_ascii_case("EXACT") {
+            2
+        } else {
+            0
+        };
+        self.sizing.store(setting, Ordering::Release);
+    }
+
+    pub fn set_spill(&self, enabled: bool) {
+        self.spill.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn can_spill(&self, path: &[u8], size: u64) -> bool {
+        self.spill.load(Ordering::Acquire)
+            && crate::file_system::is_remote_file(path)
+            && self.buffer_manager.has_temporary_directory()
+            && size >= self.buffer_manager.block_alloc_size() as u64
+    }
+
+    /// Up to `wanted` permits to fetch blocks in parallel, while fewer than `limit` are
+    /// taken in this database.
+    pub(crate) fn fetch_permits(&self, wanted: usize, limit: usize) -> Vec<FetchPermit<'_>> {
+        let acquire = || {
+            let thread = HELPER_THREADS.try_acquire()?;
+            self.fetchers
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| (used < limit).then_some(used + 1))
+                .ok()?;
+            Some(FetchPermit { fetchers: &self.fetchers, _thread: thread })
+        };
+        std::iter::from_fn(acquire).take(wanted).collect()
+    }
+
+    /// Return the alignment and maximum block size. Readers such as
+    /// Parquet already plan ranges and request exact sizing by default.
+    pub(crate) fn block_sizes(&self, path: &[u8], reader_sized: bool) -> (u64, u64) {
+        let remote = crate::file_system::is_remote_file(path);
+        let max = if remote { &self.remote_max } else { &self.local_max }.load(Ordering::Acquire);
+        let exact = match self.sizing.load(Ordering::Acquire) {
+            1 => false,
+            2 => true,
+            _ => reader_sized,
+        };
+        let alignment = if !exact {
+            max
+        } else if remote {
+            self.remote_min.load(Ordering::Acquire).min(max)
+        } else {
+            1
+        };
+        (alignment, max)
+    }
+
+    /// Reserve just the missing subranges. A small cached block between
+    /// two gaps is absorbed only when that saves a physical request.
+    pub(crate) fn acquire_blocks(
+        &self,
+        file: &CachedFile,
+        start: u64,
+        end: u64,
+        max: u64,
+    ) -> Vec<Arc<CachedFileRange>> {
+        let mut state = file.write();
+        let mut result = Vec::new();
+        let mut position = start;
+        while position < end {
+            if let Some((&offset, block)) = state.ranges.range(..=position).next_back()
+                && block.end() > position
+            {
+                if Arc::strong_count(block) == 1 && block.state() == Some((false, false)) {
+                    state.ranges.remove(&offset);
+                    continue;
+                }
+                position = block.end();
+                result.push(Arc::clone(block));
+                continue;
+            }
+            let mut gap_end = end;
+            loop {
+                let mut ahead = state.ranges.range(position..end);
+                let Some((&offset, block)) = ahead.next() else { break };
+                gap_end = offset;
+                if block.nr_bytes >= max / 8 || block.state() != Some((true, false)) {
+                    break;
+                }
+                let following = ahead.next().map_or(end, |(&next, _)| next);
+                if block.end() >= following
+                    || (following - position).div_ceil(max)
+                        >= (offset - position).div_ceil(max) + (following - block.end()).div_ceil(max)
+                {
+                    break;
+                }
+                state.ranges.remove(&offset);
+                gap_end = following;
+            }
+            while position < gap_end {
+                let len = max.min(gap_end - position);
+                let block = Arc::new(CachedFileRange { block: Mutex::new(None), location: position, nr_bytes: len });
+                state.ranges.insert(position, Arc::clone(&block));
+                result.push(block);
+                position += len;
+            }
+        }
+        // Include the cached descriptor, buffer handle and ordered map entry,
+        // including while the block is being filled.
+        let per_block = size_of::<CachedFileRange>()
+            + BlockHandle::metadata_size()
+            + size_of::<(u64, Arc<CachedFileRange>)>();
+        let bytes = state.ranges.len().saturating_mul(per_block) as u64;
+        state
+            .metadata
+            .get_or_insert_with(|| self.buffer_manager.track_memory(MemoryTag::ObjectCache))
+            .resize(bytes);
+        result
     }
 
     /// `SetEnabled`: disabling drops every cached file.
@@ -231,11 +457,13 @@ impl ExternalFileCache {
         for file in files {
             let state = file.read();
             for range in state.ranges.values() {
+                let Some((loaded, spilled)) = range.state() else { continue };
                 result.push(CachedFileInformation {
                     path: file.path.clone(),
                     nr_bytes: range.nr_bytes,
                     location: range.location,
-                    loaded: range.block.state() == BlockState::Loaded,
+                    loaded,
+                    spilled,
                 });
             }
         }

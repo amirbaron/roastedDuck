@@ -8,11 +8,12 @@
 //! repetition is a literal, and `\Q...\E` quotes. Parse errors are reported with RE2's
 //! messages for the common cases.
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use regex::bytes::{CaptureLocations, Regex, RegexBuilder};
+use regex_syntax::ParserBuilder;
 use regex_syntax::ast::ErrorKind as AstErrorKind;
+use regex_syntax::hir::Hir;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::Value;
 
@@ -34,11 +35,13 @@ impl Default for RegexOptions {
     }
 }
 
-/// DuckDB's `ParseRegexOptions`; `global` receives the `g` flag where it is allowed.
+/// DuckDB's `ParseRegexOptions`; `global` receives the `g` flag (`regexp_replace`) and
+/// `keep` 2.0.1's `k` flag (`regexp_extract`: no match returns the input) where allowed.
 pub(crate) fn parse_options(
     options: &[u8],
     target: &mut RegexOptions,
     mut global: Option<&mut bool>,
+    mut keep: Option<&mut bool>,
 ) -> Result<()> {
     for &option in options {
         match option {
@@ -55,6 +58,14 @@ pub(crate) fn parse_options(
                     ));
                 }
             },
+            b'k' => match keep.as_deref_mut() {
+                Some(keep) => *keep = true,
+                None => {
+                    return Err(Error::invalid_input(
+                        "Option 'k' (keep input on no match) is only valid for regexp_extract",
+                    ));
+                }
+            },
             b' ' | b'\t' | b'\n' => {}
             other => {
                 return Err(Error::invalid_input(format!(
@@ -67,26 +78,20 @@ pub(crate) fn parse_options(
     Ok(())
 }
 
-/// The options argument of a call (DuckDB's `ParseRegexOptions(context, expr, ...)`).
-pub(crate) fn parse_options_argument(
-    argument_type: &roastedduck_types::LogicalType,
-    constant: Option<&Option<Value>>,
+/// The options argument's value (2.0.1's `ParseRegexOptions(const Value &, ...)`).
+pub(crate) fn parse_options_value(
+    value: &Value,
     target: &mut RegexOptions,
     global: Option<&mut bool>,
+    keep: Option<&mut bool>,
 ) -> Result<()> {
-    if argument_type.id() == roastedduck_types::LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let Some(Some(value)) = constant else {
-        return Err(Error::invalid_input("Regex options field must be a constant"));
-    };
     if value.is_null() {
         return Err(Error::invalid_input("Regex options field must not be NULL"));
     }
     let Some(options) = value.as_str() else {
         return Err(Error::invalid_input("Regex options field must be a string"));
     };
-    parse_options(options.as_bytes(), target, global)
+    parse_options(options.as_bytes(), target, global, keep)
 }
 
 /// A constant VARCHAR pattern argument (DuckDB's `TryParseConstantPattern`).
@@ -172,8 +177,82 @@ fn re2_error(pattern: &str, translated: &str) -> Option<String> {
     Some(message)
 }
 
-/// Rewrites RE2-only syntax into the `regex` crate's equivalent (see the module docs).
-fn translate(pattern: &str) -> String {
+/// The names RE2 knows in `\p{...}`: `Any`, the general categories and the scripts. `regex` knows
+/// more, and takes them in any case. Sorted.
+#[rustfmt::skip]
+const UNICODE_GROUPS: &[&str] = &[
+    "Adlam", "Ahom", "Anatolian_Hieroglyphs", "Any", "Arabic", "Armenian", "Avestan", "Balinese",
+    "Bamum", "Bassa_Vah", "Batak", "Bengali", "Bhaiksuki", "Bopomofo", "Brahmi", "Braille", "Buginese",
+    "Buhid", "C", "Canadian_Aboriginal", "Carian", "Caucasian_Albanian", "Cc", "Cf", "Chakma", "Cham",
+    "Cherokee", "Chorasmian", "Co", "Common", "Coptic", "Cs", "Cuneiform", "Cypriot", "Cypro_Minoan",
+    "Cyrillic", "Deseret", "Devanagari", "Dives_Akuru", "Dogra", "Duployan", "Egyptian_Hieroglyphs",
+    "Elbasan", "Elymaic", "Ethiopic", "Georgian", "Glagolitic", "Gothic", "Grantha", "Greek",
+    "Gujarati", "Gunjala_Gondi", "Gurmukhi", "Han", "Hangul", "Hanifi_Rohingya", "Hanunoo", "Hatran",
+    "Hebrew", "Hiragana", "Imperial_Aramaic", "Inherited", "Inscriptional_Pahlavi",
+    "Inscriptional_Parthian", "Javanese", "Kaithi", "Kannada", "Katakana", "Kawi", "Kayah_Li",
+    "Kharoshthi", "Khitan_Small_Script", "Khmer", "Khojki", "Khudawadi", "L", "Lao", "Latin", "Lepcha",
+    "Limbu", "Linear_A", "Linear_B", "Lisu", "Ll", "Lm", "Lo", "Lt", "Lu", "Lycian", "Lydian", "M",
+    "Mahajani", "Makasar", "Malayalam", "Mandaic", "Manichaean", "Marchen", "Masaram_Gondi", "Mc", "Me",
+    "Medefaidrin", "Meetei_Mayek", "Mende_Kikakui", "Meroitic_Cursive", "Meroitic_Hieroglyphs", "Miao",
+    "Mn", "Modi", "Mongolian", "Mro", "Multani", "Myanmar", "N", "Nabataean", "Nag_Mundari",
+    "Nandinagari", "Nd", "New_Tai_Lue", "Newa", "Nko", "Nl", "No", "Nushu", "Nyiakeng_Puachue_Hmong",
+    "Ogham", "Ol_Chiki", "Old_Hungarian", "Old_Italic", "Old_North_Arabian", "Old_Permic",
+    "Old_Persian", "Old_Sogdian", "Old_South_Arabian", "Old_Turkic", "Old_Uyghur", "Oriya", "Osage",
+    "Osmanya", "P", "Pahawh_Hmong", "Palmyrene", "Pau_Cin_Hau", "Pc", "Pd", "Pe", "Pf", "Phags_Pa",
+    "Phoenician", "Pi", "Po", "Ps", "Psalter_Pahlavi", "Rejang", "Runic", "S", "Samaritan",
+    "Saurashtra", "Sc", "Sharada", "Shavian", "Siddham", "SignWriting", "Sinhala", "Sk", "Sm", "So",
+    "Sogdian", "Sora_Sompeng", "Soyombo", "Sundanese", "Syloti_Nagri", "Syriac", "Tagalog", "Tagbanwa",
+    "Tai_Le", "Tai_Tham", "Tai_Viet", "Takri", "Tamil", "Tangsa", "Tangut", "Telugu", "Thaana", "Thai",
+    "Tibetan", "Tifinagh", "Tirhuta", "Toto", "Ugaritic", "Vai", "Vithkuqi", "Wancho", "Warang_Citi",
+    "Yezidi", "Yi", "Z", "Zanabazar_Square", "Zl", "Zp", "Zs",
+];
+
+/// Translates the Unicode class whose `\p` or `\P` ends before `chars[*i]` (DuckDB's
+/// `ParseUnicodeGroup`), or returns RE2's error for it.
+fn translate_unicode_group(chars: &[char], i: &mut usize) -> std::result::Result<String, String> {
+    let start = *i - 2;
+    let bad_range = |end: usize| {
+        let text: String = chars[start..end].iter().collect();
+        Err(format!("invalid character class range: {text}"))
+    };
+    let name: String = match chars.get(*i) {
+        None => return bad_range(*i),
+        Some('{') => {
+            let Some(length) = chars[*i + 1..].iter().position(|&c| c == '}') else {
+                return bad_range(chars.len());
+            };
+            let name = &chars[*i + 1..*i + 1 + length];
+            *i += length + 2;
+            name.iter().collect()
+        }
+        Some(&c) => {
+            *i += 1;
+            c.into()
+        }
+    };
+    let (caret, name) = match name.strip_prefix('^') {
+        Some(name) => (true, name),
+        None => (false, name.as_str()),
+    };
+    if UNICODE_GROUPS.binary_search(&name).is_err() {
+        return bad_range(*i);
+    }
+    let negated = (chars[start + 1] == 'P') != caret;
+    let class = if negated { 'P' } else { 'p' };
+    let not = if negated { "^" } else { "" };
+    Ok(match name {
+        // Without the unassigned characters, which `regex` includes.
+        "C" => format!(r"[{not}\p{{Cc}}\p{{Cf}}\p{{Co}}]"),
+        // The surrogates: no valid string has one.
+        "Cs" if negated => r"\p{Any}".to_owned(),
+        "Cs" => r"[^\p{Any}]".to_owned(),
+        _ => format!(r"\{class}{{{name}}}"),
+    })
+}
+
+/// Rewrites RE2-only syntax into the `regex` crate's equivalent (see the module docs), or
+/// returns RE2's error for a class it does not know.
+fn translate(pattern: &str) -> std::result::Result<String, String> {
     const DIGIT: &str = "0-9";
     const WORD: &str = "0-9A-Za-z_";
     const SPACE: &str = "\\t\\n\\x0C\\r ";
@@ -200,6 +279,9 @@ fn translate(pattern: &str) -> String {
                     }
                 };
                 match next {
+                    // RE2's single byte escape includes newlines. Scope the
+                    // byte mode to this one atom so '.' still matches a scalar.
+                    'C' if !in_class => out.push_str("(?s-u:.)"),
                     'd' => out.push_str(&class(DIGIT, false)),
                     'D' => out.push_str(&class(DIGIT, true)),
                     'w' => out.push_str(&class(WORD, false)),
@@ -231,6 +313,7 @@ fn translate(pattern: &str) -> String {
                             }
                         }
                     }
+                    'p' | 'P' => out.push_str(&translate_unicode_group(&chars, &mut i)?),
                     // RE2's octal escapes: `\0` plus up to two octal digits, or `\1`-`\7`
                     // followed by an octal digit (a lone `\1` is a backreference).
                     '0'..='7' if next == '0' || chars.get(i).is_some_and(|c| ('0'..='7').contains(c)) => {
@@ -254,7 +337,7 @@ fn translate(pattern: &str) -> String {
                 // RE2 reads a `-` after a class escape (`[\w-.]`) as a literal, which
                 // the expanded class would turn into a range.
                 if in_class
-                    && matches!(next, 'd' | 'D' | 'w' | 'W' | 's' | 'S')
+                    && matches!(next, 'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P')
                     && chars.get(i) == Some(&'-')
                     && chars.get(i + 1).is_some_and(|&c| c != ']')
                 {
@@ -299,7 +382,7 @@ fn translate(pattern: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
+    Ok(out)
 }
 
 /// RE2's error for stacked repetition operators (`a**`, `a++`, `a{2}*`): Perl syntax
@@ -385,31 +468,49 @@ fn starts_repetition(rest: &[char]) -> bool {
     }
 }
 
+/// `pattern` in the syntax of the `regex` crate, or RE2's error for it.
+fn regex_source(pattern: &[u8], options: RegexOptions) -> Result<String> {
+    let text = String::from_utf8_lossy(pattern);
+    if options.literal {
+        return Ok(regex::escape(&text));
+    }
+    if let Some(message) = stacked_repetition(&text) {
+        return Err(Error::invalid_input(message));
+    }
+    let translated = translate(&text).map_err(Error::invalid_input)?;
+    if let Some(message) = re2_error(&text, &translated) {
+        return Err(Error::invalid_input(message));
+    }
+    Ok(translated)
+}
+
 /// Compiles `pattern` like `RE2(pattern, options)`; `full` anchors it at both ends (for
 /// `FullMatch`).
 pub(crate) fn compile(pattern: &[u8], options: RegexOptions, full: bool) -> Result<Regex> {
-    let text = String::from_utf8_lossy(pattern);
-    let source: Cow<'_, str> = if options.literal {
-        Cow::Owned(regex::escape(&text))
-    } else {
-        if let Some(message) = stacked_repetition(&text) {
-            return Err(Error::invalid_input(message));
-        }
-        let translated = translate(&text);
-        if let Some(message) = re2_error(&text, &translated) {
-            return Err(Error::invalid_input(message));
-        }
-        Cow::Owned(translated)
-    };
-    let source = if full {
-        format!("^(?:{source})$")
-    } else {
-        source.into_owned()
-    };
+    let mut source = regex_source(pattern, options)?;
+    if full {
+        source = format!("^(?:{source})$");
+    }
     RegexBuilder::new(&source)
         .case_insensitive(!options.case_sensitive)
         .dot_matches_new_line(options.dot_nl)
         .build()
+        .map_err(|error| Error::invalid_input(error.to_string()))
+}
+
+/// Whether RE2 accepts the pattern (`RE2::ok`), with its default options.
+pub fn is_valid(pattern: &[u8]) -> bool {
+    compile(pattern, RegexOptions::default(), false).is_ok()
+}
+
+/// The syntax tree of a pattern that `compile` accepts.
+pub(super) fn parse(pattern: &[u8], options: RegexOptions) -> Result<Hir> {
+    ParserBuilder::new()
+        .utf8(false)
+        .case_insensitive(!options.case_sensitive)
+        .dot_matches_new_line(options.dot_nl)
+        .build()
+        .parse(&regex_source(pattern, options)?)
         .map_err(|error| Error::invalid_input(error.to_string()))
 }
 
@@ -471,30 +572,31 @@ pub(crate) fn rewrite(
 
 /// The byte length of the UTF-8 character starting at `base` (DuckDB's
 /// `AdvanceOneUTF8Basic`).
-pub(crate) fn advance_one_utf8(input: &[u8], base: usize) -> Result<usize> {
+pub(crate) fn advance_one_utf8(input: &[u8], base: usize) -> usize {
     let Some(&first) = input.get(base) else {
-        return Ok(1);
+        return 1;
     };
-    let length = if first & 0x80 == 0 {
-        1
-    } else if first & 0xE0 == 0xC0 {
-        2
-    } else if first & 0xF0 == 0xE0 {
-        3
-    } else if first & 0xF8 == 0xF0 {
-        4
-    } else {
-        return Err(Error::internal("Invalid UTF-8 lead byte in regexp_extract_all"));
+    let length = match first {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        // A byte match can leave us on a continuation byte.
+        _ => 1,
     };
-    if base + length > input.len() {
-        return Err(Error::internal("Invalid UTF-8 sequence in regexp_extract_all"));
-    }
-    Ok(length)
+    if length > input.len() - base { 1 } else { length }
+}
+
+/// Check the completed output. A global replacement can remove all the
+/// bytes of a multi-byte character in separate matches.
+pub(crate) fn verify_result(bytes: &[u8]) -> Result<()> {
+    std::str::from_utf8(bytes).map(|_| ()).map_err(|_| {
+        Error::invalid_input("Regular expression result is not valid UTF-8 - \\C matched part of a character")
+    })
 }
 
 /// `RE2::QuoteMeta`: escapes everything but ASCII letters, digits, `_` and non-ASCII
 /// bytes; NUL becomes `\x00`.
-pub(crate) fn quote_meta(input: &[u8], out: &mut Vec<u8>) {
+pub fn quote_meta(input: &[u8], out: &mut Vec<u8>) {
     for &byte in input {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80 {
             out.push(byte);
@@ -513,13 +615,44 @@ mod tests {
 
     #[test]
     fn translation_matches_re2_syntax() {
-        assert_eq!(translate(r"\d+\b"), r"[0-9]+(?-u:\b)");
-        assert_eq!(translate(r"[\d\s]"), "[0-9\\t\\n\\x0C\\r ]");
-        assert_eq!(translate("a{,"), "a\\{,");
-        assert_eq!(translate("a{2,3}"), "a{2,3}");
-        assert_eq!(translate("[]a[]"), "[\\]a\\[]");
-        assert_eq!(translate(r"\Qa.b\E"), r"a\.b");
+        assert_eq!(translate(r"\d+\b").unwrap(), r"[0-9]+(?-u:\b)");
+        assert_eq!(translate(r"[\d\s]").unwrap(), "[0-9\\t\\n\\x0C\\r ]");
+        assert_eq!(translate("a{,").unwrap(), "a\\{,");
+        assert_eq!(translate("a{2,3}").unwrap(), "a{2,3}");
+        assert_eq!(translate("[]a[]").unwrap(), "[\\]a\\[]");
+        assert_eq!(translate(r"\Qa.b\E").unwrap(), r"a\.b");
+        assert_eq!(
+            translate(r"\pL\p{^Lu}[\P{Han}-a]").unwrap(),
+            r"\p{L}\P{Lu}[\P{Han}\-a]"
+        );
+        assert_eq!(
+            translate(r"a\p{lu}b").unwrap_err(),
+            r"invalid character class range: \p{lu}"
+        );
+        let unassigned = "\u{378}".as_bytes();
+        for (pattern, matches) in [
+            (r"\p{C}", false),
+            (r"[^\pC]", true),
+            (r"[x\p{Cs}]", false),
+            (r"\P{Cs}", true),
+        ] {
+            let regex = compile(pattern.as_bytes(), RegexOptions::default(), false).unwrap();
+            assert_eq!(regex.is_match(unassigned), matches, "{pattern}");
+        }
         assert_eq!(re2_error("(abc", "(abc").as_deref(), Some("missing ): (abc"));
         assert_eq!(re2_error("[abc", "[abc").as_deref(), Some("missing ]: [abc"));
+    }
+
+    #[test]
+    fn every_unicode_group_compiles() {
+        assert!(UNICODE_GROUPS.is_sorted());
+        for name in UNICODE_GROUPS {
+            compile(
+                format!(r"\p{{{name}}}").as_bytes(),
+                RegexOptions::default(),
+                false,
+            )
+            .unwrap();
+        }
     }
 }

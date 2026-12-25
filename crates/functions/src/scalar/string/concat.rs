@@ -7,9 +7,9 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::kernels::scatter;
-use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, StringT, Unified, Vector};
 
-use crate::scalar::executor::{Str, StrOut, addressable, binary, variadic};
+use crate::scalar::executor::{ScalarOutput, Str, StrOut, addressable, binary, variadic};
 use crate::scalar::nested::{ListInput, all_constant, list_child_type};
 
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
@@ -120,10 +120,11 @@ fn set_kernel(function: &mut ScalarFunction, is_operator: bool) {
 }
 
 /// DuckDB's `BindListConcat`.
-fn bind_list_concat(function: &mut ScalarFunction, types: &[LogicalType], is_operator: bool) -> Result<()> {
+fn bind_list_concat(function: &mut ScalarFunction, input: &BindInput<'_>, is_operator: bool) -> Result<()> {
+    let types = input.argument_types;
     let mut child_type = LogicalType::SQLNULL;
     let mut all_null = true;
-    for ty in types {
+    for (argument, ty) in types.iter().enumerate() {
         if ty.id() == LogicalTypeId::SqlNull {
             continue;
         }
@@ -139,15 +140,19 @@ fn bind_list_concat(function: &mut ScalarFunction, types: &[LogicalType], is_ope
                     }
                     list.push_str(&ty.to_string());
                 }
-                return Err(Error::binder(format!(
-                    "Cannot concatenate types {list} - an explicit cast is required"
-                )));
+                return Err(input.argument_error(
+                    argument,
+                    format!("Cannot concatenate types {list} - an explicit cast is required"),
+                ));
             }
         };
         child_type = LogicalType::try_max_logical_type(&child_type, &next).ok_or_else(|| {
-            Error::binder(format!(
-                "Cannot concatenate lists of types {child_type}[] and {next}[] - an explicit cast is required"
-            ))
+            input.argument_error(
+                argument,
+                format!(
+                    "Cannot concatenate lists of types {child_type}[] and {next}[] - an explicit cast is required"
+                ),
+            )
         })?;
     }
     let ty = if all_null {
@@ -179,7 +184,7 @@ fn bind_concat(function: &mut ScalarFunction, input: &BindInput<'_>, is_operator
         }
     }
     if is_list {
-        bind_list_concat(function, types, is_operator)?;
+        bind_list_concat(function, input, is_operator)?;
     } else if all_null {
         let list_varargs = function
             .varargs
@@ -232,7 +237,8 @@ pub fn concat_operator_functions() -> ScalarFunctionSet {
         LogicalType::ANY,
         unbound_concat(),
     )
-    .with_bind(|function, input| bind_concat(function, input, true));
+    .with_bind(|function, input| bind_concat(function, input, true))
+    .resolving_types();
     let mut set = ScalarFunctionSet::new("||");
     set.add(function);
     set
@@ -250,14 +256,87 @@ pub fn list_concat_functions() -> ScalarFunctionSet {
     set
 }
 
+/// One `concat_ws` argument after the separator: a string, or (2.0.1) a list of strings
+/// whose non-NULL elements are joined in place.
+enum ConcatWsArgument<'a> {
+    Scalar(&'a Vector, Unified<'a, StringT>),
+    List(ListInput<'a>, Unified<'a, StringT>),
+}
+
+/// 2.0.1's `ConcatWSFunction` when an argument is a LIST.
+fn concat_ws_lists(args: &DataChunk, result: &mut Vector) -> Result<()> {
+    let count = args.len();
+    let columns: Vec<Cow<'_, Vector>> = args.columns().iter().map(|column| addressable(column, count)).collect();
+    let constant = all_constant(args.columns());
+    let rows = if constant { 1 } else { count };
+    let separator = columns[0].unified::<StringT>();
+    let arguments = columns[1..]
+        .iter()
+        .map(|column| {
+            if column.logical_type().id() == LogicalTypeId::List {
+                let list = ListInput::new(column)?;
+                let elements = list.child.unified::<StringT>();
+                Ok(ConcatWsArgument::List(list, elements))
+            } else {
+                Ok(ConcatWsArgument::Scalar(column, column.unified::<StringT>()))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    StrOut::write(result, rows, |row, out| {
+        let Some(separator_value) = separator.get(row) else {
+            return Ok(false);
+        };
+        let separator_bytes = columns[0].string_value(&separator_value);
+        let mut first = true;
+        let mut push = |bytes: &[u8], out: &mut Vec<u8>| {
+            if !first {
+                out.extend_from_slice(separator_bytes);
+            }
+            out.extend_from_slice(bytes);
+            first = false;
+        };
+        for argument in &arguments {
+            match argument {
+                ConcatWsArgument::Scalar(column, values) => {
+                    if let Some(value) = values.get(row) {
+                        push(column.string_value(&value), out);
+                    }
+                }
+                ConcatWsArgument::List(list, elements) => {
+                    let Some(entry) = list.get(row) else {
+                        continue;
+                    };
+                    for element in entry.offset as usize..(entry.offset + entry.length) as usize {
+                        if let Some(value) = elements.get(element) {
+                            push(list.child.string_value(&value), out);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    if constant {
+        result.make_constant();
+    }
+    Ok(())
+}
+
 /// `concat_ws(separator, ...)` (DuckDB's `ConcatWsFun`): NULL arguments are skipped, a
-/// NULL separator gives NULL.
+/// NULL separator gives NULL. 2.0.1 also takes lists of strings, whose non-NULL elements
+/// are joined (`BindConcatWSFunction`).
 pub fn concat_ws_functions() -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         "concat_ws",
         vec![LogicalType::VARCHAR, LogicalType::ANY],
         LogicalType::VARCHAR,
         |args, _, result| {
+            if args.columns()[1..]
+                .iter()
+                .any(|column| column.logical_type().id() == LogicalTypeId::List)
+            {
+                return concat_ws_lists(args, result);
+            }
             variadic::<Str, StrOut>(args, result, true, |values, out| {
                 let Some(Some(separator)) = values.first() else {
                     return Ok(false);
@@ -274,9 +353,20 @@ pub fn concat_ws_functions() -> ScalarFunctionSet {
             })
         },
     )
-    .with_bind(|function, _| {
-        function.arguments.fill(LogicalType::VARCHAR);
-        function.varargs = Some(LogicalType::VARCHAR);
+    .with_bind(|function, input| {
+        let mut arguments = vec![LogicalType::VARCHAR];
+        for ty in &input.argument_types[1..] {
+            arguments.push(if ty.id() == LogicalTypeId::List {
+                if list_child_type(ty)?.id() == LogicalTypeId::List {
+                    return Err(Error::binder("concat_ws() does not support nested lists"));
+                }
+                LogicalType::list(LogicalType::VARCHAR)
+            } else {
+                LogicalType::VARCHAR
+            });
+        }
+        function.arguments = arguments;
+        function.varargs = None;
         Ok(None)
     });
     function.varargs = Some(LogicalType::ANY);

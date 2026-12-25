@@ -7,7 +7,7 @@ use crate::scalar::executor::addressable;
 
 /// The rows of field `index` of the STRUCT vector `input` (first `count` rows), with the
 /// struct's NULLs applied (DuckDB's `StructVector::GetEntries` on a flattened vector).
-pub(crate) fn struct_field(input: &Vector, index: usize, count: usize) -> Result<Vector> {
+pub fn struct_field(input: &Vector, index: usize, count: usize) -> Result<Vector> {
     let input = addressable(input, count);
     let children = input
         .struct_children()

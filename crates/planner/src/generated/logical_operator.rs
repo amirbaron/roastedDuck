@@ -134,12 +134,20 @@ pub struct LogicalLimit<'a> {
     pub limit_val: &'a crate::BoundLimitNode,
     /// `offset_val` (property 201).
     pub offset_val: &'a crate::BoundLimitNode,
+    /// `unpruned_offset` (property 202).
+    pub unpruned_offset: Option<u64>,
 }
 
 impl SerializeObject for LogicalLimit<'_> {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_property(200, "limit_val", self.limit_val)?;
         serializer.write_property(201, "offset_val", self.offset_val)?;
+        serializer.write_property_with_explicit_default(
+            202,
+            "unpruned_offset",
+            &OptionalIdx(self.unpruned_offset),
+            &OptionalIdx(None),
+        )?;
         Ok(())
     }
 }
@@ -170,6 +178,8 @@ pub struct LogicalTopN<'a> {
     pub limit: u64,
     /// `offset` (property 202).
     pub offset: u64,
+    /// `unpruned_offset` (property 203).
+    pub unpruned_offset: Option<u64>,
 }
 
 impl SerializeObject for LogicalTopN<'_> {
@@ -177,6 +187,12 @@ impl SerializeObject for LogicalTopN<'_> {
         serializer.write_property_with_default(200, "orders", self.orders)?;
         serializer.write_property_with_default(201, "limit", &self.limit)?;
         serializer.write_property_with_default(202, "offset", &self.offset)?;
+        serializer.write_property_with_explicit_default(
+            203,
+            "unpruned_offset",
+            &OptionalIdx(self.unpruned_offset),
+            &OptionalIdx(None),
+        )?;
         Ok(())
     }
 }
@@ -211,26 +227,6 @@ pub struct LogicalSample<'a> {
 impl SerializeObject for LogicalSample<'_> {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_optional(200, "sample_options", false, self.sample_options)?;
-        Ok(())
-    }
-}
-
-/// The properties of DuckDB's `LogicalColumnDataGet` (`LOGICAL_CHUNK_GET`), written after those of `LogicalOperator`.
-#[derive(Clone, Copy, Debug)]
-pub struct LogicalColumnDataGet<'a> {
-    /// `table_index` (property 200).
-    pub table_index: u64,
-    /// `chunk_types` (property 201).
-    pub chunk_types: &'a [roastedduck_types::LogicalType],
-    /// `collection` (property 202).
-    pub collection: Option<&'a roastedduck_types::ColumnDataCollection>,
-}
-
-impl SerializeObject for LogicalColumnDataGet<'_> {
-    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
-        serializer.write_property_with_default(200, "table_index", &self.table_index)?;
-        serializer.write_property_with_default(201, "chunk_types", self.chunk_types)?;
-        serializer.write_property_with_default(202, "collection", &self.collection)?;
         Ok(())
     }
 }
@@ -342,15 +338,13 @@ pub struct LogicalComparisonJoin<'a> {
     /// `right_projection_map` (property 203).
     pub right_projection_map: &'a [u64],
     /// `conditions` (property 204).
-    pub conditions: &'a [crate::operator::JoinCondition],
+    pub conditions: &'a [crate::generated::nodes::JoinCondition<'a>],
     /// `mark_types` (property 205).
     pub mark_types: &'a [roastedduck_types::LogicalType],
     /// `duplicate_eliminated_columns` (property 206).
     pub duplicate_eliminated_columns: &'a [crate::Expression],
     /// `delim_flipped` (property 207).
     pub delim_flipped: bool,
-    /// `predicate` (property 208).
-    pub predicate: Option<&'a crate::Expression>,
 }
 
 impl SerializeObject for LogicalComparisonJoin<'_> {
@@ -367,7 +361,7 @@ impl SerializeObject for LogicalComparisonJoin<'_> {
             self.duplicate_eliminated_columns,
         )?;
         serializer.write_optional(207, "delim_flipped", !self.delim_flipped, &self.delim_flipped)?;
-        serializer.write_property_with_default(208, "predicate", &self.predicate)?;
+        // `predicate` (208) is no longer written.
         Ok(())
     }
 }
@@ -441,6 +435,10 @@ pub struct LogicalRecursiveCte<'a> {
     pub key_targets: &'a [crate::Expression],
     /// `ref_recurring` (property 205).
     pub ref_recurring: bool,
+    /// `payload_aggregates` (property 206).
+    pub payload_aggregates: &'a [crate::Expression],
+    /// `internal_types` (property 207).
+    pub internal_types: &'a [roastedduck_types::LogicalType],
 }
 
 impl SerializeObject for LogicalRecursiveCte<'_> {
@@ -451,6 +449,8 @@ impl SerializeObject for LogicalRecursiveCte<'_> {
         serializer.write_property_with_default(203, "column_count", &self.column_count)?;
         serializer.write_property_with_default(204, "key_targets", self.key_targets)?;
         serializer.write_property_with_default(205, "ref_recurring", &self.ref_recurring)?;
+        serializer.write_property_with_default(206, "payload_aggregates", self.payload_aggregates)?;
+        serializer.write_property_with_default(207, "internal_types", self.internal_types)?;
         Ok(())
     }
 }
@@ -567,6 +567,8 @@ pub struct LogicalDelete<'a> {
     pub return_chunk: bool,
     /// `expressions` (property 203).
     pub expressions: &'a [crate::Expression],
+    /// `return_columns` (property 204).
+    pub return_columns: &'a [u64],
 }
 
 impl SerializeObject for LogicalDelete<'_> {
@@ -575,6 +577,7 @@ impl SerializeObject for LogicalDelete<'_> {
         serializer.write_property_with_default(201, "table_index", &self.table_index)?;
         serializer.write_property_with_default(202, "return_chunk", &self.return_chunk)?;
         serializer.write_property_with_default(203, "expressions", self.expressions)?;
+        serializer.write_property_with_default(204, "return_columns", self.return_columns)?;
         Ok(())
     }
 }
@@ -596,6 +599,10 @@ pub struct LogicalUpdate<'a> {
     pub bound_defaults: &'a [crate::Expression],
     /// `update_is_del_and_insert` (property 206).
     pub update_is_del_and_insert: bool,
+    /// `capture_old_rows` (property 207).
+    pub capture_old_rows: bool,
+    /// `old_row_columns` (property 208).
+    pub old_row_columns: &'a [u64],
 }
 
 impl SerializeObject for LogicalUpdate<'_> {
@@ -611,6 +618,14 @@ impl SerializeObject for LogicalUpdate<'_> {
             "update_is_del_and_insert",
             &self.update_is_del_and_insert,
         )?;
+        serializer.write_optional(
+            207,
+            "capture_old_rows",
+            !self.capture_old_rows,
+            &self.capture_old_rows,
+        )?;
+        serializer.write_property_with_default(208, "old_row_columns", self.old_row_columns)?;
+        // `row_id_handling` (209) is no longer written.
         Ok(())
     }
 }
@@ -635,6 +650,8 @@ pub struct LogicalMergeInto<'a> {
     >,
     /// `return_chunk` (property 206).
     pub return_chunk: bool,
+    /// `delete_return_columns` (property 207).
+    pub delete_return_columns: &'a [u64],
 }
 
 impl SerializeObject for LogicalMergeInto<'_> {
@@ -646,6 +663,7 @@ impl SerializeObject for LogicalMergeInto<'_> {
         serializer.write_property(204, "source_marker", &OptionalIdx(self.source_marker))?;
         serializer.write_property_with_default(205, "actions", self.actions)?;
         serializer.write_property_with_default(206, "return_chunk", &self.return_chunk)?;
+        serializer.write_property_with_default(207, "delete_return_columns", self.delete_return_columns)?;
         Ok(())
     }
 }
@@ -697,7 +715,7 @@ impl SerializeObject for LogicalCreateTable<'_> {
     }
 }
 
-/// The properties of DuckDB's `LogicalCreate` (`LOGICAL_CREATE_SEQUENCE`, `LOGICAL_CREATE_VIEW`, `LOGICAL_CREATE_SCHEMA`, `LOGICAL_CREATE_MACRO`, `LOGICAL_CREATE_TYPE`), written after those of `LogicalOperator`.
+/// The properties of DuckDB's `LogicalCreate` (`LOGICAL_CREATE_SEQUENCE`, `LOGICAL_CREATE_VIEW`, `LOGICAL_CREATE_SCHEMA`, `LOGICAL_CREATE_MACRO`, `LOGICAL_CREATE_TYPE`, `LOGICAL_CREATE_TRIGGER`), written after those of `LogicalOperator`.
 #[derive(Clone, Copy, Debug)]
 pub struct LogicalCreate<'a> {
     /// `info` (property 200).
@@ -722,6 +740,8 @@ pub struct LogicalExplain<'a> {
     pub logical_plan_unopt: &'a str,
     /// `logical_plan_opt` (property 203).
     pub logical_plan_opt: &'a str,
+    /// `sql_output_names` (property 204).
+    pub sql_output_names: &'a [roastedduck_common::ByteString],
 }
 
 impl SerializeObject for LogicalExplain<'_> {
@@ -730,6 +750,7 @@ impl SerializeObject for LogicalExplain<'_> {
         serializer.write_property_with_default(201, "physical_plan", self.physical_plan)?;
         serializer.write_property_with_default(202, "logical_plan_unopt", self.logical_plan_unopt)?;
         serializer.write_property_with_default(203, "logical_plan_opt", self.logical_plan_opt)?;
+        serializer.write_property_with_default(204, "sql_output_names", self.sql_output_names)?;
         Ok(())
     }
 }
@@ -771,14 +792,112 @@ impl SerializeObject for LogicalReset<'_> {
     }
 }
 
-/// The properties of DuckDB's `LogicalSimple` (`LOGICAL_ALTER`, `LOGICAL_LOAD`, `LOGICAL_ATTACH`, `LOGICAL_TRANSACTION`, `LOGICAL_DROP`, `LOGICAL_DETACH`), written after those of `LogicalOperator`.
+/// The properties of DuckDB's `LogicalAlter` (`LOGICAL_ALTER`), written after those of `LogicalOperator`.
 #[derive(Clone, Copy, Debug)]
-pub struct LogicalSimple<'a> {
+pub struct LogicalAlter<'a> {
     /// `info` (property 200).
     pub info: &'a roastedduck_ast::ParseInfo,
 }
 
-impl SerializeObject for LogicalSimple<'_> {
+impl SerializeObject for LogicalAlter<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalLoad` (`LOGICAL_LOAD`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalLoad<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalLoad<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalAttach` (`LOGICAL_ATTACH`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalAttach<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalAttach<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalTransaction` (`LOGICAL_TRANSACTION`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalTransaction<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalTransaction<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalDrop` (`LOGICAL_DROP`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalDrop<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalDrop<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalDetach` (`LOGICAL_DETACH`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalDetach<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalDetach<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalConnect` (`LOGICAL_CONNECT`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalConnect<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalConnect<'_> {
+    fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
+        serializer.write_optional(200, "info", false, self.info)?;
+        Ok(())
+    }
+}
+
+/// The properties of DuckDB's `LogicalDisconnect` (`LOGICAL_DISCONNECT`), written after those of `LogicalOperator`.
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalDisconnect<'a> {
+    /// `info` (property 200).
+    pub info: &'a roastedduck_ast::ParseInfo,
+}
+
+impl SerializeObject for LogicalDisconnect<'_> {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_optional(200, "info", false, self.info)?;
         Ok(())

@@ -43,6 +43,7 @@ pub(crate) fn maximum_value(ty: &LogicalType) -> Result<Value> {
         L::TimestampMs => Value::timestamp_ms((i64::MAX - 1) / 1_000),
         L::TimestampNs => Value::timestamp_ns(i64::MAX - 1),
         L::TimestampTz => Value::timestamp_tz(Timestamp(i64::MAX - 1)),
+        L::TimestampTzNs => Value::timestamp_tz_ns(i64::MAX - 1),
         L::TimeTz => Value::time_tz(TimeTz::new(Time(MICROS_PER_DAY), TimeTz::MIN_OFFSET)),
         L::Float => Value::float(f32::MAX),
         L::Double => Value::double(f64::MAX),
@@ -106,6 +107,7 @@ pub(crate) fn minimum_value(ty: &LogicalType) -> Result<Value> {
         L::TimestampNs => Value::timestamp_ns(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
         L::TimeTz => Value::time_tz(TimeTz::new(Time(0), TimeTz::MAX_OFFSET)),
         L::TimestampTz => Value::timestamp_tz(minimum_timestamp()?),
+        L::TimestampTzNs => Value::timestamp_tz_ns(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
         L::Float => Value::float(f32::MIN),
         L::Double => Value::double(f64::MIN),
         L::Decimal => {
@@ -128,6 +130,7 @@ pub(crate) fn infinity(ty: &LogicalType) -> Result<Value> {
         L::TimestampMs => Value::timestamp_ms(Timestamp::INFINITY.0),
         L::TimestampNs => Value::timestamp_ns(Timestamp::INFINITY.0),
         L::TimestampTz => Value::timestamp_tz(Timestamp::INFINITY),
+        L::TimestampTzNs => Value::timestamp_tz_ns(Timestamp::INFINITY.0),
         L::Float => Value::float(f32::INFINITY),
         L::Double => Value::double(f64::INFINITY),
         _ => return Err(invalid(ty, "Infinity requires numeric type")),

@@ -16,7 +16,9 @@ mod compare;
 mod decimal;
 mod enums;
 pub mod executor;
+mod fallibility;
 mod geometry;
+mod map_keys;
 mod nested;
 pub mod numeric;
 mod parse;
@@ -29,6 +31,7 @@ pub mod text_parse;
 mod value;
 mod variant;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -39,6 +42,8 @@ pub use compare::{
     values_are_equal, values_distinct_greater_than, values_equal, values_greater_than, values_not_distinct,
     variant_order,
 };
+pub use fallibility::{bound_cast_can_throw, cast_can_throw, cast_is_invertible};
+pub use map_keys::check_map_keys;
 pub use roastedduck_types::implicit_cast_cost;
 pub use value::{ValueCast, cast_vector};
 
@@ -128,6 +133,18 @@ pub type CastKernel = dyn Fn(&Vector, &mut Vector, usize, &mut CastParameters) -
 #[derive(Clone)]
 pub struct BoundCastInfo {
     kernel: Arc<CastKernel>,
+    kind: BoundCastKind,
+}
+
+/// What a bound cast is, for [`BoundCastInfo::is_nop_cast`] and
+/// [`BoundCastInfo::is_null_cast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundCastKind {
+    /// A cast between identical types (DuckDB's `DefaultCasts::NopCast`).
+    Nop,
+    /// No cast exists between the types (DuckDB's `DefaultCasts::TryVectorNullCast`).
+    Null,
+    Other,
 }
 
 impl fmt::Debug for BoundCastInfo {
@@ -142,7 +159,19 @@ impl BoundCastInfo {
     ) -> Self {
         Self {
             kernel: Arc::new(kernel),
+            kind: BoundCastKind::Other,
         }
+    }
+
+    /// Whether this is the cast between identical types (DuckDB's `IsNopCast`).
+    pub fn is_nop_cast(&self) -> bool {
+        self.kind == BoundCastKind::Nop
+    }
+
+    /// Whether no cast exists between the types, so that the cast fails for every
+    /// non-NULL value (DuckDB's `IsNullCast`).
+    pub fn is_null_cast(&self) -> bool {
+        self.kind == BoundCastKind::Null
     }
 
     /// Casts the first `count` rows of `source` into `result`.
@@ -158,10 +187,13 @@ impl BoundCastInfo {
 
     /// The cast between identical types: the result references the source.
     pub fn nop() -> Self {
-        Self::new(|source, result, _, _| {
-            *result = source.clone();
-            Ok(true)
-        })
+        Self {
+            kind: BoundCastKind::Nop,
+            ..Self::new(|source, result, _, _| {
+                *result = source.clone();
+                Ok(true)
+            })
+        }
     }
 
     /// Reuses the source data under the target type (identical physical layout).
@@ -183,12 +215,19 @@ impl BoundCastInfo {
     /// The fallback for unsupported casts (DuckDB's `TryVectorNullCast`): only succeeds if
     /// every input row is NULL.
     pub fn unsupported(source: &LogicalType, target: &LogicalType) -> Self {
-        let message = unimplemented_cast_message(source, target);
+        Self {
+            kind: BoundCastKind::Null,
+            ..Self::impossible(unimplemented_cast_message(source, target).into_bytes())
+        }
+    }
+
+    /// `UnionImpossibleCast`: a conversion error applies only to non-null
+    /// values. Keep the bound cast so `TRY_CAST` can return a typed NULL.
+    fn impossible(message: Vec<u8>) -> Self {
         Self::new(move |input, result, count, params| {
-            let has_value = (0..count).any(|row| !input.is_null(row));
             *result = Vector::constant_null(result.logical_type().clone());
-            if has_value {
-                params.assign_error_bytes(message.clone().into_bytes())?;
+            if (0..count).any(|row| !input.is_null(row)) {
+                params.assign_error_bytes(message.clone())?;
                 return Ok(false);
             }
             Ok(true)
@@ -228,6 +267,9 @@ struct CastEntry {
 #[derive(Clone, Default)]
 pub struct CastFunctionSet {
     registered: Vec<CastEntry>,
+    /// The type ids of the registered casts: one bit per target id, by source id. Binding a
+    /// call asks for the cost of many casts, and nearly all of them are default casts.
+    registered_ids: BTreeMap<LogicalTypeId, u128>,
     /// The connection casts are bound for (DuckDB's `GetCastFunctionInput::context`), if
     /// any: extension casts that depend on the connection's settings read them from it.
     client: Option<Arc<crate::FunctionClient>>,
@@ -242,6 +284,11 @@ impl fmt::Debug for CastFunctionSet {
     }
 }
 
+/// The bit of a type id in a set of them.
+const fn type_id_bit(id: LogicalTypeId) -> u128 {
+    1 << id as u8
+}
+
 /// Whether a registered type pattern covers `ty`: exact match, `ANY`, or the same nested
 /// type with `ANY` children (DuckDB's `RelaxedTypeMatch`).
 fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
@@ -252,7 +299,7 @@ fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
         return false;
     }
     match pattern.id() {
-        LogicalTypeId::Decimal | LogicalTypeId::Enum => pattern.info().is_none(),
+        LogicalTypeId::Decimal | LogicalTypeId::Enum | LogicalTypeId::Geometry => pattern.info().is_none(),
         LogicalTypeId::List => pattern
             .child_type()
             .is_some_and(|child| child.id() == LogicalTypeId::Any),
@@ -265,7 +312,7 @@ fn type_pattern_matches(pattern: &LogicalType, ty: &LogicalType) -> bool {
             }
             _ => false,
         },
-        LogicalTypeId::Struct | LogicalTypeId::Union => pattern
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => pattern
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| child.id() == LogicalTypeId::Any)),
         _ => false,
@@ -283,6 +330,7 @@ impl CastFunctionSet {
     pub fn with_client(&self, client: Arc<crate::FunctionClient>) -> Self {
         Self {
             registered: self.registered.clone(),
+            registered_ids: self.registered_ids.clone(),
             client: Some(client),
         }
     }
@@ -301,12 +349,17 @@ impl CastFunctionSet {
         cast: BoundCastInfo,
         implicit_cost: i64,
     ) {
-        self.registered.push(CastEntry {
+        self.register(CastEntry {
             source,
             target,
             cast: RegisteredCast::Bound(cast),
             implicit_cost,
         });
+    }
+
+    fn register(&mut self, entry: CastEntry) {
+        *self.registered_ids.entry(entry.source.id()).or_default() |= type_id_bit(entry.target.id());
+        self.registered.push(entry);
     }
 
     /// Registers a bind function producing casts for type patterns (`ANY`, `LIST(ANY)`, ...).
@@ -317,7 +370,7 @@ impl CastFunctionSet {
         bind: BindCastFn,
         implicit_cost: i64,
     ) {
-        self.registered.push(CastEntry {
+        self.register(CastEntry {
             source,
             target,
             cast: RegisteredCast::Bind(bind),
@@ -326,6 +379,13 @@ impl CastFunctionSet {
     }
 
     fn registered_entry(&self, source: &LogicalType, target: &LogicalType) -> Option<&CastEntry> {
+        let targets = [source.id(), LogicalTypeId::Any]
+            .into_iter()
+            .filter_map(|id| self.registered_ids.get(&id))
+            .fold(0, |targets, ids| targets | ids);
+        if targets & (type_id_bit(target.id()) | type_id_bit(LogicalTypeId::Any)) == 0 {
+            return None;
+        }
         let exact = self
             .registered
             .iter()
@@ -336,6 +396,11 @@ impl CastFunctionSet {
                 type_pattern_matches(&entry.source, source) && type_pattern_matches(&entry.target, target)
             })
         })
+    }
+
+    /// Includes registered binders that accept a type pattern.
+    pub fn can_override_default_cast(&self, source: &LogicalType, target: &LogicalType) -> bool {
+        self.registered_entry(source, target).is_some()
     }
 
     /// Whether an extension registered the cast from `source` to `target` (e.g. ICU's
@@ -379,15 +444,26 @@ impl CastFunctionSet {
     fn default_cast(&self, source: &LogicalType, target: &LogicalType) -> Result<Option<BoundCastInfo>> {
         use LogicalTypeId as L;
         if target.id() == L::Variant {
-            return Ok(Some(variant::to_variant()));
+            // TYPE has no VARIANT representation, even inside a non-NULL
+            // container. The normal unsupported cast still accepts NULL rows.
+            if source.contains_type(|ty| ty.id() == L::Type) {
+                return Ok(None);
+            }
+            return Ok(Some(variant::to_variant(source)));
         }
         if target.id() == L::Union && !matches!(source.id(), L::Union | L::SqlNull | L::Variant) {
             return structs::to_union(self, source, target).map(Some);
         }
-        if target.id() == L::Bignum && source.id() != L::Bignum {
+        // A VARIANT source converts through `VariantCastSwitch`, like every other target.
+        if target.id() == L::Bignum && !matches!(source.id(), L::Bignum | L::Variant) {
             return Ok(bignum::to_bignum(source));
         }
         Ok(match source.id() {
+            L::UHugeInt if target.id() == L::Uuid => Some(BoundCastInfo::new(|input, result, count, params| {
+                executor::try_map_values::<u128, roastedduck_types::Uuid>(input, result, count, params, |n| {
+                    Ok(roastedduck_types::Uuid::from_u128(n))
+                })
+            })),
             L::Boolean
             | L::TinyInt
             | L::SmallInt
@@ -411,17 +487,19 @@ impl CastFunctionSet {
             | L::TimeTz
             | L::Timestamp
             | L::TimestampTz
+            | L::TimestampTzNs
             | L::TimestampNs
             | L::TimestampMs
             | L::TimestampSec
             | L::Interval => temporal::cast_switch(source, target),
             L::Enum => enums::cast_switch(self, source, target)?,
             L::List | L::Array | L::Map => nested::cast_switch(self, source, target)?,
-            L::Struct | L::Union => structs::cast_switch(self, source, target)?,
+            L::Struct | L::Tuple | L::Union => structs::cast_switch(self, source, target)?,
             L::SqlNull => Some(BoundCastInfo::null_source()),
             L::Geometry => geometry::cast_switch(source, target)?,
-            L::Variant => variant::cast_switch(target),
-            L::AggregateState => Some(aggregate_state_to_blob(source, target)),
+            L::Variant => variant::cast_switch(self, target),
+            L::LegacyAggregateState => Some(aggregate_state_to_blob(source, target)),
+            L::Type => binary::from_type(target),
             _ => None,
         })
     }

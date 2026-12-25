@@ -10,6 +10,7 @@ use std::ops::{Index, IndexMut};
 
 use roastedduck_ast::{OrderType, WindowBoundary, WindowExcludeMode};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::aggregate::WindowFrame;
 use roastedduck_planner::ExpressionType;
 use roastedduck_types::compare::SqlOrd;
 use roastedduck_types::{DataChunk, Interval, NativeType, PhysicalType, Vector, VectorKind};
@@ -47,19 +48,6 @@ impl WindowBoundsSet {
 
     pub(crate) const fn contains(self, bound: WindowBound) -> bool {
         self.0 & bound.bit() != 0
-    }
-}
-
-/// A half-open row range `[start, end)` of a hash group (DuckDB's `FrameBounds`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FrameBounds {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl FrameBounds {
-    pub(crate) const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
     }
 }
 
@@ -145,7 +133,7 @@ impl<'a> WindowInputExpression<'a> {
                 column: Some(Cow::Borrowed(column)),
                 scalar: false,
             },
-            VectorKind::Dictionary | VectorKind::Sequence => Self {
+            VectorKind::Dictionary | VectorKind::Sequence | VectorKind::Shredded => Self {
                 column: Some(Cow::Owned(column.flattened(chunk.len()))),
                 scalar: false,
             },
@@ -181,6 +169,30 @@ impl<'a> WindowInputExpression<'a> {
     /// The vector, if the expression exists.
     pub(crate) fn vector(&self) -> Option<&Vector> {
         self.column.as_deref()
+    }
+
+    /// ROWS offsets count rows from the current position. Both ends
+    /// use the same validation, with an exclusive position for the end.
+    fn rows_bound(&self, i: usize, position: usize, preceding: bool) -> Result<usize> {
+        let direction = if preceding { "PRECEDING" } else { "FOLLOWING" };
+        if self.cell_is_null(i) {
+            return Err(Error::invalid_input(format!(
+                "Window ROWS {direction} expression cannot be NULL"
+            )));
+        }
+        let offset = self.cell::<i64>(i);
+        if offset < 0 {
+            return Err(Error::invalid_input(format!(
+                "Window ROWS {direction} expression cannot be negative"
+            )));
+        }
+        let delta = usize::try_from(offset).unwrap_or(usize::MAX);
+        // The caller clamps both ends to the current partition.
+        Ok(if preceding {
+            position.saturating_sub(delta)
+        } else {
+            position.saturating_add(delta)
+        })
     }
 
     /// Whether the column is a constant (DuckDB's `scalar`).
@@ -225,7 +237,7 @@ fn find_typed_range_bound<T: RangeValue>(
     order_end: usize,
     range: WindowBoundary,
     value: T,
-    prev: FrameBounds,
+    prev: WindowFrame,
 ) -> Result<usize> {
     let comp = |lhs: T, rhs: T| if ascending { lhs.less(rhs) } else { rhs.less(lhs) };
     // Check that the value we are searching for is in range.
@@ -278,7 +290,7 @@ fn find_ordered_range_bound(
     range: WindowBoundary,
     boundary: &WindowInputExpression<'_>,
     row: usize,
-    prev: FrameBounds,
+    prev: WindowFrame,
 ) -> Result<usize> {
     let ascending = match sense {
         OrderType::Ascending => true,
@@ -495,7 +507,7 @@ pub(crate) struct WindowBoundariesState {
     peer_start: usize,
     valid_start: usize,
     valid_end: usize,
-    prev: FrameBounds,
+    prev: WindowFrame,
 }
 
 impl WindowBoundariesState {
@@ -518,7 +530,7 @@ impl WindowBoundariesState {
             peer_start: 0,
             valid_start: 0,
             valid_end: 0,
-            prev: FrameBounds::default(),
+            prev: WindowFrame::default(),
         })
     }
 
@@ -754,7 +766,7 @@ impl WindowBoundariesState {
 
         // Reset the previous range hints.
         let mut prev_partition = partition_begins[0];
-        self.prev = FrameBounds::new(valid_begins[0], valid_ends[0]);
+        self.prev = WindowFrame::new(valid_begins[0], valid_ends[0]);
 
         let mut clamp = true;
         match self.start_boundary {
@@ -774,14 +786,7 @@ impl WindowBoundariesState {
             WindowBoundary::ExprPrecedingRows | WindowBoundary::ExprFollowingRows => {
                 let preceding = self.start_boundary == WindowBoundary::ExprPrecedingRows;
                 for (i, value) in frame[..count].iter_mut().enumerate() {
-                    let row = (row_idx + i) as i64;
-                    let delta = boundary.cell::<i64>(i);
-                    let computed = if preceding {
-                        row.checked_sub(delta)
-                    } else {
-                        row.checked_add(delta)
-                    };
-                    *value = computed.map_or(partition_begins[i], |start| start.max(0) as usize);
+                    *value = boundary.rows_bound(i, row_idx + i, preceding)?;
                 }
             }
             WindowBoundary::ExprPrecedingRange => {
@@ -909,7 +914,7 @@ impl WindowBoundariesState {
 
         // Reset the previous range hints.
         let mut prev_partition = partition_begins[0];
-        self.prev = FrameBounds::new(valid_begins[0], valid_ends[0]);
+        self.prev = WindowFrame::new(valid_begins[0], valid_ends[0]);
 
         let mut clamp = true;
         match self.end_boundary {
@@ -929,14 +934,7 @@ impl WindowBoundariesState {
             WindowBoundary::ExprPrecedingRows | WindowBoundary::ExprFollowingRows => {
                 let preceding = self.end_boundary == WindowBoundary::ExprPrecedingRows;
                 for (i, value) in frame[..count].iter_mut().enumerate() {
-                    let row = (row_idx + i + 1) as i64;
-                    let delta = boundary.cell::<i64>(i);
-                    let computed = if preceding {
-                        row.checked_sub(delta)
-                    } else {
-                        row.checked_add(delta)
-                    };
-                    *value = computed.map_or(partition_ends[i], |end| end.max(0) as usize);
+                    *value = boundary.rows_bound(i, row_idx + i + 1, preceding)?;
                 }
             }
             WindowBoundary::ExprPrecedingRange => {

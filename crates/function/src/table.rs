@@ -27,6 +27,8 @@ pub struct TableFunctionBindInput<'a> {
     /// The binder's client context (the planner's `ClientContext`), for functions that
     /// read the catalog.
     pub binder: Option<&'a dyn std::any::Any>,
+    /// What a client attached to the call it built (DuckDB's `TableFunctionRef::bind_info`).
+    pub bind_info: Option<&'a (dyn std::any::Any + Send + Sync)>,
 }
 
 /// The columns a table function call produces, and its bind data.
@@ -47,14 +49,14 @@ pub type TableFunctionBind =
 #[derive(Clone, Debug)]
 pub struct TableFunctionReplacement {
     /// The SQL of a single SELECT statement.
-    pub query: String,
+    pub query: roastedduck_common::ByteString,
     /// The parser error raised when `query` is not a single SELECT statement.
     pub error: String,
 }
 
 /// A table function's `bind_replace` callback: `Some` replaces the call by a subquery.
-pub type TableFunctionBindReplace =
-    Arc<dyn Fn(&TableFunctionBindInput<'_>) -> Result<Option<TableFunctionReplacement>> + Send + Sync>;
+pub type TableFunctionBindReplace<T = TableFunctionReplacement> =
+    Arc<dyn Fn(&TableFunctionBindInput<'_>) -> Result<Option<T>> + Send + Sync>;
 
 /// The estimated row count of a call from its bind data (DuckDB's
 /// `table_function_cardinality_t`, whose estimate and maximum are the same here).
@@ -66,6 +68,22 @@ pub type TableFunctionCardinality = Arc<dyn Fn(Option<&dyn FunctionData>) -> Opt
 /// single-threaded `table_function_t`).
 pub type TableFunctionScan = Arc<
     dyn Fn(Option<&dyn FunctionData>, &[u64], &mut TableScanState, &mut DataChunk) -> Result<bool>
+        + Send
+        + Sync,
+>;
+
+/// The operation requested on a physical column. A cast is distinct
+/// from a user-defined scalar with the same name.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectionExpression<'a> {
+    Scalar(&'a [u8]),
+    Cast { try_cast: bool },
+}
+
+/// Ask a reader to replace a physical input column with the result of
+/// a unary function. None keeps both the original scan and expression.
+pub type ProjectionExpressionPushdown = Arc<
+    dyn Fn(&dyn FunctionData, usize, ProjectionExpression<'_>, &LogicalType) -> Option<Arc<dyn FunctionData>>
         + Send
         + Sync,
 >;
@@ -100,9 +118,10 @@ pub type TableFunctionVirtualColumns = Arc<
 >;
 
 /// The statistics of column `column` of a call (DuckDB's `table_statistics_t`):
-/// `roastedduck_storage::statistics::BaseStatistics`, boxed as `Any`.
+/// `roastedduck_storage::statistics::BaseStatistics`, boxed as `Any`. An error (e.g. corrupt
+/// statistics in a file) fails the query, as the exception thrown by C++'s callback does.
 pub type TableFunctionStatistics =
-    Arc<dyn Fn(Option<&dyn FunctionData>, u64) -> Option<Box<dyn std::any::Any + Send>> + Send + Sync>;
+    Arc<dyn Fn(Option<&dyn FunctionData>, u64) -> Result<Option<Box<dyn std::any::Any + Send>>> + Send + Sync>;
 
 /// The statistics of one partition (row group) of a table function's data, for
 /// statistics-based query answering (DuckDB's `PartitionRowGroup`).
@@ -143,6 +162,17 @@ pub enum TablePartitionInfo {
 pub type TableFunctionPartitionInfo =
     Arc<dyn Fn(Option<&dyn FunctionData>, &[u64]) -> TablePartitionInfo + Send + Sync>;
 
+/// Offers the filters above a scan, a `Vec` of the planner's `Expression`, to the function, which
+/// takes out those it applies itself (DuckDB's `table_function_pushdown_complex_filter_t`). The
+/// slice has the scanned columns, which column references give the positions of. The result is the
+/// bind data that applies the filters taken, if any. The optimizer may ask more than once, each
+/// time with the filters still in the plan.
+pub type TableFunctionPushdownComplexFilter = Arc<
+    dyn Fn(&dyn FunctionData, &[u64], &mut dyn std::any::Any) -> Result<Option<Arc<dyn FunctionData>>>
+        + Send
+        + Sync,
+>;
+
 /// Filter pushdown into the file list of a multi-file scan whose paths determine column
 /// values: hive partitions and the `filename` column (DuckDB's `pushdown_complex_filter`
 /// of `MultiFileFunction`, `MultiFileList::ComplexFilterPushdown`).
@@ -152,10 +182,10 @@ pub struct FileFilterPushdown {
     /// The scanned files, if their paths determine any column (`hive_partitioning` or
     /// `filename` is set).
     pub files: Arc<dyn Fn(&dyn FunctionData) -> Option<Vec<roastedduck_common::ByteString>> + Send + Sync>,
-    /// The value of the column named `name` (of type `ty`) in the file at `path`, if the
+    /// The value at the bound source index (before SQL aliases) in the file at `path`, if the
     /// path determines it (`GetKnownColumnValues` + `HivePartitioning::GetValue`).
     pub known_value: Arc<
-        dyn Fn(&dyn FunctionData, &[u8], &[u8], &LogicalType) -> Result<Option<roastedduck_types::Value>>
+        dyn Fn(&dyn FunctionData, &[u8], usize, &LogicalType) -> Result<Option<roastedduck_types::Value>>
             + Send
             + Sync,
     >,
@@ -231,10 +261,22 @@ pub struct ParallelTableScan {
                 + Sync,
         >,
     >,
-    /// The row groups the thread read and the row groups handed out to all threads
-    /// (`get_metrics`: `OPERATOR_ROW_GROUPS_SCANNED`, `OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN`).
-    pub row_group_metrics:
-        Option<Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal) -> (u64, u64) + Send + Sync>>,
+    /// What the thread read so far (`get_metrics`).
+    pub metrics: Option<Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal) -> ScanMetrics + Send + Sync>>,
+}
+
+/// What a thread's table scan read (the scan metrics of DuckDB's `OperatorMetrics`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanMetrics {
+    /// `operator.rows_scanned`: the rows read before filters.
+    pub rows_scanned: u64,
+    /// `operator.row_groups_scanned`.
+    pub row_groups_scanned: u64,
+    /// `operator.total_row_groups_to_scan`: the row groups of the table or files opened so
+    /// far, whichever thread scans them.
+    pub total_row_groups_to_scan: u64,
+    /// `operator.bytes_scanned`: the stored bytes scanned, if the function counts them.
+    pub bytes_scanned: Option<u64>,
 }
 
 impl fmt::Debug for ParallelTableScan {
@@ -279,9 +321,23 @@ pub type TableFunctionStaticExplain = Arc<
         + Sync,
 >;
 
+/// The attributes of a scan that finished with the given state (DuckDB's
+/// `table_function_dynamic_to_string_t`).
+pub type TableFunctionDynamicToString = Arc<
+    dyn Fn(
+            Option<&dyn FunctionData>,
+            &TableScanState,
+        ) -> Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>
+        + Send
+        + Sync,
+>;
+
 /// Per-scan state of a [`TableFunctionScan`] (cursor position and similar).
 #[derive(Debug, Default)]
 pub struct TableScanState {
+    /// Completed and total work for functions that report progress.
+    /// A timestamp range measures elapsed time, other scans use rows or chunks.
+    pub progress: Option<(u64, u64)>,
     pub position: u64,
     pub local: Option<Box<dyn std::any::Any + Send>>,
     /// The columns an in-out function produces, virtual ones included
@@ -309,6 +365,30 @@ pub fn named_parameters_in_map_order<T, K: AsRef<[u8]>>(
     indices.into_iter().map(|index| &named_parameters[index])
 }
 
+/// A parameter that a call can only pass by name (DuckDB's
+/// `FunctionParameterKind::KEYWORD_ONLY`).
+#[derive(Debug, Clone)]
+pub struct KeywordParameter {
+    pub name: &'static str,
+    pub ty: LogicalType,
+    /// The value for calls that leave it out; a parameter without one is required.
+    pub default: Option<Value>,
+}
+
+/// Whether the executions of a prepared statement use what binding a call returned when the
+/// statement was prepared, if DuckDB would run the prepared plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindReuse {
+    /// Every execution binds the call again: that only looks.
+    #[default]
+    Never,
+    /// The bind already runs what the scan returns (`quack_query`), for one execution.
+    Once,
+    /// Every execution does (`postgres_query`), unless the bind data says that it reads tables of
+    /// a database: DuckDB binds again then, as they can have changed.
+    Always,
+}
+
 /// One overload of a table function.
 #[derive(Clone)]
 #[allow(
@@ -318,16 +398,32 @@ pub fn named_parameters_in_map_order<T, K: AsRef<[u8]>>(
 pub struct TableFunction {
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
+    /// The values of the last `arguments`, for calls that leave them out.
+    pub trailing_defaults: Vec<Value>,
+    /// The parameters that a call can only pass by name.
+    pub keyword_only: Vec<KeywordParameter>,
     /// Type of any additional trailing arguments, for variadic functions.
     pub varargs: Option<LogicalType>,
-    /// The accepted `name := value` parameters and their types.
+    /// The options a call can pass as `name := value`, and their types (DuckDB's
+    /// `TypedKwargs`).
     pub named_parameters: Vec<(String, LogicalType)>,
+    /// A single result column takes the alias of the call, as in PostgreSQL (DuckDB's
+    /// `TableFunctionReturnType::SET_RETURNING_FUNCTION`).
+    pub set_returning: bool,
     pub bind: Option<TableFunctionBind>,
     /// Replaces the call by a subquery before `bind` (DuckDB's `bind_replace`).
     pub bind_replace: Option<TableFunctionBindReplace>,
+    /// A function that already has a parsed SELECT can preserve source locations,
+    /// identifiers and expression types without formatting and reparsing SQL.
+    pub bind_replace_select: Option<TableFunctionBindReplace<roastedduck_ast::SelectStatement>>,
     pub scan: Option<TableFunctionScan>,
+    /// Whether repeated scans with this bind data return the same rows.
+    /// Unknown functions must be evaluated again during recursion.
+    pub is_repeatable: Option<fn(Option<&dyn FunctionData>) -> bool>,
     /// Whether the scan can produce only the requested columns.
     pub projection_pushdown: bool,
+    /// Whether a scan can return an extracted field as a column on its own.
+    pub supports_pushdown_extract: Option<fn(&dyn FunctionData, u64) -> bool>,
     /// Whether the scan can apply filters itself.
     pub filter_pushdown: bool,
     /// Whether the scan can leave out columns read only for its filters (DuckDB's
@@ -338,6 +434,7 @@ pub struct TableFunction {
     pub in_out: bool,
     /// Reads columns directly as the types an INSERT needs (`type_pushdown`).
     pub type_pushdown: Option<TableFunctionTypePushdown>,
+    pub projection_expression_pushdown: Option<ProjectionExpressionPushdown>,
     /// The table-in/table-out form (DuckDB's `in_out_function`): used when the arguments
     /// are not constants (e.g. LATERAL column references); they are then bound as a
     /// subquery whose rows are the function's input, and `bind` sees their types in
@@ -349,8 +446,12 @@ pub struct TableFunction {
     /// Static plan attributes from actual bound table/index metadata.
     #[doc(hidden)]
     pub static_explain: Option<TableFunctionStaticExplain>,
+    /// What `EXPLAIN ANALYZE` shows about a finished `scan` (`dynamic_to_string`).
+    pub dynamic_to_string: Option<TableFunctionDynamicToString>,
     /// The estimated row count of a call (`cardinality`).
     pub cardinality: Option<TableFunctionCardinality>,
+    /// Whether a call never returns more rows than `cardinality` says.
+    pub cardinality_is_maximum: bool,
     /// Whether the function has DuckDB's empty virtual column (`COLUMN_IDENTIFIER_EMPTY`,
     /// which the multi-file readers provide): a scan needing no column reads it.
     pub empty_column: bool,
@@ -373,6 +474,13 @@ pub struct TableFunction {
     pub get_partition_info: Option<TableFunctionPartitionInfo>,
     /// A scan by several threads at once; used instead of `scan` when set.
     pub parallel_scan: Option<ParallelTableScan>,
+    /// For a `parallel_scan` whose rows come from a peer: how a thread waits for them.
+    pub scan_wait: Option<TableFunctionScanWait>,
+    /// Whether the rows of a scan with this bind data come in no particular order (DuckDB's
+    /// `order_preservation_type` as a bind sets it); otherwise they keep their order.
+    pub is_unordered: Option<fn(Option<&dyn FunctionData>) -> bool>,
+    /// Offers whole filter expressions to the function (`pushdown_complex_filter`).
+    pub pushdown_complex_filter: Option<TableFunctionPushdownComplexFilter>,
     /// Filter pushdown into the scanned files (`pushdown_complex_filter`).
     pub file_filter_pushdown: Option<FileFilterPushdown>,
     /// The (virtual) columns that identify a row, for late materialization
@@ -385,10 +493,26 @@ pub struct TableFunction {
     /// and `schema_name`); empty for a function not taken from a catalog.
     pub catalog_name: Arc<[u8]>,
     pub schema_name: Arc<[u8]>,
+    /// Whether the planner can round-trip this scan and expose it through
+    /// `json_serialize_plan`. A legacy wire reader does not imply support.
+    pub verify_serialization: bool,
+    /// For how many executions a prepared statement binds the call once.
+    pub bind_reuse: BindReuse,
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
+    /// Restores the specific file list and options retained by a serialized scan.
+    pub deserialize: Option<TableFunctionDeserialize>,
 }
+
+/// See [`TableFunction::scan_wait`] (a scan's `AsyncResultType::BLOCKED`). Called after the
+/// thread's scan had no rows to give: returns `true` if it left the callback to be called
+/// once the thread has something to do, `false` if there already is.
+pub type TableFunctionScanWait =
+    Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal, Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
+
+pub type TableFunctionDeserialize =
+    fn(&mut dyn roastedduck_serde::Deserializer, &dyn std::any::Any) -> Result<TableFunctionBindOutput>;
 
 /// See [`TableFunction::serialize`] (DuckDB's `table_function_serialize_t`).
 pub type TableFunctionSerialize =
@@ -399,20 +523,29 @@ impl TableFunction {
         Self {
             name: name.into(),
             arguments,
+            trailing_defaults: Vec::new(),
+            keyword_only: Vec::new(),
             varargs: None,
             named_parameters: Vec::new(),
+            set_returning: false,
             bind: None,
             bind_replace: None,
+            bind_replace_select: None,
             scan: None,
+            is_repeatable: None,
             projection_pushdown: false,
+            supports_pushdown_extract: None,
             filter_pushdown: false,
             filter_prune: false,
             in_out: false,
             type_pushdown: None,
+            projection_expression_pushdown: None,
             in_out_function: None,
             in_out_explain: None,
             static_explain: None,
+            dynamic_to_string: None,
             cardinality: None,
+            cardinality_is_maximum: false,
             empty_column: false,
             pushdown_filters: None,
             filter_support: None,
@@ -422,12 +555,18 @@ impl TableFunction {
             get_partition_stats: None,
             get_partition_info: None,
             parallel_scan: None,
+            scan_wait: None,
+            is_unordered: None,
+            pushdown_complex_filter: None,
             file_filter_pushdown: None,
             get_row_id_columns: None,
             projected_output: false,
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
+            verify_serialization: true,
+            bind_reuse: BindReuse::Never,
             serialize: None,
+            deserialize: None,
         }
     }
 
@@ -464,6 +603,16 @@ impl TableFunction {
     ) -> Self {
         self.cardinality = Some(Arc::new(cardinality));
         self
+    }
+
+    /// Sets the cardinality callback of a function that knows how many rows it returns.
+    #[must_use]
+    pub fn with_exact_cardinality(
+        mut self,
+        cardinality: impl Fn(Option<&dyn FunctionData>) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.cardinality_is_maximum = true;
+        self.with_cardinality(cardinality)
     }
 
     /// Sets the scan callback.

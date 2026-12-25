@@ -13,7 +13,7 @@ use std::path::Path;
 use super::csv::parse_answer_file;
 use super::{BENCHMARK_DIRECTORY, Benchmark, Cache, ExpectedResult, Queries, ResultMode, Storage};
 
-/// `STANDARD_VECTOR_SIZE`: the default Arrow batch size of `resultmode arrow`.
+/// `STANDARD_VECTOR_SIZE`: the default Arrow batch size of `resultmode arrow` and `arrow_stream`.
 const DEFAULT_ARROW_BATCH_SIZE: u64 = 2048;
 /// Guards against `include` cycles.
 const MAX_INCLUDE_DEPTH: usize = 32;
@@ -401,6 +401,12 @@ impl<'a> Parser<'a> {
                 "{name}: Invalid benchmark file: no \"run\" query specified"
             )));
         };
+        if self.result_mode == (ResultMode::Streaming { discard: true }) && !self.results.is_empty() {
+            return Err(ParseError::new(format!(
+                "{name}: Invalid benchmark file: resultmode 'streaming drop' discards the result and cannot \
+                 verify it"
+            )));
+        }
         let arguments = self
             .handled_arguments
             .iter()
@@ -434,24 +440,35 @@ impl<'a> Parser<'a> {
 }
 
 fn parse_result_mode(splits: &[&str], reader: &LineReader<'_>) -> Result<ResultMode, ParseError> {
-    let invalid =
-        || reader.error("Invalid argument for resultmode, valid options are: streaming, arrow, materialized");
     match splits {
-        [_, "streaming"] => Ok(ResultMode::Streaming),
-        [_, "streaming", ..] => Err(reader.error("resultmode 'streaming' does not accept a parameter")),
+        [_, "streaming"] | [_, "streaming", "materialize"] => Ok(ResultMode::Streaming { discard: false }),
+        [_, "streaming", "drop"] => Ok(ResultMode::Streaming { discard: true }),
+        [_, "streaming", _] => {
+            Err(reader.error("resultmode 'streaming' drain mode must be 'materialize' or 'drop'"))
+        }
+        [_, "streaming", ..] => Err(reader.error("resultmode 'streaming' accepts one optional drain mode")),
         [_, "materialized"] => Ok(ResultMode::Materialized),
         [_, "materialized", ..] => Err(reader.error("resultmode 'materialized' does not accept a parameter")),
-        [_, "arrow"] => Ok(ResultMode::Arrow {
-            batch_size: DEFAULT_ARROW_BATCH_SIZE,
-        }),
-        [_, "arrow", size] => size
-            .parse()
-            .map(|batch_size| ResultMode::Arrow { batch_size })
-            .map_err(|_| reader.error(format!("invalid arrow batch size {size}"))),
-        [_, "arrow", ..] => {
-            Err(reader.error("resultmode 'arrow' only takes 1 optional extra parameter (batch_size)"))
+        [_, mode @ ("arrow" | "arrow_stream"), size @ ..] => {
+            let batch_size = match size {
+                [] => DEFAULT_ARROW_BATCH_SIZE,
+                [size] => size
+                    .parse()
+                    .map_err(|_| reader.error(format!("invalid arrow batch size {size}")))?,
+                _ => {
+                    return Err(reader.error(format!(
+                        "resultmode '{mode}' only takes 1 optional extra parameter (batch_size)"
+                    )));
+                }
+            };
+            Ok(match *mode {
+                "arrow" => ResultMode::Arrow { batch_size },
+                _ => ResultMode::ArrowStream { batch_size },
+            })
         }
-        _ => Err(invalid()),
+        _ => Err(reader.error(
+            "Invalid argument for resultmode, valid options are: streaming, arrow, arrow_stream, materialized",
+        )),
     }
 }
 
@@ -815,7 +832,26 @@ result answers/sf100/q${QUERY_NUMBER_PADDED}.csv sf=100
         let b = root.parse("b.benchmark").unwrap();
         assert_eq!(b.cache.database.as_deref(), Some("tpch_sf1_ingest.duckdb"));
         assert!(b.cache.no_connect);
-        assert_eq!(b.result_mode, ResultMode::Streaming);
+        assert_eq!(b.result_mode, ResultMode::Streaming { discard: false });
+    }
+
+    #[test]
+    fn parses_result_modes() {
+        let modes = [
+            ("materialized", ResultMode::Materialized),
+            ("streaming materialize", ResultMode::Streaming { discard: false }),
+            ("streaming drop", ResultMode::Streaming { discard: true }),
+            ("arrow", ResultMode::Arrow { batch_size: 2048 }),
+            ("arrow_stream", ResultMode::ArrowStream { batch_size: 2048 }),
+            (
+                "arrow_stream 131072",
+                ResultMode::ArrowStream { batch_size: 131_072 },
+            ),
+        ];
+        for (mode, expected) in modes {
+            let root = Root::new(&[("a.benchmark", &format!("resultmode {mode}\nrun\nSELECT 1\n"))]);
+            assert_eq!(root.parse("a.benchmark").unwrap().result_mode, expected, "{mode}");
+        }
     }
 
     #[test]
@@ -858,6 +894,19 @@ result answers/sf100/q${QUERY_NUMBER_PADDED}.csv sf=100
             ("storage sometimes\n", "Invalid argument for storage"),
             ("require a b\n", "require only supports load_only"),
             ("resultmode fancy\n", "Invalid argument for resultmode"),
+            ("resultmode streaming fast\n", "drain mode must be"),
+            (
+                "resultmode streaming drop now\n",
+                "accepts one optional drain mode",
+            ),
+            (
+                "resultmode arrow_stream 1 2\n",
+                "resultmode 'arrow_stream' only takes 1",
+            ),
+            (
+                "resultmode streaming drop\nrun\nSELECT 1\n\nresult I\n1\n",
+                "discards the result and cannot verify it",
+            ),
             ("retry reload 1\n", "Only retry load is supported"),
             (
                 "run\nSELECT 1\n\nresult I x=1\n1\n",
@@ -899,7 +948,8 @@ result answers/sf100/q${QUERY_NUMBER_PADDED}.csv sf=100
     /// Parses every benchmark of the reference checkout, when it is available.
     #[test]
     fn parses_duckdb_reference_benchmarks() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.context/duckdb-download/duckdb-1.5.6");
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.context/artifacts/duckdb-src/duckdb-2.0.1");
         let Ok(names) = crate::discover::discover(&root) else {
             return;
         };

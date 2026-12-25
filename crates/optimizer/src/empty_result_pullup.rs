@@ -70,6 +70,10 @@ pub fn pull_up_empty_results(mut op: LogicalOperator) -> Result<LogicalOperator>
         }
         LogicalOperatorType::LogicalMaterializedCte => {
             if op.children.get(1).is_some_and(is_empty_result) {
+                if op.children[0].has_side_effects() {
+                    // A data-modifying CTE runs even when the query reads nothing.
+                    return Ok(op);
+                }
                 return empty_result(op);
             }
             Ok(op)

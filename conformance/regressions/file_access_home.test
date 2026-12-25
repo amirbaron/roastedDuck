@@ -1,0 +1,78 @@
+# name: conformance/regressions/file_access_home.test
+# description: The global allowlist stays fixed when the connection's home changes.
+# group: [regressions]
+
+require skip_reload
+
+require json
+
+require parquet
+
+statement ok
+COPY (SELECT 42 AS n) TO '{TEST_DIR}/access.csv';
+
+statement ok
+COPY (SELECT 43 AS n) TO '{TEST_DIR}/access.json';
+
+statement ok
+COPY (SELECT 44 AS n) TO '{TEST_DIR}/access.parquet';
+
+statement ok
+COPY (SELECT 45 AS n) TO '{TEST_DIR}/denied.csv';
+
+statement ok
+COPY (SELECT 99 AS n, 1 AS part) TO '{TEST_DIR}/other' (FORMAT parquet, PARTITION_BY(part));
+
+statement ok
+COPY (SELECT 99 AS n) TO '{TEST_DIR}/other/access.parquet';
+
+statement ok
+SET allowed_directories=['~','~','{TEST_DIR}/other'];
+
+statement ok
+SET allowed_paths=['{TEST_DIR}/access.csv','{TEST_DIR}/access.json','{TEST_DIR}/access.parquet','~/denied.csv'];
+
+statement ok
+SET enable_external_access=false;
+
+statement ok
+SET home_directory='{TEST_DIR}';
+
+query II
+SELECT n, filename FROM read_csv({'filename':'~/access.csv'}::VARIANT,filename=true);
+----
+42	~/access.csv
+
+query I
+SELECT n FROM read_single_csv_file('~/access.csv');
+----
+42
+
+query I
+SELECT n FROM read_json({'filename':'~/access.json'}::VARIANT);
+----
+43
+
+query I
+SELECT n FROM read_parquet({'filename':'~/access.parquet'}::VARIANT);
+----
+44
+
+statement error
+SELECT * FROM read_csv({'filename':'~/denied.csv'}::VARIANT);
+----
+Permission Error
+
+statement error
+SELECT * FROM read_single_csv_file('~/denied.csv');
+----
+Permission Error
+
+# A cache entry bound to the first home is not valid for the second.
+statement ok
+SET home_directory='{TEST_DIR}/other';
+
+query I
+SELECT n FROM read_parquet({'filename':'~/access.parquet'}::VARIANT);
+----
+99

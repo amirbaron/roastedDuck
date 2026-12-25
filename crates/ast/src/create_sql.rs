@@ -11,8 +11,8 @@ fn write_optionally_quoted(text: impl AsRef<[u8]>) -> ByteString {
     write_optionally_quoted_bytes(text.as_ref())
 }
 use crate::{
-    ColumnList, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, CreateSequenceInfo, CreateTableInfo,
-    ForeignKeyType, IndexConstraintType, OnCreateConflict, ParsedExpression, ParsedExpressionKind,
+    ColumnList, CompressionType, Constraint, CreateIndexInfo, CreateInfo, CreateInfoKind, CreateSequenceInfo,
+    CreateTableInfo, ForeignKeyType, IndexConstraintType, OnCreateConflict, ParsedExpression, ParsedExpressionKind,
     TableColumnType,
 };
 use roastedduck_common::ByteString;
@@ -23,21 +23,24 @@ const DEFAULT_SCHEMA: &str = "main";
 /// `ParseInfo::QualifierToString`.
 pub fn qualifier_to_string(
     catalog: impl AsRef<[u8]>,
-    schema: impl AsRef<[u8]>,
+    schema: &crate::SchemaKey,
     name: impl AsRef<[u8]>,
 ) -> ByteString {
-    let (catalog, schema, name) = (catalog.as_ref(), schema.as_ref(), name.as_ref());
+    let (catalog, name) = (catalog.as_ref(), name.as_ref());
     let mut result = ByteString::new();
+    // A nested schema is written as its path.
+    let push_schema = |result: &mut ByteString| {
+        for component in schema.path() {
+            result.push_bytes(write_optionally_quoted(&component));
+            result.push(b'.');
+        }
+    };
     if !catalog.is_empty() {
         result.push_bytes(write_optionally_quoted(catalog));
         result.push(b'.');
-        if !schema.is_empty() {
-            result.push_bytes(write_optionally_quoted(schema));
-            result.push(b'.');
-        }
-    } else if !schema.is_empty() && schema != DEFAULT_SCHEMA.as_bytes() {
-        result.push_bytes(write_optionally_quoted(schema));
-        result.push(b'.');
+        push_schema(&mut result);
+    } else if !schema.is_empty() && *schema != crate::SchemaKey::new(DEFAULT_SCHEMA) {
+        push_schema(&mut result);
     }
     result.push_bytes(write_optionally_quoted(name));
     result
@@ -59,16 +62,26 @@ impl Constraint {
                 format!("{base}{})", ByteString::join(&columns, ", "))
             }
             Self::ForeignKey(fk) => {
-                if fk.fk_type != ForeignKeyType::FkTypeForeignKeyTable {
+                // `ForeignKeyConstraint::ToString`: the referenced table by its whole path,
+                // else by its schema and name, without the default schema.
+                if !matches!(
+                    fk.fk_type,
+                    ForeignKeyType::FkTypeForeignKeyTable | ForeignKeyType::FkTypeSelfReferenceTable
+                ) {
                     return ByteString::new();
                 }
                 let columns: Vec<ByteString> = fk.fk_columns.iter().map(write_optionally_quoted).collect();
                 let mut base = format!("FOREIGN KEY ({}) REFERENCES ", ByteString::join(&columns, ", "));
-                if !fk.schema.is_empty() && fk.schema.as_bytes() != DEFAULT_SCHEMA.as_bytes() {
-                    base.push_bytes(&fk.schema);
-                    base.push(b'.');
-                }
-                base.push_bytes(&fk.table);
+                let table_name = if fk.referenced_table.path.is_empty() {
+                    crate::QualifiedName::from_parts(
+                        ByteString::new(),
+                        &crate::SchemaKey::new(&fk.schema),
+                        fk.table.clone(),
+                    )
+                } else {
+                    fk.referenced_table.clone()
+                };
+                base.push_bytes(table_name.to_sql(crate::QualifiedNameToStringMode::HideDefaultSchema));
                 if !fk.pk_columns.is_empty() {
                     let columns: Vec<ByteString> =
                         fk.pk_columns.iter().map(write_optionally_quoted).collect();
@@ -79,6 +92,28 @@ impl Constraint {
                 base
             }
         }
+    }
+}
+
+/// `CompressionTypeToString`.
+pub const fn compression_type_to_string(compression: CompressionType) -> &'static str {
+    match compression {
+        CompressionType::CompressionAuto | CompressionType::CompressionCount => "Auto",
+        CompressionType::CompressionUncompressed => "Uncompressed",
+        CompressionType::CompressionConstant => "Constant",
+        CompressionType::CompressionRle => "RLE",
+        CompressionType::CompressionDictionary => "Dictionary",
+        CompressionType::CompressionPforDelta => "PFOR",
+        CompressionType::CompressionBitpacking => "BitPacking",
+        CompressionType::CompressionFsst => "FSST",
+        CompressionType::CompressionChimp => "Chimp",
+        CompressionType::CompressionPatas => "Patas",
+        CompressionType::CompressionZstd => "ZSTD",
+        CompressionType::CompressionAlp => "ALP",
+        CompressionType::CompressionAlprd => "ALPRD",
+        CompressionType::CompressionRoaring => "Roaring",
+        CompressionType::CompressionDictFsst => "DICT_FSST",
+        CompressionType::CompressionEmpty => "Empty Validity",
     }
 }
 
@@ -126,7 +161,11 @@ pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteS
         }
         out.push_bytes(write_optionally_quoted_bytes(&column.name));
         out.push(b' ');
-        out.push_bytes(logical_type_to_string(&column.logical_type));
+        // A generated column without a type is not bound yet.
+        let has_type = column.logical_type.id() != roastedduck_types::LogicalTypeId::Any;
+        if has_type {
+            out.push_bytes(logical_type_to_string(&column.logical_type));
+        }
         if let Some(roastedduck_types::TypeInfo::String(info)) = column.logical_type.info()
             && !info.collation.is_empty()
         {
@@ -134,15 +173,19 @@ pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteS
         }
         if column.category == TableColumnType::Generated {
             if let Some(expression) = &column.expression {
-                // The generated expression is wrapped in a cast to the column type.
+                // The generated expression is wrapped in a cast to the column type, if it has one.
                 let inner = match &expression.kind {
-                    ParsedExpressionKind::Cast(cast) => cast.child.as_ref(),
+                    ParsedExpressionKind::Cast(cast) if has_type => cast.child.as_ref(),
                     _ => expression.as_ref(),
                 };
                 let _ = write!(out, " GENERATED ALWAYS AS({inner})");
             }
         } else if let Some(default) = &column.expression {
             let _ = write!(out, " DEFAULT({default})");
+        }
+        if column.compression_type != CompressionType::CompressionAuto {
+            out.push_bytes(" USING COMPRESSION ");
+            out.push_bytes(compression_type_to_string(column.compression_type));
         }
         let single_key_pk = pk_columns.contains(&logical);
         let multi_key_pk = multi_key_pks.contains(column.name.as_bytes());
@@ -196,27 +239,67 @@ impl CreateInfo {
         )
     }
 
+    /// `CreateSequenceInfo::ToString`: the sequence by its qualified name
+    /// (`QualifiedNameToString`, the default schema hidden).
+    fn sequence_info_to_sql(&self, sequence: &CreateSequenceInfo) -> ByteString {
+        let mut result = ByteString::from("CREATE");
+        if self.on_conflict == crate::OnCreateConflict::ReplaceOnConflict {
+            result.push_bytes(" OR REPLACE");
+        }
+        if self.temporary {
+            result.push_bytes(" TEMPORARY");
+        }
+        result.push_bytes(" SEQUENCE ");
+        if self.on_conflict == crate::OnCreateConflict::IgnoreOnConflict {
+            result.push_bytes(" IF NOT EXISTS ");
+        }
+        result.push_bytes(self.qualified(&sequence.name));
+        let _ = write!(
+            result,
+            " INCREMENT BY {} MINVALUE {} MAXVALUE {} START {} {};",
+            sequence.increment,
+            sequence.min_value,
+            sequence.max_value,
+            sequence.start_value,
+            if sequence.cycle { "CYCLE" } else { "NO CYCLE" }
+        );
+        result
+    }
+
     /// The SQL of the statement (`CreateInfo::ToString`); `None` for kinds without one.
     pub fn to_sql(&self) -> Option<ByteString> {
         match &self.kind {
             CreateInfoKind::Table(table) => Some(self.table_to_sql(table)),
             CreateInfoKind::View(view) => {
-                let mut result = self.create_prefix("VIEW");
+                let mut result = self.create_prefix(if view.security_type == crate::ViewSecurityType::SecureView {
+                    "SECURE VIEW"
+                } else {
+                    "VIEW"
+                });
                 result.push_bytes(self.qualified(&view.view_name));
                 if !view.aliases.is_empty() {
                     let aliases: Vec<ByteString> = view.aliases.iter().map(write_optionally_quoted).collect();
                     let _ = write!(result, " ({})", ByteString::join(&aliases, ", "));
                 }
+                if view.defer_binding {
+                    result.push_bytes(" WITH (DEFER_BINDING)");
+                }
                 let _ = write!(result, " AS {};", view.query);
                 Some(result)
             }
             CreateInfoKind::Index(index) => Some(self.index_to_sql(index)),
-            CreateInfoKind::Sequence(sequence) => Some(sequence_to_sql(sequence)),
-            CreateInfoKind::Schema => Some(format!(
-                "{}{};",
-                self.create_prefix("SCHEMA"),
-                write_optionally_quoted(&self.schema)
-            )),
+            CreateInfoKind::Sequence(sequence) => Some(self.sequence_info_to_sql(sequence)),
+            CreateInfoKind::Schema(schema) => {
+                let mut path = Vec::new();
+                if !self.catalog.is_empty() {
+                    path.push(write_optionally_quoted(&self.catalog));
+                }
+                path.extend(self.schema.path().iter().map(write_optionally_quoted));
+                let mut result = format!("{}{}", self.create_prefix("SCHEMA"), ByteString::join(&path, "."));
+                append_options(&mut result, schema.options.iter());
+                result.push(b';');
+                Some(result)
+            }
             CreateInfoKind::Type(info) => Some(self.type_to_sql(info)),
             CreateInfoKind::Macro(info) | CreateInfoKind::TableMacro(info) => {
                 let definitions: Vec<ByteString> = info.macros.iter().map(macro_to_sql).collect();
@@ -226,6 +309,16 @@ impl CreateInfo {
                     self.qualified(&info.name),
                     ByteString::join(&definitions, ", ")
                 ))
+            }
+            CreateInfoKind::Trigger(trigger) => {
+                let mut text = self.create_prefix("TRIGGER");
+                text.push_bytes(write_optionally_quoted(&trigger.trigger_name));
+                text.push(b' ');
+                text.push_bytes(trigger_definition_sql(
+                    trigger,
+                    &trigger.base_table.to_sql_bytes(),
+                ));
+                Some(text)
             }
             CreateInfoKind::Secret(_) => None,
         }
@@ -237,7 +330,10 @@ impl CreateInfo {
         result.push_bytes(self.qualified(&info.name));
         if let Some(values) = info.logical_type.enum_values() {
             result.push_bytes(" AS ENUM ( ");
-            let quoted: Vec<ByteString> = values.iter().map(|value| format!("'{value}'")).collect();
+            let quoted: Vec<ByteString> = values
+                .iter()
+                .map(|value| crate::keyword::sql_string_bytes(value))
+                .collect();
             result.push_bytes(ByteString::join(&quoted, ", "));
             result.push_bytes(" );");
         } else if info.logical_type.id() == roastedduck_types::LogicalTypeId::Invalid {
@@ -308,7 +404,14 @@ impl CreateInfo {
             let options: Vec<ByteString> = index
                 .options
                 .iter()
-                .map(|(name, value)| format!("{name} = {}", value.to_varchar().unwrap_or_default()))
+                .map(|(name, value)| {
+                    let name = write_optionally_quoted(name);
+                    if value.is_null() {
+                        name
+                    } else {
+                        format!("{name} = {}", value.to_sql_string())
+                    }
+                })
                 .collect();
             let _ = write!(result, " WITH ({} )", ByteString::join(&options, ", "));
         }
@@ -332,15 +435,20 @@ fn extra_options_to_sql(table: &CreateTableInfo) -> ByteString {
     if !table.sort_keys.is_empty() {
         let _ = write!(result, " SORTED BY ({})", join(&table.sort_keys));
     }
-    if !table.options.is_empty() {
-        let options: Vec<ByteString> = table
-            .options
-            .iter()
-            .map(|(name, value)| format!("'{name}'={value}"))
-            .collect();
+    append_options(&mut result, table.options.iter());
+    result
+}
+
+fn append_options<'a>(
+    result: &mut ByteString,
+    options: impl Iterator<Item = (&'a ByteString, &'a ParsedExpression)>,
+) {
+    let options: Vec<_> = options
+        .map(|(key, value)| format!("{}={value}", crate::keyword::sql_string_bytes(key)))
+        .collect();
+    if !options.is_empty() {
         let _ = write!(result, " WITH ({})", ByteString::join(&options, ","));
     }
-    result
 }
 
 /// `CreateIndexInfo::ExpressionsToList`: key expressions without their table qualifier;
@@ -408,7 +516,7 @@ fn macro_to_sql(function: &crate::MacroFunction) -> ByteString {
             }
             _ => parameter.to_sql_bytes(),
         };
-        let mut text = name.clone();
+        let mut text = write_optionally_quoted(&name);
         if let Some(ty) = function.types.get(index)
             && ty.id() != roastedduck_types::LogicalTypeId::Unknown
         {
@@ -425,4 +533,56 @@ fn macro_to_sql(function: &crate::MacroFunction) -> ByteString {
         crate::MacroFunctionKind::Scalar(scalar) => format!("{head}({})", scalar.expression),
         crate::MacroFunctionKind::Table(table) => format!("{head}TABLE ({})", table.query_node),
     }
+}
+
+/// The part of a trigger's SQL from its timing on (`TriggerCatalogEntry::ToSQL` and
+/// `CreateTriggerInfo::ToString` after the name): `timing event [OF columns] ON table
+/// [REFERENCING ...] FOR EACH ... body;`, with the table as `on`.
+fn trigger_definition_sql(info: &crate::CreateTriggerInfo, on: &[u8]) -> ByteString {
+    let mut sql = ByteString::new();
+    let _ = write!(sql, "{} {}", info.timing.name(), info.event_type.name());
+    if info.event_type == crate::TriggerEventType::UpdateEvent && !info.columns.is_empty() {
+        sql.push_bytes(" OF ");
+        let columns: Vec<ByteString> = info
+            .columns
+            .iter()
+            .map(|column| roastedduck_types::identifier::sql_identifier_bytes(column))
+            .collect();
+        sql.push_bytes(ByteString::join(&columns, ", "));
+    }
+    sql.push_bytes(" ON ");
+    sql.push_bytes(on);
+    if !info.referencing_new_table.is_empty() || !info.referencing_old_table.is_empty() {
+        sql.push_bytes(" REFERENCING");
+        if !info.referencing_new_table.is_empty() {
+            sql.push_bytes(" NEW TABLE AS ");
+            sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(&info.referencing_new_table));
+        }
+        if !info.referencing_old_table.is_empty() {
+            sql.push_bytes(" OLD TABLE AS ");
+            sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(&info.referencing_old_table));
+        }
+    }
+    let _ = write!(sql, " FOR EACH {} ", info.for_each.name());
+    if let Some(action) = &info.trigger_action {
+        sql.push_bytes(action.to_sql_bytes());
+    }
+    sql.push(b';');
+    sql
+}
+
+/// `TriggerCatalogEntry::ToSQL` of trigger `name`: its table as written, without the
+/// default schema.
+pub fn trigger_entry_sql(name: &[u8], info: &crate::CreateTriggerInfo) -> ByteString {
+    let on = match &info.base_table.kind {
+        crate::TableRefKind::BaseTable(table) => table
+            .qualified_name
+            .to_sql(crate::QualifiedNameToStringMode::HideDefaultSchema),
+        _ => ByteString::new(),
+    };
+    let mut sql = ByteString::from("CREATE TRIGGER ");
+    sql.push_bytes(roastedduck_types::identifier::sql_identifier_bytes(name));
+    sql.push(b' ');
+    sql.push_bytes(trigger_definition_sql(info, &on));
+    sql
 }

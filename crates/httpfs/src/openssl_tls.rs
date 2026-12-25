@@ -1,26 +1,22 @@
-//! OpenSSL transport for pinned UREQ3.5, using the HTTPFS CA-file search order.
-//! Apple native trust supplements file-based roots, as `CURLSSLOPT_NATIVE_CA` does.
+//! OpenSSL transport for pinned UREQ3.5. Without a `ca_cert_file`, Apple's native trust
+//! supplements the certificates of the system's files, as `CURLSSLOPT_NATIVE_CA` does.
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use openssl::ssl::{HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
+use openssl::ssl::{HandshakeError, Ssl, SslConnector, SslMethod, SslStream, SslVerifyMode, SslVersion};
 #[cfg(target_vendor = "apple")]
 use openssl::x509::X509StoreContextRef;
-use openssl::x509::X509VerifyResult;
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::{X509, X509VerifyResult};
 use ureq::Error;
 use ureq::unversioned::transport::time::{Duration, Instant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport, TransportAdapter,
 };
 
-const CA_FILES: &[&str] = &[
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-];
+use crate::certificates::Certificates;
+use crate::parameters::Route;
 
 #[derive(Debug)]
 pub(super) struct CertificateError {
@@ -42,6 +38,16 @@ impl fmt::Display for CertificateFileError {
 }
 impl std::error::Error for CertificateFileError {}
 
+/// The server and this client did not agree on a session.
+#[derive(Debug)]
+pub(super) struct HandshakeFailure(String);
+impl fmt::Display for HandshakeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "TLS handshake failed: {}", self.0)
+    }
+}
+impl std::error::Error for HandshakeFailure {}
+
 struct Context {
     connector: SslConnector,
     #[cfg(target_vendor = "apple")]
@@ -49,54 +55,93 @@ struct Context {
 }
 
 pub(super) struct TlsConnector {
-    ca: String,
-    verify: bool,
-    native_roots: bool,
+    route: Route,
+    certificates: Arc<Certificates>,
     context: OnceLock<Context>,
 }
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenSslTlsConnector")
-            .field("verify", &self.verify)
-            .field("native_roots", &self.native_roots)
+            .field("route", &self.route)
             .finish_non_exhaustive()
     }
 }
 fn error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::Other(Box::new(error))
 }
+fn handshake_failure(cause: impl fmt::Display) -> Error {
+    error(HandshakeFailure(cause.to_string()))
+}
 
 impl TlsConnector {
-    pub(super) fn new(ca: String, verify: bool, native_roots: bool) -> Self {
+    pub(super) fn new(route: Route, certificates: Arc<Certificates>) -> Self {
         Self {
-            ca,
-            verify,
-            native_roots,
+            route,
+            certificates,
             context: OnceLock::new(),
         }
     }
-    fn build(&self) -> Result<Context, Error> {
+
+    /// A TLS session, before its handshake, with the server `domain`.
+    pub(super) fn session(&self, domain: &str) -> Result<Ssl, Error> {
+        let built;
+        let context = if let Some(context) = self.context.get() {
+            context
+        } else {
+            match self.route.bundle(&self.certificates) {
+                Ok(bundle) => {
+                    let context = self.build(bundle.as_deref())?;
+                    self.context.get_or_init(|| context)
+                }
+                // Only the SDKs that open the file themselves say so. A request that a redirect
+                // brought here finds no server to trust, until the file can be read.
+                Err(_) if self.route.opens_certificates => return Err(error(CertificateFileError)),
+                Err(_) => {
+                    built = self.build(None)?;
+                    &built
+                }
+            }
+        };
+        let mut config = context.connector.configure().map_err(error)?;
+        config.set_verify_hostname(self.route.verify);
+        let ssl = config.into_ssl(domain).map_err(error)?;
+        #[cfg(target_vendor = "apple")]
+        let ssl = {
+            let mut ssl = ssl;
+            ssl.set_ex_data(context.hostname, domain.to_owned());
+            ssl
+        };
+        Ok(ssl)
+    }
+
+    fn build(&self, bundle: Option<&[u8]>) -> Result<Context, Error> {
         let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(error)?;
+        builder
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .map_err(error)?;
         // The vendored OpenSSL build path must not become a release trust path.
-        let store = openssl::x509::store::X509StoreBuilder::new()
-            .map_err(error)?
-            .build();
-        builder.set_cert_store(store);
-        if self.verify {
-            if !self.ca.is_empty() {
-                builder
-                    .set_ca_file(&self.ca)
-                    .map_err(|_| error(CertificateFileError))?;
-            } else if let Some(path) = CA_FILES.iter().find(|path| std::path::Path::new(path).exists()) {
-                builder.set_ca_file(path).map_err(error)?;
+        let mut store = X509StoreBuilder::new().map_err(error)?;
+        if self.route.verify
+            && let Some(bundle) = bundle
+        {
+            match X509::stack_from_pem(bundle) {
+                Ok(certificates) if !certificates.is_empty() => {
+                    for certificate in certificates {
+                        store.add_cert(certificate).map_err(error)?;
+                    }
+                }
+                _ if self.route.httplib => {}
+                _ => return Err(error(CertificateFileError)),
             }
         }
+        builder.set_cert_store(store.build());
         #[cfg(target_vendor = "apple")]
         let hostname = openssl::ssl::Ssl::new_ex_index::<String>().map_err(error)?;
-        if self.verify {
+        if self.route.verify {
             #[cfg(target_vendor = "apple")]
             {
-                let native_roots = self.native_roots;
+                // A `ca_cert_file` names all there is to trust.
+                let native_roots = self.route.ca.is_empty();
                 builder.set_verify_callback(SslVerifyMode::PEER, move |valid, store| {
                     valid || native_roots && native_trust(store, hostname)
                 });
@@ -166,27 +211,12 @@ impl<In: Transport> Connector<In> for TlsConnector {
         if !details.needs_tls() || transport.is_tls() {
             return Ok(Some(Either::A(transport)));
         }
-        if self.context.get().is_none() {
-            let _ = self.context.set(self.build()?);
-        }
-        let context = self
-            .context
-            .get()
-            .ok_or(Error::Tls("TLS context initialization failed"))?;
         let authority = details
             .uri
             .authority()
             .ok_or_else(|| Error::BadUri("TLS URL has no authority".into()))?;
         let domain = authority.host().trim_start_matches('[').trim_end_matches(']');
-        let mut config = context.connector.configure().map_err(error)?;
-        config.set_verify_hostname(self.verify);
-        let ssl = config.into_ssl(domain).map_err(error)?;
-        #[cfg(target_vendor = "apple")]
-        let ssl = {
-            let mut ssl = ssl;
-            ssl.set_ex_data(context.hostname, domain.to_owned());
-            ssl
-        };
+        let ssl = self.session(domain)?;
         let mut inner = TransportAdapter::new(transport.boxed(), Arc::clone(&details.current_time));
         let mut timeout = details.timeout;
         if let (Duration::Exact(after), Instant::Exact(start), Instant::Exact(now)) =
@@ -204,7 +234,10 @@ impl<In: Transport> Connector<In> for TlsConnector {
             Ok(stream) => stream,
             Err(HandshakeError::Failure(mid) | HandshakeError::WouldBlock(mid)) => {
                 if let Some(error) = captured.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                    return Err(error);
+                    return Err(match error {
+                        Error::Io(cause) => handshake_failure(cause),
+                        error => error,
+                    });
                 }
                 let verify = mid.ssl().verify_result();
                 if verify != X509VerifyResult::OK {
@@ -212,7 +245,7 @@ impl<In: Transport> Connector<In> for TlsConnector {
                         hostname: matches!(verify.as_raw(), 62 | 64),
                     }));
                 }
-                return Err(Error::Io(io::Error::other(mid.error().to_string())));
+                return Err(handshake_failure(mid.error()));
             }
             Err(HandshakeError::SetupFailure(e)) => return Err(error(e)),
         };

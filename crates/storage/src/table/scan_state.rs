@@ -73,6 +73,14 @@ impl StorageIndex {
         self.field.is_none() && self.index == COLUMN_IDENTIFIER_ROW_ID
     }
 
+    pub const fn is_row_number(&self) -> bool {
+        self.field.is_none() && self.index == crate::COLUMN_IDENTIFIER_ROW_NUMBER
+    }
+
+    pub(crate) const fn is_virtual(&self) -> bool {
+        self.is_row_id() || self.is_row_number()
+    }
+
     /// The physical column index as a `usize`.
     pub fn primary_index(&self) -> usize {
         usize::try_from(self.index).unwrap_or(usize::MAX)
@@ -146,6 +154,7 @@ pub struct ScanFilter {
 #[derive(Debug)]
 pub struct ScanFilterInfo {
     filters: Vec<ScanFilter>,
+    pub(super) row_group_filters: Vec<Arc<dyn crate::table_filter::RowGroupFilter>>,
     /// Per scanned column: whether it has a filter that is still evaluated.
     column_has_filter: Vec<bool>,
     /// Per scanned column: whether it has a filter at all.
@@ -169,6 +178,7 @@ impl ScanFilterInfo {
     pub fn new(filters: Option<&TableFilterSet>, column_ids: &[StorageIndex]) -> Self {
         let mut info = Self {
             filters: Vec::new(),
+            row_group_filters: filters.map(|f| f.row_group_filters.clone()).unwrap_or_default(),
             column_has_filter: vec![false; column_ids.len()],
             base_column_has_filter: vec![false; column_ids.len()],
             always_true_filters: 0,
@@ -278,16 +288,19 @@ pub struct CollectionScanState {
     /// One past the last row (of the whole collection) to scan.
     pub(crate) max_row: u64,
     pub(crate) batch_index: u64,
+    /// Visible rows preceding the next vector in a numbered assignment.
+    pub(crate) row_number_base: u64,
     pub(crate) valid_sel: Vec<u32>,
     /// Scratch for the rows that pass the filters of the current vector.
     pub(crate) filter_sel: Vec<u32>,
     /// Rows considered before filters were applied.
     pub rows_scanned: u64,
-    /// SYSTEM sampling pushed into the scan (DuckDB's `ScanSamplingInfo` with the
-    /// state's `random`): the vectors to skip.
+    /// SYSTEM sampling pushed into the scan (DuckDB's `ScanSamplingInfo`).
     pub sampling: Option<ScanSampling>,
     /// The client's casts, for the casts of extracts pushed into the scan.
     pub casts: Option<ScanCasts>,
+    /// `TableScanOptions::force_fetch_row`: the column scans fetch every row on its own.
+    pub force_fetch_row: bool,
 }
 
 /// A source of random numbers in `[0, 1)` for scan sampling (DuckDB's `RandomEngine`,
@@ -297,12 +310,40 @@ pub trait ScanRandom: std::fmt::Debug + Send + Sync {
     fn next_random(&mut self) -> f64;
 }
 
-/// SYSTEM sampling of a scan: each vector is kept with probability `sample_rate`
-/// (DuckDB's `ScanSamplingInfo`).
+/// Percentage samples draw once per vector. Row-count samples use a single
+/// seeded phase across the entire relation, independent of scan scheduling.
 #[derive(Debug)]
-pub struct ScanSampling {
-    pub sample_rate: f64,
-    pub random: Box<dyn ScanRandom>,
+pub enum ScanSampling {
+    Percentage { rate: f64, random: Box<dyn ScanRandom> },
+    Rows(SystemRowSample),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SystemRowSample {
+    rate: f64,
+    phase: f64,
+}
+
+impl SystemRowSample {
+    pub fn new(rate: f64, phase: f64) -> Self {
+        Self {
+            rate: rate.clamp(0.0, 1.0),
+            phase,
+        }
+    }
+
+    /// Cross an integer threshold at this row. Computing both products
+    /// directly avoids drift from adding a small rate many times.
+    #[inline]
+    pub fn includes(self, row: u64) -> bool {
+        self.rate >= 1.0
+            || ((row + 1) as f64 * self.rate + self.phase).floor()
+                > (row as f64 * self.rate + self.phase).floor()
+    }
+
+    pub fn includes_all(self) -> bool {
+        self.rate >= 1.0
+    }
 }
 
 /// Options of a table scan (DuckDB's `TableScanOptions`).
@@ -321,18 +362,28 @@ pub struct TableScanState {
     pub options: TableScanOptions,
     pub(crate) filters: ScanFilterInfo,
     pub(crate) column_ids: Vec<StorageIndex>,
+    pub(crate) numbered: bool,
 }
 
 impl TableScanState {
     /// Sets the scanned columns and filters (`TableScanState::Initialize`).
     pub fn initialize(&mut self, column_ids: Vec<StorageIndex>, filters: Option<&TableFilterSet>) {
         self.filters = ScanFilterInfo::new(filters, &column_ids);
+        self.numbered = column_ids.iter().any(StorageIndex::is_row_number);
         self.column_ids = column_ids;
     }
 
     /// See [`ScanFilterInfo::set_projection`].
     pub fn set_projection(&mut self, projection: &[usize]) {
         self.filters.set_projection(projection);
+    }
+
+    /// `TableScanOptions::force_fetch_row` (`debug_force_fetch_row`): the column scans
+    /// read every row through the segments' `FetchRow`.
+    pub fn set_force_fetch_row(&mut self, force_fetch_row: bool) {
+        self.options.force_fetch_row = force_fetch_row;
+        self.table_state.force_fetch_row = force_fetch_row;
+        self.local_state.force_fetch_row = force_fetch_row;
     }
 
     /// Sets the client's casts, which bind the casts of extracts pushed into the scan.
@@ -343,6 +394,70 @@ impl TableScanState {
 
     pub fn column_ids(&self) -> &[StorageIndex] {
         &self.column_ids
+    }
+
+    /// A Top-N boundary may have tightened while this assignment's
+    /// reads were queued. Recheck the live filters before decoding it.
+    pub fn recheck_prepared_row_group(&mut self) -> bool {
+        self.table_state.row_group.as_ref().is_none_or(|(_, group)| {
+            group
+                .node
+                .check_zonemap(&mut self.filters, &self.column_ids, group.row_start)
+        })
+    }
+
+    /// Plan the assigned row group before decoding. Local storage and
+    /// virtual columns require no database reads. Intersect segment
+    /// statistics across filters so rejected spans do not trigger I/O.
+    pub fn prefetch_runs(&self) -> roastedduck_common::Result<Vec<roastedduck_buffer::PrefetchRun>> {
+        let state = &self.table_state;
+        let Some((_, group)) = &state.row_group else {
+            return Ok(Vec::new());
+        };
+        let start = state.vector_index as u64 * crate::VECTOR_SIZE;
+        let mut ranges = Vec::from_iter(std::iter::once(start..state.max_row_group_row));
+        for entry in self.filters.filters() {
+            if entry.always_true || entry.table_column_index.is_virtual() || entry.filter.checks_null() {
+                continue;
+            }
+            let column = group.node.column(entry.table_column_index.primary_index())?;
+            if column.has_updates() || !matches!(column.kind(), super::ColumnKind::Standard { .. }) {
+                continue;
+            }
+            let mut remaining = Vec::new();
+            for segment in column.segments().nodes() {
+                let first = segment.row_start;
+                let end = segment.row_end();
+                if !ranges.iter().any(|rows| rows.start < end && first < rows.end)
+                    || entry
+                        .filter
+                        .check_statistics(&segment.node.statistics())
+                        .matches_nothing()
+                {
+                    continue;
+                }
+                for rows in &ranges {
+                    let span = rows.start.max(first)..rows.end.min(end);
+                    if !span.is_empty() {
+                        remaining.push(span);
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(Vec::new());
+            }
+            ranges = remaining;
+        }
+        let mut blocks = Vec::new();
+        for (column, scan) in self.column_ids.iter().zip(&state.column_scans) {
+            if !column.is_virtual() {
+                group
+                    .node
+                    .column(column.primary_index())?
+                    .prefetch_blocks(scan, &ranges, &mut blocks);
+            }
+        }
+        Ok(roastedduck_buffer::PrefetchRun::plan(blocks))
     }
 
     /// The batch index of the morsel being scanned: row groups of the table count from
@@ -367,6 +482,15 @@ pub struct ParallelCollectionScanState {
 }
 
 impl ParallelCollectionScanState {
+    /// Hands out one vector of a row group at a time instead of whole row groups
+    /// (`ClientConfig::verify_parallelism` in `NextParallelScan`).
+    pub fn set_verify_parallelism(&self, verify: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verify_parallelism = verify;
+    }
+
     /// The rows of the row groups handed out so far (`processed_rows`), which a table
     /// scan reports its progress with.
     pub fn processed_rows(&self) -> u64 {
@@ -385,6 +509,9 @@ pub(crate) struct ParallelScanPosition {
     pub order: Option<Vec<usize>>,
     /// The next row group to hand out: its position, or its index in `order`.
     pub next_row_group: usize,
+    /// Under `verify_parallelism`: the next vector of the current row group to hand out.
+    pub vector_index: usize,
+    pub verify_parallelism: bool,
     pub max_row: u64,
     pub batch_index: u64,
     pub processed_rows: u64,
@@ -395,6 +522,18 @@ pub(crate) struct ParallelScanPosition {
 pub struct ParallelTableScanState {
     pub scan_state: ParallelCollectionScanState,
     pub local_state: ParallelCollectionScanState,
+    /// Both collections reserve from the same counter. The last base
+    /// assignment is reserved before any worker can claim local rows.
+    pub(crate) visible_rows: std::sync::atomic::AtomicU64,
+}
+
+impl ParallelTableScanState {
+    /// [`ParallelCollectionScanState::set_verify_parallelism`] for the table's rows and
+    /// the transaction's local rows.
+    pub fn set_verify_parallelism(&self, verify: bool) {
+        self.scan_state.set_verify_parallelism(verify);
+        self.local_state.set_verify_parallelism(verify);
+    }
 }
 
 impl roastedduck_serde::DeserializeObject for StorageIndex {

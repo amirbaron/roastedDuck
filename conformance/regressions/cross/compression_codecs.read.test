@@ -1,0 +1,456 @@
+# name: conformance/regressions/cross/compression_codecs.read.test
+# description: Opens the files compression_codecs.write.test wrote (with either engine): every
+#              codec's table read whole (checksums per column), the segments' codecs, and the
+#              WAL file's changes replayed (M5 part 1). Expected answers are C++ 2.0.1's.
+#              Run by scripts/regressions.sh with REGRESSION_CROSS_DIR set.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/compression_v2.0.0.db' AS db (READ_ONLY);
+
+statement ok
+USE db;
+
+query IIIIIIIIIIIII
+SELECT count(*), count(seq), count(rnd), count(nul), count(delta), count(huge), count(tiny), bit_xor(hash(seq)), bit_xor(hash(rnd)), bit_xor(hash(nul)), bit_xor(hash(delta)), bit_xor(hash(huge)), bit_xor(hash(tiny)) FROM t_bitpacking;
+----
+150000	150000	150000	100000	150000	150000	150000	16194639098437119260	7025765896548130862	6386484817091698437	11129851814067533896	10437573313840170646	3258683254506206276
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_bitpacking') GROUP BY ALL ORDER BY ALL;
+----
+delta	BIGINT	BitPacking	2
+delta	VALIDITY	Constant	2
+huge	HUGEINT	BitPacking	2
+huge	VALIDITY	Constant	2
+nul	BIGINT	BitPacking	2
+nul	VALIDITY	Uncompressed	2
+rnd	INTEGER	BitPacking	2
+rnd	VALIDITY	Constant	2
+seq	INTEGER	BitPacking	2
+seq	VALIDITY	Constant	2
+tiny	TINYINT	BitPacking	2
+tiny	VALIDITY	Constant	2
+
+query IIIIIIIII
+SELECT count(*), count(runs), count(short_runs), count(nul), count(zeros), bit_xor(hash(runs)), bit_xor(hash(short_runs)), bit_xor(hash(nul)), bit_xor(hash(zeros)) FROM t_rle;
+----
+150000	150000	150000	75000	150000	0	17936727970355822214	0	0
+
+query I
+SELECT count(*) FILTER (WHERE signbit(zeros)) FROM t_rle;
+----
+0
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_rle') GROUP BY ALL ORDER BY ALL;
+----
+nul	INTEGER	RLE	2
+nul	VALIDITY	Roaring	2
+runs	INTEGER	RLE	2
+runs	VALIDITY	Constant	2
+short_runs	BIGINT	RLE	2
+short_runs	VALIDITY	Constant	2
+zeros	FLOAT	Constant	2
+zeros	VALIDITY	Constant	2
+
+query IIIIIII
+SELECT count(*), count(d), count(f), count(special), bit_xor(hash(d)), bit_xor(hash(f)), bit_xor(hash(special)) FROM t_alp;
+----
+150000	150000	133333	150000	2157633674696073793	15636053429303491779	10346910756219344293
+
+query III
+SELECT count(*) FILTER (WHERE isnan(special)), count(*) FILTER (WHERE isinf(special)), count(*) FILTER (WHERE special = 0 AND signbit(special)) FROM t_alp;
+----
+25000	25000	0
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alp') GROUP BY ALL ORDER BY ALL;
+----
+d	DOUBLE	ALP	2
+d	VALIDITY	Constant	2
+f	FLOAT	ALP	3
+f	VALIDITY	Uncompressed	2
+special	DOUBLE	ALP	5
+special	VALIDITY	Constant	2
+
+query IIIIIII
+SELECT count(*), count(d), count(big), count(f), bit_xor(hash(d)), bit_xor(hash(big)), bit_xor(hash(f)) FROM t_alprd;
+----
+150000	150000	150000	136363	1425342526974798889	4830560643514773497	1494637151232055136
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alprd') GROUP BY ALL ORDER BY ALL;
+----
+big	DOUBLE	ALPRD	5
+big	VALIDITY	Constant	2
+d	DOUBLE	ALPRD	5
+d	VALIDITY	Constant	2
+f	FLOAT	ALPRD	3
+f	VALIDITY	Uncompressed	2
+
+query IIIII
+SELECT count(*), count(a), count(b), bit_xor(hash(a)), bit_xor(hash(b)) FROM t_dictionary;
+----
+150000	150000	112500	0	2095216665884684161
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_dictionary') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	2
+a	VARCHAR	Uncompressed	8
+b	VALIDITY	Uncompressed	2
+b	VARCHAR	Uncompressed	4
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_dict_fsst;
+----
+150000	150000	120000	150000	150000	0	0	12787458143749300308	300161078903883517
+
+query II
+SELECT max(length(d)), count(*) FILTER (WHERE b = '') FROM t_dict_fsst;
+----
+8006	30000
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_dict_fsst') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	2
+a	VARCHAR	DICT_FSST	2
+b	VALIDITY	Empty Validity	2
+b	VARCHAR	DICT_FSST	2
+c	VALIDITY	Constant	2
+c	VARCHAR	DICT_FSST	5
+d	VALIDITY	Constant	2
+d	VARCHAR	DICT_FSST	2
+
+query IIIII
+SELECT count(*), count(a), count(b), bit_xor(hash(a)), bit_xor(hash(b)) FROM t_zstd;
+----
+60000	60000	50000	15756790442918225691	11801071191705257686
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_zstd') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	1
+a	VARCHAR	ZSTD	1
+b	VALIDITY	Uncompressed	1
+b	VARCHAR	ZSTD	1
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_roaring;
+----
+150000	100000	149910	150000	138461	6386484817091698437	12595345760710228554	0	18312189195007034729
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_roaring') GROUP BY ALL ORDER BY ALL;
+----
+a	BIGINT	BitPacking	2
+a	VALIDITY	Roaring	2
+b	BIGINT	BitPacking	2
+b	VALIDITY	Roaring	2
+c	BOOLEAN	Roaring	2
+c	VALIDITY	Constant	2
+d	BOOLEAN	Roaring	2
+d	VALIDITY	Roaring	2
+
+query IIIIIIIIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), count(e), count(f), count(g), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)), bit_xor(hash(e)), bit_xor(hash(f)), bit_xor(hash(g)) FROM t_uncompressed;
+----
+50000	50000	50000	40000	42857	50000	50000	50000	12372519958408754979	5681353473453129351	6593816594000079812	13787848793156543929	17430586240967824734	12372519958408754979	6737354717133559083
+
+query II
+SELECT max(length(g)), count(*) FILTER (WHERE d IS NULL) FROM t_uncompressed;
+----
+5005	7143
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_uncompressed') GROUP BY ALL ORDER BY ALL;
+----
+a	INTEGER	Uncompressed	1
+a	VALIDITY	Constant	1
+b	DOUBLE	Uncompressed	2
+b	VALIDITY	Constant	1
+c	VALIDITY	Uncompressed	1
+c	VARCHAR	Uncompressed	2
+d	BOOLEAN	Uncompressed	1
+d	VALIDITY	Uncompressed	1
+e	BIGINT	Uncompressed	4
+e	BIGINT[]	Uncompressed	2
+e	VALIDITY	Constant	2
+f	BIGINT	Uncompressed	2
+f	VALIDITY	Constant	2
+g	VALIDITY	Constant	1
+g	VARCHAR	Uncompressed	1
+
+query IIIIIIIIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(k), count(n), count(d), count(l), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(k)), bit_xor(hash(n)), bit_xor(hash(d)), bit_xor(hash(l)) FROM t_auto;
+----
+150000	150000	150000	150000	150000	0	150000	150000	16194639098437119260	0	0	0	0	1425342526974798889	10105974043633895931
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_auto') GROUP BY ALL ORDER BY ALL;
+----
+a	BIGINT	BitPacking	2
+a	VALIDITY	Constant	2
+b	VALIDITY	Constant	2
+b	VARCHAR	DICT_FSST	2
+c	BIGINT	RLE	2
+c	VALIDITY	Constant	2
+d	DOUBLE	ALPRD	5
+d	VALIDITY	Constant	2
+k	INTEGER	Constant	2
+k	VALIDITY	Constant	2
+l	BIGINT	BitPacking	3
+l	BIGINT[]	BitPacking	2
+l	VALIDITY	Constant	2
+l	VALIDITY	Uncompressed	2
+n	VALIDITY	Constant	2
+n	VARCHAR	DICT_FSST	2
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/compression_v1.5.0.db' AS db (READ_ONLY);
+
+statement ok
+USE db;
+
+query IIIIIIIIIIIII
+SELECT count(*), count(seq), count(rnd), count(nul), count(delta), count(huge), count(tiny), bit_xor(hash(seq)), bit_xor(hash(rnd)), bit_xor(hash(nul)), bit_xor(hash(delta)), bit_xor(hash(huge)), bit_xor(hash(tiny)) FROM t_bitpacking;
+----
+150000	150000	150000	100000	150000	150000	150000	16194639098437119260	7025765896548130862	6386484817091698437	11129851814067533896	10437573313840170646	3258683254506206276
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_bitpacking') GROUP BY ALL ORDER BY ALL;
+----
+delta	BIGINT	BitPacking	2
+delta	VALIDITY	Constant	2
+huge	HUGEINT	BitPacking	2
+huge	VALIDITY	Constant	2
+nul	BIGINT	BitPacking	2
+nul	VALIDITY	Uncompressed	2
+rnd	INTEGER	BitPacking	2
+rnd	VALIDITY	Constant	2
+seq	INTEGER	BitPacking	2
+seq	VALIDITY	Constant	2
+tiny	TINYINT	BitPacking	2
+tiny	VALIDITY	Constant	2
+
+query IIIIIIIII
+SELECT count(*), count(runs), count(short_runs), count(nul), count(zeros), bit_xor(hash(runs)), bit_xor(hash(short_runs)), bit_xor(hash(nul)), bit_xor(hash(zeros)) FROM t_rle;
+----
+150000	150000	150000	75000	150000	0	17936727970355822214	0	0
+
+query I
+SELECT count(*) FILTER (WHERE signbit(zeros)) FROM t_rle;
+----
+0
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_rle') GROUP BY ALL ORDER BY ALL;
+----
+nul	INTEGER	RLE	2
+nul	VALIDITY	Roaring	2
+runs	INTEGER	RLE	2
+runs	VALIDITY	Constant	2
+short_runs	BIGINT	RLE	2
+short_runs	VALIDITY	Constant	2
+zeros	FLOAT	Constant	2
+zeros	VALIDITY	Constant	2
+
+query IIIIIII
+SELECT count(*), count(d), count(f), count(special), bit_xor(hash(d)), bit_xor(hash(f)), bit_xor(hash(special)) FROM t_alp;
+----
+150000	150000	133333	150000	2157633674696073793	15636053429303491779	10346910756219344293
+
+query III
+SELECT count(*) FILTER (WHERE isnan(special)), count(*) FILTER (WHERE isinf(special)), count(*) FILTER (WHERE special = 0 AND signbit(special)) FROM t_alp;
+----
+25000	25000	0
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alp') GROUP BY ALL ORDER BY ALL;
+----
+d	DOUBLE	ALP	2
+d	VALIDITY	Constant	2
+f	FLOAT	ALP	3
+f	VALIDITY	Uncompressed	2
+special	DOUBLE	ALP	5
+special	VALIDITY	Constant	2
+
+query IIIIIII
+SELECT count(*), count(d), count(big), count(f), bit_xor(hash(d)), bit_xor(hash(big)), bit_xor(hash(f)) FROM t_alprd;
+----
+150000	150000	150000	136363	1425342526974798889	4830560643514773497	1494637151232055136
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alprd') GROUP BY ALL ORDER BY ALL;
+----
+big	DOUBLE	ALPRD	5
+big	VALIDITY	Constant	2
+d	DOUBLE	ALPRD	5
+d	VALIDITY	Constant	2
+f	FLOAT	ALPRD	3
+f	VALIDITY	Uncompressed	2
+
+query IIIII
+SELECT count(*), count(a), count(b), bit_xor(hash(a)), bit_xor(hash(b)) FROM t_dictionary;
+----
+150000	150000	112500	0	2095216665884684161
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_dictionary') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	2
+a	VARCHAR	Uncompressed	8
+b	VALIDITY	Uncompressed	2
+b	VARCHAR	Uncompressed	4
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_dict_fsst;
+----
+150000	150000	120000	150000	150000	0	0	12787458143749300308	300161078903883517
+
+query II
+SELECT max(length(d)), count(*) FILTER (WHERE b = '') FROM t_dict_fsst;
+----
+8006	30000
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_dict_fsst') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	2
+a	VARCHAR	DICT_FSST	2
+b	VALIDITY	Empty Validity	2
+b	VARCHAR	DICT_FSST	2
+c	VALIDITY	Constant	2
+c	VARCHAR	DICT_FSST	5
+d	VALIDITY	Constant	2
+d	VARCHAR	DICT_FSST	2
+
+query IIIII
+SELECT count(*), count(a), count(b), bit_xor(hash(a)), bit_xor(hash(b)) FROM t_zstd;
+----
+60000	60000	50000	15756790442918225691	11801071191705257686
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_zstd') GROUP BY ALL ORDER BY ALL;
+----
+a	VALIDITY	Constant	1
+a	VARCHAR	ZSTD	1
+b	VALIDITY	Uncompressed	1
+b	VARCHAR	ZSTD	1
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_roaring;
+----
+150000	100000	149910	150000	138461	6386484817091698437	12595345760710228554	0	18312189195007034729
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_roaring') GROUP BY ALL ORDER BY ALL;
+----
+a	BIGINT	BitPacking	2
+a	VALIDITY	Roaring	2
+b	BIGINT	BitPacking	2
+b	VALIDITY	Roaring	2
+c	BOOLEAN	Roaring	2
+c	VALIDITY	Constant	2
+d	BOOLEAN	Roaring	2
+d	VALIDITY	Roaring	2
+
+query IIIIIIIIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), count(e), count(f), count(g), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)), bit_xor(hash(e)), bit_xor(hash(f)), bit_xor(hash(g)) FROM t_uncompressed;
+----
+50000	50000	50000	40000	42857	50000	50000	50000	12372519958408754979	5681353473453129351	6593816594000079812	13787848793156543929	17430586240967824734	12372519958408754979	6737354717133559083
+
+query II
+SELECT max(length(g)), count(*) FILTER (WHERE d IS NULL) FROM t_uncompressed;
+----
+5005	7143
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_uncompressed') GROUP BY ALL ORDER BY ALL;
+----
+a	INTEGER	Uncompressed	1
+a	VALIDITY	Constant	1
+b	DOUBLE	Uncompressed	2
+b	VALIDITY	Constant	1
+c	VALIDITY	Uncompressed	1
+c	VARCHAR	Uncompressed	2
+d	BOOLEAN	Uncompressed	1
+d	VALIDITY	Uncompressed	1
+e	BIGINT	Uncompressed	4
+e	BIGINT[]	Uncompressed	2
+e	VALIDITY	Constant	2
+f	BIGINT	Uncompressed	2
+f	VALIDITY	Constant	2
+g	VALIDITY	Constant	1
+g	VARCHAR	Uncompressed	1
+
+query IIIIIIIIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(k), count(n), count(d), count(l), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(k)), bit_xor(hash(n)), bit_xor(hash(d)), bit_xor(hash(l)) FROM t_auto;
+----
+150000	150000	150000	150000	150000	0	150000	150000	16194639098437119260	0	0	0	0	1425342526974798889	10105974043633895931
+
+query TTTI
+SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_auto') GROUP BY ALL ORDER BY ALL;
+----
+a	BIGINT	BitPacking	2
+a	VALIDITY	Constant	2
+b	VALIDITY	Constant	2
+b	VARCHAR	DICT_FSST	2
+c	BIGINT	RLE	2
+c	VALIDITY	Constant	2
+d	DOUBLE	ALPRD	5
+d	VALIDITY	Constant	2
+k	INTEGER	Constant	2
+k	VALIDITY	Constant	2
+l	BIGINT	BitPacking	3
+l	BIGINT[]	BitPacking	2
+l	VALIDITY	Constant	2
+l	VALIDITY	Uncompressed	2
+n	VALIDITY	Constant	2
+n	VARCHAR	DICT_FSST	2
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/compression_wal.db' AS db;
+
+statement ok
+USE db;
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_wal;
+----
+8990	8990	7991	8990	4994	7380082570184411927	13467855098157244630	4931211081247069034	4717996019076358352
+
+query ITTT
+SELECT a, b, c, d FROM t_wal WHERE a IN (1, 999, 1001, 5000, 5001, 8999) ORDER BY a;
+----
+1	updated	0.14285714285714285	false
+1001	updated	143.0	false
+5000	NULL	-5000.0	NULL
+5001	updated	-5001.0	NULL
+8999	x8999	-8999.0	NULL
+
+statement ok
+CHECKPOINT db;
+
+query IIIIIIIII
+SELECT count(*), count(a), count(b), count(c), count(d), bit_xor(hash(a)), bit_xor(hash(b)), bit_xor(hash(c)), bit_xor(hash(d)) FROM t_wal;
+----
+8990	8990	7991	8990	4994	7380082570184411927	13467855098157244630	4931211081247069034	4717996019076358352

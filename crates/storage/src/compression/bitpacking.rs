@@ -15,9 +15,8 @@ use super::bitpacking_primitives::{
     BITPACKING_HEADER_SIZE, GROUP_SIZE, minimum_bit_width_signed, minimum_bit_width_unsigned,
     pack_buffer_u64, pack_buffer_u128, required_size, unpack_group_for, unpack_group_u64, unpack_group_u128,
 };
-use super::primitive::{
-    Primitive, align8, corrupt, load, result_bytes, unified_values, update_numeric_stats,
-};
+use super::primitive::{Primitive, align8, result_bytes, unified_values, update_numeric_stats};
+use super::segment_reader::SegmentReader;
 use super::{Analyzer, CodecScan, CompressionInfo, CompressionType, Compressor, SegmentScan, Sequential};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::BaseStatistics;
@@ -167,181 +166,426 @@ macro_rules! bitpacking_value {
 bitpacking_value!(u64 => i8, i16, i32, i64, u8, u16, u32, u64);
 bitpacking_value!(u128 => i128, u128);
 
-/// The metadata of the group being read (`bitpacking_metadata_t` and the values stored at
-/// the start of the group's data).
-#[derive(Clone, Copy, Debug)]
-struct Group<W> {
+/// The corruption messages of 2.0.1's `bitpacking.cpp` (`ThrowBitpacking*`).
+mod bitpacking_errors {
+    use super::super::segment_reader::data_corruption;
+    use roastedduck_common::Error;
+
+    pub(super) fn unknown_mode() -> Error {
+        data_corruption("Corrupted bitpacking segment: unknown bitpacking mode")
+    }
+    pub(super) fn width_out_of_range() -> Error {
+        data_corruption("Corrupted bitpacking segment: bit width exceeds the physical type width")
+    }
+    pub(super) fn group_offsets_invalid() -> Error {
+        data_corruption("Corrupted bitpacking segment: group offsets do not describe a range in the data region")
+    }
+    pub(super) fn group_index_out_of_range() -> Error {
+        data_corruption("Corrupted bitpacking segment: group index exceeds the metadata table")
+    }
+    pub(super) fn read_past_end() -> Error {
+        data_corruption("Corrupted bitpacking segment: read exceeds the segment row count")
+    }
+    pub(super) fn invalid_boolean() -> Error {
+        data_corruption("Corrupted bitpacking segment: BOOL group contains values other than 0 and 1")
+    }
+}
+
+/// `DecodeMeta`: the mode and data offset of a group.
+fn decode_meta(encoded: u32) -> (u8, usize) {
+    ((encoded >> 24) as u8, (encoded & 0x00FF_FFFF) as usize)
+}
+
+/// `ValidateBitpackingMode`.
+fn validate_mode(mode: u8) -> Result<BitpackingMode> {
+    match BitpackingMode::from_u8(mode) {
+        Some(mode @ (BitpackingMode::Constant | BitpackingMode::ConstantDelta | BitpackingMode::For | BitpackingMode::DeltaFor)) => {
+            Ok(mode)
+        }
+        _ => Err(bitpacking_errors::unknown_mode()),
+    }
+}
+
+/// `ValidateBooleanGroup`: BOOL is bitpacked as `int8_t`; the group header must only decode
+/// to 0 and 1 (`DELTA_FOR` values are checked after decoding). An all-NULL `CONSTANT` group
+/// stores the minimum, which reads as 0.
+fn validate_boolean_group<T: PackInt>(
     mode: BitpackingMode,
-    /// Offset of the packed values within the segment.
-    data: usize,
+    width: u8,
+    frame_of_reference: T,
+    constant: &mut T,
+    count: usize,
+) -> Result<()> {
+    let mut first = frame_of_reference.as_i128() as i64;
+    #[allow(clippy::needless_late_init, reason = "the arms validate before they compute the last value")]
+    let last;
+    match mode {
+        BitpackingMode::Constant => {
+            if *constant == T::MIN {
+                *constant = T::from_wide(Default::default());
+            }
+            first = constant.as_i128() as i64;
+            last = first;
+        }
+        BitpackingMode::For => {
+            if width > 1 {
+                return Err(bitpacking_errors::invalid_boolean());
+            }
+            last = first + i64::from(width);
+        }
+        BitpackingMode::ConstantDelta => {
+            last = first.wrapping_add((count as i64 - 1).wrapping_mul(constant.as_i128() as i64));
+        }
+        BitpackingMode::DeltaFor => {
+            if width > 2 || first < -1 || first + (1i64 << width) - 1 > 1 {
+                return Err(bitpacking_errors::invalid_boolean());
+            }
+            return Ok(());
+        }
+        BitpackingMode::Invalid | BitpackingMode::Auto => return Err(bitpacking_errors::invalid_boolean()),
+    }
+    if !(0..=1).contains(&first) || !(0..=1).contains(&last) {
+        return Err(bitpacking_errors::invalid_boolean());
+    }
+    Ok(())
+}
+
+/// `VerifyBooleanValues`.
+fn verify_boolean_values(bytes: &[u8]) -> Result<()> {
+    if bytes.iter().any(|&value| value > 1) {
+        return Err(bitpacking_errors::invalid_boolean());
+    }
+    Ok(())
+}
+
+/// One validated metadata group (2.0.1's `BitpackingScanState::CurrentGroup`).
+#[derive(Clone, Copy, Debug)]
+struct CurrentGroup<W> {
+    index: usize,
+    /// Current row offset within the group.
+    offset: usize,
+    /// Rows of the group (from the segment row count).
+    count: usize,
+    mode: BitpackingMode,
     width: u8,
     frame_of_reference: W,
     constant: W,
     delta_offset: W,
+    /// The packed payload: its offset in the segment bytes (empty when no payload bytes are
+    /// stored).
+    payload_start: usize,
+    payload_len: usize,
+    /// `algorithm_group_size`: bytes per 32 values.
+    algorithm_group_size: usize,
+}
+
+impl<W> CurrentGroup<W> {
+    fn remaining(&self) -> usize {
+        self.count - self.offset
+    }
+
+    fn at_end(&self) -> bool {
+        self.offset == self.count
+    }
+}
+
+/// Where a bitpacking scan is (2.0.1's `std::variant<Initial, CurrentGroup, Finished>`).
+#[derive(Clone, Copy, Debug)]
+enum GroupState<W> {
+    /// No group loaded; the scan is at the first row.
+    Initial,
+    Current(CurrentGroup<W>),
+    /// The scan reached the end of the segment.
+    Finished,
 }
 
 /// The scan state of a bit-packed segment (DuckDB's `BitpackingScanState`).
 #[derive(Debug)]
 pub(crate) struct BitpackingScanState<T: BitpackingValue> {
     data: PersistentData,
-    /// Offset of the metadata of the next group (`bitpacking_metadata_ptr`).
-    next_metadata: Option<usize>,
-    group: Group<T::Wide>,
-    /// Rows of the current group already read (`current_group_offset`).
-    group_offset: usize,
+    /// BOOL segments are bitpacked as `int8_t` but may only hold 0 and 1.
+    is_bool: bool,
+    segment_count: usize,
+    group_count: usize,
+    /// Offset of the reverse metadata table (`metadata_table_start`); the group data lies in
+    /// `[BITPACKING_HEADER_SIZE, metadata_table_start)`.
+    metadata_table_start: usize,
+    group_state: GroupState<T::Wide>,
     decompression_buffer: [T::Wide; GROUP_SIZE],
-    values: Vec<T>,
     _marker: PhantomData<T>,
 }
 
-impl<T: BitpackingValue> BitpackingScanState<T> {
-    /// `LoadNextGroup`.
-    fn load_next_group(&mut self) -> Result<()> {
-        let bytes = self.data.bytes();
-        let position = self
-            .next_metadata
-            .ok_or_else(|| corrupt("Bitpacking metadata is out of range - corrupt database file"))?;
-        let encoded: u32 = load(bytes, position)?;
-        self.next_metadata = position.checked_sub(size_of::<u32>());
-        let mode = BitpackingMode::from_u8((encoded >> 24) as u8)
-            .ok_or_else(|| corrupt("Invalid bitpacking mode"))?;
-        let mut pointer = (encoded & 0x00FF_FFFF) as usize;
-        self.group_offset = 0;
-        self.group.mode = mode;
-        match mode {
-            BitpackingMode::Constant => {
-                self.group.constant = load::<T>(bytes, pointer)?.to_wide();
-                pointer += T::SIZE;
+impl<T: PackInt> BitpackingScanState<T> {
+    /// The alignment `UnPackGroup<T>` reads the payload with (`T_PACKED`).
+    const PACKED_ALIGN: usize = if T::SIZE <= 4 { T::SIZE } else { 4 };
+
+    fn new(segment: &ColumnSegment) -> Result<Self> {
+        let data = segment.pin_persistent()?;
+        let segment_count = segment.count() as usize;
+        let group_count = segment_count.div_ceil(BITPACKING_METADATA_GROUP_SIZE);
+        let metadata_table_start = {
+            let reader = SegmentReader::from_segment(data.bytes(), segment, "bitpacking segment")?;
+            // The metadata end is read from disk and gives the start of the reverse table.
+            let metadata_end = reader.get::<u64>(0)?;
+            let start = metadata_end.wrapping_sub((group_count * size_of::<u32>()) as u64);
+            reader.get_array::<u32>(usize::try_from(start).unwrap_or(usize::MAX), group_count)?;
+            let start = start as usize;
+            if start < BITPACKING_HEADER_SIZE {
+                return Err(bitpacking_errors::group_offsets_invalid());
             }
-            BitpackingMode::For | BitpackingMode::ConstantDelta | BitpackingMode::DeltaFor => {
-                self.group.frame_of_reference = load::<T>(bytes, pointer)?.to_wide();
-                pointer += T::SIZE;
-            }
-            BitpackingMode::Invalid | BitpackingMode::Auto => {
-                return Err(corrupt("Invalid bitpacking mode"));
-            }
+            start
+        };
+        Ok(Self {
+            data,
+            is_bool: segment.logical_type().physical_type() == PhysicalType::Bool,
+            segment_count,
+            group_count,
+            metadata_table_start,
+            group_state: GroupState::Initial,
+            decompression_buffer: [T::Wide::default(); GROUP_SIZE],
+            _marker: PhantomData,
+        })
+    }
+
+    /// `GetGroupMetadata`: the mode and data offset of group `group_index`.
+    fn group_metadata(&self, group_index: usize) -> Result<(u8, usize)> {
+        if group_index >= self.group_count {
+            return Err(bitpacking_errors::group_index_out_of_range());
         }
+        let entry = self.metadata_table_start + (self.group_count - 1 - group_index) * size_of::<u32>();
+        Ok(decode_meta(u32::load(&self.data.bytes()[entry..])))
+    }
+
+    /// `LoadGroup`: reads group `group_index`'s header and validates its payload range.
+    fn load_group(&mut self, group_index: usize) -> Result<()> {
+        let (mode, group_start) = self.group_metadata(group_index)?;
+        let group_end = if group_index + 1 < self.group_count {
+            self.group_metadata(group_index + 1)?.1
+        } else {
+            self.metadata_table_start
+        };
+        if group_start < BITPACKING_HEADER_SIZE || group_start > group_end || group_end > self.metadata_table_start {
+            return Err(bitpacking_errors::group_offsets_invalid());
+        }
+        let bytes = self.data.bytes();
+        let region = SegmentReader::new(&bytes[..self.metadata_table_start], "bitpacking group data");
+        let mut group = region.sub_reader(group_start, group_end - group_start, "bitpacking group data")?;
+        let mut width = 0u8;
+        let mut frame_of_reference = T::default();
+        let mut constant = T::default();
+        let mut delta_offset = T::default();
+        let mode = BitpackingMode::from_u8(mode);
+        // First value.
         match mode {
-            BitpackingMode::ConstantDelta => {
-                self.group.constant = load::<T>(bytes, pointer)?.to_wide();
-                pointer += T::SIZE;
+            Some(BitpackingMode::Constant) => constant = group.read::<T>()?,
+            Some(BitpackingMode::For | BitpackingMode::ConstantDelta | BitpackingMode::DeltaFor) => {
+                frame_of_reference = group.read::<T>()?;
             }
+            _ => return Err(bitpacking_errors::unknown_mode()),
+        }
+        let mode = mode.unwrap_or(BitpackingMode::Invalid);
+        // Second value.
+        match mode {
+            BitpackingMode::ConstantDelta => constant = group.read::<T>()?,
             BitpackingMode::For | BitpackingMode::DeltaFor => {
-                // The width is stored in a `T` slot; its low byte is the width.
-                self.group.width = load::<u8>(bytes, pointer)?;
-                pointer += T::SIZE.max(1);
+                // `ValidateBitpackingWidth`: the width is stored in a whole `T`.
+                let stored = group.read::<T>()?.unsigned_bits();
+                if stored > (T::SIZE * 8) as u128 {
+                    return Err(bitpacking_errors::width_out_of_range());
+                }
+                width = stored as u8;
             }
             _ => {}
         }
+        // Third value.
         if mode == BitpackingMode::DeltaFor {
-            self.group.delta_offset = load::<T>(bytes, pointer)?.to_wide();
-            pointer += T::SIZE;
+            delta_offset = group.read::<T>()?;
         }
-        self.group.data = pointer;
+        let group_row_count =
+            BITPACKING_METADATA_GROUP_SIZE.min(self.segment_count - group_index * BITPACKING_METADATA_GROUP_SIZE);
+        if self.is_bool {
+            validate_boolean_group(mode, width, frame_of_reference, &mut constant, group_row_count)?;
+        }
+        let mut algorithm_group_size = 0;
+        let mut payload_start = 0;
+        let mut payload_len = 0;
+        if matches!(mode, BitpackingMode::For | BitpackingMode::DeltaFor) {
+            let algorithm_group_count = group_row_count.div_ceil(GROUP_SIZE);
+            algorithm_group_size = required_size(GROUP_SIZE, width);
+            let expected = algorithm_group_count * algorithm_group_size;
+            if expected > 0 {
+                let payload = group.read_bytes_aligned(expected, Self::PACKED_ALIGN)?;
+                payload_start = payload.as_ptr() as usize - bytes.as_ptr() as usize;
+                payload_len = expected;
+            }
+        }
+        self.group_state = GroupState::Current(CurrentGroup {
+            index: group_index,
+            offset: 0,
+            count: group_row_count,
+            mode,
+            width,
+            frame_of_reference: frame_of_reference.to_wide(),
+            constant: constant.to_wide(),
+            delta_offset: delta_offset.to_wide(),
+            payload_start,
+            payload_len,
+            algorithm_group_size,
+        });
         Ok(())
     }
 
-    /// Unpacks the algorithm group containing row `group_offset` of the current group into
-    /// the decompression buffer.
+    fn current(&mut self) -> Result<&mut CurrentGroup<T::Wide>> {
+        match &mut self.group_state {
+            GroupState::Current(group) => Ok(group),
+            _ => Err(bitpacking_errors::read_past_end()),
+        }
+    }
+
+    /// `UnpackAlgorithmGroup` into the decompression buffer: the 32 values containing the
+    /// group's current row.
     fn unpack_algorithm_group(&mut self) -> Result<()> {
-        let offset_in_group = self.group_offset % GROUP_SIZE;
-        let start = self.group.data + (self.group_offset - offset_in_group) * self.group.width as usize / 8;
-        let src = self
-            .data
-            .bytes()
-            .get(start..)
-            .ok_or_else(|| corrupt("Bitpacking group data is out of range - corrupt database file"))?;
-        T::Wide::unpack_group(src, self.group.width, &mut self.decompression_buffer);
+        let GroupState::Current(group) = self.group_state else {
+            return Err(Error::internal("bitpacking unpack without a group"));
+        };
+        if group.width == 0 {
+            self.decompression_buffer = [T::Wide::default(); GROUP_SIZE];
+            return Ok(());
+        }
+        if group.payload_len == 0 {
+            return Err(Error::internal("Bitpacking algorithm group has no payload"));
+        }
+        let start = group.payload_start + group.offset / GROUP_SIZE * group.algorithm_group_size;
+        let bytes = self.data.bytes();
+        if start + group.algorithm_group_size > bytes.len() {
+            return Err(bitpacking_errors::read_past_end());
+        }
+        // The rest of the segment after the group lets the unpacker read whole 8-byte words
+        // (its fast kernels need 8 bytes of slack); it reads the group's bytes only.
+        T::Wide::unpack_group(&bytes[start..], group.width, &mut self.decompression_buffer);
         Ok(())
     }
 
     /// Decodes the next `count` values of a `FOR` or `DELTA_FOR` group, which must lie within
-    /// one algorithm group, into `self.values` (cleared first); for `DELTA_FOR` the delta offset
-    /// moves along.
-    fn decode_packed(&mut self, count: usize) -> Result<()> {
+    /// one algorithm group, into `out`; for `DELTA_FOR` the delta offset moves along.
+    fn decode_packed(&mut self, count: usize, out: Option<&mut [u8]>) -> Result<()> {
         self.unpack_algorithm_group()?;
-        let offset_in_group = self.group_offset % GROUP_SIZE;
-        let frame = self.group.frame_of_reference;
-        self.values.clear();
-        if self.group.mode == BitpackingMode::DeltaFor {
+        let GroupState::Current(group) = &mut self.group_state else {
+            return Err(Error::internal("bitpacking decode without a group"));
+        };
+        let offset_in_group = group.offset % GROUP_SIZE;
+        let frame = group.frame_of_reference;
+        let decoded = &self.decompression_buffer[offset_in_group..offset_in_group + count];
+        if group.mode == BitpackingMode::DeltaFor {
             // `ApplyFrameOfReference` + `DeltaDecode`.
-            let mut previous = self.group.delta_offset;
-            for &delta in &self.decompression_buffer[offset_in_group..offset_in_group + count] {
-                previous = delta.wrapping_add(frame).wrapping_add(previous);
-                self.values.push(T::from_wide(previous));
+            let mut previous = group.delta_offset;
+            match out {
+                Some(out) => {
+                    for (slot, &delta) in out.chunks_exact_mut(T::SIZE).zip(decoded) {
+                        previous = delta.wrapping_add(frame).wrapping_add(previous);
+                        T::from_wide(previous).store(slot);
+                    }
+                    if self.is_bool {
+                        verify_boolean_values(&out[..count * T::SIZE])?;
+                    }
+                }
+                None => {
+                    for &delta in decoded {
+                        previous = delta.wrapping_add(frame).wrapping_add(previous);
+                    }
+                }
             }
-            self.group.delta_offset = previous;
-        } else {
-            self.values.extend(
-                self.decompression_buffer[offset_in_group..offset_in_group + count]
-                    .iter()
-                    .map(|&value| T::from_wide(value.wrapping_add(frame))),
-            );
+            group.delta_offset = previous;
+        } else if let Some(out) = out {
+            if let Some(typed) = typed_slots::<T>(&mut out[..count * T::SIZE]) {
+                for (slot, &value) in typed.iter_mut().zip(decoded) {
+                    *slot = T::from_wide(value.wrapping_add(frame));
+                }
+            } else {
+                for (slot, &value) in out.chunks_exact_mut(T::SIZE).zip(decoded) {
+                    T::from_wide(value.wrapping_add(frame)).store(slot);
+                }
+            }
         }
-        self.group_offset += count;
+        group.offset += count;
+        Ok(())
+    }
+
+    /// Marks the scan finished once the last group is read (end of `ScanPartial` / `Skip`).
+    fn finish_if_at_end(&mut self) {
+        if let GroupState::Current(group) = &self.group_state
+            && group.at_end()
+            && group.index + 1 == self.group_count
+        {
+            self.group_state = GroupState::Finished;
+        }
+    }
+
+    /// `BitpackingScanState::Skip`.
+    fn skip_rows(&mut self, skip_count: usize) -> Result<()> {
+        if matches!(self.group_state, GroupState::Finished) {
+            if skip_count > 0 {
+                return Err(bitpacking_errors::read_past_end());
+            }
+            return Ok(());
+        }
+        let (group_index, group_offset) = match &self.group_state {
+            GroupState::Current(group) => (group.index, group.offset),
+            _ => (0, 0),
+        };
+        let mut skipped = 0;
+        let groups_to_skip = (skip_count + group_offset) / BITPACKING_METADATA_GROUP_SIZE;
+        if groups_to_skip > 0 {
+            let target = group_index + groups_to_skip;
+            let on_boundary = (skip_count + group_offset).is_multiple_of(BITPACKING_METADATA_GROUP_SIZE);
+            if target > self.group_count || (target == self.group_count && !on_boundary) {
+                return Err(bitpacking_errors::read_past_end());
+            }
+            skipped += groups_to_skip * BITPACKING_METADATA_GROUP_SIZE - group_offset;
+            if target == self.group_count {
+                self.group_state = GroupState::Finished;
+                return Ok(());
+            }
+            self.load_group(target)?;
+        }
+        if matches!(self.group_state, GroupState::Initial) {
+            self.load_group(0)?;
+        }
+        let group = self.current()?;
+        if skipped > skip_count {
+            return Err(bitpacking_errors::read_past_end());
+        }
+        let remaining = skip_count - skipped;
+        if group.offset > group.count || remaining > group.count - group.offset {
+            return Err(bitpacking_errors::read_past_end());
+        }
+        if group.mode == BitpackingMode::DeltaFor {
+            // The deltas up to the target row are needed to continue from it.
+            let mut left = remaining;
+            while left > 0 {
+                let offset = self.current()?.offset;
+                let to_skip = left.min(GROUP_SIZE - offset % GROUP_SIZE);
+                self.decode_packed(to_skip, None)?;
+                left -= to_skip;
+            }
+        } else {
+            group.offset += remaining;
+        }
+        self.finish_if_at_end();
         Ok(())
     }
 }
 
-impl<T: BitpackingValue> CodecScan for BitpackingScanState<T> {
+impl<T: PackInt> CodecScan for BitpackingScanState<T> {
     fn init(segment: &ColumnSegment) -> Result<Self> {
-        let data = segment.pin_persistent()?;
-        let metadata_offset: u64 = load(data.bytes(), 0)?;
-        let first = usize::try_from(metadata_offset)
-            .ok()
-            .and_then(|offset| offset.checked_sub(size_of::<u32>()))
-            .filter(|&offset| segment.block_offset() + offset < segment.block_size())
-            .ok_or_else(|| {
-                corrupt(format!(
-                    "Bitpacking offset is out of range at block \"{}\" - corrupt database file",
-                    segment.block_id()
-                ))
-            })?;
-        let mut state = Self {
-            data,
-            next_metadata: Some(first),
-            group: Group {
-                mode: BitpackingMode::Invalid,
-                data: 0,
-                width: 0,
-                frame_of_reference: T::Wide::default(),
-                constant: T::Wide::default(),
-                delta_offset: T::Wide::default(),
-            },
-            group_offset: 0,
-            decompression_buffer: [T::Wide::default(); GROUP_SIZE],
-            values: Vec::with_capacity(GROUP_SIZE),
-            _marker: PhantomData,
-        };
-        state.load_next_group()?;
-        Ok(state)
+        Self::new(segment)
     }
 
-    /// `BitpackingScanState::Skip`.
     fn skip(&mut self, _segment: &ColumnSegment, skip_count: usize) -> Result<()> {
-        let mut skipped = 0;
-        let initial_group_offset = self.group_offset;
-        let groups_to_skip = (skip_count + self.group_offset) / BITPACKING_METADATA_GROUP_SIZE;
-        if groups_to_skip > 0 {
-            self.next_metadata = self
-                .next_metadata
-                .and_then(|offset| offset.checked_sub((groups_to_skip - 1) * size_of::<u32>()));
-            self.load_next_group()?;
-            skipped += BITPACKING_METADATA_GROUP_SIZE - initial_group_offset;
-            skipped += (groups_to_skip - 1) * BITPACKING_METADATA_GROUP_SIZE;
+        if skip_count == 0 {
+            return Ok(());
         }
-        let mut remaining = skip_count - skipped;
-        if self.group.mode == BitpackingMode::DeltaFor {
-            // The deltas up to the target row are needed to continue from it.
-            while remaining > 0 {
-                let to_skip = remaining.min(GROUP_SIZE - self.group_offset % GROUP_SIZE);
-                self.decode_packed(to_skip)?;
-                remaining -= to_skip;
-            }
-        } else {
-            self.group_offset += remaining;
-        }
-        Ok(())
+        self.skip_rows(skip_count)
     }
 
     /// `BitpackingScanPartial`: decodes straight into the result vector, one algorithm
@@ -353,109 +597,98 @@ impl<T: BitpackingValue> CodecScan for BitpackingScanState<T> {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
         let target = result_bytes::<T>(result, result_offset, count)?;
+        if matches!(self.group_state, GroupState::Initial) {
+            self.load_group(0)?;
+        }
+        if !matches!(self.group_state, GroupState::Current(_)) {
+            return Err(bitpacking_errors::read_past_end());
+        }
         let mut scanned = 0;
         while scanned < count {
-            if self.group_offset == BITPACKING_METADATA_GROUP_SIZE {
-                self.load_next_group()?;
+            let group = *self.current()?;
+            if group.at_end() {
+                self.load_group(group.index + 1)?;
+                continue;
             }
             let remaining = count - scanned;
             let out = &mut target[scanned * T::SIZE..];
-            let to_scan = match self.group.mode {
+            match group.mode {
                 BitpackingMode::Constant => {
-                    let to_scan = remaining.min(BITPACKING_METADATA_GROUP_SIZE - self.group_offset);
-                    let value = T::from_wide(self.group.constant);
+                    let to_scan = remaining.min(group.remaining());
+                    let value = T::from_wide(group.constant);
                     for slot in out.chunks_exact_mut(T::SIZE).take(to_scan) {
                         value.store(slot);
                     }
-                    to_scan
+                    self.current()?.offset += to_scan;
+                    scanned += to_scan;
                 }
                 BitpackingMode::ConstantDelta => {
-                    let to_scan = remaining.min(BITPACKING_METADATA_GROUP_SIZE - self.group_offset);
+                    let to_scan = remaining.min(group.remaining());
                     for (index, slot) in out.chunks_exact_mut(T::SIZE).take(to_scan).enumerate() {
-                        let multiplier = T::Wide::from_usize(self.group_offset + index);
-                        let value = self
-                            .group
-                            .constant
-                            .wrapping_mul(multiplier)
-                            .wrapping_add(self.group.frame_of_reference);
+                        let multiplier = T::Wide::from_usize(group.offset + index);
+                        let value = group.constant.wrapping_mul(multiplier).wrapping_add(group.frame_of_reference);
                         T::from_wide(value).store(slot);
                     }
-                    to_scan
+                    self.current()?.offset += to_scan;
+                    scanned += to_scan;
                 }
                 BitpackingMode::For | BitpackingMode::DeltaFor => {
-                    let to_scan = remaining.min(GROUP_SIZE - self.group_offset % GROUP_SIZE);
+                    let offset_in_group = group.offset % GROUP_SIZE;
+                    let to_scan = remaining.min(GROUP_SIZE - offset_in_group).min(group.remaining());
+                    let out = &mut out[..to_scan * T::SIZE];
                     if to_scan == GROUP_SIZE
+                        && group.width > 0
                         && T::Wide::unpack_group_for::<T>(
-                            self.data.bytes(),
-                            self.group.data + self.group_offset * self.group.width as usize / 8,
-                            self.group.width,
-                            self.group.frame_of_reference,
-                            &mut out[..GROUP_SIZE * T::SIZE],
+                            &self.data.bytes()[..group.payload_start + group.payload_len],
+                            group.payload_start + group.offset / GROUP_SIZE * group.algorithm_group_size,
+                            group.width,
+                            group.frame_of_reference,
+                            out,
                         )
                     {
-                        // A whole group decoded straight into the result
-                        // (`BitpackingScanPartial` unpacking into the result vector).
-                        if self.group.mode == BitpackingMode::DeltaFor
-                            && let Some(typed) = typed_slots::<T>(&mut out[..GROUP_SIZE * T::SIZE])
-                        {
-                            // `DeltaDecode` in place: only the low `T` bits of the running
-                            // sum are kept, and those do not depend on the bits narrowed
-                            // away.
-                            let mut previous = self.group.delta_offset;
-                            for slot in typed {
-                                previous = slot.to_wide().wrapping_add(previous);
-                                *slot = T::from_wide(previous);
+                        // A whole group decoded straight into the result; DELTA_FOR then
+                        // sums the deltas in place (`DeltaDecode`).
+                        if group.mode == BitpackingMode::DeltaFor {
+                            let delta_offset = delta_decode_in_place::<T>(out, group.delta_offset);
+                            if self.is_bool {
+                                verify_boolean_values(out)?;
                             }
-                            self.group.delta_offset = previous;
+                            self.current()?.delta_offset = delta_offset;
                         }
-                        self.group_offset += to_scan;
-                        scanned += to_scan;
-                        continue;
-                    }
-                    self.unpack_algorithm_group()?;
-                    let offset_in_group = self.group_offset % GROUP_SIZE;
-                    let frame = self.group.frame_of_reference;
-                    let decoded = &self.decompression_buffer[offset_in_group..offset_in_group + to_scan];
-                    if self.group.mode == BitpackingMode::DeltaFor
-                        && let Some(typed) = typed_slots::<T>(&mut out[..to_scan * T::SIZE])
-                    {
-                        let mut previous = self.group.delta_offset;
-                        for (slot, &delta) in typed.iter_mut().zip(decoded) {
-                            previous = delta.wrapping_add(frame).wrapping_add(previous);
-                            *slot = T::from_wide(previous);
-                        }
-                        self.group.delta_offset = previous;
-                    } else if self.group.mode == BitpackingMode::DeltaFor {
-                        let slots = out.chunks_exact_mut(T::SIZE);
-                        // `ApplyFrameOfReference` + `DeltaDecode`.
-                        let mut previous = self.group.delta_offset;
-                        for (slot, &delta) in slots.zip(decoded) {
-                            previous = delta.wrapping_add(frame).wrapping_add(previous);
-                            T::from_wide(previous).store(slot);
-                        }
-                        self.group.delta_offset = previous;
-                    } else if let Some(typed) = typed_slots::<T>(&mut out[..to_scan * T::SIZE]) {
-                        // Values written as `T` (the vector's native layout).
-                        for (slot, &value) in typed.iter_mut().zip(decoded) {
-                            *slot = T::from_wide(value.wrapping_add(frame));
-                        }
+                        self.current()?.offset += to_scan;
                     } else {
-                        for (slot, &value) in out.chunks_exact_mut(T::SIZE).zip(decoded) {
-                            T::from_wide(value.wrapping_add(frame)).store(slot);
-                        }
+                        self.decode_packed(to_scan, Some(out))?;
                     }
-                    to_scan
+                    scanned += to_scan;
                 }
-                BitpackingMode::Invalid | BitpackingMode::Auto => {
-                    return Err(corrupt("Invalid bitpacking mode"));
-                }
-            };
-            self.group_offset += to_scan;
-            scanned += to_scan;
+                BitpackingMode::Invalid | BitpackingMode::Auto => return Err(bitpacking_errors::unknown_mode()),
+            }
         }
+        self.finish_if_at_end();
         Ok(())
     }
+}
+
+/// `DeltaDecode` of the values in `bytes` (frame of reference applied) in place, starting
+/// from `previous`; returns the running sum. Only the low `T` bits of the sum are stored, and
+/// those do not depend on the bits narrowed away.
+fn delta_decode_in_place<T: BitpackingValue>(bytes: &mut [u8], mut previous: T::Wide) -> T::Wide {
+    if let Some(typed) = typed_slots::<T>(bytes) {
+        for slot in typed {
+            previous = slot.to_wide().wrapping_add(previous);
+            *slot = T::from_wide(previous);
+        }
+    } else {
+        for slot in bytes.chunks_exact_mut(T::SIZE) {
+            previous = T::load(slot).to_wide().wrapping_add(previous);
+            T::from_wide(previous).store(slot);
+        }
+    }
+    previous
 }
 
 /// `bytes` as `T` slots when they are aligned for `T` and `T`'s in-memory layout is the
@@ -618,8 +851,11 @@ enum GroupOutput<'a, T: PackInt> {
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools, reason = "mirrors DuckDB's BitpackingState")]
 struct BitpackingState<T: PackInt> {
-    /// The group's values; slots of NULL rows keep stale values like DuckDB's buffer.
+    /// The group's values; slots of NULL rows keep stale values until the group is flushed
+    /// (`compression_buffer`).
     buffer: Vec<T>,
+    /// Whether each slot of the group is valid (`compression_buffer_validity`).
+    validity: Vec<bool>,
     delta_buffer: Vec<T::Signed>,
     index: usize,
     total_size: u64,
@@ -652,6 +888,7 @@ impl<T: PackInt> BitpackingState<T> {
     fn new() -> Self {
         let mut state = Self {
             buffer: vec![T::default(); BITPACKING_METADATA_GROUP_SIZE],
+            validity: vec![false; BITPACKING_METADATA_GROUP_SIZE],
             delta_buffer: vec![T::SIGNED_ZERO; BITPACKING_METADATA_GROUP_SIZE],
             index: 0,
             total_size: 0,
@@ -763,6 +1000,16 @@ impl<T: PackInt> BitpackingState<T> {
             self.total_size += type_size + 4;
             return Ok(true);
         }
+        // 2.0.1: the slots of NULL rows are not overwritten, so they are set to the minimum to
+        // be packed as 0.
+        if self.has_invalid && self.has_valid {
+            let minimum = self.minimum;
+            for (value, &valid) in self.buffer[..count].iter_mut().zip(&self.validity[..count]) {
+                if !valid {
+                    *value = minimum;
+                }
+            }
+        }
         self.calculate_for_stats();
         self.calculate_delta_stats();
         if self.can_do_delta {
@@ -837,6 +1084,7 @@ impl<T: PackInt> BitpackingState<T> {
         valid: bool,
         write: impl FnMut(GroupOutput<'_, T>, &Self) -> Result<()>,
     ) -> Result<bool> {
+        self.validity[self.index] = valid;
         self.has_valid |= valid;
         self.has_invalid |= !valid;
         self.all_valid &= valid;
@@ -1141,6 +1389,22 @@ pub(crate) fn init_analyze(
 /// `BitpackingGetSegmentInfo`: how many metadata groups of the segment use each mode, in
 /// mode order.
 pub(crate) fn segment_info(segment: &ColumnSegment) -> Result<Vec<(String, String)>> {
+    match segment.logical_type().physical_type() {
+        PhysicalType::Bool | PhysicalType::Int8 => segment_info_typed::<i8>(segment),
+        PhysicalType::Int16 => segment_info_typed::<i16>(segment),
+        PhysicalType::Int32 => segment_info_typed::<i32>(segment),
+        PhysicalType::Int64 => segment_info_typed::<i64>(segment),
+        PhysicalType::UInt8 => segment_info_typed::<u8>(segment),
+        PhysicalType::UInt16 => segment_info_typed::<u16>(segment),
+        PhysicalType::UInt32 => segment_info_typed::<u32>(segment),
+        PhysicalType::UInt64 | PhysicalType::List => segment_info_typed::<u64>(segment),
+        PhysicalType::Int128 => segment_info_typed::<i128>(segment),
+        PhysicalType::UInt128 => segment_info_typed::<u128>(segment),
+        other => Err(Error::internal(format!("bitpacking segment of type {}", other.name()))),
+    }
+}
+
+fn segment_info_typed<T: PackInt>(segment: &ColumnSegment) -> Result<Vec<(String, String)>> {
     const NAMES: [&str; 6] = [
         "INVALID",
         "AUTO",
@@ -1149,22 +1413,11 @@ pub(crate) fn segment_info(segment: &ColumnSegment) -> Result<Vec<(String, Strin
         "DELTA_FOR",
         "FOR",
     ];
-    let data = segment.pin_persistent()?;
-    let bytes = data.bytes();
-    let metadata_offset = usize::try_from(load::<u64>(bytes, 0)?)
-        .map_err(|_| corrupt("Bitpacking offset is out of range - corrupt database file"))?;
-    let groups = (segment.count() as usize).div_ceil(BITPACKING_METADATA_GROUP_SIZE);
+    let state = BitpackingScanState::<T>::new(segment)?;
     let mut counts = [0usize; NAMES.len()];
-    for group in 0..groups {
-        let position = metadata_offset
-            .checked_sub((group + 1) * size_of::<u32>())
-            .ok_or_else(|| corrupt("Bitpacking metadata is out of range - corrupt database file"))?;
-        let encoded: u32 = load(bytes, position)?;
-        let mode = (encoded >> 24) as usize;
-        let slot = counts
-            .get_mut(mode)
-            .ok_or_else(|| corrupt("Invalid bitpacking mode"))?;
-        *slot += 1;
+    for group in 0..state.group_count {
+        let mode = validate_mode(state.group_metadata(group)?.0)?;
+        counts[mode as usize] += 1;
     }
     Ok(NAMES
         .iter()

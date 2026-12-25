@@ -12,6 +12,24 @@ pub trait Deserializer {
     /// Whether enums are stored by name (JSON) rather than by number (binary).
     fn deserialize_enum_from_string(&self) -> bool;
 
+    /// Format-specific identifier restrictions, for example on a statement
+    /// received as JSON. Trusted binary round trips do not use this policy.
+    fn check_enum_name(&self, _kind: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a peer sent the data, so that text has to be checked. The files of a database were
+    /// checked when they were written.
+    fn is_from_peer(&self) -> bool {
+        false
+    }
+
+    /// The storage version of the database being read, when reading a catalog (DuckDB's
+    /// `deserializer.TryGet<Catalog>()` and its storage manager's version).
+    fn storage_version(&self) -> Option<crate::StorageVersion> {
+        None
+    }
+
     /// Starts a property that must be present.
     fn on_property_begin(&mut self, field_id: FieldId, tag: &'static str) -> Result<()>;
     /// Ends a property started by `on_property_begin`.
@@ -69,6 +87,11 @@ pub trait Deserializer {
     fn read_string_bytes(&mut self) -> Result<Vec<u8>>;
     /// Reads raw bytes of a known length (DuckDB's `ReadDataPtr`).
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>>;
+    /// Reads raw bytes that fill `buffer`, for a caller that has the memory they go to.
+    fn read_data_into(&mut self, buffer: &mut [u8]) -> Result<()> {
+        buffer.copy_from_slice(&self.read_data(buffer.len())?);
+        Ok(())
+    }
 
     /// Reads a string that must be valid UTF-8.
     fn read_string(&mut self) -> Result<String> {
@@ -147,11 +170,18 @@ impl dyn Deserializer + '_ {
     }
 
     /// Reads a class wrapped in an object (`Read<T>` for types with `Deserialize`).
+    ///
+    /// Objects nest as deep as the trees they hold (stored views, macros, CHECKs, defaults,
+    /// index expressions, nested types), which only shows while they are read: each object
+    /// grows the stack where it runs low ([`roastedduck_common::stack::grow`]), so opening a
+    /// database, replaying its WAL or reading a plan never runs off a small stack.
     pub fn read_object<T: DeserializeObject>(&mut self) -> Result<T> {
-        self.on_object_begin()?;
-        let value = T::deserialize_fields(self)?;
-        self.on_object_end()?;
-        Ok(value)
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin()?;
+            let value = T::deserialize_fields(self)?;
+            self.on_object_end()?;
+            Ok(value)
+        })
     }
 
     /// `ReadObject`: a property holding an object read by `read`.
@@ -161,12 +191,14 @@ impl dyn Deserializer + '_ {
         tag: &'static str,
         read: impl FnOnce(&mut dyn Deserializer) -> Result<T>,
     ) -> Result<T> {
-        self.on_property_begin(field_id, tag)?;
-        self.on_object_begin()?;
-        let value = read(self)?;
-        self.on_object_end()?;
-        self.on_property_end()?;
-        Ok(value)
+        roastedduck_common::stack::grow(|| {
+            self.on_property_begin(field_id, tag)?;
+            self.on_object_begin()?;
+            let value = read(self)?;
+            self.on_object_end()?;
+            self.on_property_end()?;
+            Ok(value)
+        })
     }
 
     /// `ReadList`: a property holding a list whose elements are read by `read_element`.

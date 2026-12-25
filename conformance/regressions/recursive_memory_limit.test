@@ -1,0 +1,46 @@
+# name: conformance/regressions/recursive_memory_limit.test
+# description: The rows of a recursion's iterations count against the memory limit and go to disk.
+# group: [regressions]
+
+statement ok
+CREATE TABLE two AS SELECT 0 k FROM range(2)
+
+statement ok
+SET threads = 4
+
+statement ok
+SET memory_limit = '200MB'
+
+statement ok
+SET temp_directory = ''
+
+# The last iteration has 10,485,760 rows.
+statement error
+WITH RECURSIVE t(a, b, s) AS (
+	SELECT range, 0, 'longer than an inlined string ' || range FROM range(10)
+	UNION ALL SELECT a + 1000, b, s FROM t JOIN two ON t.b = two.k WHERE a < 20000
+) SELECT b, count(*), sum(a), min(s) FROM t GROUP BY ALL
+----
+Out of Memory Error
+
+statement ok
+SET temp_directory = '__TEST_DIR__/recursive_memory_limit'
+
+query IIIT
+WITH RECURSIVE t(a, b, s) AS (
+	SELECT range, 0, 'longer than an inlined string ' || range FROM range(10)
+	UNION ALL SELECT a + 1000, b, s FROM t JOIN two ON t.b = two.k WHERE a < 20000
+) SELECT b, count(*), sum(a), min(s) FROM t GROUP BY ALL
+----
+0	20971510	398553271795	longer than an inlined string 0
+
+# UNION: the rows without duplicates of a large iteration, and an iteration of few rows after it.
+statement ok
+RESET memory_limit
+
+query II
+WITH RECURSIVE t(a) AS (
+	SELECT 0::BIGINT UNION SELECT a * 2 + j % 2 FROM t, range(4) r(j) WHERE a < 500000
+) SELECT count(*), sum(a) FROM t
+----
+1000000	499999500000

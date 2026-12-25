@@ -1,4 +1,4 @@
-//! Join results checked against DuckDB 1.5.6 (`SET threads=1`), including row order where
+//! Join results from DuckDB 1.5.6 with 2.0.1 corrections (`SET threads=1`), including row order where
 //! DuckDB's is deterministic and the plans match.
 #![allow(clippy::unwrap_used)]
 
@@ -162,7 +162,7 @@ fn asof_join_nulls() {
 fn asof_join_not_distinct() {
     expect(
         "SELECT t.*, p.v FROM trades t ASOF JOIN prices p ON t.g IS NOT DISTINCT FROM p.g AND t.ts > p.ts ORDER BY ALL",
-        "1,3,a\n1,10,b\n1,NULL,b\n2,5,c",
+        "1,3,a\n1,10,b\n2,5,c\nNULL,7,d",
     );
 }
 
@@ -188,4 +188,155 @@ fn positional_join() {
         "SELECT * FROM (SELECT i FROM range(3) t(i)) POSITIONAL JOIN (SELECT s FROM r WHERE i < 5)",
         "0,r0\n1,r1\n2,r2\nNULL,r3\nNULL,r4",
     );
+}
+
+/// Keep the truth of the full predicate when the physical plan switches.
+/// DuckDB 2.0.1's blockwise and hash plans agree with these explicit pairs.
+#[test]
+fn range_join_keeps_later_candidates_and_null_safe_keys() {
+    let mut connection = connect();
+    connection
+        .query(
+            "SET threads=1; SET merge_join_threshold=0;
+        CREATE TABLE probes AS SELECT * FROM (VALUES (1,0,10,1),(2,11,13,2)) t(id,lo,hi,k);
+        CREATE TABLE candidates AS SELECT * FROM (VALUES (11,1,3,2),(12,2,4,3),(13,15,21,1)) t(id,lo,hi,k);",
+        )
+        .unwrap();
+    for threshold in [0, 10000] {
+        connection
+            .query(&format!("SET nested_loop_join_threshold={threshold}"))
+            .unwrap();
+        for (join, id) in [("SEMI", "1"), ("ANTI", "2")] {
+            let sql = format!(
+                "SELECT l.id FROM probes l {join} JOIN candidates r
+                ON l.lo<r.hi AND r.lo<=l.hi AND l.k<>r.k AND l.k+r.k=4"
+            );
+            let result = connection.query(&sql).unwrap();
+            assert_eq!(result.row_count(), 1, "{sql}");
+            assert_eq!(result.value(0, 0).to_varchar().unwrap(), id, "{sql}");
+        }
+    }
+    connection
+        .query(
+            "SET nested_loop_join_threshold=0;
+        UPDATE probes SET k=NULL WHERE id=1;
+        UPDATE candidates SET k=NULL WHERE id=11;",
+        )
+        .unwrap();
+    for prefer in [true, false] {
+        connection
+            .query(&format!("SET prefer_range_joins={prefer}"))
+            .unwrap();
+        let result = connection
+            .query(
+                "SELECT l.id,r.id FROM probes l JOIN candidates r
+            ON l.lo<r.hi AND r.lo<=l.hi AND l.k IS NOT DISTINCT FROM r.k",
+            )
+            .unwrap();
+        assert_eq!(result.row_count(), 1);
+        assert_eq!(result.value(0, 0).to_varchar().unwrap(), "1");
+        assert_eq!(result.value(1, 0).to_varchar().unwrap(), "11");
+    }
+}
+
+/// A SEMI join whose condition refers to its right side only becomes a cross product with
+/// `LIMIT 1` of that side. DuckDB 2.0.1 moves the relations below the LIMIT into the join
+/// tree above it, where the LIMIT is gone: it counts 50.
+#[test]
+fn limit_of_a_one_sided_semi_join_stays_below_the_join_tree() {
+    expect(
+        "SELECT count(*) FROM (SELECT k, count(*) c FROM l GROUP BY k) y \
+         SEMI JOIN (trades t CROSS JOIN prices p) ON t.ts > 5 WHERE y.k <= y.c",
+        "5",
+    );
+}
+
+#[test]
+fn condition_of_a_one_sided_semi_join_stays_below_its_limit() {
+    // Only one of the groups has the right count, and it is not the first.
+    expect(
+        "WITH b AS (SELECT i FROM range(3) t(i)), h AS (SELECT least(i, 9) AS k FROM range(1, 11) t(i)) \
+         SELECT count(y.i) FROM b x LEFT JOIN (b y SEMI JOIN \
+         (SELECT k, count(*) c FROM h GROUP BY k) g ON g.k = g.c + 7) ON x.i = y.i \
+         WHERE y.i < 2 OR x.i = x.i",
+        "3",
+    );
+}
+
+/// The join filter removes no row whose key cannot be cast: `DuckDB` 2.0.1 does, and returns 10.
+#[test]
+fn join_filter_keeps_the_error_of_a_cast() {
+    let sql = "SELECT count(*) FROM (SELECT v::SMALLINT AS v FROM n) x JOIN \
+         (SELECT v FROM n WHERE v % 100 = 5 AND v < 1000) y USING (v)";
+    let mut connection = connect();
+    connection
+        .query("CREATE TABLE n AS SELECT i AS v FROM range(1000) t(i) UNION ALL SELECT 100000")
+        .unwrap();
+    let error = connection.query(sql).unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
+}
+
+/// `DuckDB` 2.0.1 estimates that a write in a CTE returns no rows, and builds a hash table on them.
+#[test]
+fn rows_returned_by_a_write_are_estimated() {
+    let mut connection = connect();
+    for statement in [
+        "CREATE TABLE target(i BIGINT)",
+        "CREATE TABLE copies(i BIGINT)",
+        "SET explain_output='physical_only'",
+    ] {
+        connection.query(statement).unwrap();
+    }
+    let expect_scan_of_5000 = |connection: &mut Connection, sql: &str| {
+        let result = connection.query(sql).unwrap();
+        let plan = result.value(1, 0).to_varchar().unwrap();
+        let (_, scan) = plan.split_once("CTE Scan").unwrap();
+        let (_, estimate) = scan.split_once('~').unwrap();
+        assert!(estimate.starts_with("5,000 rows"), "{plan}");
+    };
+    expect_scan_of_5000(
+        &mut connection,
+        "EXPLAIN WITH n AS (INSERT INTO target SELECT i FROM range(5000) t(i) RETURNING i) \
+         SELECT count(*) FROM n JOIN a USING (i)",
+    );
+    // The transition table of a trigger has such rows, too.
+    connection
+        .query(
+            "CREATE TRIGGER t AFTER INSERT ON target REFERENCING NEW TABLE AS n FOR EACH STATEMENT \
+             INSERT INTO copies SELECT i FROM n JOIN a USING (i)",
+        )
+        .unwrap();
+    expect_scan_of_5000(
+        &mut connection,
+        "EXPLAIN INSERT INTO target SELECT i FROM range(5000) t(i)",
+    );
+}
+
+/// A projection above a join reads columns that the join left out before it was moved there.
+/// `DuckDB` 2.0.1 fails with "Failed to bind column reference".
+#[test]
+fn projections_of_a_lateral_join_are_pulled_up() {
+    let mut connection = connect();
+    for statement in [
+        "CREATE TABLE customers AS FROM (VALUES (1, 'a'), (2, 'b')) t(id, name)",
+        "CREATE TABLE orders AS FROM (VALUES (1, 5), (2, 6)) t(cust, total)",
+        "CREATE VIEW v AS SELECT 'web' AS source, cust, total FROM orders",
+    ] {
+        connection.query(statement).unwrap();
+    }
+    let result = connection
+        .query(
+            "SELECT * FROM customers c JOIN LATERAL \
+             (SELECT c.name, v.source, v.total FROM v WHERE v.cust = c.id) x ON true ORDER BY id",
+        )
+        .unwrap();
+    let rows: Vec<String> = (0..result.row_count())
+        .map(|row| {
+            (0..result.column_count())
+                .map(|column| result.value(column, row).to_varchar().unwrap())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    assert_eq!(rows, ["1,a,a,web,5", "2,b,b,web,6"]);
 }

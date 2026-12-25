@@ -1,17 +1,18 @@
 //! Statistics of expressions (DuckDB's `statistics/expression/propagate_*.cpp`):
 //! comparisons, conjunctions, BETWEENs and NULL tests the statistics decide are folded.
 
+use std::cmp::Ordering;
+
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, StatisticsType};
+use roastedduck_storage::statistics::{
+    BaseStatistics, FilterPropagateResult, NumericValue, try_propagate_cast,
+};
 use roastedduck_types::{LogicalTypeId, PhysicalType, Value};
 
-use super::{
-    StatisticsPropagator, function, greater, greater_equal, has_min_max, numeric_max, numeric_min,
-    numeric_value, set_max, set_min,
-};
-use crate::expression_util::{boolean_value, constant_or_null, evaluate_scalar};
+use super::{StatisticsPropagator, function, has_min_max, numeric_max, numeric_min};
+use crate::expression_util::{boolean_value, constant_or_null, try_evaluate_scalar};
 
 /// Whether the comparison treats NULLs as values.
 pub(super) const fn is_compare_distinct(comparison: ExpressionType) -> bool {
@@ -24,10 +25,24 @@ pub(super) const fn is_compare_distinct(comparison: ExpressionType) -> bool {
 impl StatisticsPropagator<'_> {
     /// The statistics of an expression, simplifying it on the way (DuckDB's
     /// `PropagateExpression`).
+    /// `PropagateExpression(unique_ptr<Expression> &)`: the statistics of `expression`,
+    /// attached to it for the executor to check under `debug_verify_stats`.
     pub(super) fn propagate_expression(
         &mut self,
         expression: &mut Expression,
     ) -> Result<Option<BaseStatistics>> {
+        let stats = self.propagate_expression_class(expression)?;
+        if self.optimizer.config.verify_stats
+            && self.attach_verification_stats
+            && let Some(stats) = &stats
+        {
+            expression.verification_stats = Some(std::sync::Arc::new(stats.clone()));
+        }
+        Ok(stats)
+    }
+
+    /// `PropagateExpression(Expression &, unique_ptr<Expression> &)`: by expression class.
+    fn propagate_expression_class(&mut self, expression: &mut Expression) -> Result<Option<BaseStatistics>> {
         match &expression.kind {
             ExpressionKind::Aggregate(_) => self.propagate_aggregate_expression(expression),
             ExpressionKind::Between(_) => self.propagate_between(expression),
@@ -72,16 +87,33 @@ impl StatisticsPropagator<'_> {
     }
 
     /// Whether `left <comparison> right` is decided by the statistics (DuckDB's
-    /// `PropagateComparison`; numeric types only).
+    /// `PropagateComparison`).
     pub(super) fn propagate_comparison(
         left: &BaseStatistics,
         right: &BaseStatistics,
         comparison: ExpressionType,
     ) -> FilterPropagateResult {
-        use FilterPropagateResult as R;
+        let has_null = left.can_have_null() || right.can_have_null();
+        if left.logical_type().physical_type() == PhysicalType::Varchar {
+            let (Some(left_strings), Some(right_strings)) = (left.string(), right.string()) else {
+                return FilterPropagateResult::NoPruningPossible;
+            };
+            if left.logical_type() != right.logical_type() {
+                return FilterPropagateResult::NoPruningPossible;
+            }
+            let (lmax, rmax) = (left_strings.upper_bound(), right_strings.upper_bound());
+            return compare_ranges(
+                (left_strings.min(), lmax.as_deref()),
+                (right_strings.min(), rmax.as_deref()),
+                comparison,
+                has_null,
+                |left, right| Some(left.cmp(right)),
+            );
+        }
         if !matches!(
             left.logical_type().physical_type(),
             PhysicalType::Bool
+                | PhysicalType::Interval
                 | PhysicalType::UInt8
                 | PhysicalType::UInt16
                 | PhysicalType::UInt32
@@ -94,81 +126,19 @@ impl StatisticsPropagator<'_> {
                 | PhysicalType::Int128
                 | PhysicalType::Float
                 | PhysicalType::Double
-        ) {
-            return R::NoPruningPossible;
+        ) || !has_min_max(left)
+            || !has_min_max(right)
+        {
+            return FilterPropagateResult::NoPruningPossible;
         }
-        if !has_min_max(left) || !has_min_max(right) {
-            return R::NoPruningPossible;
-        }
-        let (Some(lmin), Some(lmax), Some(rmin), Some(rmax)) = (
-            numeric_min(left),
-            numeric_max(left),
-            numeric_min(right),
-            numeric_max(right),
-        ) else {
-            return R::NoPruningPossible;
-        };
-        if lmin.compare(rmin).is_none() {
-            // Different physical types: nothing can be said.
-            return R::NoPruningPossible;
-        }
-        let has_null = left.can_have_null() || right.can_have_null();
-        let always_true = if has_null {
-            R::FilterTrueOrNull
-        } else {
-            R::FilterAlwaysTrue
-        };
-        let always_false = if has_null {
-            R::FilterFalseOrNull
-        } else {
-            R::FilterAlwaysFalse
-        };
-        match comparison {
-            ExpressionType::CompareEqual => {
-                if greater(lmin, rmax) || greater(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareGreaterthan => {
-                if greater(lmin, rmax) {
-                    always_true
-                } else if greater_equal(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareGreaterthanorequalto => {
-                if greater_equal(lmin, rmax) {
-                    always_true
-                } else if greater(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareLessthan => {
-                if greater(rmin, lmax) {
-                    always_true
-                } else if greater_equal(lmin, rmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareLessthanorequalto => {
-                if greater_equal(rmin, lmax) {
-                    always_true
-                } else if greater(lmin, rmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            _ => R::NoPruningPossible,
-        }
+        // Bounds of different physical types do not compare: nothing can be said.
+        compare_ranges(
+            (numeric_min(left), numeric_max(left)),
+            (numeric_min(right), numeric_max(right)),
+            comparison,
+            has_null,
+            NumericValue::compare,
+        )
     }
 
     /// DuckDB's `PropagateExpression(BoundComparisonExpression)`.
@@ -182,6 +152,20 @@ impl StatisticsPropagator<'_> {
         };
         let left_stats = self.propagate_expression(&mut comparison.left)?;
         let right_stats = self.propagate_expression(&mut comparison.right)?;
+        // If pruning a CASE arm leaves a literal NULL, the comparison
+        // is a typed BOOLEAN NULL even when the other side lacks bounds.
+        if !is_compare_distinct(comparison_type)
+            && (comparison.left.as_constant().is_some_and(Value::is_null)
+                || comparison.right.as_constant().is_some_and(Value::is_null))
+            && !expression.is_volatile()
+            && !crate::expression_util::can_throw(expression)
+            && !expression.contains_barrier()
+        {
+            let null = Value::null(roastedduck_types::LogicalType::BOOLEAN);
+            let stats = BaseStatistics::from_constant(&null);
+            *expression = Expression::constant(null);
+            return Ok(Some(stats));
+        }
         let (Some(left_stats), Some(right_stats)) = (left_stats, right_stats) else {
             return Ok(None);
         };
@@ -226,13 +210,19 @@ impl StatisticsPropagator<'_> {
                 index += 1;
                 continue;
             }
-            let constant = evaluate_scalar(self.optimizer.context(), child)?;
+            // `TryEvaluateScalar`: a child that fails to evaluate (e.g. a constant division
+            // by zero) is left to execution, which may never evaluate it.
+            let Some(constant) = try_evaluate_scalar(self.optimizer.context(), child) else {
+                index += 1;
+                continue;
+            };
             let Some(value) = boolean_value(&constant)? else {
                 index += 1;
                 continue;
             };
             // TRUE in AND / FALSE in OR is pruned; otherwise it decides the result.
             if value == is_and {
+                self.removed_expressions = true;
                 conjunction.children.remove(index);
                 continue;
             }
@@ -241,6 +231,9 @@ impl StatisticsPropagator<'_> {
         }
         if let Some(value) = replacement {
             return Ok(Some(Self::replace_with_boolean(expression, value)));
+        }
+        if is_and {
+            self.simplify_constant_or_null(&mut conjunction.children);
         }
         match conjunction.children.len() {
             0 => Ok(Some(Self::replace_with_boolean(expression, is_and))),
@@ -290,12 +283,16 @@ impl StatisticsPropagator<'_> {
             }
         };
         if lower_prune == R::FilterFalseOrNull || upper_prune == R::FilterFalseOrNull {
-            if let Some(between) = take(expression) {
-                self.replace_with_constant_or_null(
-                    expression,
-                    vec![between.input, between.lower, between.upper],
-                    false,
-                )?;
+            // FALSE AND NULL is false. Only fold if the other bound
+            // cannot disprove the comparison, and only propagate NULLs
+            // from the comparison known to be false or NULL.
+            let lower_false = lower_prune == R::FilterFalseOrNull;
+            let other = if lower_false { upper_prune } else { lower_prune };
+            if matches!(other, R::FilterAlwaysTrue | R::FilterTrueOrNull)
+                && let Some(between) = take(expression)
+            {
+                let bound = if lower_false { between.lower } else { between.upper };
+                self.replace_with_constant_or_null(expression, vec![between.input, bound], false)?;
             }
         } else if lower_prune == R::FilterTrueOrNull && upper_prune == R::FilterTrueOrNull {
             if let Some(between) = take(expression) {
@@ -324,14 +321,29 @@ impl StatisticsPropagator<'_> {
             return Ok(None);
         };
         let mut result = self.propagate_expression(&mut case.else_expr)?;
-        for check in &mut case.case_checks {
+        let mut i = 0;
+        while i < case.case_checks.len() {
+            let check = &mut case.case_checks[i];
             self.propagate_expression(&mut check.when_expr)?;
+            if check
+                .when_expr
+                .as_constant()
+                .is_some_and(|v| v.is_null() || v.as_bool() == Some(false))
+            {
+                case.case_checks.remove(i);
+                self.removed_expressions = true;
+                continue;
+            }
             let then_stats = self.propagate_expression(&mut check.then_expr)?;
             match (then_stats, &mut result) {
                 (None, _) => result = None,
                 (Some(then_stats), Some(result)) => result.merge(&then_stats),
                 (Some(_), None) => {}
             }
+            i += 1;
+        }
+        if case.case_checks.is_empty() {
+            *expression = std::mem::replace(&mut case.else_expr, Expression::constant(Value::boolean(false)));
         }
         Ok(result)
     }
@@ -345,10 +357,15 @@ impl StatisticsPropagator<'_> {
         let Some(child_stats) = self.propagate_expression(&mut cast.child)? else {
             return Ok(None);
         };
-        let mut result = try_propagate_cast(&child_stats, &cast.child.return_type, &target);
-        if cast.try_cast
-            && let Some(result) = &mut result
+        let source = cast.child.return_type.clone();
+        let try_cast = cast.try_cast;
+        if let Some(stats) =
+            function::propagate_constant_inputs(self, expression, std::slice::from_ref(&child_stats))
         {
+            return Ok(Some(stats));
+        }
+        let mut result = try_propagate_cast(&child_stats, &source, &target);
+        if try_cast && let Some(result) = &mut result {
             result.set_has_null();
         }
         Ok(result)
@@ -392,6 +409,26 @@ impl StatisticsPropagator<'_> {
         let ExpressionKind::Operator(operator) = &mut expression.kind else {
             return Ok(None);
         };
+        // Membership in an all-NULL constant list is SQL NULL for every
+        // input, including a NULL key. Preserve observable left operands.
+        if matches!(
+            expression_type,
+            ExpressionType::CompareIn | ExpressionType::CompareNotIn
+        ) && let [key, candidates @ ..] = operator.children.as_slice()
+            && matches!(
+                key.kind,
+                ExpressionKind::ColumnRef(_) | ExpressionKind::Reference(_)
+            )
+            && !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|candidate| candidate.as_constant().is_some_and(Value::is_null))
+        {
+            let null = Value::null(roastedduck_types::LogicalType::BOOLEAN);
+            *expression = Expression::constant(null.clone());
+            self.removed_expressions = true;
+            return Ok(Some(BaseStatistics::from_constant(&null)));
+        }
         let mut child_stats = Vec::with_capacity(operator.children.len());
         let mut all_have_stats = true;
         for child in &mut operator.children {
@@ -410,12 +447,14 @@ impl StatisticsPropagator<'_> {
                     if !child_stats[index].can_have_no_null() {
                         // Always NULL: drop it unless it is the last one.
                         if operator.children.len() > 1 {
+                            self.removed_expressions = true;
                             operator.children.remove(index);
                             child_stats.remove(index);
                             continue;
                         }
                     } else if !child_stats[index].can_have_null() {
                         // Never NULL: the later children do not matter.
+                        self.removed_expressions |= operator.children.len() > index + 1;
                         operator.children.truncate(index + 1);
                         child_stats.truncate(index + 1);
                         break;
@@ -438,6 +477,21 @@ impl StatisticsPropagator<'_> {
                 Ok(Some(result))
             }
             ExpressionType::OperatorIsNull | ExpressionType::OperatorIsNotNull => {
+                // Folding removes the child entirely. A variable-size
+                // VARIANT conversion can exceed the row-size limit even
+                // under TRY_CAST, and volatile children must still run.
+                if let Some(child) = operator.children.first()
+                    && (child.is_volatile()
+                        || child.any(&|expr| {
+                            matches!(&expr.kind, ExpressionKind::Cast(cast)
+                            if expr.return_type.id() == LogicalTypeId::Variant
+                                && cast.child.return_type.id() != LogicalTypeId::Variant
+                                && matches!(cast.child.return_type.physical_type(), PhysicalType::Varchar
+                                    | PhysicalType::List | PhysicalType::Struct | PhysicalType::Array))
+                        }))
+                {
+                    return Ok(None);
+                }
                 let is_null = expression_type == ExpressionType::OperatorIsNull;
                 let Some(child) = child_stats.first() else {
                     return Ok(None);
@@ -455,175 +509,38 @@ impl StatisticsPropagator<'_> {
     }
 }
 
-/// DuckDB's `StatisticsPropagateVariant`: a cast of a fully shredded VARIANT to a
-/// primitive type has the statistics of the typed values, cast if they are of another type.
-fn propagate_variant_cast(
-    stats: &BaseStatistics,
-    target: &roastedduck_types::LogicalType,
-) -> Option<BaseStatistics> {
-    use roastedduck_storage::statistics::{is_fully_shredded, structured_type, typed_stats};
-    if target.is_nested() || target.id() == LogicalTypeId::Variant {
-        return None;
-    }
-    let shredded = stats.variant()?.shredded_stats()?;
-    if !is_fully_shredded(shredded) {
-        // Partially shredded: no statistics.
-        return None;
-    }
-    let structured = structured_type(shredded.logical_type());
-    let typed = typed_stats(shredded);
-    if structured == *target {
-        return Some(typed.clone());
-    }
-    try_propagate_cast(typed, &structured, target)
-}
-
-/// The statistics of the field a pushed-down extract reads out of a column with `stats`
-/// (DuckDB's `BaseStatistics::PushdownExtract`, with `StructStats::PushdownExtract` and
-/// `VariantStats::PushdownExtract`): `index` is the extract's path below the column.
-pub(crate) fn pushdown_extract_statistics(
-    stats: &BaseStatistics,
-    index: &roastedduck_types::ColumnIndex,
-) -> Option<BaseStatistics> {
-    use roastedduck_storage::statistics::{StatisticsType, find_child_stats, is_fully_shredded, typed_stats};
-    use roastedduck_types::variant::VariantPathComponent;
-    match stats.stats_type() {
-        StatisticsType::Struct => {
-            let child_index = usize::try_from(index.index).ok()?;
-            let child_stats = stats.struct_children()?.get(child_index)?;
-            let child_type = stats
-                .logical_type()
-                .struct_children()?
-                .get(child_index)?
-                .1
-                .clone();
-            match index.child_indexes.first() {
-                None if index.ty != child_type => try_propagate_cast(child_stats, &child_type, &index.ty),
-                None => Some(child_stats.clone()),
-                Some(child) => pushdown_extract_statistics(child_stats, child),
-            }
-        }
-        StatisticsType::Variant => {
-            let variant = stats.variant()?;
-            if !variant.is_shredded() {
-                // Not shredded at all: no statistics.
-                return None;
-            }
-            let mut result = variant.shredded_stats()?;
-            if !is_fully_shredded(result) {
-                return None;
-            }
-            // Like DuckDB's, the path does not advance: a path of several fields looks the
-            // first one up repeatedly.
-            let current = index;
-            loop {
-                let component = VariantPathComponent::Key(current.field_name().into());
-                result = find_child_stats(result, &component)?;
-                if !is_fully_shredded(result) {
-                    return None;
-                }
-                if current.child_indexes.is_empty() {
-                    break;
-                }
-            }
-            let shredded_child_stats = result;
-            let typed_value_stats = typed_stats(shredded_child_stats);
-            let last_index = current;
-            if !last_index.has_type() || last_index.ty.id() == LogicalTypeId::Variant {
-                // No cast pushed down: the VARIANT statistics of the field.
-                return Some(stats.wrap_extracted_field_as_variant(shredded_child_stats));
-            }
-            if !is_fully_shredded(shredded_child_stats) {
-                return None;
-            }
-            let child_type = typed_value_stats.logical_type();
-            if *child_type != last_index.ty {
-                return try_propagate_cast(typed_value_stats, child_type, &last_index.ty);
-            }
-            Some(typed_value_stats.clone())
-        }
-        _ => None,
-    }
-}
-
-/// Whether statistics survive a cast (DuckDB's `StatisticsPropagator::CanPropagateCast`):
-/// only between numeric types, and not between differently scaled timestamps.
-pub(super) fn can_propagate_cast(
-    source: &roastedduck_types::LogicalType,
-    target: &roastedduck_types::LogicalType,
-) -> bool {
-    use LogicalTypeId as T;
-    if source == target {
-        return true;
-    }
-    let numeric = |ty: &roastedduck_types::LogicalType| {
-        matches!(
-            ty.physical_type(),
-            PhysicalType::Int8
-                | PhysicalType::Int16
-                | PhysicalType::Int32
-                | PhysicalType::Int64
-                | PhysicalType::Int128
-                | PhysicalType::Float
-                | PhysicalType::Double
-        )
+/// What the ranges (minimum and maximum, if known) of two operands say about
+/// `left <comparison> right` (DuckDB's `PropagateValueComparison`).
+fn compare_ranges<T: Copy>(
+    (lmin, lmax): (Option<T>, Option<T>),
+    (rmin, rmax): (Option<T>, Option<T>),
+    comparison: ExpressionType,
+    has_null: bool,
+    compare: impl Fn(T, T) -> Option<Ordering>,
+) -> FilterPropagateResult {
+    use FilterPropagateResult as R;
+    let order = |left: Option<T>, right: Option<T>| compare(left?, right?);
+    let greater = |left, right| order(left, right) == Some(Ordering::Greater);
+    let greater_equal = |left, right| matches!(order(left, right), Some(Ordering::Greater | Ordering::Equal));
+    let equal = |left, right| order(left, right) == Some(Ordering::Equal);
+    let disjoint = || greater(lmin, rmax) || greater(rmin, lmax);
+    let (always_true, always_false) = match comparison {
+        ExpressionType::CompareEqual => (false, disjoint()),
+        ExpressionType::CompareNotequal => (
+            disjoint(),
+            equal(lmin, lmax) && equal(rmin, rmax) && equal(lmin, rmin),
+        ),
+        ExpressionType::CompareGreaterthan => (greater(lmin, rmax), greater_equal(rmin, lmax)),
+        ExpressionType::CompareGreaterthanorequalto => (greater_equal(lmin, rmax), greater(rmin, lmax)),
+        ExpressionType::CompareLessthan => (greater(rmin, lmax), greater_equal(lmin, rmax)),
+        ExpressionType::CompareLessthanorequalto => (greater_equal(rmin, lmax), greater(lmin, rmax)),
+        _ => (false, false),
     };
-    if !numeric(source) || !numeric(target) {
-        return false;
+    match (always_true, always_false, has_null) {
+        (true, _, false) => R::FilterAlwaysTrue,
+        (true, _, true) => R::FilterTrueOrNull,
+        (_, true, false) => R::FilterAlwaysFalse,
+        (_, true, true) => R::FilterFalseOrNull,
+        _ => R::NoPruningPossible,
     }
-    let source_id = source.id();
-    match target.id() {
-        T::Time => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampSec | T::TimestampMs | T::TimestampNs | T::TimestampTz
-        ),
-        T::Timestamp => !matches!(
-            source_id,
-            T::TimestampNs | T::TimestampMs | T::TimestampSec | T::TimestampTz
-        ),
-        T::TimestampTz => !matches!(
-            source_id,
-            T::TimestampNs | T::TimestampMs | T::TimestampSec | T::Timestamp
-        ),
-        T::TimestampNs => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampMs | T::TimestampSec
-        ),
-        T::TimestampMs => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampNs | T::TimestampSec
-        ),
-        T::TimestampSec => !matches!(
-            source_id,
-            T::Timestamp | T::TimestampTz | T::TimestampNs | T::TimestampMs
-        ),
-        _ => true,
-    }
-}
-
-/// The statistics of a cast of values with `stats` (DuckDB's `TryPropagateCast`): of a
-/// shredded VARIANT, or of numeric to numeric casts.
-pub(super) fn try_propagate_cast(
-    stats: &BaseStatistics,
-    source: &roastedduck_types::LogicalType,
-    target: &roastedduck_types::LogicalType,
-) -> Option<BaseStatistics> {
-    use roastedduck_function::cast::ValueCast;
-    if source.id() == LogicalTypeId::Variant {
-        return propagate_variant_cast(stats, target);
-    }
-    if !can_propagate_cast(source, target) {
-        return None;
-    }
-    if stats.stats_type() != StatisticsType::Numeric || !has_min_max(stats) {
-        return None;
-    }
-    let min = stats.numeric_min()?.try_cast(target).ok()?;
-    let max = stats.numeric_max()?.try_cast(target).ok()?;
-    let mut result = BaseStatistics::create_empty(target.clone());
-    result.set_validity(stats.can_have_null(), stats.can_have_no_null());
-    result.set_distinct_count(stats.distinct_count());
-    set_min(&mut result, numeric_value(&min));
-    set_max(&mut result, numeric_value(&max));
-    Some(result)
 }

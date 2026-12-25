@@ -63,9 +63,7 @@ fn empty_aggregate(aggregate: &roastedduck_planner::expression::BoundAggregateEx
     // SAFETY: the buffer is sized and aligned for the state.
     let state = unsafe { StatePtr::new(memory) };
     let mut result = Vector::flat(aggregate.function.return_type.clone(), 1);
-    let input = AggregateInput {
-        bind_data: aggregate.bind_info.as_deref().map(|data| data as _),
-    };
+    let input = AggregateInput::with_bind_data(aggregate.bind_info.as_deref().map(|data| data as _));
     // SAFETY: the state is initialised before use and destroyed exactly once.
     let finalized = unsafe {
         ops.initialize(state);

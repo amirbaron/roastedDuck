@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 roastedduck-common.workspace = true
+roastedduck-buffer = { path = "../buffer" }
 roastedduck-types.workspace = true
 roastedduck-ast.workspace = true
 roastedduck-parser.workspace = true
@@ -21,8 +22,6 @@ zmij = "1.0.23"
 memchr = "2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 roastedduck-zstd = { path = "../zstd" }
-
-[dev-dependencies]
 roastedduck-catalog = { path = "../catalog" }
 
 [lints]

@@ -1,0 +1,64 @@
+# name: conformance/regressions/parquet_variant_corrupt.test
+# description: Damaged binary VARIANT values give the errors of DuckDB's reader.
+# group: [regressions]
+
+require parquet
+
+query T
+SELECT variant_bytes_to_variant(b)::VARCHAR FROM (VALUES
+  (1, '\x01\x00\x00\x0C\x07'::BLOB),
+  (2, '\x01\x00\x00\x03\x00'::BLOB),
+  (3, '\x01\x01\x00\x01a\x02\x01\x00\x00\x01\x00'::BLOB)) t(i, b) ORDER BY i;
+----
+7
+[]
+{'a': NULL}
+
+# No value after the metadata.
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (1) would exceed buffer capacity
+
+# INT32, STRING and DECIMAL4 that are cut off.
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x14\x01'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (4) would exceed buffer capacity
+
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x40\x46\x00\x00\x00a'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (70) would exceed buffer capacity
+
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x20\x02\x01'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (4) would exceed buffer capacity
+
+# A field with an unknown key, and one behind the end.
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x02\x01\x00\x00\x01\x00'::BLOB);
+----
+IO Error: Corrupted VARIANT 'value' buffer
+
+statement error
+SELECT variant_bytes_to_variant('\x01\x01\x00\x01a\x02\x01\x00\x09\x01\x00'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (1) would exceed buffer capacity
+
+# An ARRAY that claims 4 billion elements.
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x13\xFF\xFF\xFF\xFF'::BLOB);
+----
+IO Error: Data corruption detected, read of length_in_bytes (1) would exceed buffer capacity
+
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x05\xFF'::BLOB);
+----
+IO Error: Can't decode Variant short-string, string isn't valid UTF8
+
+statement error
+SELECT variant_bytes_to_variant('\x01\x00\x00\x40\x01\x00\x00\x00\xFF'::BLOB);
+----
+IO Error: Can't decode Variant string, it isn't valid UTF8

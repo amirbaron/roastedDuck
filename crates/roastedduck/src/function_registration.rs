@@ -59,10 +59,12 @@ fn extension_type(name: &str) -> Result<LogicalType> {
         "DATE" => LogicalType::DATE,
         "DOUBLE" => LogicalType::DOUBLE,
         "INTERVAL" => LogicalType::INTERVAL,
-        "STRUCT()" => LogicalType::struct_type(Vec::new()),
+        "STRUCT" => LogicalType::struct_type(Vec::new()),
         "TIME" => LogicalType::TIME,
         "TIMESTAMP" => LogicalType::TIMESTAMP,
+        "TIMESTAMP_NS" => LogicalType::TIMESTAMP_NS,
         "TIMESTAMPTZ" => LogicalType::TIMESTAMP_TZ,
+        "TIMESTAMPTZ_NS" => LogicalType::TIMESTAMP_TZ_NS,
         "TIMETZ" => LogicalType::TIME_TZ,
         "TIME_NS" => LogicalType::TIME_NS,
         "VARCHAR" => LogicalType::VARCHAR,
@@ -127,23 +129,102 @@ pub(crate) struct CoreFunctions(Vec<Function>);
 
 impl CoreFunctions {
     pub(crate) fn register(self, catalog: &Catalog) -> Result<()> {
-        for function in self.0 {
-            function.register(catalog, true)?;
-        }
-        Ok(())
+        catalog.register_extension("core_functions", || {
+            for function in self.0 {
+                function.register(catalog, true)?;
+            }
+            Ok(())
+        })
     }
+}
+
+/// Bind `cast_to_type` as a cast of its first child. The second child
+/// supplies only a type and must never be evaluated.
+fn bind_cast_to_type(
+    context: &roastedduck_planner::ClientContext,
+    bound: roastedduck_planner::Expression,
+) -> Result<roastedduck_planner::Expression> {
+    let roastedduck_planner::ExpressionKind::Function(function) = bound.kind else {
+        return Err(Error::internal("expected cast_to_type function"));
+    };
+    let mut children = function.children.into_iter();
+    let source = children
+        .next()
+        .ok_or_else(|| Error::internal("missing cast_to_type source"))?;
+    let target = children
+        .next()
+        .ok_or_else(|| Error::internal("missing cast_to_type target"))?
+        .return_type;
+    let mut result = roastedduck_planner::function_binder::add_cast_to_type(context, source, &target, false)?;
+    // The physical types can be identical even when collations differ.
+    result.set_return_type(target);
+    Ok(result)
+}
+
+/// Whether a map key of type `ty` compares with a collation.
+fn has_collation(ty: &LogicalType) -> bool {
+    match ty.id() {
+        LogicalTypeId::Varchar => {
+            ty.alias().is_none() && roastedduck_planner::expression_binder::collation(ty).is_some()
+        }
+        LogicalTypeId::List | LogicalTypeId::Array => ty.child_type().is_some_and(has_collation),
+        _ => false,
+    }
+}
+
+/// `map_contains` with a collated key searches the keys with `list_contains`, which compares
+/// with the collation (DuckDB's `BindMapContainsExpression`).
+fn bind_map_contains(
+    context: &roastedduck_planner::ClientContext,
+    mut bound: roastedduck_planner::Expression,
+) -> Result<roastedduck_planner::Expression> {
+    use roastedduck_planner::collation_binding::call;
+    let roastedduck_planner::ExpressionKind::Function(function) = &mut bound.kind else {
+        return Err(Error::internal("expected a map_contains function"));
+    };
+    let [map, key] = function.children.as_slice() else {
+        return Err(Error::internal("map_contains takes a map and a key"));
+    };
+    let collated = has_collation(&key.return_type)
+        || map.return_type.map_key_value().is_some_and(|(key, _)| has_collation(key));
+    if !collated {
+        return Ok(bound);
+    }
+    let mut children = std::mem::take(&mut function.children);
+    let key = children.pop();
+    let keys = call(context, "map_keys", children)?;
+    call(context, "list_contains", std::iter::once(keys).chain(key).collect())
 }
 
 impl StartupFunctions {
     pub(crate) fn new() -> Result<Self> {
         let mut scalars = BTreeMap::new();
-        for set in roastedduck_functions::builtin_scalar_functions()
+        for mut set in roastedduck_functions::builtin_scalar_functions()
             .into_iter()
             .chain(crate::sequence::sequence_functions())
-            .chain([crate::switch::switch_functions()])
+            .chain([crate::switch::switch_functions(), crate::index_key::functions()])
+            // A core function in 2.0.1; it renders values as JSON, which roastedDuck's JSON crate does.
+            .chain([roastedduck_json::variant_extract_string_functions()])
             .chain(crate::system_functions::context_scalar_functions())
         {
             let name = set.name.clone();
+            if name == "cast_to_type" {
+                for function in &mut set.functions {
+                    function.collation_handling = roastedduck_function::CollationHandling::IgnoreCollations;
+                    function.rewrite_expression = Some(
+                        roastedduck_planner::function_binder::RewriteExpression::erased(bind_cast_to_type),
+                    );
+                }
+            }
+            if name == "map_contains" || name == "contains" {
+                for function in &mut set.functions {
+                    if function.arguments[0].id() == LogicalTypeId::Map {
+                        function.rewrite_expression = Some(
+                            roastedduck_planner::function_binder::RewriteExpression::erased(bind_map_contains),
+                        );
+                    }
+                }
+            }
             if scalars.insert(name.clone(), set).is_some() {
                 return Err(Error::internal(roastedduck_common::byte_format!(
                     "Duplicate startup scalar function: {name}"
@@ -213,14 +294,16 @@ fn take_functions(
     scalars: &mut BTreeMap<ByteString, ScalarFunctionSet>,
     aggregates: &mut BTreeMap<ByteString, AggregateFunctionSet>,
 ) -> Result<Vec<Function>> {
-    definitions
-        .iter()
-        .map(|(kind, name)| {
-            match kind {
-                FunctionKind::Scalar => scalars.remove(name.as_bytes()).map(Function::Scalar),
-                FunctionKind::Aggregate => aggregates.remove(name.as_bytes()).map(Function::Aggregate),
-            }
-            .ok_or_else(|| Error::internal(format!("Missing startup function definition: {name}")))
-        })
-        .collect()
+    let mut result = Vec::with_capacity(definitions.len());
+    for &(kind, name) in definitions {
+        let function = match kind {
+            FunctionKind::Scalar => scalars.remove(name.as_bytes()).map(Function::Scalar),
+            FunctionKind::Aggregate => aggregates.remove(name.as_bytes()).map(Function::Aggregate),
+        };
+        match function {
+            Some(function) => result.push(function),
+            None => return Err(Error::internal(format!("Missing startup function definition: {name}"))),
+        }
+    }
+    Ok(result)
 }

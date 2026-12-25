@@ -8,6 +8,10 @@ use crate::{LogicalType, LogicalTypeId};
 /// emit directly (`PushdownExtract`).
 pub use crate::generated::enums::ColumnIndexType;
 
+/// The first index of virtual columns, such as `rowid`, `filename` and `merge_action` (DuckDB's
+/// `VIRTUAL_COLUMN_START`).
+pub const VIRTUAL_COLUMN_START: u64 = 1 << 63;
+
 /// A column, or a field path into a STRUCT (by field index) or VARIANT (by field name)
 /// column (DuckDB's `ColumnIndex`). The stored metadata owns native field-name bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +116,28 @@ impl ColumnIndex {
         &self.ty
     }
 
+    /// The name of what a scan of this index of the column `column_name` produces
+    /// (`GetName`): the path of a pushdown extract (`i.a.b`), else the column's name.
+    pub fn name(&self, column_name: roastedduck_common::ByteString) -> roastedduck_common::ByteString {
+        let mut name = column_name;
+        let mut current = self;
+        while current.is_pushdown_extract()
+            && let Some(child) = current.child_indexes.first()
+        {
+            name.push(b'.');
+            if child.has_primary_index() {
+                let fields = current.ty.struct_children().unwrap_or_default();
+                if let Some((field, _)) = fields.get(child.index as usize) {
+                    name.push_bytes(field);
+                }
+            } else {
+                name.push_bytes(child.field_name());
+            }
+            current = child;
+        }
+        name
+    }
+
     /// Makes this index a pushdown extract of its single child path out of a column of
     /// `type_information`; the leaf gets `cast_type`, or its field type
     /// (`SetPushdownExtractType`).
@@ -144,12 +170,16 @@ impl ColumnIndex {
     }
 
     /// Whether this path, which has 0 or 1 children at every level, continues `path`
-    /// (`IsChildPathOf`): `path` is a strict prefix of it.
+    /// (`IsChildPathOf`): `path` is a strict prefix of it, with the same types.
     pub fn is_child_path_of(&self, path: &Self) -> bool {
         let mut a = self;
         let mut b = path;
         loop {
             if !a.same_element_as(b) {
+                return false;
+            }
+            if a.ty != b.ty {
+                // A cast parent cannot replace a path through the uncast value.
                 return false;
             }
             match (a.child_indexes.first(), b.child_indexes.first()) {

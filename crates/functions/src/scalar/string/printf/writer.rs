@@ -2,8 +2,8 @@
 //! `arg_formatter_base` and `float_writer` in `third_party/fmt/include/fmt/format.h`),
 //! shared by `printf` and `format`.
 //!
-//! Widths and precisions count bytes, as `{fmt}` does for `char` strings. The locale is
-//! DuckDB's fixed one: groups of three digits and `.` as the decimal point.
+//! Widths and precisions of strings count code points. The locale is DuckDB's fixed one:
+//! groups of three digits and `.` as the decimal point.
 
 use roastedduck_common::{Error, Result};
 
@@ -81,7 +81,7 @@ fn invalid_type(ty: u8, kind: &str) -> Error {
     ))
 }
 
-/// `basic_writer::write_padded`: `body` of `size` bytes, padded to the width.
+/// `basic_writer::write_padded`: `body` of `size` characters, padded to the width.
 pub(crate) fn write_padded(out: &mut Vec<u8>, specs: &Specs, size: usize, body: impl FnOnce(&mut Vec<u8>)) {
     let width = specs.width;
     if width <= size {
@@ -110,11 +110,30 @@ pub(crate) fn write_padded(out: &mut Vec<u8>, specs: &Specs, size: usize, body: 
 
 /// Writes `bytes` with the string specifiers (`basic_writer::write(basic_string_view, specs)`).
 pub(crate) fn write_str(out: &mut Vec<u8>, value: &[u8], specs: &Specs) {
-    let size = match usize::try_from(specs.precision) {
-        Ok(precision) if precision < value.len() => precision,
-        _ => value.len(),
+    let value = match usize::try_from(specs.precision) {
+        Ok(precision) if precision < value.len() => &value[..code_point_index(value, precision)],
+        _ => value,
     };
-    write_padded(out, specs, size, |out| out.extend_from_slice(&value[..size]));
+    // Counting is only needed if there may be padding.
+    let size = if specs.width == 0 {
+        value.len()
+    } else {
+        value.iter().filter(|&&byte| starts_code_point(byte)).count()
+    };
+    write_padded(out, specs, size, |out| out.extend_from_slice(value));
+}
+
+/// Where the code point after the first `count` ones starts (`code_point_index`).
+fn code_point_index(value: &[u8], count: usize) -> usize {
+    let starts = value
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| starts_code_point(**byte));
+    starts.map(|(index, _)| index).nth(count).unwrap_or(value.len())
+}
+
+fn starts_code_point(byte: u8) -> bool {
+    byte & 0xc0 != 0x80
 }
 
 /// A string argument (`arg_formatter_base::operator()(string_view)`).
@@ -308,20 +327,30 @@ fn parse_float_type_spec(specs: &Specs) -> Result<(FloatSpecs, bool)> {
     Ok((result, locale))
 }
 
+/// The largest precision of a floating point format (DuckDB's limit in `{fmt}`).
+const MAX_PRECISION: i32 = 1_000_000;
+
+/// The most digits Rust's formatting is asked for. Its precision is at most `u16::MAX`, and
+/// a double's exact decimal expansion has at most 1,074 digits after the point and 767
+/// significant digits: the digits of a larger precision are zeros.
+const EXACT_DIGITS: usize = 1100;
+
 /// `snprintf_float` for the decimal formats: the digits and exponent of `%.*f` or
 /// `%.*e`, which round exactly (ties to even) like Rust's formatting.
 fn snprintf_digits(value: f64, precision: i32, fixed: bool) -> (Vec<u8>, i32) {
     if fixed {
-        let text = format!("{value:.*}", usize::try_from(precision).unwrap_or(6));
+        let precision = usize::try_from(precision).unwrap_or(6);
+        let text = format!("{value:.*}", precision.min(EXACT_DIGITS));
         if precision == 0 {
             return (text.into_bytes(), 0);
         }
-        let fraction = text.len() - text.find('.').map_or(text.len(), |dot| dot + 1);
-        let digits: Vec<u8> = text.bytes().filter(|&b| b != b'.').collect();
-        return (digits, -(fraction as i32));
+        let mut digits: Vec<u8> = text.bytes().filter(|&b| b != b'.').collect();
+        digits.resize(digits.len() + precision.saturating_sub(EXACT_DIGITS), b'0');
+        return (digits, -(precision as i32));
     }
-    // `%e` with one digit fewer than the precision; a negative precision means `%e`.
-    let decimals = usize::try_from(precision - 1).unwrap_or(6);
+    // `%e` with one digit fewer than the precision; a negative precision means `%e`. The
+    // trailing zeros are dropped below.
+    let decimals = usize::try_from(precision - 1).unwrap_or(6).min(EXACT_DIGITS);
     let text = format!("{value:.decimals$e}");
     let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
@@ -577,6 +606,13 @@ pub(crate) fn format_double(out: &mut Vec<u8>, mut value: f64, specs: Option<&Sp
     } else {
         6
     };
+    // DuckDB's `{fmt}` limits the precision: formatting cannot be interrupted, and the
+    // result grows with the precision.
+    if precision > MAX_PRECISION {
+        return Err(format_error(format!(
+            "Precision of {precision} is too large, the maximum is {MAX_PRECISION}"
+        )));
+    }
     if fspecs.format == FloatFormat::Exp {
         precision += 1;
     }
@@ -621,6 +657,34 @@ mod tests {
         assert_eq!(double(1e20, None), "1e+20");
         assert_eq!(double(1.5e-5, None), "1.5e-05");
         assert_eq!(double(123_456.789, None), "123456.789");
+    }
+
+    /// `format_large_precision.test`: up to 1,000,000 digits, then DuckDB's error.
+    #[test]
+    fn large_precisions() {
+        let fixed = |precision| Specs {
+            precision,
+            ty: b'f',
+            ..Specs::default()
+        };
+        let text = double(1.5, Some(fixed(1_000_000)));
+        assert_eq!(text.len(), 1_000_002);
+        assert!(text.starts_with("1.5000") && text.bytes().skip(2).all(|b| b == b'0' || b == b'5'));
+        assert_eq!(double(0.1, Some(fixed(70_000))).len(), 70_002);
+        assert_eq!(&double(0.1, Some(fixed(1_100)))[..22], "0.10000000000000000555");
+        let exp = Specs {
+            precision: 100_000,
+            ty: b'e',
+            ..Specs::default()
+        };
+        assert_eq!(double(2.5, Some(exp)).len(), "2.".len() + 100_000 + "e+00".len());
+        let mut out = Vec::new();
+        let error = format_double(&mut out, 1.5, Some(&fixed(200_000_000))).unwrap_err();
+        assert_eq!(error.kind(), roastedduck_common::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.raw_message(),
+            "Precision of 200000000 is too large, the maximum is 1000000"
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # roastedduck architecture and conventions
 
 How the port is put together and the rules every change follows. The plan is in
-[`porting-plan.md`](porting-plan.md).
+[`porting-plan.md`](porting-plan.md), the move to DuckDB 2.0 in
+[`v2.0-port-plan.md`](v2.0-port-plan.md).
 
 ## Crates
 
@@ -21,22 +22,31 @@ Dependencies point downwards only.
 | `crates/function` | `roastedduck-function` | `function/*` definitions (ScalarFunction, cast functions, ...) |
 | `crates/functions` | `roastedduck-functions` | builtin function library (`function/scalar`, `core_functions`, ...) |
 | `crates/catalog` | `roastedduck-catalog` | `catalog/*`, catalog part of `transaction/*` |
+| `crates/storage` | `roastedduck-storage` | `storage/*`, the storage half of `transaction/*`, `execution/index` |
+| `crates/parser` | `roastedduck-parser` | `parser/*` (the PEG parser and its transformer) |
 | `crates/planner` | `roastedduck-planner` | `planner/*` (binder, bound expressions, logical operators) |
+| `crates/optimizer` | `roastedduck-optimizer` | `optimizer/*` |
 | `crates/execution` | `roastedduck-execution` | `execution/*` (physical operators, pipelines, executor) |
-| `crates/roastedduck` | `roastedduck` | `main/*` (DuckDB, Connection, ClientContext, results) |
+| `crates/arrow` | `roastedduck-arrow` | `common/arrow`, `function/table/arrow` |
+| `crates/csv` | `roastedduck-csv` | `execution/operator/csv_scanner`, `function/table/copy_csv.cpp` |
+| `crates/{json,parquet,icu,autocomplete,tpch,tpcds}` | `roastedduck-<name>` | `extension/<name>` |
+| `crates/httpfs`, `crates/aws` | `roastedduck-httpfs`, `roastedduck-aws` | the httpfs, azure and aws extensions |
+| `crates/postgres`, `crates/quack` | `roastedduck-postgres`, `roastedduck-quack` | the postgres_scanner and quack extensions |
+| `crates/hnsw`, `crates/snowball` | `roastedduck-hnsw`, `roastedduck-snowball` | the graph of the vss extension, the stemmers of the fts extension |
+| `crates/roastedduck` | `roastedduck` | `main/*` (DuckDB, Connection, ClientContext, results), and the SQL side of the avro, excel, fts and vss extensions |
 | `crates/capi` | `roastedduck-capi` (`libduckdb`) | `main/capi` |
 | `crates/shell` | `roastedduck-cli` (`roastedDuck` binary; internal `roastedduck_cli` library) | `tools/shell` |
 | `tools/slt` | conformance runner | `test/sqlite` |
 | `tools/bench` | benchmark harness | `benchmark/` |
 
-New subsystems (storage, optimizer, parquet, json, icu, ...) get their own crate when they
-land, following the same table.
+A new subsystem gets its own crate, following the same table.
 
 ## Porting rules
 
-- **Behaviour is defined by DuckDB 1.5.6.** Results, error text, file bytes and C API
-  behaviour must match. When unsure, run the reference CLI
-  (`.context/duckdb-download/duckdb-1.5.6/build/release/duckdb`) and compare.
+- **Behaviour is defined by DuckDB 2.0.1.** Results, error text, file bytes and C API
+  behaviour must match. When unsure, build the shell of the `v2.0.1` tag and compare.
+  Where DuckDB crashes or returns a wrong result, ours is right, and
+  [`divergences.md`](../conformance/divergences.md) says so.
 - **Port the algorithm, not the syntax.** Keep DuckDB's structure (same operators, same
   phases, same names where they help navigation) but write idiomatic Rust: enums for
   closed sets, traits for open sets, `Result` instead of exceptions, ownership instead of

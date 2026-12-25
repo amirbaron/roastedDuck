@@ -10,7 +10,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from build import digest, linux_dependencies, verify_native
+from go_verdicts import read_verdicts
 
 
 def main():
@@ -78,21 +80,7 @@ def main():
                                 timeout=1250)
     (out / "terminal.json").write_text(json.dumps({"exit_code": result.returncode}) + "\n")
     # Account for Go's explicit test markers without compiling/running a parser.
-    events = []
-    for line in (out / "run.stdout").read_text().splitlines():
-        line = line.lstrip("\x16 \t")
-        started = re.match(r"^=== RUN\s+(.+)$", line)
-        terminal = re.match(r"^--- (PASS|FAIL|SKIP): (\S+) \(", line)
-        if started:
-            events.append({"Action": "run", "Test": started[1]})
-        elif terminal:
-            events.append({"Action": terminal[1].lower(), "Test": terminal[2]})
-    with (out / "events.jsonl").open("x") as output:
-        for event in events:
-            output.write(json.dumps(event) + "\n")
-    verdicts = {event["Test"]: event["Action"] for event in events
-                if "Test" in event and event["Action"] in ["pass", "fail", "skip"]}
-    started = {event["Test"] for event in events if event["Action"] == "run"}
+    started, verdicts = read_verdicts((out / "run.stdout").read_text())
     counts = dict(Counter(verdicts.values()))
     if result.returncode == 0:
         assert not (started - verdicts.keys()), "unfinished test cases"

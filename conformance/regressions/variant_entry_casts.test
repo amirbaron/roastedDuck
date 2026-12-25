@@ -1,0 +1,63 @@
+# name: conformance/regressions/variant_entry_casts.test
+# description: Verify converted map keys and preserve independent VARIANT rows and objects.
+# group: [regressions]
+
+require parquet
+
+# Different inputs collide after the key cast, including opposite signs of zero.
+query II
+SELECT TRY_CAST([{'key':'01','value':'1'},{'key':'1','value':'2'}]::VARIANT AS MAP(INT,INT)),
+       TRY_CAST([{'key':-0.0::DOUBLE,'value':1},{'key':0::DOUBLE,'value':2}]::VARIANT AS MAP(DOUBLE,INT));
+----
+NULL	NULL
+
+query II
+SELECT count(m), sum(m[0]) FROM (
+    SELECT TRY_CAST(MAP{0:i%129}::VARIANT AS MAP(INTEGER,TINYINT)) m FROM range(6192)t(i)
+);
+----
+6144	390144
+
+query I
+SELECT TRY_CAST(x AS MAP(VARCHAR,INT)) FROM (VALUES
+ (1, [{'key':'a','value':1}]::VARIANT),
+ (2, 42::VARIANT),
+ (3, [{'key':'c','value':NULL}]::VARIANT),
+ (4, NULL::VARIANT)
+) t(i,x) ORDER BY i;
+----
+{a=1}
+NULL
+{c=NULL}
+NULL
+
+# Distinct dictionary positions with the same key, then a duplicate inside an array.
+statement error
+SELECT variant_bytes_to_variant(from_hex('01020001026161020200010002040C000C01'));
+----
+object contains the key "a" more than once
+
+statement error
+SELECT variant_bytes_to_variant(from_hex('01010001610301000A020200000002040C000C01'));
+----
+object contains the key "a" more than once
+
+query I
+SELECT variant_bytes_to_variant(from_hex('0101000161030200070E02010000020C0002010000020C01'))::VARCHAR;
+----
+[{'a': 0}, {'a': 1}]
+
+query II
+SELECT [TIMESTAMP '2022-01-01', NULL]::VARIANT, ['a,b'::VARIANT, 'NULL'::VARIANT, {'a':1}::VARIANT, NULL::VARIANT];
+----
+['2022-01-01 00:00:00', NULL]	['a,b', 'NULL', {'a': 1}, NULL]
+
+statement error
+SELECT CAST({'a':[NULL::TYPE]} AS VARIANT);
+----
+Unimplemented type for cast
+
+query I
+SELECT TRY_CAST({'a':[NULL::TYPE]} AS VARIANT);
+----
+NULL

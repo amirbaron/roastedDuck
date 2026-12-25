@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::{Error, Result};
+use roastedduck_function::StructExtractBindData;
 use roastedduck_function::cast::ValueCast;
 use roastedduck_planner::expression::{BoundColumnRefExpression, BoundFunctionExpression};
 use roastedduck_planner::{ClientContext, ColumnBinding, Expression, ExpressionKind};
@@ -20,6 +21,13 @@ pub fn visit_column_refs(expression: &Expression, callback: &mut impl FnMut(&Bou
     for child in expression.children() {
         visit_column_refs(child, callback);
     }
+}
+
+/// The field a call reads if it is the engine's own access to a field: only that has this bind data,
+/// while another function may have its name.
+pub fn struct_field(function: &BoundFunctionExpression) -> Option<usize> {
+    let data = function.bind_info.as_ref()?.as_any();
+    Some(data.downcast_ref::<StructExtractBindData>()?.0)
 }
 
 /// Replaces every column reference for which `replace` returns an expression (DuckDB's
@@ -111,242 +119,10 @@ pub fn decimal_properties(ty: &LogicalType) -> Option<(u8, u8)> {
     })
 }
 
-const fn is_signed(id: LogicalTypeId) -> bool {
-    use LogicalTypeId as T;
-    matches!(id, T::TinyInt | T::SmallInt | T::Integer | T::BigInt | T::HugeInt)
-}
-
-const fn is_unsigned(id: LogicalTypeId) -> bool {
-    use LogicalTypeId as T;
-    matches!(
-        id,
-        T::UTinyInt | T::USmallInt | T::UInteger | T::UBigInt | T::UHugeInt
-    )
-}
-
-/// Whether casting from `source` to `target` and back gives the original value, so that
-/// a comparison can be done on the uncast side (DuckDB's
-/// `BoundCastExpression::CastIsInvertible`).
-pub fn cast_is_invertible(source: &LogicalType, target: &LogicalType) -> bool {
-    use LogicalTypeId as T;
-    let (source_id, target_id) = (source.id(), target.id());
-    let either = |id: LogicalTypeId| source_id == id || target_id == id;
-    if either(T::Boolean) || either(T::Float) || either(T::Double) || either(T::Variant) {
-        return false;
-    }
-    if either(T::Decimal) {
-        let (Some((_, source_scale)), Some((_, target_scale))) =
-            (decimal_properties(source), decimal_properties(target))
-        else {
-            return false;
-        };
-        return target_scale >= source_scale;
-    }
-    match source_id {
-        T::Timestamp | T::TimestampTz | T::TimestampSec | T::TimestampMs | T::TimestampNs => {
-            match target_id {
-                T::Timestamp => return (source_id as u8) <= (T::Timestamp as u8),
-                T::TimestampSec => return (source_id as u8) <= (T::TimestampSec as u8),
-                T::TimestampMs => return (source_id as u8) <= (T::TimestampMs as u8),
-                T::TimestampNs => return (source_id as u8) <= (T::TimestampNs as u8),
-                T::Date | T::Time | T::TimeTz => return false,
-                T::TimestampTz => return source_id == T::TimestampTz,
-                _ => {}
-            }
-        }
-        T::Varchar | T::Bit | T::TimeTz => return false,
-        _ => {}
-    }
-    if target_id == T::Varchar {
-        return matches!(
-            source_id,
-            T::Date
-                | T::Time
-                | T::TimeNs
-                | T::Timestamp
-                | T::TimestampNs
-                | T::TimestampMs
-                | T::TimestampSec
-                | T::TimeTz
-                | T::TimestampTz
-        );
-    }
-    !(is_signed(source_id) && is_unsigned(target_id))
-}
-
-/// The built-in scalar functions DuckDB marks as able to raise runtime errors
-/// (`SetFallible` / `FunctionErrors::CAN_THROW_RUNTIME_ERROR`), by name: arithmetic
-/// (overflow, division by zero), math functions with restricted domains, list access,
-/// date parts and construction, encodings, and the like. Sorted for binary search.
-const FALLIBLE_FUNCTIONS: &[&str] = &[
-    "!__postfix",
-    "%",
-    "&",
-    "*",
-    "+",
-    "-",
-    "/",
-    "//",
-    "<->",
-    "<<",
-    ">>",
-    "acos",
-    "add",
-    "aggregate",
-    "array_aggr",
-    "array_aggregate",
-    "array_cosine_distance",
-    "array_cosine_similarity",
-    "array_cross_product",
-    "array_distance",
-    "array_dot_product",
-    "array_inner_product",
-    "array_length",
-    "array_negative_dot_product",
-    "array_negative_inner_product",
-    "array_resize",
-    "array_slice",
-    "asin",
-    "atanh",
-    "base64",
-    "bitstring",
-    "century",
-    "cos",
-    "cot",
-    "currval",
-    "date_part",
-    "date_trunc",
-    "datepart",
-    "datetrunc",
-    "day",
-    "dayofmonth",
-    "dayofweek",
-    "dayofyear",
-    "decade",
-    "decode",
-    "divide",
-    "encode",
-    "era",
-    "error",
-    "factorial",
-    "fdiv",
-    "fmod",
-    "format",
-    "from_base64",
-    "from_binary",
-    "from_hex",
-    "gamma",
-    "generate_series",
-    "get_bit",
-    "isodow",
-    "isoyear",
-    "lcm",
-    "least_common_multiple",
-    "lgamma",
-    "list_aggr",
-    "list_aggregate",
-    "list_cosine_distance",
-    "list_cosine_similarity",
-    "list_distance",
-    "list_dot_product",
-    "list_element",
-    "list_extract",
-    "list_inner_product",
-    "list_negative_dot_product",
-    "list_negative_inner_product",
-    "list_resize",
-    "list_slice",
-    "ln",
-    "log",
-    "log10",
-    "log2",
-    "lpad",
-    "make_date",
-    "make_time",
-    "make_timestamp",
-    "map",
-    "map_from_entries",
-    "map_keys",
-    "map_values",
-    "millennium",
-    "mod",
-    "month",
-    "multiply",
-    "nextval",
-    "printf",
-    "quarter",
-    "range",
-    "regexp_matches",
-    "repeat",
-    "rpad",
-    "set_bit",
-    "setseed",
-    "sin",
-    "sqrt",
-    "strftime",
-    "strptime",
-    "subtract",
-    "tan",
-    "time_bucket",
-    "timezone",
-    "timezone_hour",
-    "timezone_minute",
-    "to_base64",
-    "to_days",
-    "to_hours",
-    "to_microseconds",
-    "to_milliseconds",
-    "to_minutes",
-    "to_seconds",
-    "to_weeks",
-    "unbin",
-    "unhex",
-    "url_decode",
-    "week",
-    "weekday",
-    "weekofyear",
-    "xor",
-    "year",
-    "yearweek",
-    "|",
-    "~",
-];
-
-/// Whether evaluating the expression can raise an error (DuckDB's `Expression::CanThrow`).
-pub fn can_throw(expression: &Expression) -> bool {
-    match &expression.kind {
-        ExpressionKind::Function(function) if function_can_throw(function) => return true,
-        ExpressionKind::Cast(cast) => {
-            let child_type = &cast.child.return_type;
-            let target = &expression.return_type;
-            // DuckDB compares with `LogicalType(child_type.id())`, a type without
-            // parameters: a cast to a type with parameters (DECIMAL, VARIANT, nested
-            // types, ...) never counts as throwing here.
-            if target.id() != child_type.id()
-                && LogicalType::force_max_logical_type(target, child_type)
-                    == LogicalType::simple(child_type.id())
-            {
-                return true;
-            }
-            if is_json(target) && !is_json(child_type) {
-                return true;
-            }
-        }
-        _ => {}
-    }
-    expression.children().into_iter().any(can_throw)
-}
-
-/// Whether a type is `JSON` (VARCHAR aliased as JSON, DuckDB's `IsJSONType`).
-fn is_json(ty: &LogicalType) -> bool {
-    ty.id() == LogicalTypeId::Varchar && ty.alias().is_some_and(|alias| alias == "JSON")
-}
-
-fn function_can_throw(function: &BoundFunctionExpression) -> bool {
-    FALLIBLE_FUNCTIONS
-        .binary_search_by(|name| name.as_bytes().cmp(function.function.name.as_bytes()))
-        .is_ok()
-}
+pub use roastedduck_planner::expression::can_throw;
+/// Whether casting from `source` to `target` and back gives the original value (DuckDB
+/// 2.0.1's `BoundCastExpression::CastIsInvertible`).
+pub use roastedduck_planner::expression::cast_is_invertible;
 
 /// The value of a foldable expression, or `None` if evaluating it fails (DuckDB's
 /// `ExpressionExecutor::TryEvaluateScalar`).

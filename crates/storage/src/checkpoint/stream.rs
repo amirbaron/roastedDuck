@@ -51,6 +51,8 @@ impl ReadStream for SliceStream<'_> {
 pub struct StreamDeserializer<'s> {
     stream: &'s mut dyn ReadStream,
     buffered_field: Option<FieldId>,
+    /// The storage version of the database being read (`Deserializer::storage_version`).
+    storage_version: Option<roastedduck_serde::StorageVersion>,
 }
 
 impl std::fmt::Debug for StreamDeserializer<'_> {
@@ -71,7 +73,16 @@ impl<'s> StreamDeserializer<'s> {
         Self {
             stream,
             buffered_field: None,
+            storage_version: None,
         }
+    }
+
+    /// Reads entries of a database stored at `version` (DuckDB's `deserializer.Set<Catalog &>`,
+    /// whose storage manager knows the version).
+    #[must_use]
+    pub const fn with_storage_version(mut self, version: roastedduck_serde::StorageVersion) -> Self {
+        self.storage_version = Some(version);
+        self
     }
 
     /// Opens the top-level object (`Begin`).
@@ -178,6 +189,10 @@ impl<'s> StreamDeserializer<'s> {
 impl Deserializer for StreamDeserializer<'_> {
     fn deserialize_enum_from_string(&self) -> bool {
         false
+    }
+
+    fn storage_version(&self) -> Option<roastedduck_serde::StorageVersion> {
+        self.storage_version
     }
 
     fn on_property_begin(&mut self, field_id: FieldId, _tag: &'static str) -> Result<()> {

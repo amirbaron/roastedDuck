@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use roastedduck_common::tree_renderer::{RenderParams, RenderTreeNode};
 use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_function::ScanMetrics;
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use crate::ExecutionContext;
-use crate::profiler::ScanMetrics;
 
 /// A shared handle to a physical operator.
 pub type PhysicalRef = Arc<dyn PhysicalOperator>;
@@ -17,6 +17,10 @@ pub type PhysicalRef = Arc<dyn PhysicalOperator>;
 pub enum SourceResult {
     HaveMoreOutput,
     Finished,
+    /// The source has nothing to do until other tasks progress: the task is parked until
+    /// the source reschedules it through its interrupt state (DuckDB's `BLOCKED`). Only
+    /// returned when the context's interrupt state can block, with an empty chunk.
+    Blocked,
 }
 
 /// Outcome of [`Operator::execute`].
@@ -48,6 +52,15 @@ pub enum SinkFinalize {
     Ready,
     /// The sink is known to produce no rows; dependent pipelines can be skipped.
     NoOutputPossible,
+}
+
+/// Outcome of [`Sink::poll_finalize_task`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalizeTaskResult {
+    Finished,
+    /// The task waits for something other than the query's own threads: it kept the
+    /// interrupt state of the task and runs again once that is called back.
+    Blocked,
 }
 
 /// The row order an operator produces (DuckDB's `OrderPreservationType`).
@@ -124,6 +137,17 @@ pub struct OperatorPartitionData {
     pub partition_data: Vec<Value>,
 }
 
+/// Fraction of the available units consumed by a source. Claim counters
+/// can run past the end when the remaining workers all observe exhaustion.
+#[allow(clippy::cast_precision_loss, reason = "a progress fraction")]
+pub(crate) fn progress_fraction(done: usize, total: usize) -> f64 {
+    if total == 0 {
+        1.0
+    } else {
+        done.min(total) as f64 / total as f64
+    }
+}
+
 /// A node of a physical plan. Its roles (source, streaming operator, sink) are exposed
 /// through the typed traits below and erased for the executor.
 ///
@@ -150,6 +174,12 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         None
+    }
+    /// Whether this pipeline role accepts a chunk pushed by another pipeline.
+    /// The direct path requires synchronous consumption, with no blocking or
+    /// final flush, and a local state per producer task.
+    fn supports_external_input(&self) -> bool {
+        false
     }
     /// Whether several threads may read from the source role at once, each with its own
     /// local state (DuckDB's `ParallelSource`).
@@ -184,11 +214,26 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
         let _ = partition_info;
         false
     }
+    /// A sink normally reports the normalized progress of its input
+    /// (`PhysicalOperator::GetSinkProgress`).
+    fn sink_progress(&self, source: f64) -> Option<f64> {
+        Some(source)
+    }
     /// What the sink role needs to know about the batches of its input
     /// (`RequiredPartitionInfo`).
     fn required_partition_info(&self) -> OperatorPartitionInfo {
         OperatorPartitionInfo::no_partition_info()
     }
+    /// Filters this join can publish once its build side is complete.
+    fn join_filters(&self) -> &[roastedduck_planner::operator::JoinFilter] {
+        &[]
+    }
+
+    /// Dynamic filter publications received by this source, if any.
+    fn dynamic_filters(&self) -> Option<&roastedduck_storage::table_filter::DynamicTableFilterSet> {
+        None
+    }
+
     /// The filters pushed into a table scan (`PhysicalTableScan::table_filters`); `None`
     /// for other operators and scans without filters.
     fn table_filters(&self) -> Option<&roastedduck_storage::TableFilterSet> {
@@ -201,6 +246,19 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     /// Whether this is a materialised CTE: a sink for its first input whose second input
     /// continues the current pipeline once the sink has finished.
     fn is_cte(&self) -> bool {
+        false
+    }
+    /// Whether a materialized CTE may pass chunks directly to its consumers.
+    fn cte_allows_exchange(&self) -> bool {
+        false
+    }
+    /// Whether this materialised CTE's definition writes (a data-modifying CTE).
+    fn cte_body_has_side_effects(&self) -> bool {
+        false
+    }
+    /// Whether all chunks may have output column `column` as a dictionary vector over the same
+    /// dictionary: a build column of a join, or one that is passed on unchanged.
+    fn passes_dictionary(&self, _column: usize) -> bool {
         false
     }
     /// Whether every child (not only the first) feeds this sink, each in its own
@@ -372,16 +430,10 @@ pub trait Source: PhysicalOperator {
         None
     }
 
-    /// What a thread's table scan read, for the profiler (`PhysicalTableScan::GetMetrics`
-    /// with the cardinality fallback of `FinalizeSourceProfiling`); `exhausted` tells
-    /// whether the thread read the source to its end. `None` for other sources.
-    fn scan_metrics(
-        &self,
-        global: &Self::Global,
-        local: &Self::Local,
-        exhausted: bool,
-    ) -> Option<ScanMetrics> {
-        let _ = (global, local, exhausted);
+    /// What a thread's table scan read, for the profiler (`PhysicalTableScan::GetMetrics`);
+    /// `None` for other sources.
+    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local) -> Option<ScanMetrics> {
+        let _ = (global, local);
         None
     }
 
@@ -435,6 +487,12 @@ pub trait Operator: PhysicalOperator {
         false
     }
 
+    /// Whether chunks of a few rows are combined before the next operator sees them, as
+    /// those of DuckDB's `CachingPhysicalOperator`s: filters and joins.
+    fn combines_small_chunks(&self) -> bool {
+        false
+    }
+
     /// Emits held-back rows after the last input chunk (DuckDB's `FinalExecute`).
     /// Returns whether it must be called again for more output.
     fn final_execute(
@@ -466,6 +524,10 @@ pub trait Sink: PhysicalOperator {
     ) -> Result<SinkResult>;
     /// Merges a thread's local state into the global state.
     fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, local: Self::Local) -> Result<()>;
+    /// Runs after all input tasks combine, before sibling sinks may finalize.
+    fn prepare_finalize(&self, _ctx: &ExecutionContext, _global: &Self::Global) -> Result<()> {
+        Ok(())
+    }
     /// Called once after every thread has combined.
     fn finalize(&self, ctx: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
         let _ = (ctx, global);
@@ -515,6 +577,18 @@ pub trait Sink: PhysicalOperator {
             "{} has no parallel finalize tasks",
             self.name()
         )))
+    }
+
+    /// [`Sink::execute_finalize_task`] for sinks whose finalize tasks may have to wait, as
+    /// for a peer to take what the sink sends it. Such a sink implements this instead.
+    fn poll_finalize_task(
+        &self,
+        ctx: &ExecutionContext,
+        global: &Self::Global,
+        task: usize,
+    ) -> Result<FinalizeTaskResult> {
+        self.execute_finalize_task(ctx, global, task)?;
+        Ok(FinalizeTaskResult::Finished)
     }
 }
 
@@ -572,7 +646,6 @@ pub trait ErasedSource {
         &self,
         global: &(dyn Any + Send + Sync),
         local: &(dyn Any + Send),
-        exhausted: bool,
     ) -> Result<Option<ScanMetrics>>;
 }
 
@@ -644,18 +717,12 @@ impl<T: Source> ErasedSource for T {
         &self,
         global: &(dyn Any + Send + Sync),
         local: &(dyn Any + Send),
-        exhausted: bool,
     ) -> Result<Option<ScanMetrics>> {
         let name = self.name();
         let local = local
             .downcast_ref::<T::Local>()
             .ok_or_else(|| state_type_error(name))?;
-        Ok(Source::scan_metrics(
-            self,
-            downcast(global, name)?,
-            local,
-            exhausted,
-        ))
+        Ok(Source::scan_metrics(self, downcast(global, name)?, local))
     }
 }
 
@@ -680,6 +747,7 @@ pub trait ErasedOperator {
         local: &mut (dyn Any + Send),
     ) -> Result<OperatorResult>;
     fn requires_final_execute(&self) -> bool;
+    fn combines_small_chunks(&self) -> bool;
     fn final_execute(
         &self,
         ctx: &ExecutionContext,
@@ -731,6 +799,9 @@ impl<T: Operator> ErasedOperator for T {
     fn requires_final_execute(&self) -> bool {
         Operator::requires_final_execute(self)
     }
+    fn combines_small_chunks(&self) -> bool {
+        Operator::combines_small_chunks(self)
+    }
     fn final_execute(
         &self,
         ctx: &ExecutionContext,
@@ -766,6 +837,7 @@ pub trait ErasedSink {
         global: &(dyn Any + Send + Sync),
         local: AnyLocal,
     ) -> Result<()>;
+    fn prepare_finalize(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<()>;
     fn finalize(&self, ctx: &ExecutionContext, global: &mut (dyn Any + Send + Sync)) -> Result<SinkFinalize>;
     fn max_threads(&self, global: &(dyn Any + Send + Sync), source_max: usize) -> Result<usize>;
     fn next_batch(
@@ -776,12 +848,12 @@ pub trait ErasedSink {
         partition: &PartitionInfo,
     ) -> Result<()>;
     fn finalize_tasks(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<usize>;
-    fn execute_finalize_task(
+    fn poll_finalize_task(
         &self,
         ctx: &ExecutionContext,
         global: &(dyn Any + Send + Sync),
         task: usize,
-    ) -> Result<()>;
+    ) -> Result<FinalizeTaskResult>;
 }
 
 impl<T: Sink> ErasedSink for T {
@@ -822,6 +894,9 @@ impl<T: Sink> ErasedSink for T {
             .map_err(|_| state_type_error(self.name()))?;
         Sink::combine(self, ctx, downcast(global, self.name())?, *local)
     }
+    fn prepare_finalize(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<()> {
+        Sink::prepare_finalize(self, ctx, downcast(global, self.name())?)
+    }
     fn finalize(&self, ctx: &ExecutionContext, global: &mut (dyn Any + Send + Sync)) -> Result<SinkFinalize> {
         let name = self.name();
         let global = global
@@ -855,12 +930,12 @@ impl<T: Sink> ErasedSink for T {
     fn finalize_tasks(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<usize> {
         Sink::finalize_tasks(self, ctx, downcast(global, self.name())?)
     }
-    fn execute_finalize_task(
+    fn poll_finalize_task(
         &self,
         ctx: &ExecutionContext,
         global: &(dyn Any + Send + Sync),
         task: usize,
-    ) -> Result<()> {
-        Sink::execute_finalize_task(self, ctx, downcast(global, self.name())?, task)
+    ) -> Result<FinalizeTaskResult> {
+        Sink::poll_finalize_task(self, ctx, downcast(global, self.name())?, task)
     }
 }

@@ -33,6 +33,7 @@ pub(super) fn bind_pivot(
     scope: &mut BindScope<'_>,
     pivot: &mut PivotRef,
     alias: &[u8],
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BoundStatement> {
     if pivot.bound.is_some() {
         return bind_bound_pivot(scope, pivot, alias);
@@ -43,7 +44,6 @@ pub(super) fn bind_pivot(
             roastedduck_common::byte_format!("__internal_pivot_alias_{}", scope.generate_table_index());
     }
     let mut star_binder = scope.binder.child()?;
-    let mut where_clause = None;
     let (unpivoted, all_columns) = {
         let mut star_scope = BindScope {
             binder: &mut star_binder,
@@ -54,7 +54,7 @@ pub(super) fn bind_pivot(
         let mut all_columns = Vec::new();
         expand_star_expression(&mut star_scope, ParsedExpression::star(), &mut all_columns)?;
         if pivot.aggregates.is_empty() {
-            let node = bind_unpivot(&mut star_scope, pivot, all_columns, &mut where_clause)?;
+            let node = bind_unpivot(&mut star_scope, pivot, all_columns, location)?;
             (Some(node), Vec::new())
         } else {
             (None, all_columns)
@@ -62,7 +62,7 @@ pub(super) fn bind_pivot(
     };
     let select_node = match unpivoted {
         Some(node) => node,
-        None => bind_pivot_node(scope, pivot, all_columns)?,
+        None => bind_pivot_node(scope, pivot, all_columns, location)?,
     };
 
     let subquery_alias = if alias.is_empty() {
@@ -71,18 +71,8 @@ pub(super) fn bind_pivot(
         ByteString::from(alias)
     };
     let column_name_alias = std::mem::take(&mut pivot.column_name_alias);
-    let mut subquery = subquery_ref(select_node, column_name_alias.clone());
-    let Some(where_clause) = where_clause else {
-        return bind_subquery_ref(scope, &mut subquery, &subquery_alias);
-    };
-    // The WHERE clause of EXCLUDE NULLS applies after the unnest: wrap the query.
-    let mut source = table_ref(TableRefKind::Subquery(subquery));
-    source.alias.clone_from(&subquery_alias);
-    let mut outer = select_node_from(source);
-    outer.select_list.push(ParsedExpression::star());
-    outer.where_clause = Some(Box::new(where_clause));
-    let mut wrapped = subquery_ref(outer, column_name_alias);
-    bind_subquery_ref(scope, &mut wrapped, &subquery_alias)
+    let mut subquery = subquery_ref(select_node, column_name_alias);
+    bind_subquery_ref(scope, &mut subquery, &subquery_alias)
 }
 
 fn table_ref(kind: TableRefKind) -> TableRef {
@@ -92,6 +82,7 @@ fn table_ref(kind: TableRefKind) -> TableRef {
         sample: None,
         query_location: None,
         kind,
+        query_location_length: 0,
     }
 }
 
@@ -195,7 +186,7 @@ fn extract_pivot_columns(
                     return Err(parameter_not_resolved());
                 }
                 return Err(Error::binder("PIVOT expression cannot contain qualified columns")
-                    .with_position(child.query_location));
+                    .with_location(child.location()));
             }
             if let Some(name) = column.column_names.last() {
                 handled.insert(name.to_ascii_lowercase());
@@ -211,13 +202,16 @@ fn is_aggregate_call(scope: &BindScope<'_>, expression: &ParsedExpression) -> Re
     let ParsedExpressionKind::Function(function) = &expression.kind else {
         return Ok(false);
     };
-    let entry = scope.context.get_entry(
-        &function.catalog,
-        &function.schema,
-        CatalogType::AggregateFunction,
-        &function.function_name,
-        false,
-    )?;
+    let entry = scope
+        .context
+        .get_entry(
+            function.catalog(),
+            &function.schema(),
+            CatalogType::AggregateFunction,
+            function.function_name().clone(),
+            false,
+        )
+        .map_err(|error| crate::context::position_missing_entry(error, expression.location()))?;
     Ok(entry.is_some_and(|lookup| lookup.entry.catalog_type() == CatalogType::AggregateFunction))
 }
 
@@ -235,7 +229,7 @@ fn count_pivot_aggregates(scope: &BindScope<'_>, expression: &mut ParsedExpressi
             return Err(Error::binder(
                 "Columns can only be referenced within the aggregate of a PIVOT expression",
             )
-            .with_position(child.query_location));
+            .with_location(child.location()));
         }
         Ok(true)
     })?;
@@ -287,6 +281,10 @@ fn construct_pivots(
         } else {
             roastedduck_common::byte_format!("{}_{name}", current.name)
         };
+        if value.name.is_empty() {
+            // The value is an empty string, and a column needs a name.
+            value.name = "''".into();
+        }
         if last {
             result.push(value);
         } else {
@@ -307,7 +305,7 @@ fn bind_pivot_in_list(
             if column.column_names.len() > 1 {
                 return Err(
                     Error::binder("PIVOT IN list cannot contain qualified column references")
-                        .with_position(expression.query_location),
+                        .with_location(expression.location()),
                 );
             }
             values.push(Value::try_varchar(
@@ -317,19 +315,13 @@ fn bind_pivot_in_list(
                     .map_or(b"".as_slice(), ByteString::as_bytes),
             )?);
         }
-        ParsedExpressionKind::Function(function) => {
-            if function.function_name != "row" {
-                return Err(
-                    Error::binder("PIVOT IN list must contain columns or lists of columns")
-                        .with_position(expression.query_location),
-                );
-            }
-            for child in &mut function.children {
+        ParsedExpressionKind::Function(function) if *function.function_name() == "row" => {
+            for child in function.children_mut() {
                 bind_pivot_in_list(scope, child, values)?;
             }
         }
         _ => {
-            let location = expression.query_location;
+            let location = expression.location();
             let bound = {
                 let (inner, outer) = scope.split();
                 let mut binder = ConstantBinder::new(inner, outer, "PIVOT IN list");
@@ -337,7 +329,7 @@ fn bind_pivot_in_list(
             };
             if !bound.is_foldable() {
                 return Err(
-                    Error::binder("PIVOT IN list must contain constant expressions").with_position(location)
+                    Error::binder("PIVOT IN list must contain constant expressions").with_location(location)
                 );
             }
             values.push(scope.context.evaluator.evaluate_scalar(&bound)?);
@@ -409,7 +401,11 @@ fn pivot_filtered_aggregate(
             let mut copied = aggregate.clone();
             with_pivot_aggregate(scope, &mut copied, |call| {
                 if let ParsedExpressionKind::Function(function) = &mut call.kind {
-                    function.filter = filter.clone().map(Box::new);
+                    // Only the rows both filters keep are aggregated.
+                    function.filter = match (function.filter.take(), filter.clone()) {
+                        (Some(own), Some(filter)) => Some(Box::new(ParsedExpression::and(*own, filter))),
+                        (own, filter) => filter.map(Box::new).or(own),
+                    };
                 }
             })?;
             let mut name = pivot_value.name.clone();
@@ -511,16 +507,22 @@ fn pivot_list_aggregate(state: &PivotBindState, pivot: &mut PivotRef, stage1: Se
         let list = ParsedExpression::function("list", vec![ParsedExpression::column_ref([name.clone()])]);
         node.select_list.push(list.with_alias(name.clone()));
     }
-    // list(coalesce(p1::VARCHAR, 'NULL') || '_' || ...)
+    // Length-prefixed byte strings keep tuples unambiguous even when a
+    // component contains a separator. NULL is distinct from the text NULL.
     let mut name_expression: Option<ParsedExpression> = None;
     for column in &mut pivot.pivots {
         for pivot_expression in column.pivot_expressions.drain(..) {
+            let text = ParsedExpression::cast(pivot_expression, LogicalType::VARCHAR);
+            let length = ParsedExpression::cast(
+                ParsedExpression::function("strlen", vec![text.clone()]),
+                LogicalType::VARCHAR,
+            );
+            let prefix =
+                ParsedExpression::function("||", vec![length, ParsedExpression::string_constant(":")]);
+            let key = ParsedExpression::function("||", vec![prefix, text]);
             let coalesce = ParsedExpression::operator(
                 ExpressionType::OperatorCoalesce,
-                vec![
-                    ParsedExpression::cast(pivot_expression, LogicalType::VARCHAR),
-                    ParsedExpression::constant(Value::varchar("NULL")),
-                ],
+                vec![key, ParsedExpression::string_constant("N")],
             );
             name_expression = Some(match name_expression {
                 None => coalesce,
@@ -560,7 +562,8 @@ fn pivot_final_operator(
     stage2: SelectNode,
     pivot_values: Vec<PivotValueElement>,
 ) -> Result<SelectNode> {
-    let mut aggregate_names = Vec::new();
+    // The groups are output columns too, so their names take part.
+    let mut aggregate_names = state.group_names.clone();
     for pivot_value in &pivot_values {
         for name in &state.aggregate_names {
             aggregate_names.push(roastedduck_common::byte_format!("{}{name}", pivot_value.name));
@@ -587,7 +590,7 @@ fn pivot_final_operator(
         node.select_list
             .push(ParsedExpression::column_ref([name.clone()]));
     }
-    let mut names = aggregate_names.into_iter();
+    let mut names = aggregate_names.into_iter().skip(state.group_names.len());
     let value_count = node_pivot_value_count(&node);
     for _ in 0..value_count {
         for aggregate in &pivot.aggregates {
@@ -615,17 +618,18 @@ fn bind_pivot_node(
     scope: &mut BindScope<'_>,
     pivot: &mut PivotRef,
     all_columns: Vec<ParsedExpression>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<SelectNode> {
     let mut handled = HashSet::new();
     let macro_binding = scope.binder.macro_binding.clone();
     for aggregate in &mut pivot.aggregates {
         if contains_subquery(aggregate) {
             return Err(Error::binder("Pivot expression cannot contain subqueries")
-                .with_position(aggregate.query_location));
+                .with_location(aggregate.location()));
         }
         if contains_window(aggregate) {
             return Err(Error::binder("Pivot expression cannot contain window functions")
-                .with_position(aggregate.query_location));
+                .with_location(aggregate.location()));
         }
         let count = count_pivot_aggregates(scope, aggregate)?;
         if count != 1 {
@@ -637,7 +641,7 @@ fn bind_pivot_node(
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Pivot expression must contain exactly one aggregate, {found}"
             ))
-            .with_position(aggregate.query_location));
+            .with_location(aggregate.location()));
         }
         with_pivot_aggregate(scope, aggregate, |call| {
             // Errors here only concern qualified names, reported below on the copy.
@@ -661,7 +665,7 @@ fn bind_pivot_node(
                 continue;
             }
             let Some(mut expression) = entry.star_expr.take() else {
-                continue;
+                return Err(Error::binder("PIVOT IN list - expected an expression or value"));
             };
             bind_pivot_in_list(scope, &mut expression, &mut entry.values)?;
             if entry.values.len() != expected {
@@ -676,7 +680,7 @@ fn bind_pivot_node(
     let mut total_pivots: u64 = 1;
     for column in &mut pivot.pivots {
         if !column.pivot_enum.is_empty() {
-            expand_pivot_enum(scope, column)?;
+            expand_pivot_enum(scope, column, location)?;
         }
         total_pivots = total_pivots.saturating_mul(column.entries.len() as u64);
         for pivot_expression in &mut column.pivot_expressions {
@@ -693,14 +697,16 @@ fn bind_pivot_node(
             if !seen.insert((key.clone(), value.is_null())) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "The value \"{key}\" was specified multiple times in the IN clause"
-                )));
+                ))
+                .with_location(location));
             }
             if entry.values.len() != column.pivot_expressions.len() {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "PIVOT IN list - inconsistent amount of rows - expected {} but got {}",
                     column.pivot_expressions.len(),
                     entry.values.len()
-                )));
+                ))
+                .with_location(location));
             }
         }
     }
@@ -708,7 +714,8 @@ fn bind_pivot_node(
     if total_pivots >= pivot_limit {
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Pivot column limit of {pivot_limit} exceeded. Use SET pivot_limit=X to increase the limit."
-        )));
+        ))
+        .with_location(location));
     }
 
     let mut pivot_values = Vec::new();
@@ -724,7 +731,11 @@ fn bind_pivot_node(
 }
 
 /// `PIVOT ... ON col IN enum_type`: one entry per member of the ENUM type.
-fn expand_pivot_enum(scope: &BindScope<'_>, column: &mut roastedduck_ast::PivotColumn) -> Result<()> {
+fn expand_pivot_enum(
+    scope: &BindScope<'_>,
+    column: &mut roastedduck_ast::PivotColumn,
+    location: roastedduck_common::QueryLocation,
+) -> Result<()> {
     // The built-in types are catalog entries too (`DefaultTypeGenerator`); a bare ENUM
     // has no members.
     if let Some(id) = roastedduck_types::builtin_type_id(&column.pivot_enum) {
@@ -735,11 +746,18 @@ fn expand_pivot_enum(scope: &BindScope<'_>, column: &mut roastedduck_ast::PivotC
             "Pivot must reference an ENUM type: \"{}\" is of type \"{}\"",
             column.pivot_enum,
             LogicalType::simple(id)
-        )));
+        ))
+        .with_location(location));
     }
     let lookup = scope
         .context
-        .get_entry("", "", CatalogType::Type, &column.pivot_enum, false)?
+        .get_entry(
+            "",
+            &roastedduck_ast::SchemaKey::default(),
+            CatalogType::Type,
+            &column.pivot_enum,
+            false,
+        )?
         .ok_or_else(|| {
             Error::catalog(roastedduck_common::byte_format!(
                 "Type with name {} does not exist!",
@@ -754,7 +772,8 @@ fn expand_pivot_enum(scope: &BindScope<'_>, column: &mut roastedduck_ast::PivotC
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Pivot must reference an ENUM type: \"{}\" is of type \"{ty}\"",
             column.pivot_enum
-        )));
+        ))
+        .with_location(location));
     }
     for member in ty.enum_values().map(<[_]>::to_vec).unwrap_or_default() {
         column.entries.push(PivotColumnEntry {
@@ -793,6 +812,28 @@ struct UnpivotEntry {
     expressions: Vec<ParsedExpression>,
 }
 
+/// The column names an entry made only of column references and constants lists
+/// (`TryExtractUnpivotList`).
+fn unpivot_column_list(expression: &ParsedExpression) -> Option<Vec<ByteString>> {
+    match &expression.kind {
+        ParsedExpressionKind::ColumnRef(column) => match column.column_names.as_slice() {
+            [name] => Some(vec![name.clone()]),
+            _ => None,
+        },
+        ParsedExpressionKind::Constant(constant) => Some(vec![value_name(&constant.value().ok()?).ok()?]),
+        ParsedExpressionKind::Function(function)
+            if *function.function_name() == "row" && function.children().next().is_some() =>
+        {
+            let mut names = Vec::new();
+            for child in function.children() {
+                names.extend(unpivot_column_list(child)?);
+            }
+            Some(names)
+        }
+        _ => None,
+    }
+}
+
 /// The unpivoted columns of one `UNPIVOT ... ON` entry, `*` expanded
 /// (`Binder::ExtractUnpivotEntries`).
 fn extract_unpivot_entries(
@@ -800,18 +841,23 @@ fn extract_unpivot_entries(
     entry: &mut PivotColumnEntry,
     entries: &mut Vec<UnpivotEntry>,
 ) -> Result<()> {
+    // A list of columns names them; any other expression is unpivoted as written.
+    let mut column_list;
     if let Some(expression) = &entry.star_expr {
-        let mut copy = (**expression).clone();
-        let mut values = Vec::new();
-        if bind_pivot_in_list(scope, &mut copy, &mut values).is_ok() {
-            entry.values = values;
-            entry.star_expr = None;
+        column_list = unpivot_column_list(expression);
+        if column_list.is_some() {
+            let mut copy = (**expression).clone();
+            let mut values = Vec::new();
+            if bind_pivot_in_list(scope, &mut copy, &mut values).is_ok() {
+                column_list = Some(values.iter().map(value_name).collect::<Result<_>>()?);
+            }
         }
+    } else {
+        column_list = Some(entry.values.iter().map(value_name).collect::<Result<_>>()?);
     }
-    let Some(expression) = entry.star_expr.take() else {
-        let mut expressions = Vec::with_capacity(entry.values.len());
-        for value in &entry.values {
-            let column_name = value_name(value)?;
+    if let Some(column_list) = column_list {
+        let mut expressions = Vec::with_capacity(column_list.len());
+        for column_name in column_list {
             if column_name.is_empty() {
                 return Err(Error::binder("UNPIVOT - empty column name not supported"));
             }
@@ -823,7 +869,11 @@ fn extract_unpivot_entries(
             expressions,
         });
         return Ok(());
-    };
+    }
+    let expression = entry
+        .star_expr
+        .take()
+        .ok_or_else(|| Error::internal("UNPIVOT entry without an expression"))?;
     let mut star_columns = Vec::new();
     expand_star_expression(scope, *expression, &mut star_columns)?;
     for expression in star_columns {
@@ -847,7 +897,7 @@ fn extract_unpivot_column_names(
             Ok(false)
         }
         ParsedExpressionKind::Subquery(_) => {
-            Err(Error::binder("UNPIVOT list cannot contain subqueries").with_position(child.query_location))
+            Err(Error::binder("UNPIVOT list cannot contain subqueries").with_location(child.location()))
         }
         _ => Ok(true),
     })
@@ -859,7 +909,7 @@ fn bind_unpivot(
     scope: &mut BindScope<'_>,
     pivot: &mut PivotRef,
     all_columns: Vec<ParsedExpression>,
-    where_clause: &mut Option<ParsedExpression>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<SelectNode> {
     let source = std::mem::replace(&mut pivot.source, Box::new(table_ref(TableRefKind::Empty)));
     let mut select_node = select_node_from(*source);
@@ -872,9 +922,10 @@ fn bind_unpivot(
         extract_unpivot_entries(scope, entry, &mut entries)?;
     }
     if entries.is_empty() {
-        return Err(Error::binder(
-            "UNPIVOT clause must unpivot on at least one column - zero were provided",
-        ));
+        return Err(
+            Error::binder("UNPIVOT clause must unpivot on at least one column - zero were provided")
+                .with_location(location),
+        );
     }
     let mut handled: Vec<ByteString> = Vec::new();
     for entry in &mut entries {
@@ -887,7 +938,7 @@ fn bind_unpivot(
                         "UNPIVOT clause must contain exactly one column - expression \"{expression}\" does not \
                          contain any"
                     ))
-                    .with_position(expression.query_location));
+                    .with_location(expression.location()));
                 }
                 [name] => {
                     if !handled.iter().any(|h| h.eq_ignore_ascii_case(name)) {
@@ -901,7 +952,7 @@ fn bind_unpivot(
                          multiple ({})",
                         ByteString::join(&names, ", ")
                     ))
-                    .with_position(expression.query_location));
+                    .with_location(expression.location()));
                 }
             }
         }
@@ -926,7 +977,8 @@ fn bind_unpivot(
     if let Some(missing) = handled.first() {
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Column \"{missing}\" referenced in UNPIVOT but no matching entry was found in the table"
-        )));
+        ))
+        .with_location(location));
     }
     let mut unpivot_names = Vec::with_capacity(entries.len());
     for entry in &entries {
@@ -985,7 +1037,8 @@ fn bind_unpivot(
             "UNPIVOT name count mismatch - got {} names but {} expressions",
             pivot.unpivot_names.len(),
             unpivot_expressions.len()
-        )));
+        ))
+        .with_location(location));
     }
     for (i, expressions) in unpivot_expressions.into_iter().enumerate() {
         let list = ParsedExpression::function("unpivot_list", expressions);
@@ -1011,30 +1064,54 @@ fn bind_unpivot(
         "unnest",
         vec![ParsedExpression::column_ref([select_names[column_count].clone()])],
     );
-    result.select_list.push(unnest_names.with_alias(name_column));
+    // The unnested columns get internal names when NULLs are excluded: the final names can
+    // collide with other columns, and the filter has to apply to exactly these columns.
+    let exclude_nulls = !pivot.include_nulls;
+    let mut filtered_columns = Vec::new();
+    let mut not_null = None;
+    if exclude_nulls {
+        for name in &select_names[..column_count] {
+            filtered_columns.push(ParsedExpression::column_ref([name.clone()]));
+        }
+        let internal = ByteString::from("__unpivot_name");
+        filtered_columns.push(ParsedExpression::column_ref([internal.clone()]).with_alias(name_column));
+        result.select_list.push(unnest_names.with_alias(internal));
+    } else {
+        result.select_list.push(unnest_names.with_alias(name_column));
+    }
     for i in 0..unnest_count {
-        let internal = select_names[column_count + 1 + i].clone();
-        let unnest = ParsedExpression::function("unnest", vec![ParsedExpression::column_ref([internal])]);
+        let list = ParsedExpression::column_ref([select_names[column_count + 1 + i].clone()]);
+        let unnest = ParsedExpression::function("unnest", vec![list]);
         let name = pivot
             .column_name_alias
             .get(i)
             .or_else(|| pivot.unpivot_names.get(i))
             .cloned()
             .unwrap_or_default();
-        result.select_list.push(unnest.with_alias(name.clone()));
-        if !pivot.include_nulls {
-            // EXCLUDE NULLS filters the unnested values.
-            let filter = ParsedExpression::operator(
-                ExpressionType::OperatorIsNotNull,
-                vec![ParsedExpression::column_ref([name])],
-            );
-            *where_clause = Some(match where_clause.take() {
-                Some(previous) => ParsedExpression::and(previous, filter),
-                None => filter,
-            });
+        if !exclude_nulls {
+            result.select_list.push(unnest.with_alias(name));
+            continue;
         }
+        let internal = roastedduck_common::byte_format!("__unpivot_value_{i}");
+        result.select_list.push(unnest.with_alias(internal.clone()));
+        let value = ParsedExpression::column_ref([internal]);
+        let filter = ParsedExpression::operator(ExpressionType::OperatorIsNotNull, vec![value.clone()]);
+        filtered_columns.push(value.with_alias(name));
+        not_null = Some(match not_null.take() {
+            Some(previous) => ParsedExpression::and(previous, filter),
+            None => filter,
+        });
     }
-    Ok(result)
+    if !exclude_nulls {
+        return Ok(result);
+    }
+    // The filter applies after the unnest, and an outer projection restores the final names.
+    let mut unnested = table_ref(TableRefKind::Subquery(subquery_ref(result, Vec::new())));
+    unnested.alias = "unpivot_unnested".into();
+    let mut node = select_node_from(unnested);
+    node.select_list = filtered_columns;
+    node.where_clause = not_null.map(Box::new);
+    Ok(node)
 }
 
 /// The aggregates of stage 1, found below the stage 2 aggregate (`ExtractPivotAggregates`).
@@ -1076,32 +1153,31 @@ fn bind_bound_pivot(scope: &mut BindScope<'_>, pivot: &mut PivotRef, alias: &[u8
         };
         bind_table_ref(&mut child_scope, &mut pivot.source)?
     };
+    if !child_binder.correlated_columns.is_empty() {
+        return Err(Error::binder(
+            "PIVOT is not supported in correlated subqueries yet",
+        ));
+    }
     let mut aggregates = extract_pivot_aggregates(&child.plan)?;
     if aggregates.len() < bound.aggregate_names.len() {
         // Identical aggregates were merged: expand them back by name.
-        let mut unique_names: Vec<&ByteString> = Vec::new();
-        for name in &bound.aggregate_names {
-            if !unique_names.contains(&name) {
-                unique_names.push(name);
-            }
-        }
-        if unique_names.len() != aggregates.len() {
-            return Err(Error::internal(roastedduck_common::byte_format!(
-                "Pivot aggregate mismatch: {} unique names, {} aggregates",
-                unique_names.len(),
-                aggregates.len()
-            )));
-        }
-        aggregates = bound
+        let mut unique_names = HashMap::new();
+        let positions: Vec<_> = bound
             .aggregate_names
             .iter()
             .map(|name| {
-                let position = unique_names
-                    .iter()
-                    .position(|unique| *unique == name)
-                    .unwrap_or(0);
-                aggregates[position].clone()
+                let next = unique_names.len();
+                *unique_names.entry(name.to_ascii_lowercase()).or_insert(next)
             })
+            .collect();
+        if unique_names.len() != aggregates.len() {
+            return Err(Error::binder(
+                "PIVOT: identical aggregates must have the same name - use a single aggregate, or make the aggregates differ",
+            ));
+        }
+        aggregates = positions
+            .into_iter()
+            .map(|position| aggregates[position].clone())
             .collect();
     }
     if aggregates.len() != bound.aggregate_names.len() {
@@ -1122,12 +1198,15 @@ fn bind_bound_pivot(scope: &mut BindScope<'_>, pivot: &mut PivotRef, alias: &[u8
     for pivot_value in &bound.pivot_values {
         for (aggregate, aggregate_name) in aggregates.iter().zip(&bound.aggregate_names) {
             let mut text = ByteString::new();
-            for value in &pivot_value.values {
-                let value_text = value_name(value)?;
-                if text.is_empty() {
-                    text = value_text;
+            for (i, value) in pivot_value.values.iter().enumerate() {
+                if i != 0 {
+                    text.push_bytes("_");
+                }
+                if value.is_null() {
+                    text.push_bytes("N");
                 } else {
-                    text = roastedduck_common::byte_format!("{text}_{value_text}");
+                    let value = value_name(value)?;
+                    text.push_bytes(roastedduck_common::byte_format!("{}:{value}", value.len()));
                 }
             }
             pivot_values.push(text);

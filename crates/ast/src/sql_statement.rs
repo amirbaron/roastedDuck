@@ -4,15 +4,15 @@
 //! they wrap (`CreateInfo`, `AlterInfo`, `CopyInfo`, ...) are what the catalog and WAL
 //! store — so these types are written by hand after `src/include/duckdb/parser/statement/`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use roastedduck_common::CaseInsensitiveMap;
 
 use crate::{
     AlterInfo, AttachInfo, CommonTableExpressionMap, CopyInfo, CreateInfo, DetachInfo, DropInfo,
-    ExplainFormat, ExplainType, InsertColumnOrder, LoadInfo, MergeActionCondition, MergeActionType,
-    OnConflictAction, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType, TableRef,
-    TransactionInfo, UpdateExtensionsInfo, VacuumInfo,
+    ExplainFormat, ExplainType, ExternalResourceOperation, InsertColumnOrder, LoadInfo, MergeActionCondition,
+    MergeIntoAction, OnConflictInfo, ParsedExpression, PragmaInfo, SelectStatement, SetScope, StatementType,
+    TableRef, TransactionInfo, UpdateExtensionsInfo, UpdateSetInfo, VacuumInfo,
 };
 
 /// One statement of a query string, with its position in it.
@@ -30,6 +30,8 @@ pub struct SqlStatement {
     pub named_param_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
     /// What the statement does.
     pub kind: SqlStatementKind,
+    /// How deeply the statement nests, as the parser measured it.
+    pub depth: StatementDepth,
 }
 
 impl SqlStatement {
@@ -41,12 +43,83 @@ impl SqlStatement {
             query: roastedduck_common::ByteString::new(),
             named_param_map: CaseInsensitiveMap::default(),
             kind,
+            depth: StatementDepth::default(),
         }
     }
 
     /// The `StatementType` of this statement.
     pub const fn statement_type(&self) -> StatementType {
         self.kind.statement_type()
+    }
+}
+
+/// How deeply a statement nests, as the parser measured it while transforming it: binding,
+/// planning, optimizing, executing, serializing and dropping it all recurse along its tree,
+/// so the stack they take grows with both measures. A statement that was not parsed from
+/// text (built by a client API, read from JSON) has none. Equality ignores it: it describes
+/// how the statement was written, not what it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatementDepth {
+    /// The depth of the statement's parse tree: brackets, subqueries, `CASE`, function
+    /// calls, ... each add several levels.
+    pub parse_tree: usize,
+    /// The deepest expression nesting (`max_expression_depth` units, a link of an operator
+    /// chain counting as one), which a flat parse tree can hide (`1 + 1 + ... + 1`).
+    pub expressions: u64,
+    /// The most operands of one set operation (`SELECT 1 UNION ALL SELECT 2 ...`): a flat
+    /// parse tree and query node, but a plan of nested binary operations.
+    pub set_operation_operands: usize,
+    /// The most tables of one join chain (`FROM a JOIN b ON ... JOIN c ...`, or `FROM a, b,
+    /// c`): a flat parse tree, but a table reference that nests one level per table, which
+    /// copying, serializing and dropping the statement recurse along.
+    pub join_tables: usize,
+}
+
+impl PartialEq for StatementDepth {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+/// The stack statement processing takes for each parse-tree level, each expression level,
+/// each set operation operand and each joined table, at most, and for the rest of it
+/// (measured on release builds, with a margin of about three: a parse-tree level takes
+/// below 600 bytes, an expression level below 6 KiB, an operand below 400 bytes; debug
+/// builds take about four times as much).
+const STACK_PER_PARSE_TREE_LEVEL: usize = 2 * 1024;
+const STACK_PER_EXPRESSION_LEVEL: usize = 16 * 1024;
+const STACK_PER_SET_OPERATION_OPERAND: usize = 1024;
+/// A joined table takes a few parse-tree levels' worth of copying and dropping.
+const STACK_PER_JOINED_TABLE: usize = 4 * 1024;
+const STACK_BASE: usize = 256 * 1024;
+const DEBUG_STACK_FACTOR: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+
+impl StatementDepth {
+    /// The stack binding, planning, optimizing, executing, serializing and dropping the
+    /// statement takes at most.
+    pub fn stack_size(&self) -> usize {
+        let parse_tree = self.parse_tree.saturating_mul(STACK_PER_PARSE_TREE_LEVEL);
+        let expressions = usize::try_from(self.expressions)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(STACK_PER_EXPRESSION_LEVEL);
+        let set_operations = self
+            .set_operation_operands
+            .saturating_mul(STACK_PER_SET_OPERATION_OPERAND);
+        let joins = self.join_tables.saturating_mul(STACK_PER_JOINED_TABLE);
+        STACK_BASE
+            .saturating_add(parse_tree.max(expressions).max(set_operations).max(joins))
+            .saturating_mul(DEBUG_STACK_FACTOR)
+    }
+
+    /// The deeper of two measures, for work that handles several statements.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            parse_tree: self.parse_tree.max(other.parse_tree),
+            expressions: self.expressions.max(other.expressions),
+            set_operation_operands: self.set_operation_operands.max(other.set_operation_operands),
+            join_tables: self.join_tables.max(other.join_tables),
+        }
     }
 }
 
@@ -97,10 +170,18 @@ pub enum SqlStatementKind {
     Load(LoadInfo),
     /// `ATTACH ...`
     Attach(Box<AttachInfo>),
+    /// A named catalog, a connection string, LOCAL or an external resource.
+    Connect(Box<ConnectStatement>),
+    Disconnect,
+    /// A statement for the connected database, which alone understands it
+    /// (`PassthroughStatement`): there is only its text.
+    Passthrough,
     /// `DETACH ...`
     Detach(DetachInfo),
     /// `UPDATE EXTENSIONS ...`
     UpdateExtensions(UpdateExtensionsInfo),
+    /// `CREATE/REGISTER/DESTROY EXTERNAL RESOURCE ...`
+    ExternalResource(Box<ExternalResourceStatement>),
     /// Several statements the parser expands one statement into.
     Multi(Vec<SqlStatement>),
 }
@@ -130,11 +211,32 @@ impl SqlStatementKind {
             Self::Set(_) => StatementType::SetStatement,
             Self::Load(_) => StatementType::LoadStatement,
             Self::Attach(_) => StatementType::AttachStatement,
+            Self::Connect(_) => StatementType::ConnectStatement,
+            Self::Disconnect => StatementType::DisconnectStatement,
+            Self::Passthrough => StatementType::PassthroughStatement,
             Self::Detach(_) => StatementType::DetachStatement,
             Self::UpdateExtensions(_) => StatementType::UpdateExtensionsStatement,
+            Self::ExternalResource(_) => StatementType::ExternalResourceStatement,
             Self::Multi(_) => StatementType::MultiStatement,
         }
     }
+}
+
+/// `CREATE/REGISTER/DESTROY EXTERNAL RESOURCE` (DuckDB 2.0.1's `ExternalResourceStatement`): CREATE
+/// provisions a resource and registers it under a local name, REGISTER registers an already
+/// provisioned one from its handle, DESTROY tears one down and deregisters it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExternalResourceStatement {
+    pub operation: ExternalResourceOperation,
+    /// The resource type: a string literal, fixed at parse time (CREATE and REGISTER).
+    pub type_name: String,
+    /// The local name: the `AS <name>` alias of CREATE/REGISTER, or DESTROY's target.
+    pub name: roastedduck_common::ByteString,
+    /// CREATE's parameters `(k v, ...)`, evaluated by the binder; DuckDB's
+    /// `case_insensitive_map_t` in its iteration order.
+    pub options: CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
+    /// REGISTER's `FROM <value>` handle.
+    pub handle: Option<Box<ParsedExpression>>,
 }
 
 /// `INSERT` (DuckDB's `InsertStatement`).
@@ -145,7 +247,7 @@ pub struct InsertStatement {
     /// The target columns, if listed.
     pub columns: Vec<roastedduck_common::ByteString>,
     pub catalog: roastedduck_common::ByteString,
-    pub schema: roastedduck_common::ByteString,
+    pub schema: crate::SchemaKey,
     pub table: roastedduck_common::ByteString,
     /// The target table as a table reference (for aliases).
     pub table_ref: Option<Box<TableRef>>,
@@ -158,28 +260,6 @@ pub struct InsertStatement {
     pub default_values: bool,
     /// `BY POSITION` or `BY NAME`.
     pub column_order: InsertColumnOrder,
-}
-
-/// `ON CONFLICT ...` of an `INSERT` (DuckDB's `OnConflictInfo`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct OnConflictInfo {
-    pub action_type: OnConflictAction,
-    /// The conflict target columns.
-    pub indexed_columns: Vec<roastedduck_common::ByteString>,
-    /// `DO UPDATE SET ...`
-    pub set_info: Option<Box<UpdateSetInfo>>,
-    /// The `WHERE` of the conflict target.
-    pub condition: Option<Box<ParsedExpression>>,
-}
-
-/// The `SET` assignments of an `UPDATE` (DuckDB's `UpdateSetInfo`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct UpdateSetInfo {
-    /// `WHERE ...`
-    pub condition: Option<Box<ParsedExpression>>,
-    /// The assigned columns, parallel to `expressions`.
-    pub columns: Vec<roastedduck_common::ByteString>,
-    pub expressions: Vec<ParsedExpression>,
 }
 
 /// `UPDATE` (DuckDB's `UpdateStatement`).
@@ -223,26 +303,6 @@ pub struct MergeIntoStatement {
     /// `RETURNING ...`
     pub returning_list: Vec<ParsedExpression>,
     pub cte_map: CommonTableExpressionMap,
-}
-
-/// One `WHEN ... THEN ...` of a `MERGE INTO` (DuckDB's `MergeIntoAction`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MergeIntoAction {
-    pub action_type: MergeActionType,
-    /// `AND ...` after `WHEN [NOT] MATCHED`.
-    pub condition: Option<Box<ParsedExpression>>,
-    /// `UPDATE SET ...`
-    pub update_info: Option<Box<UpdateSetInfo>>,
-    /// `INSERT (columns)`
-    pub insert_columns: Vec<roastedduck_common::ByteString>,
-    /// `INSERT VALUES (...)`
-    pub expressions: Vec<ParsedExpression>,
-    /// `BY POSITION` or `BY NAME`.
-    pub column_order: InsertColumnOrder,
-    /// `INSERT DEFAULT VALUES`.
-    pub default_values: bool,
-    /// Columns left out of an `INSERT BY NAME` / `UPDATE BY NAME`.
-    pub exclude_columns: BTreeSet<roastedduck_common::ByteString>,
 }
 
 /// `PREPARE name AS statement` (DuckDB's `PrepareStatement`).
@@ -291,6 +351,10 @@ pub struct ExplainStatement {
     pub statement: Box<SqlStatement>,
     pub explain_type: ExplainType,
     pub explain_format: ExplainFormat,
+    /// `EXPLAIN (SQL)` of a plan the exporter cannot render returns no row instead of
+    /// failing (DuckDB 2.0.1's `allow_unsupported_sql`, set by the `explain_sql`
+    /// statement verification only).
+    pub allow_unsupported_sql: bool,
 }
 
 /// `CALL function(...)` (DuckDB's `CallStatement`).
@@ -307,4 +371,14 @@ pub struct SetStatement {
     pub scope: SetScope,
     /// The new value for `SET`; `None` for `RESET`.
     pub value: Option<Box<ParsedExpression>>,
+    /// Written as the deprecated `PRAGMA name = value`.
+    pub from_pragma: bool,
+}
+
+/// The bound target and literal options plus any options that still need
+/// to be evaluated in the calling connection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectStatement {
+    pub info: crate::ConnectInfo,
+    pub parsed_options: CaseInsensitiveMap<ParsedExpression, roastedduck_common::ByteString>,
 }

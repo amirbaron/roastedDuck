@@ -1,0 +1,63 @@
+# name: conformance/regressions/transaction_nulls.test
+# description: Statistics include transaction-local inserts and updates when proving nullability.
+# group: [regressions]
+
+statement ok
+CREATE TABLE lhs AS SELECT * FROM (VALUES (1),(NULL::INT)) t(k);
+
+statement ok
+CREATE TABLE rhs(k INT);
+
+statement ok
+INSERT INTO rhs VALUES (1);
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO rhs VALUES (2),(3);
+
+query I
+SELECT count(*) FROM lhs l WHERE EXISTS (SELECT 1 FROM rhs r WHERE l.k IS NOT DISTINCT FROM r.k);
+----
+1
+
+statement ok
+UPDATE rhs SET k=NULL WHERE k=2;
+
+query I
+SELECT count(*) FROM lhs l WHERE EXISTS (SELECT 1 FROM rhs r WHERE l.k IS NOT DISTINCT FROM r.k);
+----
+2
+
+query III
+SELECT count(*) FILTER (WHERE k IS NULL), count(k), max(k) FROM rhs;
+----
+1	2	3
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT count(*),count(*) FILTER (WHERE k IS NULL) FROM rhs;
+----
+1	0
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+INSERT INTO rhs VALUES (NULL);
+
+query I
+SELECT count(*) FROM lhs l WHERE EXISTS (SELECT 1 FROM rhs r WHERE l.k IS NOT DISTINCT FROM r.k);
+----
+2
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM lhs l WHERE EXISTS (SELECT 1 FROM rhs r WHERE l.k IS NOT DISTINCT FROM r.k);
+----
+2

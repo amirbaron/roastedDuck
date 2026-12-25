@@ -17,6 +17,7 @@ use roastedduck_buffer::{BlockHandle, BufferHandle, BufferManager, DestroyBuffer
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::PhysicalType;
 
+use crate::aggregate::{RowOperationsState, destroy_states, initialize_states};
 use crate::layout::{HEAP_SIZE_WIDTH, TupleDataLayout};
 use crate::radix::RadixPartitioning;
 use crate::row::{RowPtr, is_valid, load, store};
@@ -116,6 +117,8 @@ pub(crate) struct Segment {
     pub(crate) parts: Vec<ChunkPart>,
     pub(crate) count: usize,
     pub(crate) data_size: usize,
+    /// Bytes of the blocks, however full they are (`GetBlockAllocationSize`).
+    pub(crate) allocated_size: usize,
     /// Pins stored by `PinProperties::KeepEverythingPinned`.
     pinned_rows: Mutex<Vec<Option<Arc<BufferHandle>>>>,
     pinned_heaps: Mutex<Vec<Option<Arc<BufferHandle>>>>,
@@ -128,6 +131,16 @@ enum BlockKind {
     Heap,
 }
 
+/// The aggregate states of rows [`Segment::build`] adds, if they have to be destroyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewStates {
+    /// They are initialised.
+    Empty,
+    /// The caller copies the states of other rows into them; until then they must not be
+    /// destroyed.
+    Copied,
+}
+
 impl Segment {
     pub(crate) fn new() -> Self {
         Self {
@@ -137,6 +150,7 @@ impl Segment {
             parts: Vec::new(),
             count: 0,
             data_size: 0,
+            allocated_size: 0,
             pinned_rows: Mutex::new(Vec::new()),
             pinned_heaps: Mutex::new(Vec::new()),
         }
@@ -163,6 +177,7 @@ impl Segment {
             pin.block()
                 .set_eviction_queue_index(RadixPartitioning::radix_bits(partition));
         }
+        self.allocated_size += pin.len();
         let block = DataBlock {
             handle: Mutex::new(Some(Arc::clone(pin.block()))),
             capacity: pin.len(),
@@ -224,6 +239,10 @@ impl Segment {
 
     /// Reserves room for `count` rows starting at row `offset` of `chunk_state`, setting
     /// their row and heap locations (`TupleDataAllocator::Build`).
+    ///
+    /// If this fails, some of the rows may have been added. DuckDB zeroes the aggregate
+    /// states of new rows, so that they can be destroyed then; here states are Rust values,
+    /// for which zeroes need not be valid, so they are initialised.
     pub(crate) fn build(
         &mut self,
         ctx: SegmentContext<'_>,
@@ -231,6 +250,7 @@ impl Segment {
         chunk_state: &mut ChunkState,
         offset: usize,
         count: usize,
+        states: NewStates,
     ) -> Result<()> {
         if let Some(last) = self.chunks.last() {
             let (rows, heaps) = (last.row_block_ids, last.heap_block_ids);
@@ -255,11 +275,14 @@ impl Segment {
             let next = (count - appended).min(room);
             let part = self.build_chunk_part(ctx, pin_state, chunk_state, offset + appended, next)?;
             let part_count = part.count as usize;
+            if ctx.layout.has_destructor() && states == NewStates::Empty {
+                let base = self.row_pointer(ctx, pin_state, &part)?;
+                let rows = part_rows(ctx.layout, base, part_count);
+                // SAFETY: the rows were just allocated in a pinned block.
+                unsafe { initialize_states(ctx.layout, &rows, None, part_count)? };
+            }
             self.count += part_count;
             self.data_size += part_count * row_width + part.total_heap_size;
-            if ctx.layout.has_destructor() {
-                zero_aggregate_states(ctx.layout, self.row_pointer(ctx, pin_state, &part)?, part_count);
-            }
             let part_index = self.parts.len();
             let chunk = &mut self.chunks[chunk_index];
             chunk.count += part.count;
@@ -642,6 +665,30 @@ impl Segment {
         lock(&self.pinned_heaps).iter().flatten().cloned().collect()
     }
 
+    /// Destroys the aggregate states of every row, whose blocks are not needed any more
+    /// then. States of rows that cannot be read back are lost.
+    pub(crate) fn destroy_states(&self, ctx: SegmentContext<'_>) {
+        let mut pin_state = PinState::new(PinProperties::DestroyAfterDone);
+        let mut row_state = RowOperationsState::default();
+        // A part that was merged with its predecessor may be left in `parts`.
+        let parts = self
+            .chunks
+            .iter()
+            .filter(|chunk| !chunk.part_ids.is_empty())
+            .flat_map(|chunk| &self.parts[chunk.part_ids.start() as usize..chunk.part_ids.end() as usize]);
+        for part in parts {
+            let mut keep = IdRange::EMPTY;
+            keep.insert(part.row_block_index);
+            self.release_or_store_handles(&mut pin_state, keep, IdRange::EMPTY, true);
+            if let Ok(base) = self.row_pointer(ctx, &mut pin_state, part) {
+                let rows = part_rows(ctx.layout, base, part.count as usize);
+                // SAFETY: the rows are pinned, and the collection owns their states.
+                let _ = unsafe { destroy_states(&mut row_state, ctx.layout, &rows, rows.len()) };
+            }
+        }
+        self.release_or_store_handles(&mut pin_state, IdRange::EMPTY, IdRange::EMPTY, true);
+    }
+
     /// Lets the row (and heap) blocks in the given ranges be destroyed when unpinned.
     pub(crate) fn destroy_row_blocks(&self, begin: usize, end: usize) {
         for block in &self.row_blocks[begin.min(end)..end.min(self.row_blocks.len())] {
@@ -669,14 +716,11 @@ impl Drop for Segment {
     }
 }
 
-/// Zeroes the aggregate states of `count` rows at `base` (destructor safety).
-fn zero_aggregate_states(layout: &TupleDataLayout, base: *mut u8, count: usize) {
-    let row_width = layout.row_width();
-    let start = layout.aggr_offset();
-    for i in 0..count {
-        // SAFETY: the rows were just allocated in a pinned block.
-        unsafe { std::ptr::write_bytes(base.add(i * row_width + start), 0, layout.aggr_width()) };
-    }
+/// The addresses of `count` rows at `base`.
+fn part_rows(layout: &TupleDataLayout, base: *mut u8, count: usize) -> Vec<RowPtr> {
+    (0..count)
+        .map(|i| RowPtr::from_ptr(base.wrapping_add(i * layout.row_width())))
+        .collect()
 }
 
 /// Reads the stored heap size of each row.

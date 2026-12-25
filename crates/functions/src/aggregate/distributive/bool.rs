@@ -1,9 +1,9 @@
 //! `bool_and` and `bool_or` (DuckDB's `bool.cpp`).
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{Unary, UnaryAggregate};
+use roastedduck_function::aggregate::{StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::LogicalType;
+use roastedduck_types::{LogicalType, Vector};
 
 /// Whether any value was seen, and the running AND/OR.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +55,24 @@ impl<const AND: bool> UnaryAggregate for BoolAgg<AND> {
 
     fn finalize(state: &BoolState<AND>) -> Result<Option<bool>> {
         Ok((!state.empty).then_some(state.value))
+    }
+
+    // 2.0.1 `BoolState::STATE_TYPE = OptionalStateType<bool>`.
+    fn state_type(_: &StateTypeInput<'_>) -> Option<LogicalType> {
+        Some(LogicalType::BOOLEAN)
+    }
+
+    fn export_states(states: &StateExport<'_, BoolState<AND>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| (!state.empty).then_some(state.value));
+        Ok(())
+    }
+
+    fn import_states(states: &mut StateImport<'_, BoolState<AND>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| {
+            state.empty = false;
+            state.value = value;
+        });
+        Ok(())
     }
 }
 

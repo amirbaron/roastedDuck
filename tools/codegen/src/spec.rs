@@ -36,6 +36,18 @@ pub struct SpecClass {
     #[serde(default)]
     pub includes: Vec<String>,
     pub finalize_deserialization: Option<Vec<String>>,
+    /// Methods called on the result after deserialization, with the members passed to
+    /// them (read into locals rather than assigned): `{"SetQualifiedName": [...]}`.
+    #[serde(default)]
+    pub methods: BTreeMap<String, Vec<String>>,
+    /// The class writes its legacy form below this storage version when
+    /// `UseLegacySerialization()` holds (hand-written in Rust).
+    pub use_legacy_serialization: Option<String>,
+    /// C++ only: generated `Equals`/`Hash`/`Children`/`Copy` (`generate_util.py`).
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// C++ only: clang-tidy suppressions around the generated code.
+    pub ignore_clang_tidy_rules: Option<serde_json::Value>,
 }
 
 /// A string or a list of strings.
@@ -59,7 +71,13 @@ impl OneOrMany {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the boolean keys of the serialization specs"
+)]
 pub struct SpecMember {
+    /// Absent on `serialize_skip` members, which are never (de)serialized.
+    #[serde(default)]
     pub id: u16,
     pub name: String,
     #[serde(rename = "type")]
@@ -69,8 +87,35 @@ pub struct SpecMember {
     pub deserialize_property: Option<String>,
     pub base: Option<String>,
     pub default: Option<serde_json::Value>,
+    /// A default used when reading only (the property may be absent in older files); the
+    /// writer still writes it unconditionally.
+    pub deserialize_default: Option<serde_json::Value>,
+    /// Read into a local that `finalize_deserialization` applies, not assigned.
+    #[serde(default)]
+    pub deserialize_skip_assign: bool,
+    /// Only written below this storage version (a replacement property takes over).
+    pub serialize_until: Option<String>,
+    /// C++ condition that also writes a versioned property below its version.
+    pub serialize_condition: Option<String>,
+    /// The property is written exactly when `serialize_condition` holds.
+    #[serde(default)]
+    pub serialize_only_condition: bool,
+    /// Written as a required property below this storage version, with a default from it.
+    pub required_until: Option<String>,
+    /// Never (de)serialized: only exists for the C++ `Equals`/`Hash`/`Copy` generation.
+    #[serde(default)]
+    pub serialize_skip: bool,
     pub status: Option<String>,
     pub version: Option<String>,
+    /// C++ only (`generate_util.py`): equality, hashing and accessor annotations.
+    #[serde(default)]
+    pub equals_skip: bool,
+    #[serde(default)]
+    pub hash_skip: bool,
+    pub accessor: Option<String>,
+    pub accessor_mut: Option<String>,
+    #[serde(default)]
+    pub nullable: bool,
 }
 
 /// Whether a member is still written (`status` in the spec).
@@ -101,34 +146,45 @@ pub fn read_spec_file(path: &Path) -> Result<Vec<SpecClass>> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// `src/storage/version_map.json`: release names → serialization versions.
+/// `src/storage/version_map.json`: release names → storage versions and (deprecated)
+/// serialization versions.
 #[derive(Debug, Clone)]
 pub struct VersionMap {
+    /// Release names and their storage versions (`storage.values`), in file order.
+    pub storage: Vec<(String, u64)>,
     /// In file order, ending with `latest`.
     pub serialization: Vec<(String, u64)>,
+}
+
+fn read_values(json: &serde_json::Value, pointer: &str) -> Result<Vec<(String, u64)>> {
+    let values = json
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("version_map.json: missing {pointer}"))?;
+    values
+        .iter()
+        .map(|(name, version)| {
+            version
+                .as_u64()
+                .map(|v| (name.clone(), v))
+                .ok_or_else(|| format!("version_map.json: bad version for {name}").into())
+        })
+        .collect()
 }
 
 impl VersionMap {
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let json: serde_json::Value = serde_json::from_str(&text)?;
-        let values = json
-            .pointer("/serialization/values")
-            .and_then(serde_json::Value::as_object)
-            .ok_or("version_map.json: missing serialization.values")?;
-        let serialization = values
-            .iter()
-            .map(|(name, version)| {
-                version
-                    .as_u64()
-                    .map(|v| (name.clone(), v))
-                    .ok_or_else(|| format!("version_map.json: bad version for {name}"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let storage = read_values(&json, "/storage/values")?;
+        let serialization = read_values(&json, "/serialization/values")?;
         if serialization.last().map(|(name, _)| name.as_str()) != Some("latest") {
             return Err("version_map.json: serialization versions must end in 'latest'".into());
         }
-        Ok(Self { serialization })
+        Ok(Self {
+            storage,
+            serialization,
+        })
     }
 
     /// The serialization version a spec `version` string maps to, following
@@ -140,4 +196,20 @@ impl VersionMap {
             .copied()
             .unwrap_or(1)
     }
+
+    /// The `StorageVersion` constant a spec `version` string names, following
+    /// `version_string_to_storage_version_enum`: `v0.10.3` is `V0_10_3`, and a version
+    /// missing from the serialization map is `LATEST`.
+    pub fn storage_version_constant(&self, version: &str) -> String {
+        if self.serialization.iter().any(|(name, _)| name == version) {
+            to_enum_name(version)
+        } else {
+            "LATEST".to_owned()
+        }
+    }
+}
+
+/// `to_enum_name` of `scripts/generate_storage_info.py`: `v1.5.0` is `V1_5_0`.
+pub fn to_enum_name(version_name: &str) -> String {
+    version_name.to_uppercase().replace('.', "_")
 }

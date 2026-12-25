@@ -21,8 +21,9 @@ fn target_type_cost(ty: &LogicalType) -> i64 {
         L::TimestampMs => 121,
         L::TimestampSec => 122,
         L::TimestampTz => 123,
+        L::TimestampTzNs => 124,
         L::Varchar => 149,
-        L::Struct | L::Map | L::List | L::Union | L::Array => 160,
+        L::Struct | L::Tuple | L::Map | L::List | L::Union | L::Array => 160,
         // `AnyType::GetCastScore`: 5 unless the type carries a custom score.
         L::Any => match ty.info() {
             Some(TypeInfo::Any(info)) => i64::try_from(info.cast_score).unwrap_or(i64::MAX),
@@ -110,15 +111,25 @@ fn implicit_targets(from: LogicalTypeId) -> &'static [LogicalTypeId] {
         L::Date => &[
             L::Timestamp,
             L::TimestampTz,
+            L::TimestampTzNs,
             L::TimestampMs,
             L::TimestampNs,
             L::TimestampSec,
         ],
         L::Enum => &[L::Varchar],
-        L::TimestampSec => &[L::Timestamp, L::TimestampMs, L::TimestampNs],
-        L::TimestampMs => &[L::Timestamp, L::TimestampNs],
+        L::TimestampSec => &[
+            L::Timestamp,
+            L::TimestampMs,
+            L::TimestampNs,
+            L::TimestampTz,
+            L::TimestampTzNs,
+        ],
+        L::TimestampMs => &[L::Timestamp, L::TimestampNs, L::TimestampTz, L::TimestampTzNs],
         L::TimestampNs => &[L::Timestamp],
-        L::Timestamp => &[L::TimestampNs, L::TimestampTz],
+        L::Timestamp => &[L::TimestampNs, L::TimestampTz, L::TimestampTzNs],
+        // Like TIMESTAMP to TIMESTAMP_NS: a TIMESTAMPTZ combines with a TIMESTAMPTZ_NS at nanosecond
+        // precision (2.0.1 `ImplicitCastTimestampTz`).
+        L::TimestampTz => &[L::TimestampTzNs],
         L::Bignum => &[L::Double],
         _ => &[],
     }
@@ -242,7 +253,7 @@ pub fn implicit_cast_cost(from: &LogicalType, to: &LogicalType) -> i64 {
             return implicit_cast_cost(from_child, to_child);
         }
         (L::Union, L::Union) => return union_to_union_cost(from, to),
-        (L::Struct, L::Struct) => return struct_to_struct_cost(from, to),
+        (L::Struct | L::Tuple, L::Struct | L::Tuple) => return struct_to_struct_cost(from, to),
         _ => {}
     }
     if from.id() == to.id() {
@@ -294,8 +305,8 @@ fn union_to_union_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     cost
 }
 
-/// STRUCT -> STRUCT: fields are matched by name (case-insensitively) when both sides are
-/// named, by position otherwise; the most expensive field cast determines the cost.
+/// STRUCT/TUPLE -> STRUCT/TUPLE: fields are matched by name (case-insensitively) when both
+/// sides are named, by position otherwise; the most expensive field cast determines the cost.
 fn struct_to_struct_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     let Some(target) = to.struct_children() else {
         return 0;
@@ -305,6 +316,10 @@ fn struct_to_struct_cost(from: &LogicalType, to: &LogicalType) -> i64 {
     };
     if source.len() != target.len() {
         return -1;
+    }
+    if source.is_empty() {
+        // An empty STRUCT and an empty TUPLE are trivially inter-castable.
+        return 0;
     }
     let mut cost = -1;
     if !from.is_unnamed_struct() && !to.is_unnamed_struct() {
@@ -425,6 +440,10 @@ fn combine_unequal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
             return Some(normalize(left));
         }
     }
+    // STRUCT and TUPLE are structurally compatible: they combine positionally.
+    if left.is_struct() && right.is_struct() {
+        return combine_structs(left, right, mode);
+    }
     // ENUMs follow the VARCHAR rules.
     if left.id() == L::Enum {
         return unify_child(&LogicalType::VARCHAR, right, mode);
@@ -476,8 +495,9 @@ fn combine_structs(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
     let left_children = left.struct_children()?;
     let right_children = right.struct_children()?;
     let left_unnamed = left.is_unnamed_struct();
+    let right_unnamed = right.is_unnamed_struct();
     let mut children = Vec::new();
-    if left_unnamed || right.is_unnamed_struct() {
+    if left_unnamed || right_unnamed {
         // Positional: both sides need the same number of fields.
         if left_children.len() != right_children.len() {
             return None;
@@ -487,31 +507,36 @@ fn combine_structs(left: &LogicalType, right: &LogicalType, mode: Unify) -> Opti
             let name = if left_unnamed { right_name } else { left_name };
             children.push((name.clone(), child));
         }
-        return Some(LogicalType::struct_type(children));
+        // Both sides unnamed: a TUPLE, otherwise a named STRUCT.
+        return Some(if left_unnamed && right_unnamed {
+            LogicalType::tuple(children.into_iter().map(|(_, child)| child).collect())
+        } else {
+            LogicalType::struct_type(children)
+        });
     }
-    // By name (case-insensitively, the last right field of a name wins): the super-set of
-    // both field lists, left fields first.
-    let mut right_used = vec![false; right_children.len()];
-    for (name, left_type) in left_children {
-        match right_children
+    // By name (case-insensitively): the super-set of both field lists, left fields first. A
+    // right name maps to its last field; each right field matches at most one left field.
+    let right_index = |name: &roastedduck_common::ByteString| {
+        right_children
             .iter()
-            .enumerate()
-            .rev()
-            .find(|(index, (right_name, _))| !right_used[*index] && right_name.eq_ignore_ascii_case(name))
-            .map(|(index, _)| index)
-        {
+            .rposition(|(right_name, _)| right_name.eq_ignore_ascii_case(name))
+    };
+    let mut right_matched = vec![false; right_children.len()];
+    for (name, left_type) in left_children {
+        match right_index(name).filter(|&index| !right_matched[index]) {
             Some(index) => {
-                right_used[index] = true;
                 children.push((
                     name.clone(),
                     unify_child(left_type, &right_children[index].1, mode)?,
                 ));
+                right_matched[index] = true;
             }
             None => children.push((name.clone(), left_type.clone())),
         }
     }
-    for (used, child) in right_used.into_iter().zip(right_children) {
-        if !used {
+    // The remaining right fields (the last of each name).
+    for (index, child) in right_children.iter().enumerate() {
+        if !right_matched[index] && right_index(&child.0) == Some(index) {
             children.push(child.clone());
         }
     }
@@ -566,21 +591,44 @@ fn combine_equal(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option
             Some(crate::TypeInfo::String(info)) if !info.collation.is_empty() => right.clone(),
             _ => left.clone(),
         }),
-        L::Struct => combine_structs(left, right, mode),
-        L::Union => {
-            let left_count = left.union_members().map_or(0, <[_]>::len);
-            let right_count = right.union_members().map_or(0, <[_]>::len);
-            Some(if right_count > left_count {
-                right.clone()
-            } else {
-                left.clone()
-            })
-        }
+        L::Struct | L::Tuple => combine_structs(left, right, mode),
+        L::Union => combine_unions(left, right, mode),
         _ => Some(left.clone()),
     }
 }
 
+/// Keep the larger union's tag order (left wins ties), but widen
+/// same-name members using the normal nested type resolution rules.
+fn combine_unions(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option<LogicalType> {
+    let (left_members, right_members) = (left.union_members()?, right.union_members()?);
+    let (base, mut members, other) = if right_members.len() > left_members.len() {
+        (right, right_members.to_vec(), left_members)
+    } else {
+        (left, left_members.to_vec(), right_members)
+    };
+    for (name, ty) in other {
+        if let Some((_, member)) = members.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+            let Some(common) = unify_child(member, ty, mode) else {
+                return Some(base.clone());
+            };
+            *member = common;
+        } else if members.len() < LogicalType::MAX_UNION_MEMBERS {
+            members.push((name.clone(), ty.clone()));
+        } else {
+            return Some(base.clone());
+        }
+    }
+    Some(LogicalType::union_type(members))
+}
+
 fn unify(left: &LogicalType, right: &LogicalType, mode: Unify) -> Option<LogicalType> {
+    // 2.0.1 `CombineNoAliasTypes`: a plain value cannot implicitly become an aggregate
+    // state.
+    if (left.alias().is_some() || right.alias().is_some())
+        && left.is_aggregate_state() != right.is_aggregate_state()
+    {
+        return None;
+    }
     // Aliased types are always preferred.
     if left.alias().is_some() {
         return Some(left.clone());
@@ -626,7 +674,7 @@ fn logical_type_score(ty: &LogicalType) -> u32 {
         L::TimestampSec => 53,
         L::TimestampMs => 54,
         L::Timestamp | L::TimestampTz => 55,
-        L::TimestampNs => 56,
+        L::TimestampNs | L::TimestampTzNs => 56,
         L::Interval => 58,
         L::Char => 75,
         L::Varchar => 77,
@@ -636,11 +684,11 @@ fn logical_type_score(ty: &LogicalType) -> u32 {
         L::Uuid => 102,
         L::Bignum => 103,
         L::Geometry => 104,
-        L::Struct => 125,
+        L::Struct | L::Tuple => 125,
         L::List | L::Array => 126,
         L::Map => 127,
         L::Variant | L::Union | L::Table => 150,
-        L::Lambda | L::AggregateState | L::Pointer | L::Validity | L::Unbound | L::Type => 1000,
+        L::Lambda | L::LegacyAggregateState | L::Pointer | L::Validity | L::Unbound | L::Type => 1000,
     }
 }
 

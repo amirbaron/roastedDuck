@@ -14,6 +14,13 @@ pub trait Serializer {
     /// The options in effect; enum and default-value handling depend on them.
     fn options(&self) -> &SerializationOptions;
 
+    /// Takes the bytes written so far, for a caller that streams them to their
+    /// destination as DuckDB's serializer writes into its `WriteStream` (nothing for
+    /// serializers that do not buffer bytes).
+    fn take_written(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Starts a property that is always written.
     fn on_property_begin(&mut self, field_id: FieldId, tag: &'static str);
     /// Ends a property started by `on_property_begin`.
@@ -92,7 +99,7 @@ pub trait SerializeObject {
 
 impl dyn Serializer + '_ {
     /// Whether a property introduced in `version` may be written.
-    pub fn should_serialize(&self, version: u64) -> bool {
+    pub fn should_serialize(&self, version: crate::StorageVersion) -> bool {
         self.options().should_serialize(version)
     }
 
@@ -163,20 +170,28 @@ impl dyn Serializer + '_ {
     }
 
     /// Writes a class as an object (`WriteValue` for types with a `Serialize` method).
+    ///
+    /// Objects nest as deep as the trees they hold: each object grows the stack where it
+    /// runs low ([`roastedduck_common::stack::grow`]), so committing (the WAL),
+    /// checkpointing and serializing a plan never run off a small stack.
     pub fn write_object<T: SerializeObject + ?Sized>(&mut self, value: &T) -> Result<()> {
-        self.on_object_begin();
-        value.serialize_fields(self)?;
-        self.on_object_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin();
+            value.serialize_fields(self)?;
+            self.on_object_end();
+            Ok(())
+        })
     }
 
     /// An object whose properties `write` writes (`WriteValue` of a class, at the current
-    /// position).
+    /// position), growing the stack as [`Self::write_object`] does.
     pub fn write_object_with(&mut self, write: impl FnOnce(&mut dyn Serializer) -> Result<()>) -> Result<()> {
-        self.on_object_begin();
-        write(self)?;
-        self.on_object_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_object_begin();
+            write(self)?;
+            self.on_object_end();
+            Ok(())
+        })
     }
 
     /// `WriteObject`: a property holding an object built by `write`.
@@ -186,12 +201,14 @@ impl dyn Serializer + '_ {
         tag: &'static str,
         write: impl FnOnce(&mut dyn Serializer) -> Result<()>,
     ) -> Result<()> {
-        self.on_property_begin(field_id, tag);
-        self.on_object_begin();
-        write(self)?;
-        self.on_object_end();
-        self.on_property_end();
-        Ok(())
+        roastedduck_common::stack::grow(|| {
+            self.on_property_begin(field_id, tag);
+            self.on_object_begin();
+            write(self)?;
+            self.on_object_end();
+            self.on_property_end();
+            Ok(())
+        })
     }
 
     /// `WriteList`: a property holding `count` elements, each written by `write_element`.

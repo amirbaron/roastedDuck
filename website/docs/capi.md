@@ -36,9 +36,11 @@ cc example.c -I"$ROASTEDDUCK_SDK/include" -L"$ROASTEDDUCK_SDK/lib" \
 ## ADBC
 
 Arrow Database Connectivity exposes a columnar database interface. The
-candidate preserves the public ADBC initializer and interface headers, with
-64 cases / 3,040 assertions per engine/target in the recorded scoped suite.
+library has DuckDB's ADBC initializer and interface headers. DuckDB 2.0.1's 105
+ADBC test cases give the same results with it as with DuckDB's library.
 The SDK's `adbc/` directory contains the interface header and notices.
 
-The release libraries retain 547 public exports and exclude private testing
-hooks. Private C++ engine extensions are not implied by C API compatibility.
+`duckdb.h` is DuckDB 2.0.1's. New in it are `duckdb_create_timestamp_tz_ns` and
+`duckdb_get_timestamp_tz_ns`. DuckDB 2.0 also has a first form of a second C API, in
+`duckdb_v2.h`. DuckDB calls it unstable, and roastedDuck does not have it yet. Extensions
+that use DuckDB's private C++ classes cannot be loaded.

@@ -1,0 +1,55 @@
+# name: conformance/regressions/numeric_limits.test
+# description: Signed boundaries, partial sums and interval carry behavior
+# group: [regressions]
+
+query III
+SELECT typeof(-(-64::TINYINT + -64::TINYINT)),
+       (-9223372036854775808::HUGEINT * 18446744073709551616::HUGEINT)::DOUBLE::HUGEINT,
+       TRY(-CAST(1 AS UHUGEINT)) IS NULL
+----
+SMALLINT	-170141183460469231731687303715884105728	true
+
+query II
+SELECT CAST('-18014398509481987' AS HUGEINT)::DOUBLE::VARCHAR,
+       1152921573326323713::HUGEINT::FLOAT = '1152921573326323713'::FLOAT
+----
+-1.8014398509481988e+16	true
+
+statement ok
+CREATE TABLE limits(k INTEGER, v HUGEINT)
+
+statement ok
+INSERT INTO limits VALUES (1, 100000000000000000000000000000000000000), (2, NULL)
+
+query I
+SELECT count(*) FROM (SELECT k FROM limits GROUP BY k HAVING sum(v) IS NULL)
+----
+1
+
+statement error
+SELECT sum(v) FROM (FROM limits UNION ALL FROM limits)
+----
+Overflow
+
+statement error
+SELECT avg(v) FROM (FROM limits UNION ALL FROM limits)
+----
+Overflow
+
+query III
+SELECT '1 hour -00:30:00'::INTERVAL, '0.0000001 days'::INTERVAL,
+       TRY_CAST('-2562047788:00:54.775808' AS INTERVAL)::VARCHAR
+----
+00:30:00	00:00:00.00864	-2562047788:00:54.775808
+
+query III
+SELECT TRY_CAST('-2147483648 days ago' AS INTERVAL),
+       TRY_CAST('-9223372036854775800 us -8 us ago' AS INTERVAL),
+       TRY_CAST('2562047788:00:54.775808' AS INTERVAL)
+----
+NULL	NULL	NULL
+
+statement error
+SELECT TIME '12:00:00' - '-2562047788:00:54.775808'::INTERVAL
+----
+out of range

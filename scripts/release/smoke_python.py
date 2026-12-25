@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise an installed preview wheel, including version identity and persistence."""
 import importlib.metadata
+import importlib.util
 import argparse
 import functools
 import http.server
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import warnings
 
 import duckdb
 
@@ -16,7 +18,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--release", type=Path, default=Path(__file__).resolve().parents[2] / "release.json")
 release = json.loads(parser.parse_args().release.read_text())
 assert importlib.metadata.version("roastedduck") == release["version"]
-assert duckdb.__version__ == duckdb.__duckdb_version__ == release["compatibility_version"]
+assert duckdb.__version__ == release["version"]
+assert duckdb.__duckdb_version__ == release["compatibility_version"]
 assert duckdb.version() == f'{release["version"]} (with duckdb {release["compatibility_version"]})'
 try:
     importlib.metadata.version("duckdb")
@@ -25,7 +28,7 @@ except importlib.metadata.PackageNotFoundError:
 else:
     raise AssertionError("Official duckdb distribution must not be co-installed")
 
-assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchone() == (45,)
+assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchall() == [(45,)]
 with tempfile.TemporaryDirectory() as temp:
     database = str(Path(temp) / "smoke.duckdb")
     parquet = str(Path(temp) / "smoke.parquet")
@@ -55,6 +58,13 @@ with duckdb.connect(":memory:") as con:
     con.execute("INSERT INTO vectors VALUES (1,[1,0,0]),(2,[0,1,0])")
     con.execute("CREATE INDEX h ON vectors USING HNSW(v)")
     assert con.execute("SELECT id FROM vectors ORDER BY array_distance(v,[1,0,0]::FLOAT[3]) LIMIT 1").fetchone() == (1,)
+# Columns with NULLs reach pandas without one of its warnings.
+if importlib.util.find_spec("pandas"):
+    with warnings.catch_warnings(), duckdb.connect(":memory:") as con:
+        warnings.simplefilter("error")
+        rows = "SELECT DATE '1992-07-30' AS d, true AS b UNION ALL SELECT NULL, NULL"
+        frame = con.execute(rows).df(date_as_object=True)
+        assert frame.isna().values.tolist() == [[False, False], [True, True]]
 # A real workbook round trip through the installed binding, with downloads disabled.
 with tempfile.TemporaryDirectory() as temp, duckdb.connect(":memory:") as con:
     workbook = Path(temp) / "smoke.xlsx"
@@ -99,7 +109,7 @@ with tempfile.TemporaryDirectory() as temp, duckdb.connect(":memory:") as con:
                     "AccountName=devstoreaccount1;AccountKey=c21va2U=;BlobEndpoint=http://127.0.0.1:1/devstoreaccount1;')")
         assert con.execute("SELECT name, type, provider FROM duckdb_secrets() WHERE name LIKE 'smoke_%' ORDER BY name").fetchall() == [
             ("smoke_azure", "azure", "config"), ("smoke_chain", "s3", "credential_chain"), ("smoke_s3", "s3", "config")]
-        assert con.execute("SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'postgres_scan'").fetchone() == (True,)
+        assert con.execute("SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'postgres_query'").fetchone() == (True,)
         assert con.execute("SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN "
                            "('aws', 'azure', 'httpfs', 'icu', 'postgres_scanner')").fetchone() == (5,)
     finally:

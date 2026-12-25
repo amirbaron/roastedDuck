@@ -1,4 +1,4 @@
-"""Runs a benchmark suite on DuckDB 1.5.6 and roastedDuck; per query: best wall time of the
+"""Runs a benchmark suite on DuckDB 2.0.1 and roastedDuck; per query: best wall time of the
 timed runs, its CPU time, the process's peak RSS, and a result check.
 
 usage: python3 -I scripts/perf/bench.py SUITE [--threads N] [--reps 5] [--queries a,b]
@@ -9,7 +9,7 @@ SUITE: tpch1 | tpch3 | tpch10 (`tpchSF.duckdb`) | tpcds1 (`tpcdsSF.duckdb`) | h2
        `.context/perf`); `scripts/perf/data.sh` creates them with DuckDB's CLI.
 
 Needs `cargo build --release --manifest-path crates/capi/Cargo.toml` (roastedDuck's `libduckdb`) and the reference tree
-(`DUCKDB_SRC`, default `.context/duckdb-download/duckdb-1.5.6`) with its release build
+(`DUCKDB_SRC`, default `.context/artifacts/duckdb-src/duckdb-2.0.1`) with its release build
 (`build/release/duckdb`, `build/release/src/libduckdb.dylib`).
 
 Each (engine, query) runs in its own Python process that loads the engine's libduckdb
@@ -28,7 +28,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PERF = os.environ.get("ROASTEDDUCK_PERF_DIR") or os.environ.get("RUSTDB_PERF_DIR") or os.path.join(ROOT, ".context/perf")
-REF = os.environ.get("DUCKDB_SRC", os.path.join(ROOT, ".context/duckdb-download/duckdb-1.5.6"))
+REF = os.environ.get("DUCKDB_SRC", os.path.join(ROOT, ".context/artifacts/duckdb-src/duckdb-2.0.1"))
 LIBS = {"duck": os.path.join(REF, "build/release/src/libduckdb.dylib"),
         "rust": os.environ.get("RUST_LIB", os.path.join(ROOT, "target/release/libduckdb.dylib"))}
 ADHOC = []
@@ -155,17 +155,18 @@ def child(engine, spec):
         if check:
             result = query(check, fetch=True)
             query("DROP TABLE ans")
-        times = []
+        times, samples = [], []
         for _ in range(spec["reps"]):
             w0, c0 = time.perf_counter(), cpu()
             query(spec["sql"])
             times.append((time.perf_counter() - w0, cpu() - c0))
+            samples.append({"wall": times[-1][0], "cpu": times[-1][1], "process_peak_rss_after_sample": rss()})
             if check:
                 query("DROP TABLE ans")
     except RuntimeError as e:
         return {"error": str(e)[:300], "rss": rss()}
     best = min(times)
-    return {"wall": best[0], "cpu": best[1], "rss": rss(), "result": result, "error": None}
+    return {"wall": best[0], "cpu": best[1], "rss": rss(), "samples": samples, "result": result, "error": None}
 
 
 def run(engine, db, sql, check, threads, reps, memory_limit):

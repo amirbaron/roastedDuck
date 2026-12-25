@@ -1,0 +1,18 @@
+# name: conformance/regressions/cross/variant_field_case.write.test
+# description: Shredding matches a column name case-insensitively but object keys exactly
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+SET debug_verify_serializer=true
+
+statement ok
+COPY (
+    SELECT 1 AS id, {'foo': 42}::VARIANT AS "Mixed Value"
+    UNION ALL SELECT 2, {'Foo': 43}::VARIANT
+    UNION ALL SELECT 3, {'FOO': 44, 'Bar': false}::VARIANT
+) TO '${REGRESSION_CROSS_DIR}/key_case.parquet'
+(FORMAT PARQUET, SHREDDING {'mixed value': 'STRUCT("Foo" INTEGER, "Bar" BOOLEAN)'})

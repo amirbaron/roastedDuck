@@ -27,14 +27,17 @@ impl RowPtr {
     /// No row.
     pub const NULL: Self = Self(std::ptr::null_mut());
 
+    #[inline]
     pub fn from_ptr(ptr: *mut u8) -> Self {
         Self(ptr)
     }
 
+    #[inline]
     pub fn as_ptr(self) -> *mut u8 {
         self.0
     }
 
+    #[inline]
     pub fn is_null(self) -> bool {
         self.0.is_null()
     }
@@ -75,6 +78,17 @@ pub(crate) unsafe fn store<T: Copy>(value: T, ptr: *mut u8) {
 pub(crate) unsafe fn is_valid(row: *const u8, col: usize) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe { (*row.add(col / 8) >> (col % 8)) & 1 == 1 }
+}
+
+/// Whether the first `count` columns of the row at `row` are valid.
+///
+/// # Safety
+/// `row` must point to a row with at least `count` validity bits.
+pub(crate) unsafe fn is_all_valid(row: *const u8, count: usize) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let (bytes, rest) = unsafe { (std::slice::from_raw_parts(row, count / 8), count / 8 * 8..count) };
+    // SAFETY: as above.
+    bytes.iter().all(|&byte| byte == u8::MAX) && rest.into_iter().all(|col| unsafe { is_valid(row, col) })
 }
 
 /// Marks column `col` of the row at `row` NULL.

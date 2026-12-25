@@ -24,12 +24,18 @@ use crate::scalar::nested::{ListInput, all_constant};
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
 /// `ListLambdaBindData` of a call that keeps its lambda.
-fn lambda_data(return_type: &LogicalType, has_index: bool, has_initial: bool) -> Arc<dyn FunctionData> {
+fn lambda_data(
+    input: &BindInput<'_>,
+    return_type: &LogicalType,
+    has_index: bool,
+    has_initial: bool,
+) -> Arc<dyn FunctionData> {
     Arc::new(ListLambdaBindData {
         return_type: return_type.clone(),
         has_lambda: true,
         has_index,
         has_initial,
+        client: Some(Arc::clone(input.client)),
     })
 }
 
@@ -58,25 +64,13 @@ fn bind_binary_children(child_types: &[LogicalType], parameter: usize) -> Result
     }
 }
 
-/// The reduce element type, widened to the initial value's type (`BindReduceChildren`).
-fn reduce_child_type(child_types: &[LogicalType]) -> Result<LogicalType> {
-    let element = list_child_type(&child_types[0])?;
-    match child_types.get(2) {
-        Some(initial) if *initial != element => LogicalType::try_max_logical_type(&element, initial)
-            .ok_or_else(|| {
-                Error::binder(
-                    "The initial value type must be the same as the list child type or a common super type",
-                )
-            }),
-        _ => Ok(element),
-    }
-}
-
-/// `BindReduceChildren`: `(accumulator, element[, index])`.
+/// `BindReduceChildren`: the accumulator can differ from the list item.
+/// A rebind can also supply an accumulator type without an initial value.
 fn bind_reduce_children(child_types: &[LogicalType], parameter: usize) -> Result<LogicalType> {
-    let element = reduce_child_type(child_types)?;
+    let element = list_child_type(&child_types[0])?;
     match parameter {
-        0 | 1 => Ok(element),
+        0 => Ok(child_types.get(2).cloned().unwrap_or(element)),
+        1 => Ok(element),
         2 => Ok(LogicalType::BIGINT),
         _ => Err(Error::binder(
             "This lambda function only supports up to three lambda parameters!",
@@ -100,6 +94,7 @@ fn prepare_bind(
                 has_lambda: false,
                 has_index: false,
                 has_initial: false,
+                client: None,
             })))
         }
         LogicalTypeId::Unknown => Err(crate::parameter_not_resolved()),
@@ -126,6 +121,7 @@ fn bind_transform(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindR
     }
     function.return_type = LogicalType::list(lambda.return_type.clone());
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 2,
         false,
@@ -144,6 +140,7 @@ fn bind_filter(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResu
     };
     function.return_type = list;
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 2,
         false,
@@ -157,30 +154,32 @@ fn bind_reduce(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResu
         ControlFlow::Continue(list) => list,
         ControlFlow::Break(data) => return Ok(Some(data)),
     };
-    let mut element = list_child_type(&list)?;
     let has_initial = input.argument_types.len() == 3;
-    if has_initial {
-        let initial = &input.argument_types[2];
-        if *initial != element {
-            element = LogicalType::try_max_logical_type(&element, initial).ok_or_else(|| {
-                Error::binder(
-                    "The initial value type must be the same as the list child type or a common super type",
-                )
-            })?;
-            function.cast_argument(0, LogicalType::list(element.clone()));
-            function.cast_argument(2, element.clone());
-        }
+    let (initial, source) = if has_initial {
+        (input.argument_types[2].clone(), "initial value")
+    } else {
+        (list_child_type(&list)?, "list element")
+    };
+    let accumulator = LogicalType::try_max_logical_type(&initial, &lambda.return_type).ok_or_else(|| {
+        Error::binder(format!(
+            "No common super type between {source} type {initial} and lambda return type {}",
+            lambda.return_type
+        ))
+    })?;
+    if has_initial && accumulator != initial {
+        function.cast_argument(2, accumulator.clone());
     }
     if !(2..=3).contains(&lambda.parameter_count) {
         return Err(Error::binder(
             "list_reduce expects a function with 2 or 3 arguments",
         ));
     }
-    if lambda.return_type != element {
-        function.lambda_cast = Some(element.clone());
+    if lambda.return_type != accumulator {
+        function.lambda_cast = Some(accumulator.clone());
     }
-    function.return_type = element;
+    function.return_type = accumulator;
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 3,
         has_initial,
@@ -319,6 +318,7 @@ fn execute_lambda(
         }
         for index in 0..entry.length {
             if element_rows.len() == STANDARD_VECTOR_SIZE {
+                data.interrupt_check()?;
                 run_batch(
                     &mut element_rows,
                     &mut source_rows,
@@ -455,10 +455,24 @@ fn reduce(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> R
         }
         first_elements.push(u32::try_from(entry.offset).map_err(|_| Error::internal("list too large"))?);
     }
+    let initial_count = first_elements.len();
     let mut left = input.child.slice(&SelectionVector::new(first_elements));
+    // Only the seed is widened. The lambda's second argument always
+    // reads the list's original element type.
+    if !data.has_initial && initial_count > 0 && left.logical_type() != &result_type {
+        use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
+        left = cast_vector(
+            &CastFunctionSet::new(),
+            &left,
+            &result_type,
+            initial_count,
+            &mut CastParameters::new(),
+        )?;
+    }
     let initial_offset = usize::from(!data.has_initial);
     let mut loops = 0usize;
     loop {
+        data.interrupt_check()?;
         let loops_offset = loops + initial_offset;
         let mut right_rows = Vec::new();
         let mut left_rows = Vec::new();
@@ -504,12 +518,13 @@ fn reduce(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> R
             columns.push(left.slice(&SelectionVector::new(left_rows)));
         }
         let skip = usize::from(data.has_initial);
-        for i in 0..others.len() - skip {
-            // DuckDB checks the constness of column `i` but references column `skip + i`.
-            columns.push(if others[i].is_constant() {
-                others[skip + i].as_ref().clone()
+        // The initial accumulator is not a capture. Each captured
+        // column must follow its own selection as shorter lists finish.
+        for column in &others[skip..] {
+            columns.push(if column.is_constant() {
+                column.as_ref().clone()
             } else {
-                others[skip + i].slice(&active_selection)
+                column.slice(&active_selection)
             });
         }
         let chunk = DataChunk::new(columns, count);
@@ -575,10 +590,10 @@ pub fn lambda_functions() -> Vec<(ScalarFunctionSet, &'static [&'static str])> {
     reduce_set.add(with_initial);
     vec![
         (
-            transform,
+            transform.fallible(),
             &["array_transform", "list_apply", "array_apply", "apply"],
         ),
-        (filter, &["array_filter", "filter"]),
-        (reduce_set, &["array_reduce", "reduce"]),
+        (filter.fallible(), &["array_filter", "filter"]),
+        (reduce_set.fallible(), &["array_reduce", "reduce"]),
     ]
 }

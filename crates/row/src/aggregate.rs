@@ -5,26 +5,47 @@
 //! aggregate functions' [`AggregateOps`] over the states of many rows at once, using the
 //! state pointer `row + layout.offsets()[column_count + aggregate]`.
 
+use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use roastedduck_common::Result;
 use roastedduck_function::StatePtr;
-use roastedduck_function::aggregate::AggregateInput;
-use roastedduck_types::Vector;
+use roastedduck_function::aggregate::{AggregateInput, RunUpdate, StateMemory, StateRun, StateRuns};
+use roastedduck_types::{SelectionVector, Vector};
 
 use crate::layout::{RowAggregate, TupleDataLayout};
 use crate::row::RowPtr;
+use crate::row_runs::{RowRuns, RunKey};
 
 /// Reusable scratch space for aggregate row operations (DuckDB's `RowOperationsState`).
 #[derive(Debug, Default)]
 pub struct RowOperationsState {
     states: Vec<StatePtr>,
     targets: Vec<StatePtr>,
+    /// The memory the states grow in (DuckDB's `RowOperationsState::allocator`); `None`
+    /// leaves their growth uncharged.
+    pub memory: Option<Arc<StateMemory>>,
 }
 
-fn input(aggregate: &RowAggregate) -> AggregateInput<'_> {
+impl RowOperationsState {
+    /// Scratch space whose states grow in `memory`.
+    pub fn with_memory(memory: Option<Arc<StateMemory>>) -> Self {
+        Self {
+            memory,
+            ..Self::default()
+        }
+    }
+}
+
+/// The input of `aggregate`'s calls on rows of a hash table whose states grow in `memory`;
+/// only aggregates that charge a hash table's memory get it
+/// ([`AggregateOps::charges_hash_table_memory`](roastedduck_function::aggregate::AggregateOps)).
+fn input<'a>(aggregate: &'a RowAggregate, memory: Option<&'a StateMemory>) -> AggregateInput<'a> {
     AggregateInput {
         bind_data: aggregate.bind_data.as_deref(),
+        memory: memory.filter(|_| aggregate.function.ops.charges_hash_table_memory()),
     }
 }
 
@@ -66,9 +87,7 @@ pub unsafe fn initialize_states(
         // SAFETY: forwarded from the caller.
         unsafe {
             state_pointers(layout, index, selected, &mut states);
-            for &state in &states {
-                aggregate.function.ops.initialize(state);
-            }
+            aggregate.function.ops.initialize_all(&states);
         }
     }
     Ok(())
@@ -92,129 +111,134 @@ pub unsafe fn update_states(
     // SAFETY: forwarded from the caller.
     unsafe {
         state_pointers(layout, index, rows[..count].iter().copied(), &mut state.states);
-        aggregate
-            .function
-            .ops
-            .update(inputs, input(aggregate), &state.states, count)
+        aggregate.function.ops.update(
+            inputs,
+            input(aggregate, state.memory.as_deref()),
+            &state.states,
+            count,
+        )
     }
 }
 
-/// Whether every aggregate of `layout` can add a selection of rows to one state
-/// ([`AggregateOps::update_selection`](roastedduck_function::aggregate::AggregateOps)).
-pub fn supports_update_selection(layout: &TupleDataLayout) -> bool {
-    layout
-        .aggregates()
-        .iter()
-        .all(|aggregate| aggregate.function.ops.supports_update_selection())
-}
-
-/// Adds input rows `sel` (in order) to the state of aggregate `index` in `row`: the
-/// result of [`update_states`] with those rows all pointing at `row`.
+/// The updates of a grouped aggregate's states with the rows of its input.
 ///
-/// # Safety
-/// `row` must be a pinned row of `layout` with initialised states, not accessed
-/// concurrently; the aggregate must support selection updates.
-pub unsafe fn update_state_selection(
-    layout: &TupleDataLayout,
-    index: usize,
-    row: RowPtr,
-    inputs: &[Vector],
-    sel: &[u32],
-) -> Result<()> {
-    let aggregate = &layout.aggregates()[index];
-    let offset = layout.offsets()[layout.column_count() + index];
-    // SAFETY: rows of the layout are non-null and hold an aligned state for every
-    // aggregate at `offset`; the rest is forwarded from the caller.
-    unsafe {
-        let state = StatePtr::new(NonNull::new_unchecked(row.as_ptr().wrapping_add(offset)));
-        aggregate
-            .function
-            .ops
-            .update_selection(inputs, input(aggregate), state, sel)
-    }
-}
-
-/// Adds the rows of a chunk to their states one group at a time when the chunk has few
-/// groups: each state then takes all its rows in one call, in row order, so it ends as
-/// the row-at-a-time [`update_states`] leaves it, without the store-to-load chains of
-/// updating the same few states row after row.
+/// If most rows of a chunk are in long runs of the same group, or in few groups, each state takes
+/// its rows together ([`RowRuns`]). The rows of a group stay in order, so its state ends as it does
+/// when the rows are added one by one.
 #[derive(Debug, Default)]
-pub struct GroupedUpdate {
-    /// The distinct state rows of the chunk.
-    present: Vec<RowPtr>,
-    /// The input rows of one group.
-    rows: Vec<u32>,
+pub struct GroupedUpdate<K> {
+    /// Allocated for the first chunk that may be split.
+    runs: Option<Box<RowRuns<K>>>,
+    /// How many chunks to add row by row before the next attempt to split one, which doubles
+    /// with every attempt that fails (`skipped_opportunities`, `retry_backoff`).
+    skip: usize,
+    backoff: usize,
 }
 
-impl GroupedUpdate {
-    /// The most groups a chunk may have (each group is one pass over the chunk).
-    const MAX_GROUPS: usize = 8;
-    /// The fewest rows per group, on average.
-    const MIN_ROWS_PER_GROUP: usize = 16;
-
-    /// Collects the distinct rows of `addresses` into `present` and returns whether there
-    /// are few of them, with many rows each.
-    fn few_groups(&mut self, addresses: &[RowPtr]) -> bool {
-        self.present.clear();
-        let Some(&first) = addresses.first() else {
-            return false;
-        };
-        // Unused entries repeat the first row, so each row compares against all of them
-        // without branches; only a new group branches.
-        let mut known = [first; Self::MAX_GROUPS];
-        let mut len = 1;
-        for &address in addresses {
-            #[allow(
-                clippy::needless_bitwise_bool,
-                reason = "compares all entries without branches"
-            )]
-            let found = known.iter().fold(false, |found, &row| found | (row == address));
-            if !found {
-                if len == Self::MAX_GROUPS {
-                    return false;
-                }
-                known[len] = address;
-                len += 1;
-            }
+impl<K: RunKey> GroupedUpdate<K> {
+    /// Splits the rows of `keys` into runs, unless the last chunks were not worth it
+    /// (`ClusteredAggrState::TryBuild`). `many` aggregates gain from runs with any number of groups,
+    /// and `few` more with few groups or sorted keys.
+    fn split(&mut self, keys: &[K], many: usize, few: usize) -> Option<&RowRuns<K>> {
+        // It takes some time to gather the rows of interleaved groups. A single aggregate does not
+        // make up for it.
+        let worth_it = |runs: &RowRuns<K>| runs.sorted() || many > 1 || (many + few > 1 && runs.few_groups());
+        if many + few == 0 {
+            return None;
         }
-        self.present.extend_from_slice(&known[..len]);
-        addresses.len() >= len * Self::MIN_ROWS_PER_GROUP
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        let runs = self.runs.get_or_insert_default();
+        if runs.split(keys) && worth_it(runs) {
+            self.backoff = 1;
+            return Some(runs);
+        }
+        self.skip = self.backoff.max(1);
+        self.backoff = self.skip.saturating_mul(2);
+        None
     }
 
-    /// Adds input row `i` of `inputs[a]` to the state of aggregate `a` in `addresses[i]`
-    /// for every aggregate, like [`update_states`], if the chunk has few groups; returns
-    /// whether it did (nothing is updated otherwise). Every aggregate of `layout` must
-    /// support selection updates ([`supports_update_selection`]).
+    /// Adds input row `i` of `inputs[a]` to the state of aggregate `a` in the row of `keys[i]`, for
+    /// every aggregate, or only the rows `selections[a]` if there are any (`AddChunk`,
+    /// `RowOperations::UpdateStatesClustered`). Rows with the same key have the same state row:
+    /// `row` returns it, and `rows` that of every input row, if they are needed.
     ///
     /// # Safety
-    /// As [`update_states`]; `addresses` holds a row for each input row.
-    pub unsafe fn update(
+    /// As [`update_states`] for the rows that `row` and `rows` return.
+    pub unsafe fn update<'a>(
         &mut self,
+        state: &mut RowOperationsState,
         layout: &TupleDataLayout,
-        addresses: &[RowPtr],
+        keys: &[K],
+        mut row: impl FnMut(K) -> RowPtr,
+        rows: impl FnOnce() -> Cow<'a, [RowPtr]>,
         inputs: &[Vec<Vector>],
-    ) -> Result<bool> {
-        if !self.few_groups(addresses) {
-            return Ok(false);
-        }
-        for group in 0..self.present.len() {
-            let target = self.present[group];
-            // The rows of this group, in order (branch-free: every row is written, and
-            // kept if it matches).
-            self.rows.clear();
-            self.rows.resize(addresses.len(), 0);
-            let mut kept = 0;
-            for (row, &address) in addresses.iter().enumerate() {
-                self.rows[kept] = row as u32;
-                kept += usize::from(address == target);
+        selections: &[Option<Vec<u32>>],
+    ) -> Result<()> {
+        let count = keys.len();
+        let run_update = |index: usize| match selections.get(index) {
+            Some(Some(_)) => RunUpdate::Unsupported,
+            _ => layout.aggregates()[index].function.ops.run_update(),
+        };
+        let with = |update| {
+            (0..inputs.len())
+                .filter(|&index| run_update(index) == update)
+                .count()
+        };
+        let split = self.split(keys, with(RunUpdate::ManyGroups), with(RunUpdate::FewGroups));
+        let in_runs = |split: &RowRuns<K>, index: usize| match run_update(index) {
+            RunUpdate::Unsupported => false,
+            RunUpdate::FewGroups => split.sorted() || split.few_groups(),
+            RunUpdate::ManyGroups => true,
+        };
+        let rows = LazyCell::new(rows);
+        let mut runs: Vec<StateRun> = Vec::new();
+        match split {
+            Some(split) => runs.extend(split.runs().map(|run| StateRun {
+                // SAFETY: rows of the layout are not null; the offset of the state is added below.
+                state: unsafe { StatePtr::new(NonNull::new_unchecked(row(run.key).as_ptr())) },
+                start: run.start,
+                end: run.end,
+            })),
+            None => {
+                LazyCell::force(&rows);
             }
-            self.rows.truncate(kept);
-            for (index, columns) in inputs.iter().enumerate() {
-                // SAFETY: forwarded from the caller; the rows are rows of the inputs.
-                unsafe { update_state_selection(layout, index, target, columns, &self.rows)? };
+        }
+        let mut offset = 0;
+        for (index, columns) in inputs.iter().enumerate() {
+            match (split, selections.get(index).and_then(Option::as_ref)) {
+                (Some(split), None) if in_runs(split, index) => {
+                    let aggregate = &layout.aggregates()[index];
+                    let next = layout.offsets()[layout.column_count() + index];
+                    for run in &mut runs {
+                        // SAFETY: the row holds the state of the aggregate at `next`.
+                        run.state = unsafe {
+                            StatePtr::new(NonNull::new_unchecked(run.state.as_ptr().add(next - offset)))
+                        };
+                    }
+                    offset = next;
+                    let input = input(aggregate, state.memory.as_deref());
+                    let runs = StateRuns::new(&runs, split.rows(), count);
+                    // SAFETY: forwarded from the caller; the runs hold rows of the inputs.
+                    unsafe { aggregate.function.ops.update_runs(columns, input, runs)? };
+                }
+                (_, None) => {
+                    // SAFETY: forwarded from the caller.
+                    unsafe { update_states(state, layout, index, &rows, columns, count)? };
+                }
+                (_, Some(selection)) if !selection.is_empty() => {
+                    let selected: Vec<RowPtr> = selection.iter().map(|&row| rows[row as usize]).collect();
+                    let sel = SelectionVector::new(selection.clone());
+                    let sliced: Vec<Vector> = columns.iter().map(|column| column.slice(&sel)).collect();
+                    // SAFETY: as above.
+                    unsafe { update_states(state, layout, index, &selected, &sliced, selected.len())? };
+                }
+                _ => {}
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -241,10 +265,11 @@ pub unsafe fn combine_states(
                 targets[..count].iter().copied(),
                 &mut state.targets,
             );
-            aggregate
-                .function
-                .ops
-                .combine(&state.states, &state.targets, input(aggregate))?;
+            aggregate.function.ops.combine(
+                &state.states,
+                &state.targets,
+                input(aggregate, state.memory.as_deref()),
+            )?;
         }
     }
     Ok(())
@@ -267,10 +292,12 @@ pub unsafe fn finalize_states(
         // SAFETY: forwarded from the caller.
         unsafe {
             state_pointers(layout, index, rows[..count].iter().copied(), &mut state.states);
-            aggregate
-                .function
-                .ops
-                .finalize(&state.states, input(aggregate), result, offset)?;
+            aggregate.function.ops.finalize(
+                &state.states,
+                input(aggregate, state.memory.as_deref()),
+                result,
+                offset,
+            )?;
         }
     }
     Ok(())

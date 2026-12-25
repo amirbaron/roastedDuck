@@ -2,26 +2,33 @@
 //! prefixes and nested children. Segments keep them as zone maps for filter pruning; the
 //! optimizer reads them through `DataTable::column_statistics`.
 
+mod derived;
 mod distinct;
 mod geometry;
 mod numeric;
 mod serialize;
 mod string;
 mod variant;
+mod verify;
 
+pub use derived::{temporal_infinities, try_propagate_cast};
 pub use distinct::{DistinctStatistics, HLL_REGISTERS, HyperLogLog};
 pub use geometry::{GeometryStats, GeometryStatsFlags, GeometryTypeSet};
 pub use numeric::{NumericStats, NumericValue, StatsNative, maximum_value, minimum_value};
-pub use serialize::{deserialize_table_statistics, serialize_table_statistics};
-pub use string::{MAX_STRING_MINMAX_SIZE, StringStats};
+pub use serialize::{TableSample, deserialize_table_statistics, serialize_table_statistics};
+pub use string::{
+    LEGACY_MAX_STRING_MINMAX_SIZE, MAX_STRING_MINMAX_SIZE, MAXIMUM_MIN_STRING_LENGTH, StringStats, StringStatsType,
+    StringStatsWriter, compare_string_stats,
+};
 pub use variant::{
     TYPED_VALUE_INDEX, UNTYPED_VALUE_INDEX, VariantShreddingState, VariantStats, find_child_stats,
-    is_fully_shredded, structured_type, typed_stats, wrap_shredded_levels,
+    is_fully_shredded, statistics_propagate_to_variant, structured_type, typed_stats,
+    wrap_shredded_levels,
 };
 
 use std::fmt;
 
-use roastedduck_common::{ByteString, Result};
+use roastedduck_common::ByteString;
 use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
 /// What a filter evaluates to on a set of values, judged from statistics
@@ -33,6 +40,23 @@ pub enum FilterPropagateResult {
     FilterAlwaysFalse,
     FilterTrueOrNull,
     FilterFalseOrNull,
+}
+
+impl FilterPropagateResult {
+    /// Whether no value passes the filter: it is false or NULL everywhere.
+    pub const fn matches_nothing(self) -> bool {
+        matches!(self, Self::FilterAlwaysFalse | Self::FilterFalseOrNull)
+    }
+}
+
+/// How two statistics are merged (DuckDB's `StatsMergeType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatsMergeType {
+    /// The two sides describe different values: totals add up.
+    MergeStats,
+    /// One side may describe values the other already counts (updated row groups): the
+    /// bounds widen, totals become unknown.
+    ExpandBounds,
 }
 
 /// The kind of type-specific statistics (DuckDB's `StatisticsType`).
@@ -70,7 +94,8 @@ impl StatisticsType {
             | PhysicalType::Int128
             | PhysicalType::UInt128
             | PhysicalType::Float
-            | PhysicalType::Double => Self::Numeric,
+            | PhysicalType::Double
+            | PhysicalType::Interval => Self::Numeric,
             PhysicalType::Varchar => Self::String,
             PhysicalType::Struct => Self::Struct,
             PhysicalType::List => Self::List,
@@ -83,7 +108,7 @@ impl StatisticsType {
 /// Type-specific part of [`BaseStatistics`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatsData {
-    /// No type-specific statistics (validity, interval, bit, ...).
+    /// No type-specific statistics (validity, bit, ...).
     Base,
     Numeric(NumericStats),
     String(StringStats),
@@ -192,8 +217,8 @@ impl BaseStatistics {
             StatsData::String(string) => write!(
                 f,
                 "[Min: {}, Max: {}, Has Unicode: {}, Max String Length: {}]",
-                bound_text(&string.min),
-                bound_text(&string.max),
+                bound_text(&string.legacy_bound(true)),
+                bound_text(&string.legacy_bound(false)),
                 string.has_unicode,
                 if string.has_max_string_length {
                     string.max_string_length.to_string()
@@ -228,6 +253,155 @@ impl BaseStatistics {
             write!(f, "[Approx Unique: {}]", self.distinct_count)?;
         }
         Ok(())
+    }
+}
+
+/// The text of a string bound (`Blob::ToString` of the bound's `string_t`).
+fn blob_text(bytes: &[u8]) -> Value {
+    let mut out = Vec::with_capacity(roastedduck_types::blob::text_len(bytes));
+    roastedduck_types::blob::write_text(bytes, &mut out);
+    // `write_text` escapes every non-printable byte, so the text is ASCII.
+    Value::varchar(String::from_utf8_lossy(&out))
+}
+
+impl BaseStatistics {
+    /// DuckDB 2.0.1's `BaseStatistics::ToStruct` (`base_statistics.cpp`): the statistics
+    /// as a STRUCT value, with the type-specific fields first (`NumericStats::ToStruct`,
+    /// `StringStats::ToStruct`, ...) and then `has_null`, `has_no_null` and, when
+    /// known, `approx_unique`. `stats()` returns it cast to VARIANT.
+    pub fn to_struct(&self) -> Value {
+        let mut children = self.type_struct_fields();
+        children.push(("has_null".into(), Value::boolean(self.has_null)));
+        children.push(("has_no_null".into(), Value::boolean(self.has_no_null)));
+        if self.distinct_count > 0 {
+            children.push(("approx_unique".into(), Value::ubigint(self.distinct_count)));
+        }
+        Value::struct_value(children)
+    }
+
+    /// The type-specific fields of [`Self::to_struct`].
+    fn type_struct_fields(&self) -> Vec<(ByteString, Value)> {
+        let mut result: Vec<(ByteString, Value)> = Vec::new();
+        match &self.data {
+            StatsData::Base => {}
+            // `NumericStats::ToStruct`: `HasMinMax` guards `MinOrNull` / `MaxOrNull`.
+            StatsData::Numeric(numeric) => {
+                if self.ty.id() != LogicalTypeId::SqlNull
+                    && numeric.has_min_max()
+                    && let (Some(min), Some(max)) = (numeric.min, numeric.max)
+                {
+                    result.push(("min".into(), min.to_value(&self.ty)));
+                    result.push(("max".into(), max.to_value(&self.ty)));
+                }
+            }
+            // `StringStats::ToStruct`.
+            StatsData::String(string) => {
+                if let (Some(min), Some(max)) = (string.min(), string.max()) {
+                    result.push(("min".into(), blob_text(min)));
+                    result.push(("max".into(), blob_text(max)));
+                }
+                result.push(("has_unicode".into(), Value::boolean(string.has_unicode)));
+                if let Some(min_length) = string.min_string_length() {
+                    result.push(("min_string_length".into(), Value::ubigint(u64::from(min_length))));
+                }
+                if string.has_max_string_length {
+                    result.push((
+                        "max_string_length".into(),
+                        Value::ubigint(u64::from(string.max_string_length)),
+                    ));
+                }
+                if let Some(total) = string.total_string_length() {
+                    result.push(("total_string_length".into(), Value::ubigint(total)));
+                }
+            }
+            // `ListStats::ToStruct` / `ArrayStats::ToStruct`.
+            StatsData::List(child) | StatsData::Array(child) => {
+                result.push(("child_stats".into(), child.to_struct()));
+            }
+            // `StructStats::ToStruct`.
+            StatsData::Struct(children) => {
+                let names = self.ty.struct_children().unwrap_or_default();
+                let info = names
+                    .iter()
+                    .zip(children)
+                    .map(|((name, _), child)| (name.clone(), child.to_struct()))
+                    .collect();
+                result.push(("child_stats".into(), Value::struct_value(info)));
+            }
+            // `GeometryStats::ToStruct`.
+            StatsData::Geometry(geometry) => {
+                let extent = &geometry.extent;
+                let mut fields: Vec<(ByteString, Value)> = vec![
+                    ("x_min".into(), Value::double(extent.x_min)),
+                    ("x_max".into(), Value::double(extent.x_max)),
+                    ("y_min".into(), Value::double(extent.y_min)),
+                    ("y_max".into(), Value::double(extent.y_max)),
+                ];
+                if extent.z_min.is_finite() || extent.z_max.is_finite() {
+                    fields.push(("z_min".into(), Value::double(extent.z_min)));
+                    fields.push(("z_max".into(), Value::double(extent.z_max)));
+                }
+                if extent.m_min.is_finite() || extent.m_max.is_finite() {
+                    fields.push(("m_min".into(), Value::double(extent.m_min)));
+                    fields.push(("m_max".into(), Value::double(extent.m_max)));
+                }
+                result.push(("extent".into(), Value::struct_value(fields)));
+                let flags = &geometry.flags;
+                result.push(("has_empty_geom".into(), Value::boolean(flags.has_empty_geometry())));
+                result.push(("has_non_empty_geom".into(), Value::boolean(flags.has_non_empty_geometry())));
+                result.push(("has_empty_part".into(), Value::boolean(flags.has_empty_part())));
+                result.push(("has_non_empty_part".into(), Value::boolean(flags.has_non_empty_part())));
+            }
+            // `VariantStats::ToStruct`.
+            StatsData::Variant(variant) => {
+                result.push((
+                    "shredding_state".into(),
+                    Value::varchar(variant.shredding_state.name()),
+                ));
+                if let Some(shredded) = variant.shredded_stats() {
+                    if let Some(fully) = shredded_stats_struct(shredded, true) {
+                        result.push(("fully_shredded".into(), fully));
+                    }
+                    if let Some(partially) = shredded_stats_struct(shredded, false) {
+                        result.push(("partially_shredded".into(), partially));
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+/// `GetShreddedStatsStruct` (`variant_stats.cpp`): the statistics of the levels of a
+/// shredded VARIANT that are (or are not) fully shredded; `None` for none.
+fn shredded_stats_struct(stats: &BaseStatistics, fully_shredded: bool) -> Option<Value> {
+    if is_fully_shredded(stats) != fully_shredded {
+        return None;
+    }
+    let typed = typed_stats(stats);
+    match typed.ty.id() {
+        LogicalTypeId::List => {
+            let child = shredded_stats_struct(typed.child()?, fully_shredded)?;
+            Some(Value::struct_value(vec![("child_stats".into(), child)]))
+        }
+        LogicalTypeId::Struct => {
+            let fields = typed.ty.struct_children().unwrap_or_default();
+            let children = typed.struct_children().unwrap_or_default();
+            let mut indices: Vec<usize> = (0..fields.len()).collect();
+            indices.sort_by(|&a, &b| fields[a].0.as_bytes().cmp(fields[b].0.as_bytes()));
+            let result: Vec<(ByteString, Value)> = indices
+                .into_iter()
+                .filter_map(|index| {
+                    let entry = shredded_stats_struct(children.get(index)?, fully_shredded)?;
+                    Some((fields[index].0.clone(), entry))
+                })
+                .collect();
+            (!result.is_empty()).then(|| Value::struct_value(result))
+        }
+        _ => Some(Value::struct_value(vec![
+            ("type".into(), Value::varchar(typed.ty.to_string())),
+            ("stats".into(), typed.to_struct()),
+        ])),
     }
 }
 
@@ -312,7 +486,7 @@ impl BaseStatistics {
             }
             StatsData::String(string) => {
                 if let Some(bytes) = value.as_bytes() {
-                    string.update_from_value(bytes, value.logical_type().id() == LogicalTypeId::Varchar);
+                    *string = StringStats::from_constant(bytes, value.logical_type().id() == LogicalTypeId::Varchar);
                 }
             }
             StatsData::Geometry(geometry) => {
@@ -422,19 +596,26 @@ impl BaseStatistics {
         self.distinct_count = count;
     }
 
-    /// Whether every value is the same (`IsConstant`).
+    /// Whether every value is the same, so that a segment of them is stored as a constant
+    /// (`IsConstant`); INTERVAL segments have no constant compression.
     pub fn is_constant(&self) -> bool {
         if self.ty.id() == LogicalTypeId::Validity {
             return self.has_null != self.has_no_null;
         }
         match &self.data {
-            StatsData::Numeric(numeric) => numeric.is_constant(),
+            StatsData::Numeric(numeric) => self.ty.physical_type() != PhysicalType::Interval && numeric.is_constant(),
             _ => false,
         }
     }
 
     /// Merges `other` (statistics of more values of the same type) into this.
     pub fn merge(&mut self, other: &Self) {
+        self.merge_with(other, StatsMergeType::MergeStats);
+    }
+
+    /// Merges `other` into this (`BaseStatistics::Merge`); `merge_type` says whether the
+    /// two may describe the same values.
+    pub fn merge_with(&mut self, other: &Self, merge_type: StatsMergeType) {
         self.has_null |= other.has_null;
         self.has_no_null |= other.has_no_null;
         if other.ty.id() == LogicalTypeId::Validity || other.ty.id() == LogicalTypeId::SqlNull {
@@ -442,17 +623,28 @@ impl BaseStatistics {
         }
         match (&mut self.data, &other.data) {
             (StatsData::Numeric(own), StatsData::Numeric(theirs)) => own.merge(theirs),
-            (StatsData::String(own), StatsData::String(theirs)) => own.merge(theirs),
+            (StatsData::String(own), StatsData::String(theirs)) => own.merge(theirs, merge_type),
             (StatsData::Geometry(own), StatsData::Geometry(theirs)) => own.merge(theirs),
             (StatsData::List(own), StatsData::List(theirs))
-            | (StatsData::Array(own), StatsData::Array(theirs)) => own.merge(theirs),
+            | (StatsData::Array(own), StatsData::Array(theirs)) => own.merge_with(theirs, merge_type),
             (StatsData::Struct(own), StatsData::Struct(theirs)) => {
                 for (own, theirs) in own.iter_mut().zip(theirs) {
-                    own.merge(theirs);
+                    own.merge_with(theirs, merge_type);
                 }
             }
             (StatsData::Variant(own), StatsData::Variant(theirs)) => own.merge(theirs),
             _ => {}
+        }
+    }
+
+    /// Whether these are, at any level, statistics of shredded VARIANTs with values that are
+    /// stored unshredded.
+    pub(crate) fn has_unshredded_variants(&self) -> bool {
+        match &self.data {
+            StatsData::Variant(variant) => variant.is_shredded() && variant.unshredded.can_have_no_null(),
+            StatsData::List(child) | StatsData::Array(child) => child.has_unshredded_variants(),
+            StatsData::Struct(children) => children.iter().any(Self::has_unshredded_variants),
+            _ => false,
         }
     }
 
@@ -499,18 +691,6 @@ impl BaseStatistics {
             StatsData::Geometry(geometry) => Some(geometry),
             _ => None,
         }
-    }
-
-    /// Accounts for one non-NULL string value in string or GEOMETRY statistics
-    /// (`UncompressedStringStorage::UpdateStringStats` without the validity flag).
-    #[inline]
-    pub fn update_string(&mut self, bytes: &[u8], check_unicode: bool) -> Result<()> {
-        match &mut self.data {
-            StatsData::String(string) => string.update(bytes, check_unicode)?,
-            StatsData::Geometry(geometry) => geometry.update(bytes),
-            _ => {}
-        }
-        Ok(())
     }
 
     /// Copies the NULL flags and distinct count of `other` (`CopyBase`).
@@ -579,7 +759,7 @@ mod tests {
         stats.merge(&BaseStatistics::from_constant(&value));
         let children = stats.struct_children().unwrap();
         assert_eq!(children[0].numeric_min(), Some(Value::integer(4)));
-        assert_eq!(children[1].string().unwrap().min_bytes(), b"x");
+        assert_eq!(children[1].string().unwrap().min(), Some(&b"x"[..]));
         assert!(stats.can_have_no_null());
         assert!(!stats.can_have_null());
     }

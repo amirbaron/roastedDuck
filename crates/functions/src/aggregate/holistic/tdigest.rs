@@ -45,8 +45,38 @@ pub(crate) struct TDigest {
     cumulative: Vec<f64>,
 }
 
+/// Grow geometrically up to the normal buffer limit and accommodate larger merges.
+fn grow<T>(buffer: &mut Vec<T>, needed: usize, limit: usize) {
+    if needed > buffer.capacity() {
+        let target = needed.max((buffer.capacity() * 2).min(limit));
+        buffer.reserve_exact(target - buffer.len());
+    }
+}
+
 impl TDigest {
+    /// Persistent storage owned by one aggregate state, including its box.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.processed.capacity() + self.unprocessed.capacity()) * size_of::<Centroid>()
+            + self.cumulative.capacity() * size_of::<f64>()
+    }
+
+    /// As in reserveForProcess, provision the three buffers as data arrives.
+    /// Small groups need only a handful of centroids.
+    fn reserve_for_process(&mut self, additional: usize) {
+        let total = self.processed.len() + self.unprocessed.len() + additional;
+        let merged = total.min(self.max_processed);
+        grow(
+            &mut self.unprocessed,
+            total,
+            self.max_unprocessed + self.max_processed + 1,
+        );
+        grow(&mut self.processed, merged, self.max_processed);
+        grow(&mut self.cumulative, merged + 1, self.max_processed + 1);
+    }
+
     pub(crate) fn new(compression: f64) -> Self {
+        const INITIAL_CAPACITY: usize = 8;
         let max_processed = (2.0 * compression.ceil()) as usize;
         let max_unprocessed = (8.0 * compression.ceil()) as usize;
         Self {
@@ -58,10 +88,49 @@ impl TDigest {
             max_unprocessed,
             processed_weight: 0.0,
             unprocessed_weight: 0.0,
-            processed: Vec::with_capacity(max_processed),
-            unprocessed: Vec::with_capacity(max_unprocessed + 1),
-            cumulative: Vec::new(),
+            processed: Vec::with_capacity(max_processed.min(INITIAL_CAPACITY)),
+            unprocessed: Vec::with_capacity((max_unprocessed + max_processed + 1).min(INITIAL_CAPACITY)),
+            cumulative: Vec::with_capacity((max_processed + 1).min(INITIAL_CAPACITY)),
         }
+    }
+
+    /// The digest of processed centroids (`TDigest(processed, unprocessed, compression,
+    /// 0, 0)`, used to import an exported state).
+    pub(crate) fn from_centroids(centroids: Vec<(f64, f64)>, compression: f64) -> Self {
+        let mut digest = Self::new(compression);
+        digest.processed = centroids
+            .into_iter()
+            .map(|(mean, weight)| Centroid::new(mean, weight))
+            .collect();
+        digest.processed_weight = digest.processed.iter().map(|centroid| centroid.weight).sum();
+        if let (Some(first), Some(last)) = (digest.processed.first(), digest.processed.last()) {
+            digest.min = digest.min.min(first.mean);
+            digest.max = digest.max.max(last.mean);
+        }
+        digest.reserve_for_process(0);
+        digest.update_cumulative();
+        digest
+    }
+
+    /// `setMinMax`.
+    pub(crate) fn set_min_max(&mut self, min: f64, max: f64) {
+        self.min = min;
+        self.max = max;
+    }
+
+    /// The tracked minimum (`min()`).
+    pub(crate) fn min(&self) -> f64 {
+        self.min
+    }
+
+    /// The tracked maximum (`max()`).
+    pub(crate) fn max(&self) -> f64 {
+        self.max
+    }
+
+    /// The processed centroids as `(mean, weight)` (`processed()`).
+    pub(crate) fn processed_centroids(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.processed.iter().map(|centroid| (centroid.mean, centroid.weight))
     }
 
     fn is_dirty(&self) -> bool {
@@ -73,6 +142,7 @@ impl TDigest {
         if value.is_nan() {
             return;
         }
+        self.reserve_for_process(1);
         self.unprocessed.push(Centroid::new(value, 1.0));
         self.unprocessed_weight += 1.0;
         if self.is_dirty() {
@@ -83,6 +153,7 @@ impl TDigest {
     /// `merge(other)` (`add` of one digest).
     pub(crate) fn merge(&mut self, other: &Self) {
         // A single digest is always one batch of DuckDB's `kHighWater` batching.
+        self.reserve_for_process(other.processed.len() + other.unprocessed.len());
         self.merge_processed(other);
         self.merge_unprocessed(other);
         if self.is_dirty() {
@@ -96,26 +167,46 @@ impl TDigest {
         self.unprocessed_weight += other.unprocessed_weight;
     }
 
-    /// `mergeProcessed`: a k-way merge of sorted centroid lists.
+    /// `mergeProcessed`: a k-way merge of sorted centroid lists, here `other`'s and this
+    /// digest's, through libc++'s `priority_queue` (`other`'s list pushed first). The list on
+    /// top stays there only while its next centroid is strictly smaller than the other list's
+    /// head, so centroids of equal means alternate between the lists; the order decides how
+    /// `process` groups them (a repeated `combine_aggr` merges a digest with itself).
     fn merge_processed(&mut self, other: &Self) {
         if other.processed.is_empty() {
             return;
         }
         self.processed_weight += other.processed_weight;
+        let lists = [&other.processed, &self.processed];
         let mut sorted = Vec::with_capacity(other.processed.len() + self.processed.len());
-        let (mut i, mut j) = (0, 0);
-        let (left, right) = (&other.processed, &self.processed);
-        while i < left.len() || j < right.len() {
-            let take_left = j >= right.len() || (i < left.len() && left[i].mean <= right[j].mean);
-            if take_left {
-                sorted.push(left[i]);
-                i += 1;
-            } else {
-                sorted.push(right[j]);
-                j += 1;
+        if self.processed.is_empty() {
+            sorted.extend_from_slice(&other.processed);
+        } else {
+            let mut next = [0usize, 0usize];
+            // `push` of this digest's list sifts it above `other`'s if its head is smaller.
+            let mut top = usize::from(lists[1][0].mean < lists[0][0].mean);
+            loop {
+                sorted.push(lists[top][next[top]]);
+                next[top] += 1;
+                let rest = 1 - top;
+                if next[rest] == lists[rest].len() {
+                    sorted.extend_from_slice(&lists[top][next[top]..]);
+                    break;
+                }
+                if next[top] == lists[top].len() {
+                    sorted.extend_from_slice(&lists[rest][next[rest]..]);
+                    break;
+                }
+                // `pop` leaves the other list at the root; `push` of the advanced list sifts
+                // it up only past a strictly greater mean.
+                let stays_on_top = lists[top][next[top]].mean < lists[rest][next[rest]].mean;
+                if !stays_on_top {
+                    top = rest;
+                }
             }
         }
-        self.processed = sorted;
+        self.processed.clear();
+        self.processed.extend_from_slice(&sorted);
         if let (Some(first), Some(last)) = (self.processed.first(), self.processed.last()) {
             self.min = self.min.min(first.mean);
             self.max = self.max.max(last.mean);

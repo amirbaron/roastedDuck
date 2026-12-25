@@ -13,30 +13,28 @@
 
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
 use roastedduck_row::PinProperties;
 use roastedduck_row::sort::{ExternalBlockIteratorState, SortKey, SortKeyType, SortedRun};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
+use super::join_filter::RangeFilters;
 use super::range_join::{
     LocalSortedTable, SortedTable, is_strict_comparison, key_before, order_modifiers,
     reorder_range_conditions, select_join_tail, slice_sorted_payload,
 };
 use super::{empty_result_if_rhs_is_empty, is_left_outer_join, null_columns, propagates_build_side};
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::parallel::{InterruptState, NextTask, ParkedTasks};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// Bits of the bit array summarized by one bloom filter bit (`BLOOM_CHUNK_BITS`).
 const BLOOM_CHUNK_BITS: usize = 1024;
-
-/// How long a thread without a task waits before checking for an interrupt again.
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -50,6 +48,9 @@ pub struct PhysicalIEJoin {
     join_type: JoinType,
     /// The conditions, range conditions first.
     conditions: Vec<JoinCondition>,
+    predicate: Option<Expression>,
+    /// The filters on the left input's scans, from the keys of the right one.
+    filters: Vec<JoinFilter>,
     /// Sort direction of the first two conditions (`lhs_orders`/`rhs_orders`).
     descending: [bool; 2],
     left_types: Vec<LogicalType>,
@@ -67,7 +68,18 @@ impl PhysicalIEJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
-        let conditions = reorder_range_conditions(conditions);
+        Self::with_filters(types, join_type, conditions, left, right, Vec::new())
+    }
+
+    pub(crate) fn with_filters(
+        types: Vec<LogicalType>,
+        join_type: JoinType,
+        conditions: Vec<JoinCondition>,
+        left: PhysicalRef,
+        right: PhysicalRef,
+        mut filters: Vec<JoinFilter>,
+    ) -> Result<Self> {
+        let conditions = reorder_range_conditions(conditions, &mut filters);
         if conditions.len() < 2 {
             return Err(Error::internal("IEJoin needs two range conditions"));
         }
@@ -87,11 +99,18 @@ impl PhysicalIEJoin {
             types,
             join_type,
             conditions,
+            predicate: None,
+            filters,
             descending,
             left_types: left.types().to_vec(),
             right_types: right.types().to_vec(),
             children: [left, right],
         })
+    }
+
+    pub(crate) fn with_predicate(mut self, predicate: Option<Expression>) -> Self {
+        self.predicate = predicate;
+        self
     }
 
     fn side_expressions(&self, child: usize) -> Vec<Expression> {
@@ -109,6 +128,9 @@ impl PhysicalIEJoin {
 }
 
 impl PhysicalOperator for PhysicalIEJoin {
+    fn join_filters(&self) -> &[JoinFilter] {
+        &self.filters
+    }
     fn name(&self) -> &'static str {
         "IE_JOIN"
     }
@@ -135,7 +157,12 @@ impl PhysicalOperator for PhysicalIEJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.predicate.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 
@@ -148,6 +175,8 @@ pub struct IEJoinGlobalState {
     child: AtomicUsize,
     /// The input whose sorted run the finalize tasks materialize.
     materializing: AtomicUsize,
+    /// The range of the right input's keys.
+    filters: Mutex<RangeFilters>,
 }
 
 /// One thread's sink of one input (DuckDB's `IEJoinLocalState`).
@@ -155,6 +184,7 @@ pub struct IEJoinGlobalState {
 pub struct IEJoinLocalState {
     child: usize,
     table: LocalSortedTable,
+    filters: RangeFilters,
 }
 
 impl Sink for PhysicalIEJoin {
@@ -171,6 +201,7 @@ impl Sink for PhysicalIEJoin {
             ],
             child: AtomicUsize::new(1),
             materializing: AtomicUsize::new(1),
+            filters: Mutex::new(RangeFilters::new(&self.filters)),
         })
     }
 
@@ -182,6 +213,7 @@ impl Sink for PhysicalIEJoin {
         Ok(IEJoinLocalState {
             child,
             table: LocalSortedTable::new(&global.tables[child], self.side_expressions(child)),
+            filters: RangeFilters::new(&self.filters),
         })
     }
 
@@ -198,6 +230,9 @@ impl Sink for PhysicalIEJoin {
         local
             .table
             .sink(&global.tables[local.child], chunk, &self.conditions)?;
+        if local.child == 1 {
+            local.filters.update(&self.filters, &local.table.keys);
+        }
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -207,6 +242,9 @@ impl Sink for PhysicalIEJoin {
         global: &IEJoinGlobalState,
         local: IEJoinLocalState,
     ) -> Result<()> {
+        if local.child == 1 {
+            local.filters.combine(&global.filters);
+        }
         global.tables[local.child].combine(local.table)
     }
 
@@ -215,11 +253,17 @@ impl Sink for PhysicalIEJoin {
     /// (`IEJoinGlobalState::Finalize` and `Materialize`).
     fn finalize(&self, _: &ExecutionContext, global: &mut IEJoinGlobalState) -> Result<SinkFinalize> {
         let child = global.child.load(Ordering::Acquire);
+        if child == 1 {
+            let key = std::ptr::from_ref(self).addr();
+            lock(&global.filters).publish(&self.filters, &self.conditions, key)?;
+        }
         let table = &mut global.tables[child];
         if (child == 1 && propagates_build_side(self.join_type))
-            || (child == 0 && is_left_outer_join(self.join_type))
+            || (child == 0
+                && (is_left_outer_join(self.join_type)
+                    || matches!(self.join_type, JoinType::Semi | JoinType::Anti)))
         {
-            // FULL/LEFT/RIGHT OUTER joins mark every row's matches.
+            // SEMI and ANTI, like outer joins, need matches across all block pairs.
             table.initialize_matches();
         }
         let result = if child == 1 && table.count() == 0 && empty_result_if_rhs_is_empty(self.join_type) {
@@ -335,8 +379,8 @@ pub struct IEJoinSourceState {
     total_tasks: usize,
     /// The next task to hand out; its lock serializes stage changes.
     next_task: Mutex<usize>,
-    /// Signalled when a stage completes or a task fails.
-    changed: Condvar,
+    /// The tasks without work in the current stage.
+    parked: ParkedTasks,
     started: AtomicUsize,
     finished: AtomicUsize,
     stopped: AtomicBool,
@@ -396,25 +440,49 @@ impl IEJoinSourceState {
         true
     }
 
-    /// Counts a task of `stage` as completed and wakes the threads waiting for the stage.
+    /// Counts a task of `stage` as completed and wakes the tasks waiting for the stage.
     fn finish_task(&self, stage: Stage) {
         self.completed[stage as usize].fetch_add(1, Ordering::AcqRel);
         self.finished.fetch_add(1, Ordering::AcqRel);
-        let _guard = lock(&self.next_task);
-        if self.try_prepare_next_stage() {
-            self.changed.notify_all();
+        let guard = lock(&self.next_task);
+        let advanced = self.try_prepare_next_stage();
+        drop(guard);
+        if advanced {
+            self.parked.unblock();
         }
     }
 
-    /// The next task of the current stage, if any (`TryNextTask`).
-    fn try_next_task(&self) -> Option<IEJoinSourceTask> {
+    /// The next task. Without one, the calling task is parked under the lock of the failed
+    /// search, or no one might wake it.
+    fn next_task(&self, interrupt: &InterruptState) -> NextTask<IEJoinSourceTask> {
         let mut next_task = lock(&self.next_task);
+        let stage = self.stage();
+        let task = self.try_next_task(&mut next_task);
+        let has_more_tasks = self.has_more_tasks();
+        if task.is_none() && has_more_tasks && self.stage() == stage {
+            return if self.parked.park(interrupt, next_task) {
+                NextTask::Parked
+            } else {
+                NextTask::Retry
+            };
+        }
+        drop(next_task);
+        if !has_more_tasks || self.stage() != stage {
+            self.parked.unblock();
+        }
+        match task {
+            Some(task) => NextTask::Task(task),
+            None if has_more_tasks => NextTask::Retry,
+            None => NextTask::Finished,
+        }
+    }
+
+    /// The next task of the current stage, if any (`TryNextTaskLocked`).
+    fn try_next_task(&self, next_task: &mut usize) -> Option<IEJoinSourceTask> {
         if !self.has_more_tasks() {
             return None;
         }
-        if self.try_prepare_next_stage() {
-            self.changed.notify_all();
-        }
+        self.try_prepare_next_stage();
         if *next_task >= self.task_count() {
             return None;
         }
@@ -742,6 +810,7 @@ pub struct IEJoinLocalSourceState {
     rsel: Vec<u32>,
     left_executor: ExpressionExecutor,
     right_executor: ExpressionExecutor,
+    predicate: Option<ExpressionExecutor>,
     decode_buffer: Vec<u8>,
 }
 
@@ -775,20 +844,13 @@ fn iterator_state<'a>(
 }
 
 impl PhysicalIEJoin {
-    /// Takes the next task, counting the previous one as completed (`TryAssignTask`).
-    fn try_assign_task(
+    /// Sets up the state for `task` (`InitializeTask`).
+    fn initialize_task(
         &self,
         gsource: &IEJoinSourceState,
         local: &mut IEJoinLocalSourceState,
-    ) -> Result<bool> {
-        // Because downstream operators may be using our internal buffers, we can't
-        // "finish" a task until we are about to get the next one.
-        if let Some(task) = local.task.take() {
-            gsource.finish_task(task.stage);
-        }
-        let Some(task) = gsource.try_next_task() else {
-            return Ok(false);
-        };
+        task: IEJoinSourceTask,
+    ) -> Result<()> {
         local.task = Some(task);
         match task.stage {
             Stage::Inner => {
@@ -810,7 +872,7 @@ impl PhysicalIEJoin {
             }
             _ => {}
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Runs (a step of) the current task (`ExecuteTask`).
@@ -921,6 +983,13 @@ impl PhysicalIEJoin {
                 local.joiner = None;
                 return Ok(());
             }
+            let existence = matches!(self.join_type, JoinType::Semi | JoinType::Anti);
+            if existence && self.conditions.len() == 2 && self.predicate.is_none() {
+                for &row in &local.lsel {
+                    left_table.set_match(row as usize);
+                }
+                continue;
+            }
             // Found matches: extract them.
             let left_iterator = iterator_state(&mut local.left_iterator, left_table)?;
             left_iterator.repin();
@@ -956,6 +1025,16 @@ impl PhysicalIEJoin {
                     let passing = select_join_tail(condition.comparison, &left, &right, sel.len())?;
                     sel = passing.iter().map(|&i| sel[i as usize]).collect();
                 }
+            }
+            if let Some(predicate) = &mut local.predicate {
+                super::range_join::filter_candidate_pairs(predicate, &lpayload, None, &rpayload, &mut sel)?;
+            }
+            if existence {
+                // Emit a probe at most once, after all candidate pairs are known.
+                for &i in &sel {
+                    left_table.set_match(local.lsel[i as usize] as usize);
+                }
+                continue;
             }
             let count = sel.len();
             // Merge the payloads.
@@ -1009,7 +1088,8 @@ impl PhysicalIEJoin {
         while outer.outer_idx < outer.outer_count {
             let row = outer.base + outer.outer_idx;
             outer.outer_idx += 1;
-            if !table.found_match[row].load(Ordering::Relaxed) {
+            let matched = table.found_match[row].load(Ordering::Relaxed);
+            if matched == (self.join_type == JoinType::Semi) {
                 outer_sel.push(row as u32);
                 if outer_sel.len() >= STANDARD_VECTOR_SIZE {
                     break;
@@ -1036,7 +1116,9 @@ impl PhysicalIEJoin {
             &mut local.decode_buffer,
         )?;
         let count = outer_sel.len();
-        let columns = if left {
+        let columns = if matches!(self.join_type, JoinType::Semi | JoinType::Anti) {
+            payload.into_columns()
+        } else if left {
             // Fill in NULLs to the right.
             let mut columns = payload.into_columns();
             columns.extend(null_columns(&self.right_types));
@@ -1143,7 +1225,7 @@ impl Source for PhysicalIEJoin {
             stage_begin,
             total_tasks: begin,
             next_task: Mutex::new(0),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -1180,12 +1262,16 @@ impl Source for PhysicalIEJoin {
             rsel: Vec::with_capacity(STANDARD_VECTOR_SIZE),
             left_executor: ExpressionExecutor::new(tail_expressions(0)),
             right_executor: ExpressionExecutor::new(tail_expressions(1)),
+            predicate: self
+                .predicate
+                .clone()
+                .map(|expr| ExpressionExecutor::new(vec![expr])),
             decode_buffer: Vec::new(),
         })
     }
 
     /// Any call must produce rows unless the operator is done, so this loops until it has
-    /// rows, waiting for stages other threads are still working on (`GetDataInternal`).
+    /// rows, or parks the task until others complete their stage (`GetDataInternal`).
     fn get_data(
         &self,
         ctx: &ExecutionContext,
@@ -1197,47 +1283,31 @@ impl Source for PhysicalIEJoin {
         chunk.set_columns(Vec::new(), 0);
         while gsource.stage() != Stage::Done && chunk.is_empty() {
             ctx.check_interrupted()?;
-            if gsource.stopped.load(Ordering::Acquire) {
-                return Ok(SourceResult::Finished);
-            }
             let step = if local.task_finished() {
-                self.try_assign_task(gsource, local)
+                // Because downstream operators may be using our internal buffers, we can't
+                // "finish" a task until we are about to get the next one.
+                if let Some(task) = local.task.take() {
+                    gsource.finish_task(task.stage);
+                }
+                match gsource.next_task(&ctx.interrupt_state) {
+                    NextTask::Task(task) => self.initialize_task(gsource, local, task),
+                    NextTask::Retry => continue,
+                    NextTask::Parked => return Ok(SourceResult::Blocked),
+                    NextTask::Finished => return Ok(SourceResult::Finished),
+                }
             } else {
-                Ok(true)
+                Ok(())
+            };
+            if let Err(error) = step.and_then(|()| self.execute_task(gsource, local, chunk)) {
+                gsource.stopped.store(true, Ordering::Release);
+                gsource.parked.unblock();
+                return Err(error);
             }
-            .and_then(|assigned| {
-                if assigned {
-                    self.execute_task(gsource, local, chunk)?;
-                }
-                Ok(assigned)
-            });
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    gsource.stopped.store(true, Ordering::Release);
-                    gsource.changed.notify_all();
-                    return Err(error);
-                }
-            }
-            let guard = lock(&gsource.next_task);
-            if gsource.try_prepare_next_stage() || gsource.stage() == Stage::Done {
-                gsource.changed.notify_all();
-                continue;
-            }
-            // Other threads still work on this stage: wait for them.
-            drop(
-                gsource
-                    .changed
-                    .wait_timeout(guard, WAIT_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
         }
-        Ok(if chunk.is_empty() {
-            SourceResult::Finished
-        } else {
-            SourceResult::HaveMoreOutput
-        })
+        if chunk.is_empty() {
+            return Ok(SourceResult::Finished);
+        }
+        Ok(SourceResult::HaveMoreOutput)
     }
 
     /// We can't leverage any more threads than tasks (`MaxThreads`).

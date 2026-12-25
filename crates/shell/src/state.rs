@@ -3,10 +3,12 @@
 //! pager, highlighting options and the input being read. The database and its connection
 //! live beside it in [`crate::shell::Shell`].
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck::Config;
@@ -14,6 +16,7 @@ use roastedduck_common::ByteString;
 
 use crate::highlight::{self, HighlightElementType, HighlightMode, ShellHighlight};
 use crate::output::{Output, OutputTarget, PrintOutput};
+use crate::plan_presenter::ShellPlanPresenter;
 use crate::printer;
 use crate::progress_bar::ShellProgressBar;
 use crate::prompt::Prompt;
@@ -46,8 +49,6 @@ pub enum RenderMode {
     Describe,
     /// ASCII unit and record separators (0x1F/0x1E).
     Ascii,
-    /// Pretty-printed schemas.
-    Pretty,
     /// A JSON array.
     Json,
     /// Markdown tables.
@@ -82,7 +83,6 @@ impl RenderMode {
             Self::Explain => "explain",
             Self::Describe => "describe",
             Self::Ascii => "ascii",
-            Self::Pretty => "prettyprint",
             Self::Json => "json",
             Self::Markdown => "markdown",
             Self::Table => "table",
@@ -226,8 +226,41 @@ pub struct ShellTableInfo {
 }
 
 /// The result of the last query, which `.last` renders again and `FROM _` reads
-/// (`ShellState::last_result`); shared with the replacement scan of `_`.
-pub type LastResult = Arc<Mutex<Option<ScannedResult>>>;
+/// (`ShellState::last_result`); shared with the hooks of the connection.
+#[derive(Debug, Default)]
+pub struct LastResult {
+    result: Mutex<Option<ScannedResult>>,
+    /// Whether the statement that is bound reads it (`last_result_referenced`).
+    referenced: AtomicBool,
+}
+
+impl LastResult {
+    pub fn get(&self) -> Option<ScannedResult> {
+        self.result.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set(&self, result: Option<ScannedResult>) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = result;
+    }
+
+    /// The result for a statement that reads it, which keeps it until the statement ends.
+    pub fn reference(&self) -> Option<ScannedResult> {
+        self.referenced.store(true, Ordering::Relaxed);
+        self.get()
+    }
+
+    /// A statement is about to be bound.
+    pub fn start_statement(&self) {
+        self.referenced.store(false, Ordering::Relaxed);
+    }
+
+    /// `ShellPostBind`: frees the result once a statement is bound that does not read it.
+    pub fn release_unreferenced(&self) {
+        if !self.referenced.load(Ordering::Relaxed) {
+            self.set(None);
+        }
+    }
+}
 
 /// The separators of the modes (`SEP_*`).
 pub const SEP_COLUMN: &str = "|";
@@ -260,6 +293,8 @@ pub struct ShellState {
     pub out: Output,
     /// The number of errors seen.
     pub n_err: usize,
+    /// A nonzero exit from any input scope must unwind through shell cleanup.
+    pub exit_status: Option<i32>,
     pub mode: RenderMode,
     pub mode_prior: RenderMode,
     /// The mode of the current statement.
@@ -287,6 +322,7 @@ pub struct ShellState {
     /// The file of `.log`.
     pub log: Option<OutputTarget>,
     /// The rows of a duckbox result.
+    pub agent: crate::agent::AgentMode,
     pub max_rows: usize,
     /// The width of a duckbox result; 0 is the terminal width.
     pub max_width: usize,
@@ -297,13 +333,18 @@ pub struct ShellState {
     pub large_number_rendering: LargeNumberRendering,
     /// The command `-ui` runs.
     pub ui_command: ByteString,
+    pub connection_commands: crate::connection_command::ConnectionCommands,
     pub last_changes: u64,
     pub total_changes: u64,
     /// Whether commands are read from stdin after the command line.
     pub read_stdin: bool,
     pub init_file: ByteString,
     pub run_init: bool,
-    pub last_result: LastResult,
+    pub last_result: Arc<LastResult>,
+    /// Whether the last result is of a query that was profiled, so `.last` shows the profile.
+    pub last_result_is_profiled: bool,
+    /// Shows plans on the terminal and in a browser.
+    pub plan_presenter: Arc<ShellPlanPresenter>,
     pub bail: BailOnError,
     /// The table name shown for a `DESCRIBE`.
     pub describe_table_name: roastedduck_common::ByteString,
@@ -330,22 +371,28 @@ pub struct ShellState {
     /// In automatic mode, the pager shows results of at least this many rows.
     pub pager_min_rows: usize,
     pub pager_is_active: bool,
-    pub highlight_mode: HighlightMode,
+    pub highlight_mode: Cell<HighlightMode>,
     /// `.timer` (the static `enableTimer`).
     pub enable_timer: bool,
+    pub timer_digits: usize,
+    pub auto_format: bool,
 }
 
 impl ShellState {
     /// `ShellState::ShellState` followed by `Initialize`.
     pub fn new() -> Self {
+        let out = Output::default();
         Self {
+            plan_presenter: ShellPlanPresenter::new(out.clone()),
+            last_result_is_profiled: false,
             config: Config::default(),
             do_xdg_open: false,
             out_count: 0,
             lineno: 0,
             input: Input::Interactive,
-            out: Output::default(),
+            out,
             n_err: 0,
+            exit_status: None,
             mode: RenderMode::Duckbox,
             mode_prior: RenderMode::Line,
             c_mode: RenderMode::Duckbox,
@@ -364,6 +411,7 @@ impl ShellState {
             outfile: ByteString::new(),
             db_filename: ByteString::new(),
             log: None,
+            agent: crate::agent::AgentMode::default(),
             max_rows: 40,
             max_width: 0,
             max_analyze_rows: 0,
@@ -371,12 +419,13 @@ impl ShellState {
             thousand_separator: None,
             large_number_rendering: LargeNumberRendering::Default,
             ui_command: "CALL start_ui()".into(),
+            connection_commands: crate::connection_command::ConnectionCommands::default(),
             last_changes: 0,
             total_changes: 0,
             read_stdin: true,
             init_file: ByteString::new(),
             run_init: true,
-            last_result: LastResult::default(),
+            last_result: Arc::default(),
             bail: BailOnError::Automatic,
             describe_table_name: roastedduck_common::ByteString::new(),
             stdin_is_interactive: true,
@@ -400,8 +449,10 @@ impl ShellState {
             pager_command: ByteString::new(),
             pager_min_rows: 50,
             pager_is_active: false,
-            highlight_mode: HighlightMode::Automatic,
+            highlight_mode: Cell::new(HighlightMode::Automatic),
             enable_timer: false,
+            timer_digits: 3,
+            auto_format: false,
         }
     }
 
@@ -517,12 +568,6 @@ impl ShellState {
     /// `GetSchemaLine`.
     pub fn schema_line(text: &str, tail: &str) -> String {
         format!("{text}{tail}")
-    }
-
-    /// `GetSchemaLineN`: the first `n` bytes of `text`.
-    pub fn schema_line_n(text: &[u8], n: usize, tail: &str) -> String {
-        let text = &text[..n.min(text.len())];
-        format!("{}{tail}", String::from_utf8_lossy(text))
     }
 
     /// `ColumnTypeIsInteger`.
@@ -715,11 +760,17 @@ impl ShellState {
         self.print(format!("{:>12.12}: ", "filename"));
         self.print(&self.db_filename);
         self.print("\n");
+        self.print(format!("{:>12.12}: {}\n", "agent", self.agent.display_name()));
     }
 
     /// `PrintDatabaseError`: an error to stderr, highlighted when errors are.
     pub fn print_database_error(&mut self, error: impl AsRef<[u8]>) {
         let error = error.as_ref();
+        if self.agent.active {
+            self.print_err(crate::agent::json_error(error));
+            self.print_err("\n");
+            return;
+        }
         if !self.highlight_errors() {
             self.print_err(error);
             self.print_err(b"\n");
@@ -727,7 +778,7 @@ impl ShellState {
         }
         if let Ok(text) = std::str::from_utf8(error) {
             self.detect_dark_light_mode();
-            ShellHighlight::new(&self.out).print_error(text);
+            self.highlighter().print_error(text);
         } else {
             // The text highlighter still requires UTF-8; preserve the original bytes.
             self.print_err(error);
@@ -735,12 +786,23 @@ impl ShellState {
         }
     }
 
+    pub fn highlight_sql<'a>(&mut self, sql: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.stdout_is_console || !highlight::is_enabled() {
+            return std::borrow::Cow::Borrowed(sql);
+        }
+        self.detect_dark_light_mode();
+        let tokens = crate::linenoise::highlighting::tokenize(sql, false);
+        crate::linenoise::highlighting::highlight_text(sql, 0, sql.len(), &tokens).into()
+    }
+
     /// `DetectDarkLightMode`: on a terminal, the color scheme follows its background.
-    pub fn detect_dark_light_mode(&mut self) {
-        if self.highlight_mode != HighlightMode::Automatic || !self.stdout_is_console {
+    pub fn detect_dark_light_mode(&self) {
+        if !highlight::is_enabled() || self.highlight_mode.get() != HighlightMode::Automatic || !self.stdout_is_console {
             return;
         }
-        self.highlight_mode = match crate::linenoise::terminal_color_mode() {
+        let allow_probe = self.rl_version == ReadLineVersion::Linenoise
+            && (self.stdin_is_interactive || !self.read_stdin);
+        let mode = match crate::linenoise::terminal_color_mode(allow_probe) {
             crate::linenoise::TerminalColorMode::Dark => {
                 highlight::toggle_mode(HighlightMode::DarkMode);
                 HighlightMode::DarkMode
@@ -751,6 +813,13 @@ impl ShellState {
             }
             _ => HighlightMode::MixedMode,
         };
+        self.highlight_mode.set(mode);
+    }
+
+    /// `ShellHighlight(state)`: prints in the colors of the terminal's scheme.
+    pub fn highlighter(&self) -> ShellHighlight<'_> {
+        self.detect_dark_light_mode();
+        ShellHighlight::new(&self.out)
     }
 
     /// `ShellHighlight(state).PrintText(...)`.
@@ -760,7 +829,7 @@ impl ShellState {
         output: PrintOutput,
         element: HighlightElementType,
     ) {
-        ShellHighlight::new(&self.out).print_bytes(text.as_ref(), output, element);
+        self.highlighter().print_bytes(text.as_ref(), output, element);
     }
 
     /// `ClearInterrupt`, without the connection's flag (the next query clears it).
@@ -843,10 +912,9 @@ impl ShellState {
         }
     }
 
-    /// `ClearTempFile`. As in DuckDB, this keeps the temporary file: it only acts on an
-    /// empty name.
+    /// Remove a temporary file once it is no longer waiting for a viewer.
     pub fn clear_temp_file(&mut self) {
-        if !self.temp_file.is_empty() || self.do_xdg_open {
+        if self.temp_file.is_empty() || self.do_xdg_open {
             return;
         }
         if std::fs::remove_file(&self.temp_file).is_err() {
@@ -858,10 +926,13 @@ impl ShellState {
     /// `NewTempFile`: a temporary file name with `suffix`.
     pub fn new_temp_file(&mut self, suffix: &str) {
         self.clear_temp_file();
-        let temp = std::env::var("TEMP")
-            .or_else(|_| std::env::var("TMP"))
-            .unwrap_or_else(|_| "/tmp".to_owned());
-        self.temp_file = format!("{temp}/temp{:x}.{suffix}", random_u64());
+        self.temp_file = temp_file_name(suffix);
+    }
+
+    /// `PrintSQL`: SQL, highlighted on a terminal.
+    pub fn print_sql(&mut self, sql: impl AsRef<[u8]>) {
+        let sql = self.highlight_sql(sql.as_ref()).into_owned();
+        self.print(sql);
     }
 
     /// `GetSystemPager`: `DUCKDB_PAGER`, `PAGER`, or `less -SRX`.
@@ -878,7 +949,8 @@ impl ShellState {
 
     /// `ShouldUsePager()`: only for results to an interactive terminal.
     pub fn should_use_pager(&mut self) -> bool {
-        if !self.out.is_stdout()
+        if self.safe_mode
+            || !self.out.is_stdout()
             || !self.stdout_is_console
             || !self.outfile.is_empty()
             || !self.stdin_is_interactive
@@ -902,9 +974,24 @@ impl ShellState {
         !(self.pager_mode == PagerMode::Automatic && line_count < self.pager_min_rows)
     }
 
+    /// `ShouldUsePagerForSize`: whether the output is too tall or too wide for the terminal.
+    pub fn should_use_pager_for_size(&mut self, line_count: usize, render_width: usize) -> bool {
+        if !self.should_use_pager() {
+            return false;
+        }
+        if self.pager_mode != PagerMode::Automatic {
+            return true;
+        }
+        let threshold = printer::terminal_height().unwrap_or(self.pager_min_rows);
+        line_count >= threshold || render_width > self.max_render_width()
+    }
+
     /// `SetupPager`: the output goes to the pager until [`ShellState::finish_pager`].
     /// Returns whether the pager started.
     pub fn setup_pager(&mut self) -> bool {
+        if self.safe_mode {
+            return false;
+        }
         // A pager that exits early makes writes fail with SIGPIPE: treat that as an
         // interrupt (`StartPagerDisplay`).
         crate::interrupt::install(libc::SIGPIPE);
@@ -991,14 +1078,11 @@ impl ShellState {
 
     /// The result of the last query.
     pub fn last_result(&self) -> Option<ScannedResult> {
-        self.last_result
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.last_result.get()
     }
 
     pub fn set_last_result(&self, result: Option<ScannedResult>) {
-        *self.last_result.lock().unwrap_or_else(PoisonError::into_inner) = result;
+        self.last_result.set(result);
     }
 }
 
@@ -1049,14 +1133,14 @@ pub fn home_directory() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 
-/// `system()`: runs `command` with `/bin/sh -c`, returning its exit status as `system`
-/// reports it (the wait status), -1 if it could not start. Like `system`, it leaves the
+/// `system()`: runs `command` with `/bin/sh -c`, returning its exit code, the wait
+/// status for a signal, or -1 if it could not start. Like `system`, it leaves the
 /// shell's buffered output in its buffer.
 pub fn run_system(command: &str) -> i32 {
     match Command::new("/bin/sh").arg("-c").arg(command).status() {
         Ok(status) => {
             use std::os::unix::process::ExitStatusExt;
-            status.into_raw()
+            status.code().unwrap_or_else(|| status.into_raw())
         }
         Err(_) => -1,
     }
@@ -1072,6 +1156,14 @@ fn random_u64() -> u64 {
             .map_or(0, |elapsed| elapsed.as_nanos()),
     );
     hasher.finish()
+}
+
+/// A new file name in the directory for temporary files.
+pub fn temp_file_name(suffix: &str) -> String {
+    let temp = std::env::var("TEMP")
+        .or_else(|_| std::env::var("TMP"))
+        .unwrap_or_else(|_| "/tmp".to_owned());
+    format!("{temp}/temp{:x}.{suffix}", random_u64())
 }
 
 /// `ShellState::Exit`: exits the process; like C's `exit`, it flushes the output.

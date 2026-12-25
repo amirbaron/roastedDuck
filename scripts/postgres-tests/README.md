@@ -1,115 +1,69 @@
-# Disposable PostgreSQL tests
+# Tests against a disposable PostgreSQL server
 
-`oracle_control.py` is the small existing read/write/rollback/join control.
-`upstream.py` prepares the pinned PostgreSQL extension's original fixtures and
-runs original SQL files without editing their contents or expected results.
+Every script here starts a server of its own below `--out` and stops it at the end. None
+connects to a server that already runs, to RDS, Redshift or an OAuth issuer, and none reads the
+user's PostgreSQL or AWS configuration.
 
-Use the local-services Python environment (cryptography is needed for the owned
-TLS certificate), with PostgreSQL 17 `initdb`, `pg_ctl` and `psql` on PATH. Put
-`--out` on the external artifact volume. Each invocation owns its cluster and
-stops it on exit. It never uses the user's configured PostgreSQL service.
+They need a Python with `cryptography` (for the certificates of the server), and `initdb`,
+`pg_ctl` and `psql` of PostgreSQL 17 on the `PATH`. Put `--out` on a volume with space. Raw
+results, server logs and the hashes of the inputs stay there, with a `verification.json`; the
+exit code is not zero if something differs.
 
-The runner creates a non-superuser database-owner role for tests and uses a
-separate administrator only for fixture provisioning/reset. Schema/data initialization
-uses the original SQL and client-side COPY; no server-file role is granted.
-The `postgresscanner` database is restored from the seeded template before every
-original file, so one test cannot supply leftover state to another.
+## The tests of the extension
 
-Required inputs are `--slt`, `--shim`, `--oracle`, `--source`, `--extension`,
-`--dataset-extensions` and `--out`. The dataset-extension directory must contain
-the signed, version-matched oracle TPCH and TPCDS extensions. They are explicitly
-loaded with automatic download/loading disabled. The pinned source archive is
-checked with `--archive` or its default path beside the extracted source.
+`upstream.py` runs the SQL tests of the pinned `duckdb-postgres` commit as they are. The hashes
+in `extensions/postgres_scanner/upstream.json` say which these are.
 
-Default execution is an oracle-only four-file cohort. Use repeated `--file` to
-select originals, `--all` for the complete inventory, and `--engine both` only
-when verifying a Rust implementation. The runner exits nonzero on nonpasses and
-retains raw results, source/data-extension hashes and server-stop evidence.
-Upstream `mode skip` directives remain unchanged and visible; they do not become
-passing coverage merely because their prerequisites are supplied.
+- `--source` is a checkout of the extension at that commit, without changes.
+- `--slt`, `--shim` and `--oracle` are our test runner, the shim that lets it run DuckDB, and
+  the DuckDB 2.0.1 shell. `--extension` is DuckDB's `postgres_scanner`, and
+  `--dataset-extensions` the directory with its `tpch` and `tpcds`.
+- `--engine cpp`, `rust` or `both`; `--file` (repeated) or `--all`.
+- `--slow` runs what needs `POSTGRES_TEST_SLOW`; `--all` does so, too.
+- `--duckdb-source` is the source of DuckDB 2.0.1, for the answers of TPC-H and TPC-DS.
+- `--locale` is that of the databases. What is pushed down depends on it: `C` orders strings as
+  DuckDB does, `C.UTF-8` also has the lower case of all letters, `en_US.UTF-8` has another
+  order. `remote_pushdown_functions_string.test` and `remote_pushdown_types.test` expect a
+  database that knows the lower case of all letters, so they fail with `C` in both engines.
 
-The initial four-file oracle cohort passes against PostgreSQL17.11. This qualifies
-the fixture, not Rust SQL support. `wire_control.py` separately exercises the signed
-Rust backend probe against an owned CA/server certificate chain and non-superuser
-role. It checks the reference TLS connection, backend protocol controls and server
-cleanup. ATTACH catalog/transaction/mutation behavior and the shared attached/
-standalone scan executor are covered by the additional controls below.
+Before each file the database is restored from a template, so no test sees what another left.
+The tests run as the owner of the database, who is no superuser. Only
+`postgres_binary.test` may read files of the server, and only while it runs. Tests of URIs with
+`localhost:5432` need this port to be free.
 
-`codec_control.py --probe ... --cli ... --oracle ... --extension ... --out ...`
-compares 39 value and logical-type cases. Use `--runtime-all` to execute every
-mapping through the SQL runtime; the default retains the earlier mixed runtime/
-backend-probe cohort. The probe also round-trips seven parameter types through PostgreSQL.
-`scan_control.py --cli ... --oracle ... --extension ... --out ...` checks 25 paired
-SQL cases; `--interrupt-probe .../postgres_interrupt_probe` adds an API cancellation
-check that observes the server's `PgSleep` state before and after interruption.
-Both drivers require the owned TLS/SCRAM cluster and retain raw results and hashes.
+Tests that need PostGIS, RDS, Redshift or an OAuth issuer are skipped in both engines.
 
-Use `upstream.py --slow` to supply POSTGRES_TEST_SLOW for selected original files,
-such as `test/sql/scanner/decimals.test`; `--all` also supplies it. Original SQL
-and reference expectations remain unchanged.
+## Comparisons of the two engines
 
-`codec_control.py --runtime-all` moves all 39 mappings onto the Rust SQL runtime.
-`attach_control.py` tests real attachments, queries, DDL/COPY, transaction behavior,
-permissions, self-insert and replacement CTAS. It restores a separate owned database
-for each engine/case. `--case NAME` selects a diagnostic subset.
-`interrupt_control.py --probe .../postgres_interrupt_probe --out ...` verifies
-legacy reads, attached reads and COPY inserts through the public Rust API. It
-observes real server sleep/cancellation, rolled-back rows and transaction cleanup.
-These do not replace the full 152-file inventory or package/platform gates.
+These take `--cli` (our shell), `--oracle`, `--extension` and `--out`, unless it says otherwise.
 
-For native persistence tests, use `TZ=UTC`: an existing timestamp-rendering
-expectation is explicitly UTC. The local-zone failed receipt remains in the
-checkpoint artifacts; SQL expected results were not rewritten.
+| Script | What it compares |
+| --- | --- |
+| `oracle_control.py` | reads, writes, rollback and a join; with `--rust-cli` for our shell |
+| `attach_control.py` | attached databases: queries, DDL, COPY, transactions, permissions; `--case NAME` picks one |
+| `mutation_control.py` | UPDATE, DELETE, MERGE, ON CONFLICT and ALTER |
+| `ddl_control.py`, `metadata_control.py`, `cache_control.py` | indexes and views, metadata, the catalog cache |
+| `codec_control.py` | values and types of columns, from tables and queries, in the binary and the text format |
+| `scan_control.py`, `unified_scan_control.py`, `parallel_control.py`, `early_scan_control.py` | scans: results, the statements that the server gets, parallel tasks, stopping early |
+| `binary_control.py`, `binary_io_control.py`, `hstore_control.py` | binary COPY files and `hstore` |
+| `pool_control.py`, `secret_control.py`, `debug_control.py` | the connection pool, secrets, the log of statements |
+| `version_control.py` | servers that say they are another version or Redshift, through functions of the test |
+| `crl_control.py`, `sasl_control.py`, `oauth_control.py` | certificates and revocation lists, SASL mechanisms, OAuth with a given token |
+| `rds_control.py`, `rds_sql_control.py` | IAM tokens at an endpoint of the test |
 
-`mutation_control.py` adds paired UPDATE/DELETE/MERGE/upsert and ALTER cases using
-the same restored-database harness. Interruption now covers six modes: legacy and
-attached reads, INSERT, UPDATE, DELETE and MERGE. The fixture observes real server
-sleep and checks that mutation cancellation preserves stored data.
+`sasl_control.py` requires the same mechanism and the same error, apart from the password, which only
+roastedDuck hides. It also records how often each engine tries to connect: DuckDB twice, roastedDuck once.
 
-When selecting TPCH/TPCDS originals (including --all), supply --duckdb-source
-pointing at the pinned DuckDB1.5.6 source. The harness links its unchanged expected
-answer files into the reference layout and records their hashes.
+`oauth_control.py` runs `attach_oauth_token.test` of the extension as well with `--slt`,
+`--shim` and `--source`.
 
-The unchanged secret/URI original uses `localhost:5432` and the standard fixture
-password. When selected, the harness first requires both IPv4/IPv6 loopback ports
-to be free, starts its own server on both, and verifies listener ownership before
-running SQL. It never stops or connects those tests to an existing local server.
-The CHECKPOINT original grants only the `pg_checkpoint` role inside the owned
-cluster; the application role remains non-superuser. Both originals pass the C++
-fixture qualification in `postgres-full-fixture-oracle-1`.
+## Our own parts
 
-`oauth_control.py --cli ... --oracle ... --extension ... --out ...` runs an
-owned loopback OAUTHBEARER server with disposable fixture tokens. It tests session
-and environment precedence, token clearing/reacquisition, discovery reconnect,
-issuer validation, malformed challenges, rejection, require_auth policies and
-channel-binding refusal. Add `--slt ... --shim ... --source ...` to run the
-unchanged original attach_oauth_token.test on both engines; its manifest hash is
-checked. It never contacts an OAuth issuer or requests real credentials. Optional
-libpq OAuth plugins/device flows are outside this supplied-token control.
+| Script | What it tests |
+| --- | --- |
+| `wire_control.py --probe` | the protocol, with the example `wire_probe` of `crates/postgres`, over TLS |
+| `pool_backend_control.py --probe` | the pool, with the example `pool_probe` of `crates/postgres` |
+| `interrupt_control.py --probe` | interrupting reads and writes while the server sleeps, with the example `postgres_interrupt_probe` of `crates/roastedduck` |
 
-`debug_control.py --cli ... --oracle ... --extension ... --slt ... --shim ...
---out ...` verifies stderr formatting, COPY and type-lookup queries, RESET and
-process-global behavior across two SQL connections. `rds_control.py` checks SigV4
-passwords and token reuse on an owned protocol endpoint. These fixtures establish
-local protocol compatibility, not live OAuth or AWS acceptance.
-
-`version_control.py --cli ... --oracle ... --extension ... --out ...` uses owned
-schema functions to control the version/RDS probe and snapshot-export response.
-It checks attached, standalone and query scans, enum visibility, Redshift text
-reads and subsequent transaction failure after an unsuccessful snapshot export.
-The server is PostgreSQL17; this is not live Redshift/Aurora or old-server evidence.
-
-`crl_control.py` accepts the same arguments and generates disposable CA/server
-certificates and v2 CRLs. It compares extension-free and profile-compliant lists,
-revocation, expiration, future dates, signature/issuer/critical-extension failures,
-missing/invalid-PEM files, certificate-only stores and verify-ca/full hostname
-policy. No real credentials, user certificate store or external service is changed.
-
-`sasl_control.py --cli ... --oracle ... --extension ... --out ...` checks SASL
-mechanism selection against an owned protocol fixture that offers a chosen
-mechanism list over TLS and records the client's first SASL message. It passes
-when both engines select the same mechanism and GS2 header and fail for the same
-reason. Full error text and the number of connection attempts are recorded too;
-they differ today and are reported, not required equal. The fixture is not a
-PostgreSQL server and never checks a password.
-
+`crates/roastedduck/tests/postgres.rs` starts a server, too, and compares queries that the
+server runs with the same queries on local tables.

@@ -1,7 +1,11 @@
 # Installation
 
+!!! note "Intel and AMD processors"
+    On Linux x86_64, roastedDuck 2.0 needs a processor with AVX2 and FMA (`x86-64-v3`): Intel since
+    2013, AMD since 2015. DuckDB 2.0 has the same requirement.
+
 Download from [GitHub Releases](https://github.com/amirbaron/roastedDuck/releases).
-The current preview is `v1.5.6.post6`, targeting DuckDB 1.5.6. Each release has a `SHA256SUMS` manifest,
+The current preview is `v2.0.1`, targeting DuckDB 2.0.1. Each release has a `SHA256SUMS` manifest,
 native SDKs, Python wheels, Swift packages, and a provenance report.
 
 ## Homebrew CLI
@@ -15,9 +19,8 @@ roastedduck
 
 The [project tap](https://github.com/amirbaron/homebrew-roastedduck) provides tested
 binary bottles. It installs the CLI without replacing upstream `duckdb`.
-httpfs, aws, azure, icu, postgres_scanner, FTS and VSS are bundled; load them by
-name, for example `LOAD httpfs;` or `LOAD postgres;`. HNSW currently requires an
-in-memory database. See the [extension guide](extensions.md).
+avro, aws, azure, excel, fts, httpfs, icu, postgres_scanner, quack and vss are bundled; load them by
+name, for example `LOAD httpfs;` or `LOAD postgres;`. See the [extension guide](extensions.md).
 The full C/ADBC/Go SDK remains available in the native archives below; Homebrew
 installs the CLI and notices. Use pip separately for the Python package.
 
@@ -25,19 +28,19 @@ installs the CLI and notices. Use pip separately for the Python package.
 
 | Machine | Archive |
 | --- | --- |
-| Apple Silicon Mac | `roastedduck-1.5.6.post6-macos-arm64.tar.gz` |
-| Linux ARM64 | `roastedduck-1.5.6.post6-linux-arm64.tar.gz` |
-| Linux x86_64 | `roastedduck-1.5.6.post6-linux-amd64.tar.gz` |
+| Apple Silicon Mac | `roastedduck-2.0.1-macos-arm64.tar.gz` |
+| Linux ARM64 | `roastedduck-2.0.1-linux-arm64.tar.gz` |
+| Linux x86_64 | `roastedduck-2.0.1-linux-amd64.tar.gz` |
 
 Download the appropriate archive and `SHA256SUMS` into the same directory.
 Check the archive's digest against its line in the manifest:
 
 ```sh
 # macOS; replace the filename on Linux and use sha256sum instead.
-shasum -a 256 roastedduck-1.5.6.post6-macos-arm64.tar.gz
-grep 'roastedduck-1.5.6.post6-macos-arm64.tar.gz' SHA256SUMS
+shasum -a 256 roastedduck-2.0.1-macos-arm64.tar.gz
+grep 'roastedduck-2.0.1-macos-arm64.tar.gz' SHA256SUMS
 mkdir roastedduck
-tar -xzf roastedduck-1.5.6.post6-macos-arm64.tar.gz -C roastedduck
+tar -xzf roastedduck-2.0.1-macos-arm64.tar.gz -C roastedduck
 cd roastedduck
 ./bin/roastedDuck -c 'SELECT 42 AS answer;'
 ```
@@ -56,7 +59,7 @@ remain compatible; branding does not change SQL result bytes.
 ## Python
 
 Install from [PyPI](https://pypi.org/project/roastedduck/) using normal CPython
-3.10–3.14 on Apple Silicon or Linux arm64/x86_64. pip selects the matching wheel:
+3.11–3.15 on Apple Silicon or Linux arm64/x86_64. pip selects the matching wheel:
 
 ```sh
 python3.12 -m venv .venv
@@ -71,7 +74,7 @@ and Intel Mac wheels are outside this preview.
 
 The distribution name is `roastedduck`; the import name is `duckdb`. Install
 in a fresh virtual environment and do not co-install the official `duckdb`
-package. To pin this release, use `python -m pip install roastedduck==1.5.6.post6`.
+package. To pin this release, use `python -m pip install roastedduck==2.0.1`.
 The same wheels and the tested source archive are also available in GitHub Releases.
 
 ## Build from source

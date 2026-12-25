@@ -9,8 +9,7 @@ use std::{fs, thread};
 
 use super::types::{self, Family, GridType};
 
-/// The DuckDB CLI used when `DUCKDB_ORACLE` is not set.
-pub const DEFAULT_ORACLE: &str = "/Users/amirbaron/conductor/workspaces/duckdb-rust/ottawa/.context/duckdb-download/duckdb-1.5.6/build/release/duckdb";
+use super::cli;
 
 /// Cases per oracle script (and per cache file).
 const BATCH_SIZE: usize = 2500;
@@ -227,18 +226,15 @@ pub fn target_dir() -> PathBuf {
 
 /// Where parsed oracle output, reports and the regenerated subset live.
 pub fn cache_dir() -> PathBuf {
-    target_dir().join("cast-oracle")
-}
-
-/// The DuckDB CLI: `$DUCKDB_ORACLE`, else [`DEFAULT_ORACLE`].
-pub fn oracle_cli() -> PathBuf {
-    std::env::var_os("DUCKDB_ORACLE").map_or_else(|| PathBuf::from(DEFAULT_ORACLE), PathBuf::from)
+    target_dir()
+        .join("cast-oracle")
+        .join(format!("{}-{}", cli::VERSION, cli::REVISION))
 }
 
 /// The oracle script of a batch: per case a marker and the statement, under `CAST` and
 /// `TRY_CAST`. Results are hex-encoded so every output is one byte-exact line.
 fn script(cases: &[Case]) -> String {
-    let mut sql = String::from("SET TimeZone='UTC';\n.nullvalue NULL\n");
+    let mut sql = String::from("SET threads=1;\nSET TimeZone='UTC';\n.nullvalue NULL\n");
     for (id, case) in cases.iter().enumerate() {
         let source = case.source_sql();
         let target = case.target.sql;
@@ -290,7 +286,9 @@ fn parse_script_output(output: &str, count: usize) -> Result<Vec<(Outcome, Outco
             && let Ok(id) = id.parse()
         {
             current = Some((is_try, id));
-            blocks.insert((is_try, id), Vec::new());
+            if id >= count || blocks.insert((is_try, id), Vec::new()).is_some() {
+                return Err(format!("unexpected or repeated oracle marker: {line}"));
+            }
             continue;
         }
         match current {
@@ -303,6 +301,7 @@ fn parse_script_output(output: &str, count: usize) -> Result<Vec<(Outcome, Outco
             let outcome = |is_try| {
                 blocks
                     .get(&(is_try, id))
+                    .filter(|lines| !lines.is_empty())
                     .map(|lines| parse_output(lines))
                     .ok_or_else(|| format!("no output for case {id} (CLI crashed?)"))
             };
@@ -320,7 +319,7 @@ fn run_cli(cli: &Path, script: &str, work: &Path) -> Result<String, String> {
     let stdout = fs::File::create(&output_path).map_err(|e| e.to_string())?;
     let stderr = stdout.try_clone().map_err(|e| e.to_string())?;
     Command::new(cli)
-        .args(["-list", "-noheader"])
+        .args(["-no-agent", "-no-init", "-list", "-noheader"])
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
@@ -358,8 +357,17 @@ pub fn expectations(cases: &[Case], stats: &mut OracleStats) -> Result<Vec<Recor
         })
         .collect();
     stats.batches += batches.len();
-    let cli = oracle_cli();
-    let parallelism = thread::available_parallelism().map_or(4, usize::from);
+    let cli = cli::path();
+    let available = thread::available_parallelism().map_or(4, usize::from);
+    let parallelism = match std::env::var("CAST_ORACLE_JOBS") {
+        Ok(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|jobs| *jobs > 0)
+            .ok_or("CAST_ORACLE_JOBS must be a positive integer")?
+            .min(available),
+        Err(_) => available,
+    };
     let mut results: Vec<Option<Result<Vec<Record>, String>>> = vec![None; batches.len()];
     for (index, (path, _)) in keyed.iter().enumerate() {
         if let Ok(records) = read_records(path)
@@ -374,6 +382,9 @@ pub fn expectations(cases: &[Case], stats: &mut OracleStats) -> Result<Vec<Recor
         }
     }
     let pending: Vec<usize> = (0..batches.len()).filter(|&i| results[i].is_none()).collect();
+    if !pending.is_empty() {
+        cli::verify(&cli)?;
+    }
     for wave in pending.chunks(parallelism) {
         let computed: Vec<(usize, Result<Vec<Record>, String>)> = thread::scope(|scope| {
             let handles: Vec<_> = wave
@@ -439,6 +450,17 @@ mod tests {
         assert_eq!(parsed.case, record.case);
         assert_eq!(parsed.cast, record.cast);
         assert_eq!(parsed.try_cast, record.try_cast);
+    }
+
+    #[test]
+    fn rejects_incomplete_or_repeated_outputs() {
+        for output in [
+            "@@C 0\nNULL\n@@T 0\n",
+            "@@C 0\nNULL\n@@C 0\nNULL\n@@T 0\nNULL\n",
+            "@@C 0\nNULL\n@@T 0\nNULL\n@@C 1\nNULL\n",
+        ] {
+            assert!(parse_script_output(output, 1).is_err());
+        }
     }
 
     #[test]

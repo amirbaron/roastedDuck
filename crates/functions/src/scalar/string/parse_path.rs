@@ -2,15 +2,16 @@
 //! `parse_path.cpp`).
 //!
 //! The separator option is `'system'`, `'forward_slash'`, `'backslash'` or anything else
-//! for both slashes. Like DuckDB, an optional argument whose first row is NULL is replaced
-//! by its default for every row.
+//! for both slashes. Since 2.0.1 the optional arguments are read per row: a NULL separator
+//! is `'default'` and a NULL `trim_extension` false.
 
 use memchr::memchr;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{NullHandling, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, Value, Vector};
 
-use crate::scalar::executor::{Str, StrOut, addressable, binary, str_at, ternary};
+
+use crate::scalar::executor::{ScalarOutput, StrOut, addressable, str_at};
 use crate::scalar::nested::all_constant;
 
 /// The separator characters of an option (DuckDB's `GetSeparator`).
@@ -43,46 +44,60 @@ fn find_last(input: &[u8], separators: &[u8]) -> Option<usize> {
     input.iter().rposition(|byte| separators.contains(byte))
 }
 
-/// DuckDB's `ReadOptionalArgs`: the separator and `trim_extension` columns, replaced by
-/// their defaults when absent or NULL in the first row.
-fn optional_args(args: &DataChunk, front_trim: bool) -> Result<(Vector, Vector)> {
-    let count = args.len();
-    let mut separator = Vector::constant(&Value::varchar("default"))?;
-    let mut trim = Vector::constant(&Value::boolean(false))?;
-    let valid_first = |column: &Vector| !addressable(column, count.max(1)).is_null(0);
+/// 2.0.1's `GetPathOptionArguments`: the separator and `trim_extension` columns, if given.
+fn optional_args(args: &DataChunk, front_trim: bool) -> Result<(Option<&Vector>, Option<&Vector>)> {
     match args.columns() {
-        [_] => {}
-        [_, second] => {
-            if valid_first(second) {
-                match second.logical_type().id() {
-                    LogicalTypeId::Varchar => separator = second.clone(),
-                    LogicalTypeId::Boolean => trim = second.clone(),
-                    _ => return Err(Error::invalid_input("Invalid argument type")),
-                }
-            }
-        }
-        [_, second, third] if !front_trim => {
-            if valid_first(second) {
-                trim = second.clone();
-            }
-            if valid_first(third) {
-                separator = third.clone();
-            }
-        }
-        _ => return Err(Error::invalid_input("Invalid number of arguments")),
+        [_] => Ok((None, None)),
+        [_, second] => match second.logical_type().id() {
+            LogicalTypeId::Varchar => Ok((Some(second), None)),
+            LogicalTypeId::Boolean => Ok((None, Some(second))),
+            _ => Err(Error::invalid_input("Invalid argument type")),
+        },
+        [_, second, third] if !front_trim => Ok((Some(third), Some(second))),
+        _ => Err(Error::invalid_input("Invalid number of arguments")),
     }
-    Ok((separator, trim))
+}
+
+/// 2.0.1's `ExecutePathFunction`: `op` gets each non-NULL path with its row's separators
+/// (a NULL option is `'default'`) and `trim_extension` (NULL is false).
+fn execute_path_function(
+    args: &DataChunk,
+    result: &mut Vector,
+    front_trim: bool,
+    op: impl Fn(&[u8], &[u8], bool, &mut Vec<u8>),
+) -> Result<()> {
+    let count = args.len();
+    let (separator_column, trim_column) = optional_args(args, front_trim)?;
+    let paths = addressable(args.column(0), count);
+    let separators = separator_column.map(|column| addressable(column, count));
+    let trims = trim_column.map(|column| addressable(column, count));
+    let trim_values = trims.as_ref().map(|column| column.unified::<bool>());
+    let constant = all_constant(args.columns());
+    let rows = if constant { 1 } else { count };
+    StrOut::write(result, rows, |row, out| {
+        let Some(path) = str_at(&paths, row) else {
+            return Ok(false);
+        };
+        let option = separators
+            .as_ref()
+            .and_then(|column| str_at(column, row))
+            .unwrap_or(b"default");
+        let trim_extension = trim_values
+            .as_ref()
+            .and_then(|values| values.get(row))
+            .unwrap_or(false);
+        op(path, separator(option), trim_extension, out);
+        Ok(true)
+    })?;
+    if constant {
+        result.make_constant();
+    }
+    Ok(())
 }
 
 /// DuckDB's `TrimPathFunction`: `parse_dirname` (`front_trim`) or `parse_filename`.
 fn trim_path(args: &DataChunk, result: &mut Vector, front_trim: bool) -> Result<()> {
-    let (separator_column, trim_column) = optional_args(args, front_trim)?;
-    let inputs = DataChunk::new(
-        vec![args.column(0).clone(), separator_column, trim_column],
-        args.len(),
-    );
-    ternary::<Str, Str, bool, StrOut>(&inputs, result, |path, option, trim_extension, out| {
-        let separators = separator(option);
+    execute_path_function(args, result, front_trim, |path, separators, trim_extension, out| {
         let mut begin = 0;
         let mut end = path.len();
         if front_trim {
@@ -100,22 +115,18 @@ fn trim_path(args: &DataChunk, result: &mut Vector, front_trim: bool) -> Result<
             }
         }
         out.extend_from_slice(&path[begin..end]);
-        Ok(true)
     })
 }
 
 /// DuckDB's `ParseDirpathFunction`.
 fn parse_dirpath(args: &DataChunk, result: &mut Vector) -> Result<()> {
-    let (separator_column, _) = optional_args(args, true)?;
-    let inputs = DataChunk::new(vec![args.column(0).clone(), separator_column], args.len());
-    binary::<Str, Str, StrOut>(&inputs, result, |path, option, out| {
-        let end = match find_last(path, separator(option)) {
+    execute_path_function(args, result, true, |path, separators, _, out| {
+        let end = match find_last(path, separators) {
             Some(0) if path.len() == 1 => 1,
             Some(last) => last,
             None => 0,
         };
         out.extend_from_slice(&path[..end]);
-        Ok(true)
     })
 }
 
@@ -146,18 +157,22 @@ fn split_path<'a>(mut input: &'a [u8], separators: &[u8], out: &mut Vec<&'a [u8]
     }
 }
 
-/// DuckDB's `ParsePathFunction`: the separator comes from the first row.
+/// DuckDB 2.0.1's `ParsePathFunction`: the separator option is read per row (a NULL one
+/// is `'default'`).
 fn parse_path(args: &DataChunk, result: &mut Vector) -> Result<()> {
     let count = args.len();
-    let mut option: &[u8] = b"default";
-    let separator_column;
-    if let [_, second] = args.columns() {
-        separator_column = addressable(second, count.max(1));
-        if !separator_column.is_null(0) {
-            option = str_at(&separator_column, 0).unwrap_or(b"default");
-        }
-    }
-    let separators = separator(option);
+    let separator_column = match args.columns() {
+        [_, second] => Some(addressable(second, count.max(1))),
+        _ => None,
+    };
+    let separators_at = |row: usize| -> &'static [u8] {
+        separator(
+            separator_column
+                .as_ref()
+                .and_then(|column| str_at(column, if column.is_constant() { 0 } else { row }))
+                .unwrap_or(b"default"),
+        )
+    };
     let constant = all_constant(args.columns());
     let rows = if constant { 1 } else { count };
     let paths = addressable(args.column(0), count);
@@ -171,7 +186,7 @@ fn parse_path(args: &DataChunk, result: &mut Vector) -> Result<()> {
             continue;
         };
         let offset = parts.len();
-        split_path(path, separators, &mut parts);
+        split_path(path, separators_at(row), &mut parts);
         entries.push(ListEntry::new(offset, parts.len() - offset));
     }
     let mut child = Vector::flat(LogicalType::VARCHAR, parts.len().max(1));

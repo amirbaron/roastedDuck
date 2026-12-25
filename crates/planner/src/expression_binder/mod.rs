@@ -6,10 +6,10 @@
 //! differs there (aggregates in `SELECT`, aliases in `WHERE`, groups in `HAVING`, ...).
 //!
 //! Binding works in place like DuckDB's: each successfully bound sub-tree of the parse
-//! tree is replaced by a [`roastedduck_ast::BoundExpression`] node. When a sub-tree fails to
-//! bind, the error is returned *softly* ([`BindResult::Unbound`]) so that the binders of
-//! enclosing queries can retry it as a correlated reference, keeping what already bound.
-//! Hard errors (DuckDB's thrown exceptions) are `Err`.
+//! tree is replaced by a [`roastedduck_ast::BoundExpression`] node. A name that this query level
+//! does not have is looked up in the enclosing levels where it occurs ([`scope_resolution`]).
+//! When a sub-tree fails to bind, the error is returned *softly* ([`BindResult::Unbound`]), so
+//! that a caller can try another reading. Hard errors (DuckDB's thrown exceptions) are `Err`.
 
 mod base;
 mod base_select_binder;
@@ -17,9 +17,12 @@ mod column_alias_binder;
 mod dml_binders;
 mod group_binder;
 mod lateral_binder;
+mod lateral_scope;
 mod order_binder;
 mod qualify;
+pub(crate) mod scope_resolution;
 mod simple_binders;
+mod window_arguments;
 
 use roastedduck_ast::{
     BoundExpression, ExpressionClass, ExpressionType, FunctionExpression, OperatorExpression,
@@ -35,7 +38,9 @@ use crate::function_binder::add_cast_to_type;
 
 pub use base::BinderBase;
 pub use base_select_binder::{
+    is_functionally_dependent,
     BoundGroupInformation, HavingBinder, QualifyBinder, SelectBindState, SelectBinder, SelectRole,
+    export_bound_aggregate,
 };
 pub use column_alias_binder::ColumnAliasBinder;
 pub use dml_binders::{
@@ -43,13 +48,15 @@ pub use dml_binders::{
 };
 pub use group_binder::GroupBinder;
 pub use lateral_binder::{LateralBinder, reduce_expression_depth};
+pub(crate) use lateral_scope::insert_lateral_scope;
 pub use order_binder::OrderBinder;
 pub use qualify::{
     ColumnQualifier, QualifyContext, bind_and_qualify_function, create_struct_extract, for_each_child,
     is_lambda_function, qualify_column_names,
 };
 pub use simple_binders::{
-    AggregateBinder, BaseBinder, ConstantBinder, InsertBinder, TableFunctionBinder, WhereBinder,
+    AggregateBinder, BaseBinder, ConstantBinder, InsertBinder, PartitionPathBinder, RelationBinder,
+    TableFunctionBinder, WhereBinder,
 };
 
 /// A column-not-found error, kept apart so that errors of several query levels can be
@@ -88,10 +95,10 @@ impl BindError {
     pub fn column_not_found(
         name: impl AsRef<[u8]>,
         candidates: Vec<ByteString>,
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Self {
         let name = name.as_ref();
-        let error = column_not_found_error(name, &candidates, None).with_position(location);
+        let error = column_not_found_error(name, &candidates, roastedduck_common::QueryLocation::default()).with_location(location);
         Self {
             error,
             missing_column: Some(MissingColumn {
@@ -103,8 +110,8 @@ impl BindError {
 
     /// Attaches a query location unless one is set (DuckDB's `AddQueryLocation`).
     #[must_use]
-    pub fn with_position(mut self, location: Option<u64>) -> Self {
-        self.error = self.error.with_position(location);
+    pub fn with_location(mut self, location: roastedduck_common::QueryLocation) -> Self {
+        self.error = self.error.with_location(location);
         self
     }
 
@@ -139,7 +146,11 @@ impl BindError {
             seen.push(candidate.clone());
             scores.push((candidate.clone(), score));
         }
-        let location = self.error.position().or(new.error.position());
+        let source = if self.error.position().is_some() { &self.error } else { &new.error };
+        let location = roastedduck_common::QueryLocation {
+            offset: source.position(),
+            length: source.source_length().unwrap_or(0),
+        };
         let candidates = top_n_strings(scores, 5, 0.5);
         Self {
             error: column_not_found_error(&name, &candidates, location),
@@ -149,7 +160,11 @@ impl BindError {
 }
 
 /// DuckDB's `BinderException::ColumnNotFound`, caught into an `ErrorData`.
-fn column_not_found_error(name: impl AsRef<[u8]>, candidates: &[ByteString], location: Option<u64>) -> Error {
+fn column_not_found_error(
+    name: impl AsRef<[u8]>,
+    candidates: &[ByteString],
+    location: roastedduck_common::QueryLocation,
+) -> Error {
     let name = name.as_ref();
     let message = if candidates.is_empty() {
         byte_format!("Referenced column \"{name}\" was not found because the FROM clause is missing")
@@ -162,7 +177,7 @@ fn column_not_found_error(name: impl AsRef<[u8]>, candidates: &[ByteString], loc
     };
     let error = Error::new_bytes(ErrorKind::Binder, message.into_bytes())
         .with_subtype("COLUMN_NOT_FOUND")
-        .with_position(location)
+        .with_location(location)
         .with_extra_info("name", name);
     let error = if candidates.is_empty() {
         error
@@ -196,7 +211,7 @@ impl BindResult {
 #[derive(Clone, Debug)]
 pub struct BoundColumnReferenceInfo {
     pub name: ByteString,
-    pub query_location: Option<u64>,
+    pub location: roastedduck_common::QueryLocation,
 }
 
 /// The members every expression binder has (DuckDB's `ExpressionBinder` fields).
@@ -211,6 +226,9 @@ pub struct ExpressionBinderState {
     /// The nesting depth checked against `max_expression_depth` (DuckDB's
     /// `stack_depth`).
     pub stack_depth: u64,
+    /// The depth the binder started at (`InitializeStackCheck`), where a binder created
+    /// beside it, such as the one binding a cast's type, starts too.
+    pub initial_stack_depth: u64,
     /// Binding the child of `TRY(...)`, where aggregates are not allowed (DuckDB's
     /// `TryOperatorBinder`).
     pub inside_try: bool,
@@ -229,6 +247,7 @@ pub fn set_bound(expr: &mut ParsedExpression, bound: Expression) {
         expression_type: ExpressionType::Invalid,
         alias,
         query_location: expr.query_location,
+        query_location_length: expr.query_location_length,
         kind: ParsedExpressionKind::Bound(BoundExpression::new(bound, text)),
     };
 }
@@ -288,7 +307,7 @@ pub fn contains_type(ty: &LogicalType, target: LogicalTypeId) -> bool {
         return true;
     }
     match ty.id() {
-        LogicalTypeId::Struct | LogicalTypeId::Union => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::Union => ty
             .struct_children()
             .unwrap_or_default()
             .iter()
@@ -312,6 +331,13 @@ pub fn exchange_type(ty: &LogicalType, target: LogicalTypeId, new_type: &Logical
                 .unwrap_or_default()
                 .iter()
                 .map(|(name, child)| (name.clone(), exchange_type(child, target, new_type)))
+                .collect(),
+        ),
+        LogicalTypeId::Tuple => LogicalType::tuple(
+            ty.struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, child)| exchange_type(child, target, new_type))
                 .collect(),
         ),
         LogicalTypeId::Union => LogicalType::union_type(
@@ -353,7 +379,7 @@ pub fn parameter_not_resolved() -> Error {
 /// `BinderException::Unsupported`).
 pub fn unsupported(expr: &ParsedExpression, message: impl Into<ByteString>) -> BindError {
     Error::new_bytes(ErrorKind::Binder, message.into().into_bytes())
-        .with_position(expr.query_location)
+        .with_location(expr.location())
         .into()
 }
 
@@ -385,17 +411,13 @@ pub fn sql_value_function_name(column_name: impl AsRef<[u8]>) -> Option<&'static
 pub fn function_call(name: &str, children: Vec<ParsedExpression>) -> ParsedExpression {
     ParsedExpression::new(
         ExpressionType::Function,
-        ParsedExpressionKind::Function(Box::new(FunctionExpression {
-            function_name: name.to_owned().into(),
-            schema: String::new().into(),
-            children,
-            filter: None,
-            order_bys: roastedduck_ast::OrderModifier { orders: Vec::new() },
-            distinct: false,
-            is_operator: false,
-            export_state: false,
-            catalog: String::new().into(),
-        })),
+        ParsedExpressionKind::Function(Box::new(FunctionExpression::new(
+            roastedduck_ast::QualifiedName::new(name),
+            children
+                .into_iter()
+                .map(roastedduck_ast::FunctionArgument::new)
+                .collect(),
+        ))),
     )
 }
 
@@ -432,6 +454,20 @@ pub trait ExpressionBinder: ColumnQualifier {
         crate::binder::expression::bind_expression_base(self, expr, depth, root_expression)
     }
 
+    /// Only query levels with GROUP BY expressions can own an outer group.
+    fn has_compound_groups(&self) -> bool {
+        false
+    }
+
+    /// Whether this level groups by `expr` (DuckDB's `MatchesGroup`).
+    fn matches_group(&self, _expr: &ParsedExpression) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn bind_group_reference(&self, _expr: &ParsedExpression, _depth: u64) -> Result<Option<BindResult>> {
+        Ok(None)
+    }
+
     /// Resolves a column reference that names a select-list alias (DuckDB's
     /// `TryResolveAliasReference`); `None` if it is not one.
     fn try_resolve_alias_reference(
@@ -444,6 +480,12 @@ pub trait ExpressionBinder: ColumnQualifier {
     }
 
     /// `GROUPING(...)` (DuckDB's `BindGroupingFunction`).
+    /// The error of a lambda function where the binder does not allow one (an override of
+    /// DuckDB's `BindLambdaFunction`), or `None`.
+    fn lambda_function_error(&self) -> Option<ByteString> {
+        None
+    }
+
     fn bind_grouping_function(&mut self, _expr: &mut ParsedExpression, _depth: u64) -> Result<BindResult> {
         Ok(BindResult::error("GROUPING function is not supported here"))
     }
@@ -470,15 +512,12 @@ pub trait ExpressionBinder: ColumnQualifier {
         crate::binder::expression::bind_unsupported_expression(self, expr, depth, &message)
     }
 
-    /// A window function call; only some binders allow them. The base binder has no case
-    /// for them (`ExpressionBinder::BindExpression`'s default).
-    fn bind_window(&mut self, _expr: &mut ParsedExpression, _depth: u64) -> Result<BindResult> {
-        Ok(BindResult::Unbound(
-            Error::not_implemented(
-                "Unimplemented expression class in ExpressionBinder::BindExpression: WINDOW",
-            )
-            .into(),
-        ))
+    /// A window function call; only some binders allow them. A binder that does not handle
+    /// them reports them unsupported (2.0.1's `ExpressionBinder::BindExpression` WINDOW case;
+    /// 1.5.6 had no case and raised `Not implemented`).
+    fn bind_window(&mut self, expr: &mut ParsedExpression, depth: u64) -> Result<BindResult> {
+        let message = self.unsupported_window_message();
+        crate::binder::expression::bind_unsupported_expression(self, expr, depth, &message)
     }
 
     fn unsupported_aggregate_message(&self) -> roastedduck_common::ByteString {
@@ -487,6 +526,10 @@ pub trait ExpressionBinder: ColumnQualifier {
 
     fn unsupported_unnest_message(&self) -> String {
         "UNNEST not supported here".to_owned()
+    }
+
+    fn unsupported_window_message(&self) -> String {
+        "Window functions are not supported here".to_owned()
     }
 
     /// The `(table index, column count)` of the UNNEST nodes bound so far, which lambda
@@ -511,21 +554,11 @@ pub trait ExpressionBinder: ColumnQualifier {
         if is_bound(expr) {
             return Ok(None);
         }
-        // A window function partly bound in an inner query cannot be retried here
-        // (DuckDB's `WindowExpression::HasBoundedParts` check).
-        if let ParsedExpressionKind::Window(window) = &expr.kind
-            && (window.children.iter().any(is_bound)
-                || window.partitions.iter().any(is_bound)
-                || window.orders.iter().any(|order| is_bound(&order.expression))
-                || window.arg_orders.iter().any(|order| is_bound(&order.expression)))
-        {
-            return Ok(Some(unsupported(expr, "window expression is not supported here")));
-        }
-        let query_location = expr.query_location;
+        let location = expr.location();
         let alias = expr.alias.clone();
         match self.bind_expression(expr, depth, root_expression)? {
             BindResult::Bound(mut bound) => {
-                bound.query_location = query_location;
+                bound.set_location(location);
                 if !alias.is_empty() {
                     bound.alias.clone_from(&alias);
                 }
@@ -551,45 +584,12 @@ pub trait ExpressionBinder: ColumnQualifier {
         Ok(())
     }
 
-    /// Retries binding `expr` in the expression binders of enclosing queries, one level
-    /// further out each time (DuckDB's `BindCorrelatedColumns`).
-    fn bind_correlated_columns(
-        &mut self,
-        expr: &mut ParsedExpression,
-        error: BindError,
-    ) -> Result<Option<BindError>> {
-        let mut bind_error = error;
-        let mut depth = 1;
-        let mut current = self.outer();
-        while let Some(scope) = current {
-            if scope.expression_binder().is_none() {
-                current = scope.parts().1;
-                continue;
-            }
-            let Some(outer_binder) = scope.expression_binder() else {
-                return Err(Error::internal("expression binder disappeared"));
-            };
-            qualify_column_names(outer_binder.binder_ref(), expr)?;
-            match outer_binder.bind_in_place(expr, depth, false)? {
-                None => return Ok(None),
-                Some(next_error) => bind_error = bind_error.combine(next_error),
-            }
-            depth += 1;
-            current = outer_binder.outer();
-        }
-        Ok(Some(bind_error))
-    }
-
     /// Binds a whole expression (DuckDB's `ExpressionBinder::Bind(expr, result_type, root)`):
-    /// retries failures as correlated references, adds the cast to the target type, and
-    /// replaces the `NULL` type by INTEGER outside of contexts that keep it.
+    /// adds the cast to the target type, and replaces the `NULL` type by INTEGER outside of
+    /// contexts that keep it.
     fn bind(&mut self, expr: &mut ParsedExpression, root_expression: bool) -> Result<Expression> {
         if let Some(error) = self.bind_in_place(expr, 0, root_expression)? {
-            if let Some(correlated_error) = self.bind_correlated_columns(expr, error.clone())? {
-                return Err(error.combine(correlated_error).error);
-            }
-            let bound = peek_bound(expr).ok_or_else(not_bound)?.clone();
-            self.binder().extract_correlated_expressions(&bound);
+            return Err(error.error);
         }
         let mut result = take_bound(expr)?;
         let target_type = self.state_ref().target_type.clone();
@@ -597,7 +597,7 @@ pub trait ExpressionBinder: ColumnQualifier {
             let context = self.binder_ref().context.clone();
             result = add_cast_to_type(&context, result, &target, false)?;
         } else {
-            if !self.binder_ref().can_contain_nulls
+            if !self.binder_ref().can_contain_nulls()
                 && contains_type(&result.return_type, LogicalTypeId::SqlNull)
             {
                 let exchanged =

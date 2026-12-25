@@ -143,12 +143,16 @@ fn add_group_by_expression(
 ) {
     if expression.expression_type == ExpressionType::Function
         && let ParsedExpressionKind::Function(function) = &expression.kind
-        && function.function_name == "row"
+        && function.function_name().clone() == "row"
     {
         let ParsedExpressionKind::Function(function) = expression.kind else {
             return;
         };
-        for child in function.children {
+        for child in function
+            .arguments
+            .into_iter()
+            .map(|argument| *argument.expression)
+        {
             add_group_by_expression(child, map, groups, result_set);
         }
         return;
@@ -219,13 +223,14 @@ impl<'a> Transformer<'a> {
                 "Only constants are supported in sample clause currently".to_owned(),
             ));
         };
-        let value = &constant.value;
+        let value = &constant.value()?;
         let mut result = SampleOptions {
             sample_size: Value::default(),
             is_percentage: sample_size.is_percentage,
             method: SampleMethod::SystemSample,
             seed: None,
             repeatable: false,
+            sample_rate: -1.0,
         };
         if sample_size.is_percentage {
             let percentage = get_value_f64(value)?;

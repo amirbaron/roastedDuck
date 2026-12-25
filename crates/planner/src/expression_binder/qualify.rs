@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use roastedduck_ast::{
     ExpressionClass, ExpressionType, FunctionExpression, LambdaRefExpression, ParsedExpression,
-    ParsedExpressionKind, lambda_parameters,
+    ParsedExpressionKind, SchemaKey, lambda_parameters,
 };
 use roastedduck_catalog::CatalogType;
 use roastedduck_common::{ByteString, Error, Result};
@@ -36,7 +36,7 @@ pub trait ColumnQualifier {
     fn qualify_column_name(
         &self,
         names: &[roastedduck_common::ByteString],
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Result<std::result::Result<ParsedExpression, BindError>> {
         default_qualify_column_name(self, names, location)
     }
@@ -99,25 +99,31 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
             let ParsedExpressionKind::ColumnRef(column) = &expr.kind else {
                 return Ok(());
             };
-            let name = expr.name();
-            if is_lambda_parameter(lambda_params, &name) {
+            // In `field := x` the alias names the argument. It does
+            // not change which lambda parameter the column refers to.
+            if column
+                .column_names
+                .last()
+                .is_some_and(|name| is_lambda_parameter(lambda_params, name))
+            {
                 return Ok(());
             }
             let names = column.column_names.clone();
-            if let Ok(mut qualified) = qualifier.qualify_column_name(&names, expr.query_location)? {
+            if let Ok(mut qualified) = qualifier.qualify_column_name(&names, expr.location())? {
                 if !expr.alias.is_empty() {
                     qualified.alias.clone_from(&expr.alias);
                 } else if within_function {
                     // Within a function, an alias would turn the argument into a named one.
                     qualified.alias.clear();
                 }
-                qualified.query_location = expr.query_location;
+                qualified.set_location(expr.location());
                 *expr = qualified;
             }
             return Ok(());
         }
         ExpressionType::PositionalReference => {
             if let ParsedExpressionKind::PositionalReference(reference) = &expr.kind
+                && !within_function
                 && expr.alias.is_empty()
                 && let Ok((_, column)) = qualifier.binder_ref().bind_context.positional_column(reference)
             {
@@ -125,9 +131,14 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
             }
         }
         ExpressionType::Function => {
-            let location = expr.query_location;
+            let location = expr.location();
             if let ParsedExpressionKind::Function(function) = &mut expr.kind {
-                if !is_unnest_function(&function.function_name) {
+                // A single-arrow expression may still be JSON. Defer a
+                // possible lambda receiver until the binder knows whether
+                // that parameter is actually in scope.
+                let receiver = &function.qualified_name.path;
+                let in_lambda = receiver.len() > 1 && is_lambda_parameter(lambda_params, &receiver[0]);
+                if !in_lambda && !is_unnest_function(function.function_name().clone()) {
                     bind_and_qualify_function(qualifier, function, location, false)?;
                 }
                 if is_lambda_function(function) {
@@ -145,10 +156,9 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
 
 /// Whether a function has a lambda argument (DuckDB's `FunctionExpression::IsLambdaFunction`).
 pub fn is_lambda_function(function: &FunctionExpression) -> bool {
-    function.function_name != "->>"
+    function.function_name().clone() != "->>"
         && function
-            .children
-            .iter()
+            .children()
             .any(|child| child.expression_class() == ExpressionClass::Lambda)
 }
 
@@ -158,7 +168,7 @@ fn qualify_in_lambda<Q: ColumnQualifier + ?Sized>(
     function: &mut FunctionExpression,
     lambda_params: &mut LambdaParameters,
 ) -> Result<()> {
-    for child in &mut function.children {
+    for child in function.children_mut() {
         let ParsedExpressionKind::Lambda(lambda) = &mut child.kind else {
             qualify_recursive(qualifier, child, lambda_params, true)?;
             continue;
@@ -208,7 +218,7 @@ pub fn for_each_child(
             }
         }
         ParsedExpressionKind::Function(function) => {
-            for child in &mut function.children {
+            for child in function.children_mut() {
                 callback(child)?;
             }
             if let Some(filter) = &mut function.filter {
@@ -241,7 +251,7 @@ pub fn for_each_child(
             }
         }
         ParsedExpressionKind::Window(window) => {
-            for child in &mut window.children {
+            for child in window.children_mut() {
                 callback(child)?;
             }
             for partition in &mut window.partitions {
@@ -253,8 +263,6 @@ pub fn for_each_child(
             for bound in [
                 &mut window.start_expr,
                 &mut window.end_expr,
-                &mut window.offset_expr,
-                &mut window.default_expr,
                 &mut window.filter_expr,
             ]
             .into_iter()
@@ -336,7 +344,7 @@ fn matching_binding(
 fn qualify_single<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     column_name: &[u8],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     let context = &binder.bind_context;
@@ -371,7 +379,7 @@ fn qualify_single<Q: ColumnQualifier + ?Sized>(
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Conflicting column names for column {column_name}!"
             ))
-            .with_position(location));
+            .with_location(location));
         }
         return Ok(Ok(
             context.create_column_reference(&macro_binding.alias, column_name)
@@ -385,14 +393,30 @@ fn qualify_single<Q: ColumnQualifier + ?Sized>(
 }
 
 fn column_reference(alias: &BindingAlias, column: &[u8]) -> ParsedExpression {
-    let mut names = Vec::new();
-    for part in [&alias.catalog, &alias.schema, &alias.alias] {
-        if !part.is_empty() {
-            names.push(part.clone());
-        }
-    }
+    let mut names = alias.qualified_parts();
     names.push(column.into());
     ParsedExpression::column_ref(names)
+}
+
+/// The bindings `names[..=table_index]` can name (`GetTableQualifications`): the first name
+/// as the catalog and the ones up to the table as the schema path, then every name before
+/// the table as a (nested) schema path.
+fn table_qualifications(names: &[roastedduck_common::ByteString], table_index: usize) -> Vec<BindingAlias> {
+    let table = &names[table_index];
+    let mut result = Vec::with_capacity(2);
+    if table_index >= 1 {
+        result.push(BindingAlias::qualified(
+            &names[0],
+            SchemaKey::from_path(&names[1..table_index]),
+            table,
+        ));
+    }
+    result.push(BindingAlias::qualified(
+        "",
+        SchemaKey::from_path(&names[..table_index]),
+        table,
+    ));
+    result
 }
 
 /// An implicit `struct_pack` of all columns of a table referenced by name
@@ -405,15 +429,17 @@ fn create_struct_pack(
     let lookup = |alias: BindingAlias| -> Result<Option<BindingAlias>> {
         Ok(context.binding(&alias)?.map(|binding| binding.alias.clone()))
     };
-    let alias = match names {
-        [table] => lookup(BindingAlias::new(table))?,
-        [first, second] => match lookup(BindingAlias::qualified("", first, second))? {
-            Some(alias) => Some(alias),
-            None => lookup(BindingAlias::qualified(first, "", second))?,
-        },
-        [catalog, schema, table] => lookup(BindingAlias::qualified(catalog, schema, table))?,
-        _ => return Ok(None),
-    };
+    // The whole reference names a table: `[catalog.][schema path.]table`
+    // (`GetTableQualifications`).
+    let mut alias = None;
+    if let Some(table_index) = names.len().checked_sub(1) {
+        for candidate in table_qualifications(names, table_index) {
+            alias = lookup(candidate)?;
+            if alias.is_some() {
+                break;
+            }
+        }
+    }
     let Some(alias) = alias else { return Ok(None) };
     let Some(binding) = context.binding(&alias)? else {
         return Ok(None);
@@ -430,7 +456,7 @@ fn create_struct_pack(
 pub fn default_qualify_column_name<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     names: &[roastedduck_common::ByteString],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     if let [name] = names
@@ -457,55 +483,56 @@ pub fn default_qualify_column_name<Q: ColumnQualifier + ?Sized>(
     }
 }
 
-/// `a.b.c...`: catalog/schema/table/column/struct field resolution (DuckDB's
-/// `QualifyColumnNameWithManyDots`).
+/// `a.b.c...` (DuckDB's `QualifyColumnNameWithManyDots`): the table is read as far to the
+/// right as it can be, so that the leading names qualify it rather than name struct fields,
+/// and at each position as `catalog.schema path.table` before `schema path.table`
+/// (`table_qualifications`). The names after the column are struct fields. If no table has
+/// the column, the first name may be a column, else the whole reference a table
+/// (`CreateStructPack`). The error is the most specific one met: a table with that
+/// qualification without the column, else a table of that name with another qualification,
+/// else the first.
 fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     names: &[roastedduck_common::ByteString],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     let context = &binder.bind_context;
-    let attempt = |alias: BindingAlias, column: &[u8]| matching_binding(binder, &alias, column);
-    let mut fully_qualified_error = None;
-    let mut resolved: Option<(ParsedExpression, usize)> = None;
-    if names.len() > 3 {
-        match attempt(
-            BindingAlias::qualified(&names[0], &names[1], &names[2]),
-            &names[3],
-        )? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[3]), 4)),
-            Err(error) => fully_qualified_error = Some(error),
+    let mut best_error = None;
+    let mut best_priority = 0;
+    for table_index in (0..names.len() - 1).rev() {
+        let column = &names[table_index + 1];
+        for alias in table_qualifications(names, table_index) {
+            let error = match matching_binding(binder, &alias, column)? {
+                Ok(found) => {
+                    let mut result = context.create_column_reference(&found, column);
+                    for field in &names[table_index + 2..] {
+                        result = create_struct_extract(result, field)?;
+                    }
+                    return Ok(Ok(result));
+                }
+                Err(error) => error,
+            };
+            // `TableBindingExists` (an ambiguous qualification exists too), then
+            // `TableNameExists`.
+            let priority = if context.binding(&alias).map_or(true, |binding| binding.is_some()) {
+                2
+            } else {
+                u8::from(
+                    context
+                        .bindings()
+                        .iter()
+                        .any(|binding| binding.alias.alias.eq_ignore_ascii_case(&alias.alias)),
+                )
+            };
+            if priority > best_priority || best_error.is_none() {
+                best_error = Some(error);
+                best_priority = priority;
+            }
         }
     }
-    let mut catalog_table_error = None;
-    let mut schema_table_error = None;
-    let mut table_column_error = None;
-    if resolved.is_none() {
-        match attempt(BindingAlias::qualified(&names[0], "", &names[1]), &names[2])? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[2]), 3)),
-            Err(error) => catalog_table_error = Some(error),
-        }
-    }
-    if resolved.is_none() {
-        match attempt(BindingAlias::qualified("", &names[0], &names[1]), &names[2])? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[2]), 3)),
-            Err(error) => schema_table_error = Some(error),
-        }
-    }
-    if resolved.is_none() {
-        match attempt(BindingAlias::new(&names[0]), &names[1])? {
-            Ok(alias) => resolved = Some((context.create_column_reference(&alias, &names[1]), 2)),
-            Err(error) => table_column_error = Some(error),
-        }
-    }
-    if resolved.is_none()
-        && let Ok(qualified) = qualify_single(qualifier, &names[0], location)?
-    {
-        resolved = Some((qualified, 1));
-    }
-    if let Some((mut result, start)) = resolved {
-        for field in &names[start..] {
+    if let Ok(mut result) = qualify_single(qualifier, &names[0], location)? {
+        for field in &names[1..] {
             result = create_struct_extract(result, field)?;
         }
         return Ok(Ok(result));
@@ -513,39 +540,7 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     if let Some(pack) = create_struct_pack(binder, names)? {
         return Ok(Ok(pack));
     }
-    // Pick the error matching what the first parts most likely are.
-    let (mut catalog_pos, mut schema_pos, mut table_pos) = (None, None, None);
-    for binding in context.bindings() {
-        let (catalog, schema) = binding.entry_parent.as_ref().map_or(
-            (&binding.alias.catalog, &binding.alias.schema),
-            |(catalog, schema)| (catalog, schema),
-        );
-        for (i, name) in names.iter().take(3).enumerate() {
-            if catalog == name {
-                catalog_pos = Some(i);
-            }
-            if schema == name {
-                schema_pos = Some(i);
-            }
-            if &binding.alias.alias == name {
-                table_pos = Some(i);
-            }
-        }
-    }
-    let many = names.len() > 3;
-    // One arm per branch of DuckDB's ordered if-chain, kept in its order.
-    #[allow(clippy::match_same_arms)]
-    let error = match (table_pos, catalog_pos, schema_pos) {
-        (Some(1), Some(_), _) => catalog_table_error,
-        (Some(1), None, _) => schema_table_error,
-        (Some(position), _, _) if position >= 2 && many => fully_qualified_error,
-        (None, Some(_), Some(_)) if many => fully_qualified_error,
-        (None, Some(_), _) => catalog_table_error,
-        (None, None, Some(0)) => schema_table_error,
-        (None, None, Some(1)) if many => fully_qualified_error,
-        _ => table_column_error,
-    };
-    let error = error.unwrap_or_else(|| Error::binder("could not qualify column reference"));
+    let error = best_error.unwrap_or_else(|| Error::internal("column reference without a table position"));
     Ok(Err(BindError::from(error)))
 }
 
@@ -554,64 +549,84 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
 pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     function: &mut FunctionExpression,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
     allow_throw: bool,
 ) -> Result<Option<EntryLookup>> {
     let binder = qualifier.binder_ref();
     let context = binder.context.clone();
-    if !function.schema.is_empty()
-        && function.catalog.is_empty()
-        && context.catalog(&function.schema).is_some()
-    {
-        function.catalog = std::mem::take(&mut function.schema);
-    }
-    let lookup = |catalog: &[u8], schema: &[u8], ty: CatalogType| {
-        context.get_entry(catalog, schema, ty, &function.function_name, true)
+    let (mut catalog, mut schema) = (
+        function.qualified_name.catalog().clone(),
+        function.qualified_name.schema_key(),
+    );
+    let function_name = function.function_name().clone();
+    let lookup = |catalog: &[u8], schema: &roastedduck_ast::SchemaKey, ty: CatalogType| {
+        context.get_entry(catalog, schema, ty, &function_name, true)
     };
-    let found = lookup(&function.catalog, &function.schema, CatalogType::ScalarFunction)?;
+    // Only a single qualifier can denote a parameter. A schema or
+    // catalog still wins when the function is not on the search path.
+    if catalog.is_empty()
+        && !schema.is_empty()
+        && !schema.is_nested()
+        && qualifier
+            .lambda_bindings()
+            .iter()
+            .rev()
+            .any(|binding| binding.has_matching_binding(schema.leaf()))
+        && let Some(entry) = lookup(b"", &SchemaKey::default(), CatalogType::ScalarFunction)?
+    {
+        let column = ParsedExpression::column_ref(vec![schema.leaf()]);
+        function
+            .arguments
+            .insert(0, roastedduck_ast::FunctionArgument::new(column));
+        function.qualified_name = roastedduck_ast::QualifiedName::new(function_name);
+        return Ok(Some(entry));
+    }
+    if !schema.is_empty() {
+        (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
+        let name = function.function_name().clone();
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog.clone(), &schema, name);
+    }
+    let found = lookup(&catalog, &schema, CatalogType::ScalarFunction)?;
     if found.is_some() {
         return Ok(found);
     }
-    if lookup(&function.catalog, &function.schema, CatalogType::TableFunction)?.is_some() {
+    if lookup(&catalog, &schema, CatalogType::TableFunction)?.is_some() {
         if !allow_throw {
             return Ok(None);
         }
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Function \"{}\" is a table function but it was used as a scalar function. This function has to be \
              called in a FROM clause (similar to a table).",
-            function.function_name
+            function.function_name().clone()
         )));
     }
-    if !function.schema.is_empty() && lookup(b"", b"", CatalogType::ScalarFunction)?.is_some() {
+    let no_schema = SchemaKey::default();
+    if !schema.is_empty() && lookup(b"", &no_schema, CatalogType::ScalarFunction)?.is_some() {
         // `x.f()` where `f` is a built-in: a method call on the column `x`.
-        let names = if function.catalog.is_empty() {
-            vec![ByteString::from(&function.schema)]
-        } else {
-            vec![
-                ByteString::from(&function.catalog),
-                ByteString::from(&function.schema),
-            ]
-        };
-        let column = ParsedExpression::column_ref(names.clone());
-        if let Err(error) = qualifier.qualify_column_name(&names, None)?
-            && !qualifier.does_column_alias_exist(&names)
-        {
-            if !allow_throw {
-                return lookup(b"", b"", CatalogType::ScalarFunction);
-            }
-            return Err(error.error);
+        let mut names = Vec::new();
+        if !catalog.is_empty() {
+            names.push(catalog.clone());
         }
-        function.children.insert(0, column);
-        function.catalog.clear();
-        function.schema.clear();
-        return lookup(b"", b"", CatalogType::ScalarFunction);
+        names.extend(schema.path());
+        // A method receiver can belong to an enclosing query. Leave it
+        // as a column reference when local qualification fails so normal
+        // correlated binding can resolve it at the appropriate depth.
+        let mut column = qualifier
+            .qualify_column_name(&names, roastedduck_common::QueryLocation::default())?
+            .unwrap_or_else(|_| ParsedExpression::column_ref(names));
+        column.alias = ByteString::new();
+        function
+            .arguments
+            .insert(0, roastedduck_ast::FunctionArgument::new(column));
+        function.qualified_name = roastedduck_ast::QualifiedName::new(function_name.clone());
+        return lookup(b"", &no_schema, CatalogType::ScalarFunction);
     }
     context
         .get_entry(
-            &function.catalog,
-            &function.schema,
+            &catalog,
+            &schema,
             CatalogType::ScalarFunction,
-            &function.function_name,
+            &function_name,
             !allow_throw,
         )
         .map_err(|error| crate::context::position_missing_entry(error, location))

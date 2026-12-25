@@ -2,7 +2,7 @@
 use roastedduck_ast::{ShowRef, ShowType, TableRef, TableRefKind, logical_type_to_string};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::binary::BinarySerializer;
-use roastedduck_serde::{SerializationCompatibility, SerializationOptions, Serialize, Serializer};
+use roastedduck_serde::{SerializationOptions, Serialize, Serializer, StorageCompatibility};
 use roastedduck_types::{
     LogicalType, LogicalTypeId, TypeInfo, TypeParameter, TypeParameterValue, UnboundTypeInfo, Value,
 };
@@ -23,13 +23,11 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
-    let options = if latest {
-        SerializationOptions {
-            compatibility: SerializationCompatibility::latest(),
-            ..SerializationOptions::default()
-        }
-    } else {
-        SerializationOptions::default()
+    // The records are DuckDB 2.0.1's (`tools/cpp-records`), for two storage versions.
+    let compatibility = StorageCompatibility::from_version_name(if latest { "v1.5.0" } else { "v0.10.2" })?;
+    let options = SerializationOptions {
+        compatibility,
+        ..SerializationOptions::default()
     };
     let mut writer = BinarySerializer::new(options);
     writer.begin();
@@ -39,45 +37,52 @@ fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
 }
 fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteString)> {
     if mode.starts_with("show-") {
-        let mut show = ShowRef {
-            table_name: "t".into(),
-            catalog_name: "c".into(),
-            schema_name: "s".into(),
+        let qualified_name = match mode {
+            "show-table" => {
+                roastedduck_ast::QualifiedName::from_parts("c", &roastedduck_ast::SchemaKey::new("s"), name)
+            }
+            "show-catalog" => {
+                roastedduck_ast::QualifiedName::from_parts(name, &roastedduck_ast::SchemaKey::new("s"), "t")
+            }
+            "show-schema" => {
+                roastedduck_ast::QualifiedName::from_parts("c", &roastedduck_ast::SchemaKey::new(&name), "t")
+            }
+            _ => return Err(Error::invalid_input("unknown SHOW mode")),
+        };
+        let show = ShowRef {
             query: None,
             show_type: ShowType::ShowFrom,
+            qualified_name,
         };
-        match mode {
-            "show-table" => show.table_name = name,
-            "show-catalog" => show.catalog_name = name,
-            "show-schema" => show.schema_name = name,
-            _ => return Err(Error::invalid_input("unknown SHOW mode")),
-        }
         let table = Box::new(TableRef {
             external_dependency: roastedduck_ast::ExternalDependency::default(),
             alias: ByteString::new(),
             sample: None,
             query_location: None,
             kind: TableRefKind::Show(Box::new(show)),
+            query_location_length: 0,
         });
         return Ok((wire(&table, latest)?, roastedduck_common::byte_format!("{table}")));
     }
     let mut info = UnboundTypeInfo {
         catalog: ByteString::new(),
-        schema: ByteString::new(),
+        schema: roastedduck_ast::SchemaKey::default(),
         name: "custom".into(),
         parameters: Vec::new(),
         query_location: None,
+        query_location_length: 0,
     };
     match mode {
         "name" => info.name = name,
         "catalog" => info.catalog = name,
-        "schema" => info.schema = name,
+        "schema" => info.schema = roastedduck_ast::SchemaKey::new(&name),
         "enum" | "bind-enum" => {
             info.name = "ENUM".into();
             info.parameters.push(TypeParameter {
                 name,
                 value: TypeParameterValue::Constant(Value::varchar("x")),
                 query_location: None,
+                query_location_length: 0,
             });
         }
         "field" | "bind-mix" => {
@@ -87,11 +92,13 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                 value: TypeParameterValue::Type(UnboundTypeInfo {
                     name: "INTEGER".into(),
                     catalog: ByteString::new(),
-                    schema: ByteString::new(),
+                    schema: roastedduck_ast::SchemaKey::default(),
                     parameters: Vec::new(),
                     query_location: None,
+                    query_location_length: 0,
                 }),
                 query_location: None,
+                query_location_length: 0,
             });
             if mode == "bind-mix" {
                 info.parameters.push(TypeParameter {
@@ -99,11 +106,13 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
                     value: TypeParameterValue::Type(UnboundTypeInfo {
                         name: "VARCHAR".into(),
                         catalog: ByteString::new(),
-                        schema: ByteString::new(),
+                        schema: roastedduck_ast::SchemaKey::default(),
                         parameters: Vec::new(),
                         query_location: None,
+                        query_location_length: 0,
                     }),
                     query_location: None,
+                    query_location_length: 0,
                 });
             }
         }
@@ -112,7 +121,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
     let logical = if mode.starts_with("bind-") {
         info.default_bind()?
     } else {
-        let type_render = info.to_sql_bytes()?;
+        let type_render = info.to_sql_bytes();
         let logical = LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info));
         if logical_type_to_string(&logical) != type_render {
             return Err(Error::internal("unbound type renderer differs from AST renderer"));

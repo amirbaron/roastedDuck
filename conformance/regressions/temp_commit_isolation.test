@@ -1,0 +1,102 @@
+# name: conformance/regressions/temp_commit_isolation.test
+# description: Temporary appends, deletes and updates never target identically named persistent tables on recovery.
+# group: [regressions]
+
+require skip_reload
+
+load {TEST_DIR}/temp_commit_isolation.db
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+SET wal_autocheckpoint='1TB';
+
+statement ok
+CREATE TABLE saved(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO saved VALUES (1,10), (2,20);
+
+statement ok
+CREATE TEMP TABLE saved(id INTEGER, v INTEGER);
+
+statement ok
+INSERT INTO temp.saved VALUES (1,100), (2,200);
+
+statement ok
+CREATE TABLE marker(x INTEGER);
+
+statement ok
+CHECKPOINT;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE temp.saved SET v=123 WHERE id=1;
+
+statement ok
+DELETE FROM temp.saved WHERE id=2;
+
+statement ok
+INSERT INTO temp.saved VALUES (3,300);
+
+statement ok
+INSERT INTO marker VALUES (42);
+
+statement ok
+COMMIT;
+
+query II
+SELECT * FROM temp.saved ORDER BY id;
+----
+1	123
+3	300
+
+restart
+
+query II
+SELECT * FROM saved ORDER BY id;
+----
+1	10
+2	20
+
+query I
+SELECT * FROM marker;
+----
+42
+
+statement ok
+SET checkpoint_threshold='1KB';
+
+statement ok
+CREATE TEMP TABLE dirty AS SELECT i FROM range(300000) r(i);
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM dirty WHERE i%100 <> 0;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM dirty;
+----
+300000
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM dirty WHERE i%100 <> 0;
+
+statement ok
+COMMIT;
+
+query II
+SELECT count(*), sum(i) FROM dirty;
+----
+3000	449850000

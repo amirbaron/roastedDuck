@@ -1,9 +1,6 @@
 //! Date and time conversions (DuckDB's `capi/datetime-c.cpp`).
 //!
-//! DuckDB raises an exception for dates and timestamps that do not exist or are out of
-//! range here, which cannot cross the C boundary; these functions return the nearest
-//! defined result instead (the epoch for an invalid date, the raw day and time of day for
-//! a timestamp whose date does not fit).
+//! DuckDB 2.0 returns zero when a date or timestamp cannot be composed.
 
 use roastedduck_types::{Date, Time, TimeTz, Timestamp};
 
@@ -23,8 +20,13 @@ pub extern "C" fn duckdb_from_date(date: DuckdbDate) -> DuckdbDateStruct {
 /// `duckdb_date duckdb_to_date(duckdb_date_struct date)` (capi/datetime-c.cpp)
 #[unsafe(no_mangle)]
 pub extern "C" fn duckdb_to_date(date: DuckdbDateStruct) -> DuckdbDate {
-    let days = Date::from_ymd(date.year, i32::from(date.month), i32::from(date.day)).map_or(0, |date| date.0);
-    DuckdbDate { days }
+    DuckdbDate {
+        days: try_date(date).map_or(0, |date| date.0),
+    }
+}
+
+fn try_date(date: DuckdbDateStruct) -> Option<Date> {
+    Date::from_ymd(date.year, i32::from(date.month), i32::from(date.day))
 }
 
 /// `bool duckdb_is_finite_date(duckdb_date date)` (capi/datetime-c.cpp)
@@ -83,7 +85,7 @@ pub extern "C" fn duckdb_from_timestamp(ts: DuckdbTimestamp) -> DuckdbTimestampS
     let timestamp = Timestamp(ts.micros);
     let (date, time) = timestamp
         .to_datetime()
-        .unwrap_or((timestamp.to_date(), timestamp.to_time()));
+        .unwrap_or_else(|| (timestamp.to_date(), Time::MIDNIGHT));
     DuckdbTimestampStruct {
         date: duckdb_from_date(DuckdbDate { days: date.0 }),
         time: duckdb_from_time(DuckdbTime { micros: time.0 }),
@@ -93,9 +95,10 @@ pub extern "C" fn duckdb_from_timestamp(ts: DuckdbTimestamp) -> DuckdbTimestampS
 /// `duckdb_timestamp duckdb_to_timestamp(duckdb_timestamp_struct ts)` (capi/datetime-c.cpp)
 #[unsafe(no_mangle)]
 pub extern "C" fn duckdb_to_timestamp(ts: DuckdbTimestampStruct) -> DuckdbTimestamp {
-    let date = Date(duckdb_to_date(ts.date).days);
-    let time = Time(duckdb_to_time(ts.time).micros);
-    let micros = Timestamp::from_datetime(date, time).map_or(0, |timestamp| timestamp.0);
+    // duckdb_to_date would turn an invalid date into a valid epoch day.
+    let micros = try_date(ts.date)
+        .and_then(|date| Timestamp::from_datetime(date, Time(duckdb_to_time(ts.time).micros)))
+        .map_or(0, |timestamp| timestamp.0);
     DuckdbTimestamp { micros }
 }
 

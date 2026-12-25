@@ -41,22 +41,25 @@ def main():
                 startup = 'SET allow_persistent_secrets=false; '
                 startup += f"LOAD '{str(args.extension.resolve()).replace(chr(39), chr(39)*2)}'; " if engine == 'cpp' else 'LOAD azure; '
                 startup += f"CREATE SECRET s(TYPE azure, CONNECTION_STRING '{fixture.connection}'); "
+                files = [prefix + '/folder/a/one.csv', prefix + '/folder/b/two.csv']
                 cases = [
-                    ('read', f"SELECT sum(value) FROM '{prefix}/input.csv';", ['true', '6'], False),
+                    ('read', f"SELECT sum(value) FROM '{prefix}/input.csv';", ['true', '6']),
                     ('glob', f"SELECT file FROM glob('{prefix}/folder/*/*.csv') ORDER BY file;",
-                     ['true', prefix + '/folder/a/one.csv', prefix + '/folder/b/two.csv'], False),
+                     ['true', *files]),
                     ('recursive', f"SELECT file FROM glob('{prefix}/folder/**') ORDER BY file;",
-                     ['true', prefix + '/folder/a/one.csv', prefix + '/folder/b/two.csv'], False),
-                    ('nested-recursive', f"SELECT file FROM glob('{prefix}/folder/**/one.csv');", ['true'], True),
-                    ('staged-write', f"SET azure_write_block_size=1024; SET azure_write_staged_blocks_per_commit=1; COPY (SELECT repeat('x',300) payload FROM range(10)) TO '{prefix}/{scheme}-write.csv'; SELECT count(*), sum(length(payload)) FROM '{prefix}/{scheme}-write.csv';", ['true', '10,3000'], False),
-                    ('partitioned', f"COPY (SELECT range id, range%2 part FROM range(20)) TO '{prefix}/{scheme}-parts' (FORMAT parquet, PARTITION_BY(part)); SELECT count(*),sum(id) FROM '{prefix}/{scheme}-parts/*/*.parquet';", ['true', '20,190'], False),
+                     ['true', *files]),
+                    ('nested-recursive', f"SELECT file FROM glob('{prefix}/folder/**/one.csv');", ['true', files[0]]),
+                    ('recursive-suffix', f"SELECT file FROM glob('{prefix}/**/*.csv') WHERE file LIKE '%/folder/%' ORDER BY file;",
+                     ['true', *files]),
+                    ('repeated-separators', f"SELECT count(*) FROM glob('{prefix}//folder///*/*.csv');", ['true', '2']),
+                    ('missing-directory', f"SELECT count(*) FROM glob('{prefix}/nosuch/*/*.csv');", ['true', '0']),
+                    ('staged-write', f"SET azure_write_block_size=1024; SET azure_write_staged_blocks_per_commit=1; COPY (SELECT repeat('x',300) payload FROM range(10)) TO '{prefix}/{scheme}-write.csv'; SELECT count(*), sum(length(payload)) FROM '{prefix}/{scheme}-write.csv';", ['true', '10,3000']),
+                    ('partitioned', f"COPY (SELECT range id, range%2 part FROM range(20)) TO '{prefix}/{scheme}-parts' (FORMAT parquet, PARTITION_BY(part)); SELECT count(*),sum(id) FROM '{prefix}/{scheme}-parts/*/*.parquet';", ['true', '20,190']),
                 ]
-                for name, sql, expected, error in cases:
+                for name, sql, expected in cases:
                     run = subprocess.run([str(cli.resolve()), '-batch', '-bail', '-csv', '-noheader', '-init', '/dev/null', ':memory:'],
                                          input=startup + sql, text=True, capture_output=True, env=env, timeout=45)
-                    passed = (run.returncode != 0) == error and run.stdout.strip().splitlines() == expected
-                    if error:
-                        passed = passed and 'abfss do not manage recursive lookup patterns' in run.stderr
+                    passed = run.returncode == 0 and run.stdout.strip().splitlines() == expected
                     rows.append(dict(case=f'{scheme}-{name}', sql=sql, exit=run.returncode, stdout=run.stdout,
                                      stderr=run.stderr, passed=passed))
             signatures_valid = bool(fixture.requests) and all(r['valid_signature'] for r in fixture.requests)

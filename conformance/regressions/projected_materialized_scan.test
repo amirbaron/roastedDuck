@@ -1,0 +1,22 @@
+# name: conformance/regressions/projected_materialized_scan.test
+# description: Projected DESCRIBE retains source column indices and count-only cardinality.
+# group: [regressions]
+
+require json
+
+query I
+SELECT json_extract(json_serialize_plan('SELECT column_type FROM (DESCRIBE SELECT 1 AS i, 2 AS j)',
+    optimize := true, skip_default := true), '$..column_ids');
+----
+[[1]]
+
+query III
+SELECT column_type, column_name, column_type FROM (DESCRIBE SELECT 1 AS i, 'str' AS s) ORDER BY column_name;
+----
+INTEGER	i	INTEGER
+VARCHAR	s	VARCHAR
+
+query I
+SELECT count(*) FROM (DESCRIBE SELECT 1 AS i, 2 AS j);
+----
+2

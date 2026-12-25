@@ -159,6 +159,7 @@ fn varchar_to_json_list(
 fn cast_pattern(id: LogicalTypeId) -> LogicalType {
     match id {
         LogicalTypeId::Struct => LogicalType::struct_type(vec![("any".to_owned().into(), LogicalType::ANY)]),
+        LogicalTypeId::Tuple => LogicalType::tuple(vec![LogicalType::ANY]),
         LogicalTypeId::List => LogicalType::list(LogicalType::ANY),
         LogicalTypeId::Map => LogicalType::map(LogicalType::ANY, LogicalType::ANY),
         LogicalTypeId::Union => LogicalType::union_type(vec![("any".to_owned().into(), LogicalType::ANY)]),
@@ -168,7 +169,7 @@ fn cast_pattern(id: LogicalTypeId) -> LogicalType {
 }
 
 /// `LogicalType::AllTypes`.
-const ALL_TYPES: [LogicalTypeId; 38] = {
+const ALL_TYPES: [LogicalTypeId; 40] = {
     use LogicalTypeId as L;
     [
         L::Boolean,
@@ -194,6 +195,7 @@ const ALL_TYPES: [LogicalTypeId; 38] = {
         L::UInteger,
         L::UBigInt,
         L::TimestampTz,
+        L::TimestampTzNs,
         L::TimeTz,
         L::TimeNs,
         L::Bit,
@@ -203,6 +205,7 @@ const ALL_TYPES: [LogicalTypeId; 38] = {
         L::Uuid,
         L::Geometry,
         L::Struct,
+        L::Tuple,
         L::List,
         L::Map,
         L::Enum,
@@ -223,7 +226,7 @@ fn contains_json(ty: &LogicalType) -> bool {
         LogicalTypeId::Map => ty
             .map_key_value()
             .is_some_and(|(key, value)| contains_json(key) || contains_json(value)),
-        LogicalTypeId::Struct => ty
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ty
             .struct_children()
             .is_some_and(|children| children.iter().any(|(_, child)| contains_json(child))),
         LogicalTypeId::Union => ty
@@ -259,6 +262,13 @@ fn json_as_variant(ty: &LogicalType) -> LogicalType {
                 .unwrap_or_default()
                 .iter()
                 .map(|(name, child)| (name.clone(), json_as_variant(child)))
+                .collect(),
+        ),
+        LogicalTypeId::Tuple => LogicalType::tuple(
+            ty.struct_children()
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, child)| json_as_variant(child))
                 .collect(),
         ),
         LogicalTypeId::Union => LogicalType::union_type(
@@ -360,6 +370,7 @@ pub fn register_json_casts(casts: &mut CastFunctionSet) {
     );
     for id in [
         LogicalTypeId::Struct,
+        LogicalTypeId::Tuple,
         LogicalTypeId::List,
         LogicalTypeId::Map,
         LogicalTypeId::Array,

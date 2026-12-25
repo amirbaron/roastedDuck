@@ -8,12 +8,15 @@
 //! query boundary.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope, LogTypeInfo, enum_error};
+use roastedduck_storage::file_system::StorageFile;
 use roastedduck_types::{LogicalType, Value};
+
+use crate::database::DatabaseInstance;
 
 /// `LogConfig::IN_MEMORY_STORAGE_NAME` and friends.
 pub(crate) const MEMORY_STORAGE: &str = "memory";
@@ -280,23 +283,106 @@ fn ends_with_csv(path: &str) -> bool {
     path.ends_with(".csv")
 }
 
-/// The files of a `FileLogStorage`.
+/// `FileLogSink::Initialize` of a table without a path.
+fn missing_path_error() -> Error {
+    Error::new(
+        ErrorKind::InvalidConfiguration,
+        "Failed to initialize file log sink table, path wasn't set",
+    )
+}
+
+/// The CSV file of a log table (`FileLogSink::TableWriter`), opened by the first flush.
+#[derive(Debug)]
+struct LogFile {
+    table: LogTable,
+    path: String,
+    file: Option<StorageFile>,
+}
+
+impl LogFile {
+    fn new(table: LogTable, path: String) -> Self {
+        Self {
+            table,
+            path,
+            file: None,
+        }
+    }
+
+    /// `FileLogSink::InitializeFile`: opens the file and writes the header if it is empty.
+    fn open(&self, delimiter: &str) -> Result<StorageFile> {
+        use roastedduck_function::registered_files::{ExistingFile, Output};
+        let path = self.path.as_bytes();
+        if let Some(separator) = path.iter().rposition(|byte| b"/\\".contains(byte)) {
+            roastedduck_function::file_system::create_directories(&path[..separator])?;
+        }
+        let mut file = match Output::open(path, ExistingFile::Append)? {
+            Output::Local(file) => StorageFile::Local(file.into()),
+            Output::Registered(cursor) => StorageFile::Registered(cursor),
+        };
+        if file.size().map_err(|error| self.write_error(&error))? == 0 {
+            self.append(&mut file, self.table.column_names().join(delimiter).as_bytes())?;
+        }
+        Ok(file)
+    }
+
+    /// Appends `rows`, each on a new line, in one write.
+    fn write(&self, file: &mut StorageFile, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
+        let mut out = ByteString::new();
+        for row in rows {
+            out.push(b'\n');
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    out.push_bytes(delimiter);
+                }
+                csv_field(value, &mut out)?;
+            }
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.append(file, &out)
+    }
+
+    fn append(&self, file: &mut StorageFile, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_data())
+            .map_err(|error| self.write_error(&error))
+    }
+
+    fn write_error(&self, error: &std::io::Error) -> Error {
+        roastedduck_storage::file_system::callback_error(error).unwrap_or_else(|| {
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "Could not write file \"{}\": {}",
+                    self.path,
+                    roastedduck_common::os_error_text(error)
+                ),
+            )
+        })
+    }
+}
+
+/// The files of a `FileLogSink`.
 #[derive(Debug, Default)]
 struct LogFiles {
+    /// The database, whose file system opens the files (`DatabaseInstance::GetFileSystem`).
+    database: Weak<DatabaseInstance>,
     base_path: String,
-    /// The path of each table (`SetPaths`), empty if the table is not written.
-    paths: Vec<(LogTable, String)>,
+    /// The tables that are written (`SetPaths`).
+    files: Vec<LogFile>,
 }
 
 impl LogFiles {
     fn path(&self, table: LogTable) -> Option<&str> {
-        self.paths
+        self.files
             .iter()
-            .find(|(candidate, path)| *candidate == table && !path.is_empty())
-            .map(|(_, path)| path.as_str())
+            .find(|file| file.table == table)
+            .map(|file| file.path.as_str())
     }
 
-    /// `FileLogStorage::SetPaths`.
+    /// `FileLogSink::SetPaths`.
     fn set_paths(&mut self, base_path: &str, normalized: bool) {
         let join = |name: &str| {
             if base_path.ends_with('/') {
@@ -306,63 +392,65 @@ impl LogFiles {
             }
         };
         base_path.clone_into(&mut self.base_path);
-        self.paths = if normalized {
+        self.files = if normalized {
             vec![
-                (LogTable::LogContexts, join("duckdb_log_contexts.csv")),
-                (LogTable::LogEntries, join("duckdb_log_entries.csv")),
+                LogFile::new(LogTable::LogContexts, join("duckdb_log_contexts.csv")),
+                LogFile::new(LogTable::LogEntries, join("duckdb_log_entries.csv")),
             ]
         } else if ends_with_csv(base_path) {
-            vec![(LogTable::AllLogs, base_path.to_owned())]
+            vec![LogFile::new(LogTable::AllLogs, base_path.to_owned())]
         } else {
-            vec![(LogTable::LogEntries, join("duckdb_log_entries.csv"))]
+            vec![LogFile::new(LogTable::LogEntries, join("duckdb_log_entries.csv"))]
         };
     }
 
-    /// Appends rows to the table's file, creating it (with a header) if needed
-    /// (`InitializeFile` and the CSV writer's flush).
-    fn append(&self, table: LogTable, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
-        use std::io::Write as _;
-        let path = self.path(table).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidConfiguration,
-                "Failed to initialize file log storage table, path wasn't set",
-            )
-        })?;
-        if let Some(parent) = std::path::Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|error| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}")))?;
-        let empty = file.metadata().map_or(true, |metadata| metadata.len() == 0);
-        let mut out = ByteString::new();
-        if empty {
-            out.push_bytes(table.column_names().join(delimiter));
-            out.push(b'\n');
-        }
-        for row in rows {
-            for (index, value) in row.iter().enumerate() {
-                if index > 0 {
-                    out.push_bytes(delimiter);
-                }
-                csv_field(value, &mut out)?;
-            }
-            out.push(b'\n');
-        }
-        file.write_all(out.as_bytes())
-            .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))
+    /// Whether a file was opened (`TableWriter::initialized`).
+    fn is_initialized(&self) -> bool {
+        self.files.iter().any(|file| file.file.is_some())
     }
 
-    /// `FileLogStorage::Truncate`: the written files are emptied.
-    fn truncate(&self) -> Result<()> {
-        for (_, path) in &self.paths {
-            if !path.is_empty() && std::path::Path::new(path).exists() {
-                std::fs::write(path, "").map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    /// The next flush opens the files again.
+    fn reinitialize(&mut self) {
+        for file in &mut self.files {
+            file.file = None;
+        }
+    }
+
+    /// `CSVLogSink::FlushChunk`: opens the table's file if needed, also without rows, and
+    /// appends `rows`.
+    fn append(&mut self, table: LogTable, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
+        let Some(target) = self.files.iter_mut().find(|file| file.table == table) else {
+            return Err(missing_path_error());
+        };
+        let mut file = match target.file.take() {
+            Some(file) => file,
+            None => {
+                let database = self
+                    .database
+                    .upgrade()
+                    .ok_or_else(|| Error::internal("the log file is opened after the database closed"))?;
+                let _opener = roastedduck_function::file_system::activate_opener(database.file_opener()?);
+                target.open(delimiter)?
             }
+        };
+        let written = target.write(&mut file, rows, delimiter);
+        target.file = Some(file);
+        written
+    }
+
+    /// `FileLogSink::Truncate`: only the headers remain in the opened files.
+    fn truncate(&mut self, delimiter: &str) -> Result<()> {
+        use std::io::Seek as _;
+        for target in &mut self.files {
+            let Some(mut file) = target.file.take() else {
+                continue;
+            };
+            file.set_len(0)
+                .and_then(|()| file.rewind())
+                .map_err(|error| target.write_error(&error))?;
+            let header = target.table.column_names().join(delimiter);
+            target.append(&mut file, header.as_bytes())?;
+            target.file = Some(file);
         }
         Ok(())
     }
@@ -390,7 +478,7 @@ struct BufferingStorage {
 }
 
 impl BufferingStorage {
-    fn new(kind: StorageKind) -> Self {
+    fn new(kind: StorageKind, database: Weak<DatabaseInstance>) -> Self {
         Self {
             kind,
             normalize: kind != StorageKind::Stdout,
@@ -406,7 +494,10 @@ impl BufferingStorage {
             flush_contexts_on_next_entry_flush: false,
             entries: Vec::new(),
             contexts: Vec::new(),
-            files: LogFiles::default(),
+            files: LogFiles {
+                database,
+                ..LogFiles::default()
+            },
             delimiter: if kind == StorageKind::Stdout { "\t" } else { "," }.to_owned(),
         }
     }
@@ -414,9 +505,9 @@ impl BufferingStorage {
     /// `LogStorage::GetStorageName`.
     const fn name(&self) -> &'static str {
         match self.kind {
-            StorageKind::Memory => "InMemoryLogStorage",
-            StorageKind::Stdout => "StdOutLogStorage",
-            StorageKind::File => "FileLogStorage",
+            StorageKind::Memory => "InMemoryLogSink",
+            StorageKind::Stdout => "StdOutLogSink",
+            StorageKind::File => "FileLogSink",
         }
     }
 
@@ -441,21 +532,20 @@ impl BufferingStorage {
         Ok(())
     }
 
+    /// `FlushInternal` of the entries: they stay buffered if they cannot be written.
     fn flush_entries(&mut self) -> Result<()> {
-        let entries = std::mem::take(&mut self.buffer_entries);
-        if entries.is_empty() {
-            return Ok(());
-        }
         let denormalized = |(entry, context): &(LogEntry, RegisteredContext)| {
             let mut row = context.row();
             row.extend(entry.row().into_iter().skip(1));
             row
         };
         match self.kind {
-            StorageKind::Memory => self.entries.extend(entries.into_iter().map(|(entry, _)| entry)),
+            StorageKind::Memory => self
+                .entries
+                .extend(self.buffer_entries.drain(..).map(|(entry, _)| entry)),
             StorageKind::Stdout => {
                 let mut out = ByteString::new();
-                for row in entries.iter().map(denormalized) {
+                for row in self.buffer_entries.iter().map(denormalized) {
                     for (index, value) in row.iter().enumerate() {
                         if index > 0 {
                             out.push_bytes(&self.delimiter);
@@ -464,7 +554,7 @@ impl BufferingStorage {
                     }
                     out.push(b'\n');
                 }
-                {
+                if !out.is_empty() {
                     use std::io::Write as _;
                     std::io::stdout()
                         .lock()
@@ -472,33 +562,31 @@ impl BufferingStorage {
                         .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
                 }
             }
-            StorageKind::File if self.normalize => {
-                let rows: Vec<Vec<Value>> = entries.iter().map(|(entry, _)| entry.row()).collect();
-                self.files.append(LogTable::LogEntries, &rows, &self.delimiter)?;
-            }
             StorageKind::File => {
-                let rows: Vec<Vec<Value>> = entries.iter().map(denormalized).collect();
-                let table = if self.files.path(LogTable::AllLogs).is_some() {
-                    LogTable::AllLogs
+                let (table, rows): (_, Vec<Vec<Value>>) = if self.normalize {
+                    let rows = self.buffer_entries.iter().map(|(entry, _)| entry.row());
+                    (LogTable::LogEntries, rows.collect())
                 } else {
-                    LogTable::LogEntries
+                    let rows = self.buffer_entries.iter().map(denormalized);
+                    (LogTable::AllLogs, rows.collect())
                 };
                 self.files.append(table, &rows, &self.delimiter)?;
             }
         }
+        self.buffer_entries.clear();
         Ok(())
     }
 
     fn flush_contexts(&mut self) -> Result<()> {
-        let contexts = std::mem::take(&mut self.buffer_contexts);
         match self.kind {
-            StorageKind::Memory => self.contexts.extend(contexts),
-            StorageKind::File if !contexts.is_empty() => {
-                let rows: Vec<Vec<Value>> = contexts.iter().map(RegisteredContext::row).collect();
+            StorageKind::Memory => self.contexts.append(&mut self.buffer_contexts),
+            StorageKind::File => {
+                let rows: Vec<Vec<Value>> = self.buffer_contexts.iter().map(RegisteredContext::row).collect();
                 self.files.append(LogTable::LogContexts, &rows, &self.delimiter)?;
             }
-            _ => {}
+            StorageKind::Stdout => {}
         }
+        self.buffer_contexts.clear();
         Ok(())
     }
 
@@ -507,6 +595,10 @@ impl BufferingStorage {
         if self.only_flush_on_full_buffer {
             return Ok(());
         }
+        self.flush_all_internal()
+    }
+
+    fn flush_all_internal(&mut self) -> Result<()> {
         self.flush_entries()?;
         if self.normalize {
             self.flush_contexts()?;
@@ -520,85 +612,82 @@ impl BufferingStorage {
         self.buffer_contexts.clear();
         self.entries.clear();
         self.contexts.clear();
+        // `ResetLogBuffers`: a context is written again with the next entry that uses it, or
+        // a truncated storage would keep entries whose context it no longer has.
+        self.registered.clear();
     }
 
     /// `Truncate`.
     fn truncate(&mut self) -> Result<()> {
         self.reset();
         if self.kind == StorageKind::File {
-            self.files.truncate()?;
+            self.files.truncate(&self.delimiter)?;
         }
         Ok(())
     }
 
     /// `FileLogStorage::UpdateConfigInternal` and `BufferingLogStorage::UpdateConfig`.
     fn update_config(&mut self, config: &[(roastedduck_common::ByteString, Value)]) -> Result<()> {
-        let mut rest = Vec::new();
-        if self.kind == StorageKind::File {
-            let mut new_path = String::new();
-            let mut normalize = self.normalize;
-            let mut normalize_explicit = false;
-            for (key, value) in config {
-                match key.to_ascii_lowercase().as_bytes() {
-                    b"path" => {
-                        new_path = value.to_varchar()?;
-                        if !normalize_explicit && ends_with_csv(&new_path) {
-                            normalize = false;
-                        }
-                    }
-                    b"normalize" => {
-                        normalize_explicit = true;
-                        normalize = value.as_bool().unwrap_or(true);
-                    }
-                    _ => rest.push((key.clone(), value.clone())),
-                }
-            }
-            if ends_with_csv(&new_path) && normalize {
-                return Err(Error::new(
-                    ErrorKind::InvalidConfiguration,
-                    format!(
-                        "Can not set path to '{new_path}' while normalize is true. Normalize will make DuckDB write \
-                         multiple log files to more efficiently store log entries. Please specify a directory path \
-                         instead of a csv file path, or set normalize to false."
-                    ),
-                ));
-            }
-            if !self.files.base_path.is_empty() {
-                self.flush_all()?;
-            }
-            if normalize != self.normalize {
-                self.reset();
-            }
-            self.normalize = normalize;
-            if !new_path.is_empty() && new_path != self.files.base_path {
-                self.files.set_paths(&new_path, normalize);
-            }
-        } else {
-            rest = config.to_vec();
-        }
-        for (key, value) in &rest {
+        // Validate and cast the entire change before flushing, resetting
+        // buffers or changing paths. An invalid later option leaves the
+        // active sink, including its buffered entries, intact.
+        let mut path = String::new();
+        let mut normalize = None;
+        let mut limit = None;
+        let mut only_full = self.only_flush_on_full_buffer;
+        let mut delimiter = None;
+        for (key, value) in config {
             match key.to_ascii_lowercase().as_bytes() {
-                b"buffer_size" => {
-                    let size = value.default_cast_as_ubigint()?;
-                    self.buffer_limit = usize::try_from(size).unwrap_or(usize::MAX);
-                    self.reset();
-                }
-                b"only_flush_on_full_buffer" => {
-                    self.only_flush_on_full_buffer = value.as_bool().unwrap_or(false);
-                }
-                // `CSVLogStorage::UpdateConfigInternal`.
-                b"delim" if self.kind != StorageKind::Memory => {
-                    self.flush_all()?;
-                    self.delimiter = value.to_varchar()?;
-                }
+                b"path" if self.kind == StorageKind::File => path = value.to_varchar()?,
+                b"normalize" if self.kind == StorageKind::File => normalize = value.as_bool(),
+                b"buffer_size" => limit = Some(usize::try_from(value.default_cast_as_ubigint()?).unwrap_or(usize::MAX)),
+                b"only_flush_on_full_buffer" => only_full = value.as_bool().unwrap_or(false),
+                b"delim" if self.kind != StorageKind::Memory => delimiter = Some(value.to_varchar()?),
                 _ => {
                     return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "Unrecognized log storage config option for storage: '{}': '{key}'",
+                        "Unrecognized log sink config option for sink: '{}': '{key}'",
                         self.name()
                     )));
                 }
             }
         }
+        let normalize = normalize.unwrap_or(self.normalize && !ends_with_csv(&path));
+        if ends_with_csv(&path) && normalize {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                format!(
+                    "Can not set path to '{path}' while normalize is true. Normalize will make DuckDB write \
+                     multiple log files to more efficiently store log entries. Please specify a directory path \
+                     instead of a csv file path, or set normalize to false."
+                ),
+            ));
+        }
+        if self.files.is_initialized() {
+            // Entries with their contexts have no file in a directory. DuckDB ignores the new
+            // path here, because it keeps writing to the open file.
+            if !normalize && !path.is_empty() && !ends_with_csv(&path) {
+                return Err(missing_path_error());
+            }
+            self.flush_all_internal()?;
+        }
+        let schema_changed = normalize != self.normalize;
+        if schema_changed || limit.is_some() {
+            self.reset();
+        }
+        if schema_changed || delimiter.is_some() {
+            self.files.reinitialize();
+        }
+        self.normalize = normalize;
+        if !path.is_empty() && (schema_changed || path != self.files.base_path) {
+            self.files.set_paths(&path, normalize);
+        }
+        if let Some(limit) = limit {
+            self.buffer_limit = limit;
+        }
+        if let Some(delimiter) = delimiter {
+            self.delimiter = delimiter;
+        }
+        self.only_flush_on_full_buffer = only_full;
         Ok(())
     }
 
@@ -692,6 +781,7 @@ fn default_log_types() -> Vec<LogTypeInfo> {
                         ("url".to_owned().into(), LogicalType::VARCHAR),
                         ("start_time".to_owned().into(), LogicalType::TIMESTAMP_TZ),
                         ("duration_ms".to_owned().into(), LogicalType::BIGINT),
+                        ("duration_us".to_owned().into(), LogicalType::BIGINT),
                         ("request_body_length".to_owned().into(), LogicalType::UBIGINT),
                         ("headers".to_owned().into(), headers()),
                     ]),
@@ -708,6 +798,56 @@ fn default_log_types() -> Vec<LogTypeInfo> {
         ),
         simple("QueryLog", LogLevel::Info),
         structured(
+            "ProgressVerification",
+            LogLevel::Info,
+            vec![
+                ("invariant", LogicalType::VARCHAR),
+                ("operator", LogicalType::VARCHAR),
+                ("pipeline", LogicalType::VARCHAR),
+                ("detail", LogicalType::VARCHAR),
+            ],
+        ),
+        structured(
+            "AdaptiveFilter",
+            LogLevel::Debug,
+            vec![
+                ("event", LogicalType::VARCHAR),
+                ("file_path", LogicalType::VARCHAR),
+                ("permutation", LogicalType::VARCHAR),
+                ("info", headers()),
+            ],
+        ),
+        structured(
+            "ReadAheadBudget",
+            LogLevel::Debug,
+            vec![
+                ("pending_bytes", LogicalType::UBIGINT),
+                ("budget_bytes", LogicalType::UBIGINT),
+                ("active_jobs", LogicalType::UBIGINT),
+            ],
+        ),
+        structured(
+            "AsyncTaskSchedule",
+            LogLevel::Debug,
+            vec![("pool", LogicalType::VARCHAR), ("task_count", LogicalType::BIGINT)],
+        ),
+        structured(
+            "ParquetPrefetch",
+            LogLevel::Debug,
+            vec![
+                ("file_path", LogicalType::VARCHAR),
+                ("row_group_id", LogicalType::BIGINT),
+                ("fully_filtered", LogicalType::BOOLEAN),
+                ("strategy", LogicalType::VARCHAR),
+                (
+                    "prefetch_groups",
+                    LogicalType::list(LogicalType::list(LogicalType::VARCHAR)),
+                ),
+                ("minimal_filters", LogicalType::list(LogicalType::VARCHAR)),
+                ("accepted_column_gap", LogicalType::UBIGINT),
+            ],
+        ),
+        structured(
             "PhysicalOperator",
             LogLevel::Debug,
             vec![
@@ -721,7 +861,25 @@ fn default_log_types() -> Vec<LogTypeInfo> {
         structured(
             "Metrics",
             LogLevel::Info,
-            vec![("metric", LogicalType::VARCHAR), ("value", LogicalType::VARCHAR)],
+            vec![
+                ("metric", LogicalType::VARCHAR),
+                ("value", LogicalType::VARCHAR),
+                ("start_time", LogicalType::TIMESTAMP_TZ),
+                ("end_time", LogicalType::TIMESTAMP_TZ),
+            ],
+        ),
+        // `ExternalResourceLogType` (DuckDB 2.0.1): one external resource callback.
+        structured(
+            crate::external_resources::LOG_TYPE,
+            LogLevel::Info,
+            vec![
+                ("resource_type", LogicalType::VARCHAR),
+                ("resource_name", LogicalType::VARCHAR),
+                ("operation", LogicalType::VARCHAR),
+                ("outcome", LogicalType::VARCHAR),
+                ("error", LogicalType::VARCHAR),
+                ("extra_info", headers()),
+            ],
         ),
     ]
 }
@@ -736,7 +894,6 @@ struct ManagerState {
     /// The client storage in use, if `config.storage` names one; it then receives the
     /// entries instead of `storage`.
     client_storage: Option<Arc<dyn LogStorage>>,
-    log_types: Vec<LogTypeInfo>,
     /// The context of the database's global logger.
     global: RegisteredContext,
 }
@@ -751,17 +908,56 @@ impl ManagerState {
         registered
     }
 
-    fn lookup(&self, name: &str) -> Option<&LogTypeInfo> {
-        self.log_types
-            .iter()
-            .find(|log_type| log_type.name.eq_ignore_ascii_case(name))
+    /// Check at bind and again under the manager lock on execution. A
+    /// prepared call may no longer have the file sink it was bound with.
+    fn verify_path(&self, name: &str, options: &[(roastedduck_common::ByteString, Value)]) -> Result<()> {
+        if name.eq_ignore_ascii_case(FILE_STORAGE)
+            && self.config.storage != FILE_STORAGE
+            && !options.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("path")
+                    && !value.is_null()
+                    && value.to_varchar().is_ok_and(|path| !path.is_empty())
+            })
+        {
+            return Err(Error::invalid_input(
+                "Cannot enable 'file' log storage without a valid path. Provide one via storage_path, e.g. CALL \
+                 enable_logging(storage='file', storage_path='mylog.csv');",
+            ));
+        }
+        Ok(())
     }
 
-    /// `SetLogStorageInternal`.
-    fn set_storage(&mut self, name: &str) -> Result<()> {
+    fn set_storage(&mut self, name: &str, options: &[(roastedduck_common::ByteString, Value)]) -> Result<()> {
+        use roastedduck_function::file_system::{DISABLED_FILE_SYSTEMS_KEY, DisabledFileSystems, opener};
+
         let lower = name.to_lowercase();
+        if !options.is_empty()
+            && self
+                .client_storages
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(&lower))
+        {
+            return Err(Error::invalid_input(format!(
+                "Log sink '{name}' does not support passing configuration"
+            )));
+        }
         if self.config.storage == lower {
-            return Ok(());
+            return if options.is_empty() {
+                Ok(())
+            } else {
+                self.storage.update_config(options)
+            };
+        }
+        if lower == FILE_STORAGE
+            && opener()
+                .and_then(|client| client.object_cache())
+                .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
+                .is_some_and(|disabled| disabled.verify_enabled("LocalFileSystem").is_err())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                "Can not enable file logging with the LocalFileSystem disabled",
+            ));
         }
         let kind = match lower.as_str() {
             MEMORY_STORAGE => Some(StorageKind::Memory),
@@ -777,14 +973,21 @@ impl ManagerState {
                     .find(|(registered, _)| registered.eq_ignore_ascii_case(&lower))
                     .map(|(_, storage)| Arc::clone(storage))
                     .ok_or_else(|| {
-                        Error::invalid_input(format!("Log storage '{name}' is not yet registered"))
+                        Error::invalid_input(format!("Log sink '{name}' is not yet registered"))
                     })?,
             ),
         };
-        self.storage.flush_all()?;
-        if let Some(kind) = kind {
-            self.storage = BufferingStorage::new(kind);
+        // Prepare the new sink before releasing the existing one. No
+        // cloning of the potentially large memory log is necessary.
+        let mut replacement = BufferingStorage::new(
+            kind.unwrap_or(StorageKind::Memory),
+            self.storage.files.database.clone(),
+        );
+        if !options.is_empty() {
+            replacement.update_config(options)?;
         }
+        self.storage.flush_all()?;
+        self.storage = replacement;
         self.client_storage = client_storage;
         self.config.storage = lower;
         Ok(())
@@ -796,9 +999,9 @@ pub(crate) fn is_logging_setting(name: &str) -> bool {
     matches!(
         name.to_lowercase().as_str(),
         "enable_logging"
-            | "enable_http_logging"
             | "logging_level"
             | "logging_mode"
+            | "logging_sink"
             | "logging_storage"
             | "enabled_log_types"
             | "disabled_log_types"
@@ -824,18 +1027,6 @@ fn split_types(value: &Value) -> Result<Vec<String>> {
 pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Value>) -> Result<()> {
     use roastedduck_function::cast::ValueCast;
     match (name.to_lowercase().as_str(), value) {
-        ("enable_http_logging", Some(value)) => {
-            let enabled = value
-                .default_cast_as(&LogicalType::BOOLEAN)?
-                .as_bool()
-                .unwrap_or(false);
-            manager.set_enabled(enabled);
-            if enabled {
-                manager.set_level(LogLevel::Debug);
-                manager.set_enabled_log_types(vec!["HTTP".to_owned()]);
-                manager.set_storage("stdout")?;
-            }
-        }
         ("enable_logging", Some(value)) => {
             let enabled = value
                 .default_cast_as(&LogicalType::BOOLEAN)?
@@ -848,8 +1039,8 @@ pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Val
         ("logging_level", None) => manager.set_level(LogLevel::Info),
         ("logging_mode", Some(value)) => manager.set_mode(LogMode::parse(&value.to_varchar()?)?),
         ("logging_mode", None) => manager.set_mode(LogMode::LevelOnly),
-        ("logging_storage", Some(value)) => manager.set_storage(&value.to_varchar()?)?,
-        ("logging_storage", None) => manager.set_storage(MEMORY_STORAGE)?,
+        ("logging_sink" | "logging_storage", Some(value)) => manager.set_storage(&value.to_varchar()?)?,
+        ("logging_sink" | "logging_storage", None) => manager.set_storage(MEMORY_STORAGE)?,
         ("enabled_log_types", Some(value)) => manager.set_enabled_log_types(split_types(value)?),
         ("enabled_log_types", None) => manager.set_enabled_log_types(Vec::new()),
         ("disabled_log_types", Some(value)) => manager.set_disabled_log_types(split_types(value)?),
@@ -862,8 +1053,8 @@ pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Val
             // `WarningsAsErrorsSetting::OnSet`.
             if enabled && !manager.config().enabled {
                 return Err(Error::new(
-                    roastedduck_common::ErrorKind::Settings,
-                    "Can not set 'warnings_as_errors=true'; no logger is available. To solve, run: 'SET \
+                    roastedduck_common::ErrorKind::InvalidInput,
+                    "Cannot set 'warnings_as_errors=true'; no logger is available. To solve, run: 'SET \
                      enable_logging=true;'",
                 ));
             }
@@ -886,7 +1077,7 @@ pub(crate) fn setting_value(config: &LogConfig, name: &str) -> Option<Value> {
         "enable_logging" => Value::integer(i32::from(config.enabled)),
         "logging_level" => Value::varchar(config.level.name()),
         "logging_mode" => Value::varchar(config.mode.name()),
-        "logging_storage" => Value::varchar(&config.storage),
+        "logging_sink" | "logging_storage" => Value::varchar(&config.storage),
         "enabled_log_types" => Value::varchar(config.enabled_log_types.join(",")),
         "disabled_log_types" => Value::varchar(config.disabled_log_types.join(",")),
         _ => return None,
@@ -897,11 +1088,15 @@ pub(crate) fn setting_value(config: &LogConfig, name: &str) -> Option<Value> {
 #[derive(Debug)]
 pub(crate) struct LogManager {
     state: Mutex<ManagerState>,
+    /// The registered log types. They have a lock of their own: opening a log file under
+    /// `state` can load an extension, which registers its types.
+    log_types: Mutex<Vec<LogTypeInfo>>,
     /// `warnings_as_errors`: warnings are raised as errors instead of logged.
     warnings_as_errors: std::sync::atomic::AtomicBool,
 }
 
-fn now_micros() -> i64 {
+/// The microseconds since 1970.
+pub(crate) fn now_micros() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
         i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
     })
@@ -913,10 +1108,9 @@ impl Default for LogManager {
         let mut state = ManagerState {
             config: LogConfig::default(),
             next_context_id: 0,
-            storage: BufferingStorage::new(StorageKind::Memory),
+            storage: BufferingStorage::new(StorageKind::Memory, Weak::new()),
             client_storages: Vec::new(),
             client_storage: None,
-            log_types: default_log_types(),
             global: RegisteredContext {
                 id: 0,
                 context: LoggingContext::new(ContextScope::Database),
@@ -925,12 +1119,18 @@ impl Default for LogManager {
         state.global = state.register(LoggingContext::new(ContextScope::Database));
         Self {
             state: Mutex::new(state),
+            log_types: Mutex::new(default_log_types()),
             warnings_as_errors: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl LogManager {
+    /// Sets the database whose file system opens the log files.
+    pub(crate) fn set_database(&self, database: Weak<DatabaseInstance>) {
+        self.lock().storage.files.database = database;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ManagerState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -992,6 +1192,22 @@ impl LogManager {
         true
     }
 
+    /// `TransactionLogType::ConstructLogMessage` at `WALStartCheckpoint`, including
+    /// the final checkpoint when there is no longer a connection logger.
+    pub(crate) fn log_checkpoint_start(&self, database: &[u8], id: u64) {
+        if !self.global_should_log("Transaction", LogLevel::Debug) {
+            return;
+        }
+        let message = Value::struct_value(vec![
+            ("database".into(), Value::bytes(LogicalType::VARCHAR, database)),
+            ("type".into(), Value::varchar("Start Checkpoint")),
+            ("transaction_id".into(), if id == u64::MAX { Value::default() } else { Value::ubigint(id) }),
+        ]);
+        if let Ok(text) = message.to_varchar_bytes() {
+            self.log_global("Transaction", LogLevel::Debug, text);
+        }
+    }
+
     /// Logs `message` with the database's global logger if it logs the type at that
     /// level (DuckDB's `DUCKDB_LOG_INTERNAL` on the database); a failure to log is
     /// ignored, as the `catch (...)` around such calls does.
@@ -999,6 +1215,15 @@ impl LogManager {
         if self.global_should_log(log_type, level) {
             let _ = self.write_entry(self.global_context(), log_type, level, message.as_ref());
         }
+    }
+
+    /// Unlike background logging, a statement warning can be promoted
+    /// to an error by `warnings_as_errors`.
+    pub(crate) fn warn_global(&self, message: impl AsRef<[u8]>) -> Result<()> {
+        if self.global_should_log("", LogLevel::Warning) {
+            self.write_entry(self.global_context(), "", LogLevel::Warning, message.as_ref())?;
+        }
+        Ok(())
     }
 
     /// `LogManager::Flush`.
@@ -1013,7 +1238,11 @@ impl LogManager {
 
     /// The query reading `table` from the storage, if it is not in memory.
     pub(crate) fn bind_replace(&self, table: LogTable) -> Result<Option<String>> {
-        self.lock().storage.bind_replace(table)
+        let mut state = self.lock();
+        if state.client_storage.is_some() {
+            return Ok(None);
+        }
+        state.storage.bind_replace(table)
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -1036,82 +1265,117 @@ impl LogManager {
         self.lock().config.disabled_log_types = types;
     }
 
+    // Log before acquiring the manager lock: the global logger takes that lock too.
+    fn resolve_sink_name<'a>(&self, name: &'a str) -> &'a str {
+        if name.eq_ignore_ascii_case("shell_log_storage") {
+            self.log_global(
+                "",
+                LogLevel::Warning,
+                "The log sink 'shell_log_storage' has been renamed to 'shell_log_sink', the old name is deprecated",
+            );
+            "shell_log_sink"
+        } else {
+            name
+        }
+    }
+
     /// `LogManager::SetLogStorage` (`SET logging_storage`).
     pub(crate) fn set_storage(&self, name: &str) -> Result<()> {
+        let name = self.resolve_sink_name(name);
         let mut state = self.lock();
         if name.eq_ignore_ascii_case(FILE_STORAGE) && state.config.storage != FILE_STORAGE {
             return Err(Error::new(
                 ErrorKind::InvalidConfiguration,
-                "Cannot select 'file' log storage via 'SET logging_storage' because it requires a path. Use CALL \
+                "Cannot select 'file' log sink via 'SET logging_sink' because it requires a path. Use CALL \
                  enable_logging(storage='file', storage_path='...') instead.",
             ));
         }
-        state.set_storage(name)
+        state.set_storage(name, &[])
     }
 
-    /// `LogManager::SetConfig`: the storage switches first.
-    pub(crate) fn set_config(&self, config: LogConfig) -> Result<()> {
-        let mut state = self.lock();
-        state.set_storage(&config.storage)?;
-        let storage = state.config.storage.clone();
-        state.config = LogConfig { storage, ..config };
-        Ok(())
-    }
-
-    /// `LogManager::SetEnableStructuredLoggers`: only the named types, at the lowest of
-    /// their levels.
-    pub(crate) fn set_enable_structured_loggers(&self, types: &[String]) -> Result<()> {
-        let mut state = self.lock();
-        let mut enabled = Vec::new();
-        let mut level = LogLevel::Fatal;
-        for name in types {
-            let found = state
-                .lookup(name)
-                .ok_or_else(|| Error::invalid_input(format!("Unknown log type: '{name}'")))?;
-            if !enabled.contains(&found.name) {
-                enabled.push(found.name.clone());
-            }
-            level = level.min(found.level);
-        }
-        state.config.enabled_log_types = enabled;
-        state.config.level = level;
-        state.config.mode = LogMode::EnableSelected;
-        state.config.enabled = true;
-        Ok(())
-    }
-
-    /// `LogManager::UpdateLogStorageConfig`.
-    pub(crate) fn update_storage_config(
+    pub(crate) fn verify_path(
         &self,
-        config: &[(roastedduck_common::ByteString, Value)],
+        name: &str,
+        options: &[(roastedduck_common::ByteString, Value)],
     ) -> Result<()> {
-        self.lock().storage.update_config(config)
+        self.lock().verify_path(name, options)
+    }
+
+    /// Commit the sink and logger settings together, with all fallible
+    /// work performed before exposing either change to other threads.
+    pub(crate) fn enable(
+        &self,
+        mut config: LogConfig,
+        types: &[String],
+        options: &[(roastedduck_common::ByteString, Value)],
+    ) -> Result<()> {
+        config.storage = self.resolve_sink_name(&config.storage).to_lowercase();
+        let mut state = self.lock();
+        state.verify_path(&config.storage, options)?;
+        config.enabled = true;
+        if types.is_empty() {
+            config.mode = LogMode::LevelOnly;
+        } else {
+            config.mode = LogMode::EnableSelected;
+            config.level = LogLevel::Fatal;
+            for name in types {
+                let found = self
+                    .lookup_log_type(name)
+                    .ok_or_else(|| Error::invalid_input(format!("Unknown log type: '{name}'")))?;
+                if !config.enabled_log_types.contains(&found.name) {
+                    config.enabled_log_types.push(found.name);
+                }
+                config.level = config.level.min(found.level);
+            }
+        }
+        state.set_storage(&config.storage, options)?;
+        state.config = config;
+        Ok(())
     }
 
     pub(crate) fn register_type(&self, info: LogTypeInfo) {
-        let mut state = self.lock();
-        if state.lookup(&info.name).is_none() {
-            state.log_types.push(info);
+        let mut log_types = self.log_types.lock().unwrap_or_else(PoisonError::into_inner);
+        if !log_types
+            .iter()
+            .any(|log_type| log_type.name.eq_ignore_ascii_case(&info.name))
+        {
+            log_types.push(info);
         }
     }
 
     /// `LogManager::LookupLogType`.
     pub(crate) fn lookup_log_type(&self, name: &str) -> Option<LogTypeInfo> {
-        self.lock().lookup(name).cloned()
+        self.log_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|log_type| log_type.name.eq_ignore_ascii_case(name))
+            .cloned()
     }
 
-    /// The flushed entries (`InMemoryLogStorage::Scan` of `LOG_ENTRIES`).
-    pub(crate) fn entries(&self) -> Vec<LogEntry> {
-        self.lock().storage.entries.clone()
-    }
-
-    /// The flushed contexts (`LOG_CONTEXTS`).
-    pub(crate) fn contexts(&self) -> Vec<RegisteredContext> {
-        self.lock().storage.contexts.clone()
+    /// The flushed rows of `table` (`InMemoryLogSink::Scan`), which only the memory sink has
+    /// (`CanScan`).
+    pub(crate) fn scan(&self, table: LogTable) -> Result<Vec<Vec<Value>>> {
+        let state = self.lock();
+        if state.storage.kind != StorageKind::Memory || state.client_storage.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                format!(
+                    "Log sink '{}' does not support this query. Select a queryable sink, such as 'memory' or \
+                     'file', before generating logs.",
+                    state.config.storage
+                ),
+            ));
+        }
+        Ok(if table == LogTable::LogContexts {
+            state.storage.contexts.iter().map(RegisteredContext::row).collect()
+        } else {
+            state.storage.entries.iter().map(LogEntry::row).collect()
+        })
     }
 
     /// The global logger's `ShouldLog` (it follows the live configuration).
-    fn global_should_log(&self, log_type: &str, level: LogLevel) -> bool {
+    pub(crate) fn global_should_log(&self, log_type: &str, level: LogLevel) -> bool {
         let state = self.lock();
         state.config.enabled && state.config.should_log(log_type, level)
     }

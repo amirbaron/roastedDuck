@@ -35,6 +35,7 @@ pub fn late_materialize(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Re
         LogicalKind::Limit {
             limit: BoundLimitNode::ConstantValue(limit_val),
             offset,
+            ..
         } => {
             let has_offset = !matches!(offset, BoundLimitNode::Unset);
             if *limit_val > max_row_count {
@@ -375,8 +376,17 @@ fn try_late_materialization(optimizer: &Optimizer, op: &mut LogicalOperator) -> 
     let Some(LogicalKind::Get(get)) = chain(op, scan_depth).map(|scan| &scan.kind) else {
         return Ok(false);
     };
-    // The rewrite must drop columns, and the scan must fetch rows by row id.
-    if references.len() >= get.column_ids.len() {
+    // Filter-only columns are already needed to pick the rows. A pushed-down
+    // SYSTEM row sample would also duplicate a scan that can stop early.
+    for &key in get.table_filters.filters.keys() {
+        references.insert(ColumnBinding::new(get.table_index, key as u64));
+    }
+    if references.len() >= get.column_ids.len()
+        || get
+            .sample_options
+            .as_ref()
+            .is_some_and(|sample| !sample.is_percentage)
+    {
         return Ok(false);
     }
     let Some(row_ids) = row_id_columns(get)? else {
@@ -384,10 +394,19 @@ fn try_late_materialization(optimizer: &Optimizer, op: &mut LogicalOperator) -> 
     };
 
     // The second scan of the table, which fetches the rows' columns (DuckDB's
-    // `CreateLHSGet`): the same columns, without the filters.
+    // `CreateLHSGet`). Rows were already selected by the right side.
+    // Static predicates can still rule out whole row groups here.
     let mut lhs_get = get.clone();
     lhs_get.table_index = optimizer.generate_table_index();
     lhs_get.table_filters = roastedduck_storage::TableFilterSet::default();
+    for (&column, filter) in &get.table_filters.filters {
+        if !filter.has_dynamic_filter() {
+            lhs_get.table_filters.push_filter(
+                column,
+                roastedduck_storage::TableFilter::Optional(Some(Box::new(filter.clone()))),
+            );
+        }
+    }
     lhs_get.dynamic_filters = None;
     lhs_get.file_filters = roastedduck_planner::operator::FileFilterInfo::default();
     let lhs_index = lhs_get.table_index;

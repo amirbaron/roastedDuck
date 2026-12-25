@@ -10,6 +10,7 @@ mod constraints;
 mod context;
 mod expression_executor;
 pub mod join_hashtable;
+mod mark_join;
 mod nested_loop_join;
 mod operator;
 pub mod operators;
@@ -23,12 +24,14 @@ pub use constraints::table_constraints;
 pub use context::{ClientEnv, ExecutionContext, QueryClient, default_threads};
 pub use expression_executor::{ExpressionExecutor, ScalarEvaluator};
 pub use operator::{
-    Operator, OperatorPartitionData, OperatorPartitionInfo, OperatorResult, OrderPreservationType,
+    ErasedSink, ErasedSource, SinkState, FinalizeTaskResult, Operator, OperatorPartitionData, OperatorPartitionInfo, OperatorResult, OrderPreservationType,
     PartitionInfo, PhysicalOperator, PhysicalRef, Sink, SinkFinalize, SinkResult, Source, SourceResult,
 };
-pub use parallel::{ExecutionStep, Executor, ProgressData, QueryExecution, QueryOptions, TaskScheduler};
-pub use plan_generator::{
-    CardinalityEstimates, ExplainOutput, JoinPlanSettings, PhysicalPlan, PlanContext, create_physical_plan,
-    create_physical_plan_with, verify_aggregate_state_layouts,
+pub use parallel::{
+    ExecutionStep, Executor, ProgressData, ProgressVerification, QueryExecution, QueryOptions, TaskExecutor, TaskScheduler,
 };
-pub use profiler::{OperatorProfile, QueryProfiler, ScanMetrics, operator_key};
+pub use plan_generator::{
+    CardinalityEstimates, DelimJoins, ExplainOutput, JoinPlanSettings, PhysicalPlan, PlanContext, create_physical_plan,
+    create_physical_plan_with, verify_aggregate_state_layouts, verify_constant_rows,
+};
+pub use profiler::{ProfileOptions, QueryProfiler, operator_key};

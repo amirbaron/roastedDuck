@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use corpus::slt::{RecordKind, Statement, has_unsubstituted_variable};
 use corpus::wal;
-use roastedduck_serde::SerializationCompatibility;
+use roastedduck_serde::StorageCompatibility;
 
 /// Statements that would detach the log under test, checkpoint it away, or touch files.
 const SKIPPED_PREFIXES: &[&str] = &[
@@ -32,8 +32,10 @@ const SKIPPED_PREFIXES: &[&str] = &[
     "CALL",
 ];
 
-/// Storage versions to replay with: the default (serialization version 1) and the latest.
-pub const STORAGE_VERSIONS: &[(&str, &str)] = &[("v0.10.2", "v0.10.2"), ("v1.5.0", "latest")];
+/// Storage versions to replay with, and the version the entries are written back for: the
+/// oldest, the last 1.x format and the default (v2.0.0).
+pub const STORAGE_VERSIONS: &[(&str, &str)] =
+    &[("v0.10.2", "v0.10.2"), ("v1.5.0", "v1.5.0"), ("v2.0.0", "v2.0.0")];
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -130,7 +132,8 @@ fn replay(
 pub struct WalReport {
     pub scripts: usize,
     pub logs: usize,
-    /// Checked catalog entries by kind, and how many were reproduced exactly.
+    /// Checked catalog entries (and whole `wal.json` entries, `WAL ...`) by kind, and how
+    /// many were reproduced exactly.
     pub entries: BTreeMap<String, (usize, usize)>,
     pub mismatches: BTreeMap<String, Vec<String>>,
 }
@@ -142,7 +145,7 @@ impl WalReport {
         let _ = writeln!(out, "logs with entries:          {}", self.logs);
         let total: usize = self.entries.values().map(|(n, _)| n).sum();
         let exact: usize = self.entries.values().map(|(_, e)| e).sum();
-        let _ = writeln!(out, "catalog entries checked:    {total}");
+        let _ = writeln!(out, "entries checked:            {total}");
         let _ = writeln!(out, "reproduced exactly:         {exact}");
         for (kind, (n, e)) in &self.entries {
             let _ = writeln!(out, "  {kind:<46}{e}/{n}");
@@ -155,7 +158,7 @@ impl WalReport {
 }
 
 /// Checks the catalog entries of one log; adds to `report`, logs mismatches to `log`.
-fn check_log(data: &[u8], compatibility: &SerializationCompatibility, file: &str, report: &mut WalReport) {
+fn check_log(data: &[u8], compatibility: &StorageCompatibility, file: &str, report: &mut WalReport) {
     let Some(entries) = wal::entries(data) else {
         report
             .mismatches
@@ -166,25 +169,40 @@ fn check_log(data: &[u8], compatibility: &SerializationCompatibility, file: &str
     };
     report.logs += 1;
     for entry in entries {
-        let Some(outcome) = wal::check_entry(&entry, compatibility) else {
-            continue;
-        };
-        let version = &compatibility.duckdb_version;
-        match outcome {
-            Ok(kind) => {
-                let counts = report.entries.entry(format!("{kind} @{version}")).or_default();
-                counts.0 += 1;
-                counts.1 += 1;
-            }
-            Err(mismatch) => {
-                let category = format!("{} @{version}", mismatch.kind);
-                report.entries.entry(category.clone()).or_default().0 += 1;
-                report
-                    .mismatches
-                    .entry(category)
-                    .or_default()
-                    .push(format!("{file}: {}", mismatch.detail));
-            }
+        // The catalog entry an entry holds, then the whole entry when its type is
+        // generated from `wal.json`.
+        let outcomes = [
+            wal::check_entry(&entry, compatibility),
+            wal::check_wal_entry(&entry, compatibility),
+        ];
+        for outcome in outcomes.into_iter().flatten() {
+            record(report, file, compatibility, outcome);
+        }
+    }
+}
+
+/// Counts one checked entry (and keeps its mismatch).
+fn record(
+    report: &mut WalReport,
+    file: &str,
+    compatibility: &StorageCompatibility,
+    outcome: Result<String, wal::Mismatch>,
+) {
+    let version = &compatibility.duckdb_version;
+    match outcome {
+        Ok(kind) => {
+            let counts = report.entries.entry(format!("{kind} @{version}")).or_default();
+            counts.0 += 1;
+            counts.1 += 1;
+        }
+        Err(mismatch) => {
+            let category = format!("{} @{version}", mismatch.kind);
+            report.entries.entry(category.clone()).or_default().0 += 1;
+            report
+                .mismatches
+                .entry(category)
+                .or_default()
+                .push(format!("{file}: {}", mismatch.detail));
         }
     }
 }
@@ -211,7 +229,7 @@ pub fn check_wal(
         ..WalReport::default()
     });
     std::thread::scope(|scope| {
-        for worker in 0..jobs.max(1) {
+        for worker in 0..jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             let (next, report, tasks) = (&next, &report, &tasks);
             scope.spawn(move || {
                 let db = work_dir.join(format!("walcheck-{worker}.db"));
@@ -225,8 +243,7 @@ pub fn check_wal(
                     let Some((script, storage, serialization)) = tasks.get(index) else {
                         return;
                     };
-                    let Ok(compatibility) = SerializationCompatibility::from_version_name(serialization)
-                    else {
+                    let Ok(compatibility) = StorageCompatibility::from_version_name(serialization) else {
                         return;
                     };
                     let Some(data) = replay(duckdb, cwd, &db, storage, &script.statements) else {

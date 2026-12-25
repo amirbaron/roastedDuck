@@ -35,7 +35,7 @@ impl FilterPushdown<'_> {
             let on_all_partitions = partition_bindings
                 .iter()
                 .all(|partition| bindings.iter().all(|binding| partition.contains(binding)));
-            if on_all_partitions {
+            if on_all_partitions && !filter.filter.is_volatile() {
                 pushdown.filters.push(filter);
             } else {
                 leftover.push(filter);
@@ -43,6 +43,9 @@ impl FilterPushdown<'_> {
         }
         op.children = pushdown.rewrite_children_with_self(std::mem::take(&mut op.children))?;
         self.filters = leftover;
-        self.finish_pushdown(op)
+        // The child is pushed into once: the leftover filters stay on top
+        // (`PushFinalFilters`). 1.5.6 pushed into it a second time (`FinishPushdown`), which
+        // doubled the work at every window of nested decorrelated subqueries.
+        Ok(self.push_final_filters(op))
     }
 }

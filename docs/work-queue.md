@@ -961,7 +961,8 @@ record exact handles and lineage. Candidate200/201/203/207 were deferred, never 
    collection's chunk metadata as rustdb holds it (16 KiB where DuckDB's arena holds
    4 KiB), and `FlushRowGroup` estimates DuckDB's buffer (`ColumnDataCollection::
    SizeInBytes`: exact for fixed-size columns, strings and nested types approximate).
-11. **ICU collation and sort keys — ported.** Merged as `2fa715c`. The runtime in
+11. **ICU collation and sort keys — ported.** (Replaced for 2.0.1 by a port of the
+    extension's own collation code and data; what follows describes 1.5.6.) Merged as `2fa715c`. The runtime in
     `crates/icu/src/icu4c/collation*.rs` reads DuckDB's ICU 66 root data and tailorings
     from `crates/icu/data/icu66_collation.bin`; ICU4X is removed. The offline exporter
     (`scripts/icu-collation-data.sh`, `scripts/icu-collation-data.cpp`) uses DuckDB's

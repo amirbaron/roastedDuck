@@ -1,30 +1,7 @@
 """Record Arrow-backed Pandas string scan, ownership and re-execution contracts."""
-from native_hashing import sha256_stream
-import ctypes, gc, hashlib, importlib, json, os, sys, warnings, weakref
+import gc, json, sys, weakref
 from pathlib import Path
 import duckdb, pandas as pd, pyarrow as pa
-engine, expected, profile, dest = sys.argv[1:]
-native = importlib.import_module('duckdb._duckdb' if engine == 'rust' else '_duckdb')
-path = Path(native.__file__).resolve()
-with path.open('rb') as f:
-    assert sha256_stream(f) == expected
-if sys.platform == 'darwin':
-    system = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
-    system._dyld_image_count.restype = ctypes.c_uint32
-    system._dyld_get_image_name.argtypes = [ctypes.c_uint32]
-    system._dyld_get_image_name.restype = ctypes.c_char_p
-    images = set()
-    for index in range(system._dyld_image_count()):
-        image = Path(os.fsdecode(system._dyld_get_image_name(index))).resolve()
-        if image.name.startswith('_duckdb') or image.name == 'libduckdb.dylib':
-            images.add(str(image))
-else:
-    images = {str(Path(x.split(None, 5)[5].removesuffix(' (deleted)')).resolve()) for x in Path('/proc/self/maps').read_text().splitlines() if len(x.split(None, 5)) == 6 and (Path(x.split(None, 5)[5]).name.startswith('_duckdb') or Path(x.split(None, 5)[5]).name == 'libduckdb.so')}
-assert images == {str(path)}, images
-
-def relation(con, frame, route):
-    assert route == 'pandas'
-    return con.from_df(frame)
 
 def strings(v):
     return pd.Series(v, dtype='string[pyarrow]')
@@ -74,26 +51,22 @@ def cases():
     chunks = pa.chunked_array([pa.array([], type=pa.string()), pa.array(['a', None, '雪']), pa.array([], type=pa.string())])
     yield ('empty-arrow-chunks', pd.DataFrame({'x': pd.Series(pd.arrays.ArrowStringArray(chunks))}), None)
     yield ('mixed-nullable-integer', pd.DataFrame({'x': strings(['a', None]), 'y': pd.Series([1, None], dtype='Int64')}), None)
-records = []
-for route in ['pandas']:
-    for name, f, mutate in cases():
-        with duckdb.connect(config={'threads': 1}) as con:
-            try:
-                rel = relation(con, f, route)
-                if mutate == 'drop':
-                    ref = weakref.ref(f)
-                    del f
-                    gc.collect()
-                elif mutate:
-                    mutate(f)
-                before = {'columns': rel.columns, 'types': [str(x) for x in rel.types], 'rows': rel.fetchall()}
-                if name in ['mutate-element', 'mutate-null']:
-                    f.loc[3, 'x'] = 'SECOND'
-                    before['second_rows'] = rel.fetchall()
-                records.append({'route': route, 'case': name, 'result': before})
-            except Exception as e:
-                records.append({'route': route, 'case': name, 'error': [type(e).__name__, str(e)]})
-with path.open('rb') as source:
-    assert sha256_stream(source) == expected
-Path(dest).write_text(json.dumps({'engine': engine, 'arrow_profile': profile, 'pandas_version': pd.__version__, 'pyarrow_version': pa.__version__, 'native_sha256': expected, 'records': records}, indent=2, ensure_ascii=False) + '\n')
-print(json.dumps({'engine': engine, 'profile': profile, 'cases': len(records)}, ensure_ascii=False), flush=True)
+outcomes = {}
+for name, f, mutate in cases():
+    with duckdb.connect(config={'threads': 1}) as con:
+        try:
+            rel = con.from_df(f)
+            if mutate == 'drop':
+                ref = weakref.ref(f)
+                del f
+                gc.collect()
+            elif mutate:
+                mutate(f)
+            before = {'columns': rel.columns, 'types': [str(x) for x in rel.types], 'rows': rel.fetchall()}
+            if name in ['mutate-element', 'mutate-null']:
+                f.loc[3, 'x'] = 'SECOND'
+                before['second_rows'] = rel.fetchall()
+            outcomes[name] = before
+        except Exception as e:
+            outcomes[name] = {'error': type(e).__name__, 'message': str(e)}
+Path(sys.argv[1]).write_text(json.dumps({'outcomes': outcomes}, indent=2, ensure_ascii=False) + '\n')

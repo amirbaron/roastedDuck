@@ -17,13 +17,33 @@ fn crs(ty: &LogicalType) -> Option<&str> {
     }
 }
 
-/// `TryCastToGeometry`: WKT to WKB. Parse errors are raised even by `TRY_CAST`, as in
-/// DuckDB (`Geometry::FromString` throws).
+/// Report malformed WKT through the per-row cast handler so that
+/// `TRY_CAST` and CSV reject collection can continue with the next row.
 pub(super) fn from_string() -> BoundCastInfo {
     BoundCastInfo::new(|source, result, count, params| {
+        let strict = params.strict || params.is_try_cast();
         try_map_strings_to_string(source, result, count, params, |text, out| {
-            let wkb = geometry::from_text(text).map_err(RowError::Fatal)?;
+            let wkb = geometry::parse_text(text, strict)
+                .map_err(RowError::Error)?
+                .ok_or_else(|| super::string::could_not_convert_to(text, b"GEOMETRY"))?;
             out.extend_from_slice(&wkb);
+            Ok(())
+        })
+    })
+}
+
+pub(super) fn from_blob() -> BoundCastInfo {
+    BoundCastInfo::new(|source, result, count, params| {
+        try_map_strings_to_string(source, result, count, params, |bytes, out| {
+            let converted = geometry::from_binary(bytes, true).map_err(|error| {
+                RowError::Invalid(format!(
+                    "Could not convert BLOB to GEOMETRY: {}",
+                    error.raw_message()
+                ))
+            })?;
+            if let Some(wkb) = converted {
+                out.extend_from_slice(&wkb);
+            }
             Ok(())
         })
     })
@@ -32,6 +52,7 @@ pub(super) fn from_string() -> BoundCastInfo {
 /// `DefaultCasts::GeoCastSwitch`.
 pub(super) fn cast_switch(source: &LogicalType, target: &LogicalType) -> Result<Option<BoundCastInfo>> {
     Ok(match target.id() {
+        LogicalTypeId::Blob => Some(BoundCastInfo::reinterpret()),
         LogicalTypeId::Varchar => Some(BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |wkb, out| {
                 geometry::to_text(wkb, out).map_err(RowError::Fatal)

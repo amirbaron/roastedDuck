@@ -1,0 +1,26 @@
+[package]
+name = "httpfs-unittest"
+description = "Runs the C++ unit tests of duckdb-httpfs on roastedduck."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doc = false
+doctest = false
+test = false
+
+[dependencies]
+roastedduck.workspace = true
+roastedduck-ast.workspace = true
+roastedduck-common.workspace = true
+roastedduck-function = { path = "../../crates/function" }
+roastedduck-httpfs = { path = "../../crates/httpfs" }
+roastedduck-planner.workspace = true
+roastedduck-types.workspace = true
+
+[lints]
+workspace = true

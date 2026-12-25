@@ -2,10 +2,10 @@
 use crate::Session;
 use roastedduck_common::{Error, ErrorKind, Result};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Condvar, Mutex, PoisonError, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -114,11 +114,13 @@ struct Shared {
     available: Condvar,
     reaper: Condvar,
 }
-type Factory = Arc<dyn Fn() -> Result<Session> + Send + Sync>;
+pub type Factory = Arc<dyn Fn() -> Result<Session> + Send + Sync>;
 pub struct Pool {
     shared: Arc<Shared>,
     factory: Factory,
     reaper: Mutex<Option<JoinHandle<()>>>,
+    /// Connections that a user keeps across statements, by their ID.
+    pinned: Mutex<HashMap<u64, Lease>>,
 }
 impl std::fmt::Debug for Pool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -127,12 +129,27 @@ impl std::fmt::Debug for Pool {
             .finish_non_exhaustive()
     }
 }
+/// A connection taken from a pool, to which it returns when dropped.
 #[derive(Debug)]
 pub struct Lease {
-    pool: Option<Arc<Pool>>,
+    id: u64,
+    /// The pool, unless the connection was made while pooling was disabled.
+    pool: Option<Weak<Pool>>,
     connection: Option<Cached>,
 }
 impl Lease {
+    fn new(pool: Option<&Arc<Pool>>, connection: Cached) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            pool: pool.map(Arc::downgrade),
+            connection: Some(connection),
+        }
+    }
+    /// The ID of this use of the connection.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
     pub fn session(&self) -> Result<&Session> {
         self.connection
             .as_ref()
@@ -142,7 +159,10 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let (Some(pool), Some(connection)) = (self.pool.take(), self.connection.take()) {
+        if let (Some(pool), Some(connection)) = (
+            self.pool.take().and_then(|pool| pool.upgrade()),
+            self.connection.take(),
+        ) {
             pool.give_back(connection);
         }
     }
@@ -178,6 +198,7 @@ impl Pool {
             }),
             factory,
             reaper: Mutex::default(),
+            pinned: Mutex::default(),
         });
         if start {
             result.set_reaper(true)?;
@@ -220,10 +241,7 @@ impl Pool {
         }
         let mut created_at = initial.now();
         if let Some(connection) = self.take_thread_local(&initial) {
-            return Ok(Some(Lease {
-                pool: Some(self.clone()),
-                connection: Some(connection),
-            }));
+            return Ok(Some(Lease::new(Some(self), connection)));
         }
         let deadline = Instant::now().checked_add(Duration::from_millis(initial.wait_timeout_millis));
         loop {
@@ -245,18 +263,12 @@ impl Pool {
                     created_at = config.now();
                 }
                 let healthy = !connection.expired(&config, created_at)
-                    && connection
-                        .session
-                        .ping(&config.health_check_query)
-                        .unwrap_or(false);
+                    && connection.session.ping(&config.health_check_query);
                 let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if healthy && !state.shutdown {
                     state.metrics.cache_hits += 1;
                     drop(state);
-                    return Ok(Some(Lease {
-                        pool: Some(self.clone()),
-                        connection: Some(connection),
-                    }));
+                    return Ok(Some(Lease::new(Some(self), connection)));
                 }
                 state.metrics.total_connections = state.metrics.total_connections.saturating_sub(1);
                 drop(state);
@@ -273,14 +285,12 @@ impl Pool {
                 drop(state);
                 match (self.factory)() {
                     Ok(session) => {
-                        return Ok(Some(Lease {
-                            pool: tracked.then(|| self.clone()),
-                            connection: Some(Cached {
-                                session,
-                                created: created_at,
-                                returned: None,
-                            }),
-                        }));
+                        let connection = Cached {
+                            session,
+                            created: created_at,
+                            returned: None,
+                        };
+                        return Ok(Some(Lease::new(tracked.then_some(self), connection)));
                     }
                     Err(error) => {
                         if tracked {
@@ -332,10 +342,7 @@ impl Pool {
         });
         if let Some(connection) = candidate {
             if !connection.expired(config, config.now())
-                && connection
-                    .session
-                    .ping(&config.health_check_query)
-                    .unwrap_or(false)
+                && connection.session.ping(&config.health_check_query)
             {
                 let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
                 state.metrics.thread_local_cache_hits += 1;
@@ -352,18 +359,39 @@ impl Pool {
             .thread_local_cache_misses += 1;
         None
     }
+    /// Keeps a connection open for a user until it is unpinned, and returns its ID.
+    pub fn pin(self: &Arc<Self>, lease: Lease) -> Result<u64> {
+        let id = lease.id;
+        let own = lease
+            .pool
+            .as_ref()
+            .is_some_and(|pool| std::ptr::eq(pool.as_ptr(), Arc::as_ptr(self)));
+        if !own {
+            return Err(pool_error(format!(
+                "Specified connection, ID: {id} does not originate from the specified attached database"
+            )));
+        }
+        self.pins().insert(id, lease);
+        Ok(id)
+    }
+    /// Takes a pinned connection, which is no longer pinned then.
+    pub fn unpin(&self, id: u64) -> Result<Lease> {
+        self.pins().remove(&id).ok_or_else(|| {
+            pool_error(format!(
+                "Pinned connection, ID: {id} not found in the specified attached database"
+            ))
+        })
+    }
+    fn pins(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Lease>> {
+        self.pinned.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     fn give_back(self: &Arc<Self>, mut connection: Cached) {
+        connection.session.abandon();
         let config = self.snapshot().0;
         let now = config.now();
         if expired(connection.created, config.max_lifetime_millis, now)
-            || !connection
-                .session
-                .ping(&config.health_check_query)
-                .unwrap_or(false)
-            || connection
-                .session
-                .reset_for_pool(&config.health_check_query)
-                .is_err()
+            || !connection.session.ping(&config.health_check_query)
+            || connection.session.reset(&config.health_check_query).is_err()
         {
             self.discard();
             return;
@@ -461,6 +489,11 @@ impl Pool {
         if !enabled {
             return Ok(());
         }
+        // One reaper per pool, from the process-wide budget of helper threads: past it the
+        // connections still expire when they are acquired or returned.
+        let Some(permit) = roastedduck_common::threads::HELPER_THREADS.try_acquire() else {
+            return Ok(());
+        };
         let mut state = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.metrics.reaper_running = true;
         state.generation += 1;
@@ -469,8 +502,10 @@ impl Pool {
         let shared = self.shared.clone();
         match std::thread::Builder::new()
             .name("postgres-pool-reaper".into())
-            .spawn(move || reap(&shared, generation))
-        {
+            .spawn(move || {
+                let _permit = permit;
+                reap(&shared, generation);
+            }) {
             Ok(thread) => {
                 *handle = Some(thread);
                 Ok(())

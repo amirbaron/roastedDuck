@@ -13,6 +13,7 @@ use crate::thrift::{FileMetaData, ThriftValue};
 /// An open Parquet file. Reads are positional, so one handle serves every thread.
 #[derive(Debug)]
 pub struct ParquetFile {
+    manager: Option<roastedduck_buffer::BufferManager>,
     handle: CachingFileHandle,
     size: u64,
 }
@@ -24,9 +25,16 @@ impl ParquetFile {
         cache: Option<Arc<ExternalFileCache>>,
         validation: CacheValidationMode,
     ) -> Result<Self> {
-        let handle = CachingFileHandle::open(cache, path, validation)?;
+        let manager = cache.as_ref().map(|cache| cache.buffer_manager().clone());
+        let handle = CachingFileHandle::open(cache, path, validation)?.with_reader_sizing();
         let size = handle.file_size()?;
-        Ok(Self { handle, size })
+        Ok(Self { manager, handle, size })
+    }
+
+    pub(crate) fn reserve_page(&self, bytes: usize) -> Result<Option<roastedduck_buffer::MemoryReservation>> {
+        self.manager.as_ref().map(|manager| {
+            manager.reserve_tagged(roastedduck_buffer::MemoryTag::Allocator, bytes as u64)
+        }).transpose()
     }
 
     pub fn path(&self) -> &[u8] {
@@ -38,9 +46,10 @@ impl ParquetFile {
         cache: Option<Arc<ExternalFileCache>>,
         validation: CacheValidationMode,
     ) -> Result<Self> {
-        let handle = CachingFileHandle::open_direct(cache, path, validation)?;
+        let manager = cache.as_ref().map(|cache| cache.buffer_manager().clone());
+        let handle = CachingFileHandle::open_direct(cache, path, validation)?.with_reader_sizing();
         let size = handle.file_size()?;
-        Ok(Self { handle, size })
+        Ok(Self { manager, handle, size })
     }
 
     pub fn size(&self) -> u64 {
@@ -116,6 +125,7 @@ impl ReadHead {
 /// `ReadAheadBuffer`: register the ranges, then prefetch them).
 #[derive(Debug, Default)]
 pub struct ReadAheadBuffer {
+    gap: Option<u64>,
     /// The read heads, the newest first (`read_heads`).
     heads: Vec<Arc<ReadHead>>,
     /// The ranges registered since the last `finalize_registration`, the newest first,
@@ -127,13 +137,32 @@ impl ReadAheadBuffer {
     /// Ranges within this many bytes of each other merge (`ReadHeadComparator::ALLOW_GAP`).
     const ALLOW_GAP: u64 = 1 << 14;
 
+    pub(crate) fn with_gap(gap: Option<u64>) -> Self {
+        Self {
+            gap,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn column_gap(&self) -> u64 {
+        self.gap.unwrap_or(Self::ALLOW_GAP)
+    }
+
+    pub(crate) fn set_gap(&mut self, bytes: u64) {
+        self.gap = Some(bytes);
+    }
+
+    pub(crate) fn heads(&self) -> &[Arc<ReadHead>] {
+        &self.heads
+    }
+
     /// Whether neither of two ranges lies wholly before the other, gap included (the
     /// equivalence of `ReadHeadComparator`).
-    fn mergeable(a: (u64, u64), b: (u64, u64)) -> bool {
+    fn mergeable(a: (u64, u64), b: (u64, u64), gap: u64) -> bool {
         let before = |a: (u64, u64), b: (u64, u64)| {
             let a_end = a.0 + a.1;
-            let a_end = if a_end <= u64::MAX - Self::ALLOW_GAP {
-                a_end + Self::ALLOW_GAP
+            let a_end = if a_end <= u64::MAX - gap {
+                a_end + gap
             } else {
                 a_end
             };
@@ -145,25 +174,23 @@ impl ReadAheadBuffer {
     /// Registers `len` bytes at `pos` (`AddReadHead`); with `merge`, into a registered
     /// range it touches or overlaps.
     pub fn add_read_head(&mut self, file: &ParquetFile, pos: u64, len: u64, merge: bool) -> Result<()> {
-        if merge
-            && let Some(existing) = self
-                .registered
-                .iter_mut()
-                .find(|(start, size, mergeable)| *mergeable && Self::mergeable((*start, *size), (pos, len)))
+        if pos > file.size() || len > file.size() - pos {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Prefetch registered for bytes outside file: {}, attempted range: [{pos}, {}), file size: {}",
+                file.path(),
+                pos.saturating_add(len),
+                file.size()
+            )));
+        }
+        let gap = self.column_gap();
+        if merge && let Some(existing) = self.registered.iter_mut()
+            .find(|(start, size, mergeable)| *mergeable && Self::mergeable((*start, *size), (pos, len), gap))
         {
             let new_start = existing.0.min(pos);
             let new_end = (existing.0 + existing.1).max(pos + len);
             *existing = (new_start, new_end - new_start, true);
-            return Ok(());
-        }
-        self.registered.insert(0, (pos, len, merge));
-        if pos + len > file.size() {
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Prefetch registered for bytes outside file: {}, attempted range: [{pos}, {}), file size: {}",
-                file.path(),
-                pos + len,
-                file.size()
-            )));
+        } else if len > 0 {
+            self.registered.insert(0, (pos, len, merge));
         }
         Ok(())
     }
@@ -205,6 +232,19 @@ impl ReadAheadBuffer {
             .find(|head| pos >= head.location && pos < head.end())
     }
 
+    /// Read heads that overlap a column's byte interval, in file order.
+    pub(crate) fn column_heads(&self, start: u64, length: u64) -> Vec<Arc<ReadHead>> {
+        let end = start.saturating_add(length);
+        let mut heads: Vec<_> = self
+            .heads
+            .iter()
+            .filter(|head| head.location < end && start < head.end())
+            .cloned()
+            .collect();
+        heads.sort_unstable_by_key(|head| head.location);
+        heads
+    }
+
     /// Drops the ranges (`ClearPrefetch`): they stay cached, but unpinned.
     pub fn clear(&mut self) {
         self.heads.clear();
@@ -236,6 +276,15 @@ pub fn load_metadata(
     key: Option<&crate::crypto::FooterKey>,
     prefetch: bool,
 ) -> Result<FileMetadata> {
+    load_metadata_with_size(file, key, prefetch, None)
+}
+
+pub(crate) fn load_metadata_with_size(
+    file: &ParquetFile,
+    key: Option<&crate::crypto::FooterKey>,
+    prefetch: bool,
+    footer_size: Option<u64>,
+) -> Result<FileMetadata> {
     /// Estimate 1/1000th of the file to be footer (`ESTIMATED_FOOTER_RATIO`).
     const ESTIMATED_FOOTER_RATIO: u64 = 1000;
     const MIN_PREFETCH_SIZE: u64 = 16384;
@@ -248,7 +297,14 @@ pub fn load_metadata(
         )));
     }
     let mut prefetch_size = 8;
-    if prefetch {
+    if let Some(bytes) = footer_size {
+        if bytes == 0 || bytes > u64::from(u32::MAX) || bytes > size - 12 {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Invalid footer length provided for file '{path}'"
+            )));
+        }
+        prefetch_size = bytes + 8;
+    } else if prefetch {
         prefetch_size = (size / ESTIMATED_FOOTER_RATIO).clamp(MIN_PREFETCH_SIZE, MAX_PREFETCH_SIZE);
         prefetch_size = prefetch_size.next_power_of_two().min(size);
     }
@@ -285,6 +341,11 @@ pub fn load_metadata(
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
             "Footer length error in file '{path}'"
         )));
+    }
+    if footer_size.is_some_and(|size| size != u64::from(footer_len)) {
+        return Err(Error::invalid_input(
+            "Parquet footer length stored in file is not equal to footer length provided",
+        ));
     }
     let metadata_pos = size - 8 - u64::from(footer_len);
     let second_read;

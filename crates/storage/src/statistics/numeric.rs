@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use roastedduck_types::compare::{CompareOp, SqlOrd};
-use roastedduck_types::{Date, LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
+use roastedduck_types::{Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
 
 use super::FilterPropagateResult;
 
@@ -23,6 +23,9 @@ pub enum NumericValue {
     U128(u128),
     F32(f32),
     F64(f64),
+    /// INTERVAL statistics exist from DuckDB 2.0 on; intervals order by their normalized
+    /// `(months, days, micros)`.
+    Interval(Interval),
 }
 
 impl NumericValue {
@@ -52,6 +55,7 @@ impl NumericValue {
             (Self::U128(l), Self::U128(r)) => ord(l, r),
             (Self::F32(l), Self::F32(r)) => ord(l, r),
             (Self::F64(l), Self::F64(r)) => ord(l, r),
+            (Self::Interval(l), Self::Interval(r)) => ord(l, r),
             _ => return None,
         })
     }
@@ -75,6 +79,7 @@ impl NumericValue {
             PhysicalType::UInt128 => Self::U128(value.as_u128()?),
             PhysicalType::Float => Self::F32(value.as_f32()?),
             PhysicalType::Double => Self::F64(value.as_f64()?),
+            PhysicalType::Interval => Self::Interval(value.as_interval()?),
             _ => return None,
         })
     }
@@ -95,6 +100,7 @@ impl NumericValue {
             Self::U128(v) => Value::uhugeint(v),
             Self::F32(v) => Value::float(v),
             Self::F64(v) => Value::double(v),
+            Self::Interval(v) => Value::interval(v),
         };
         value.reinterpret(ty.clone())
     }
@@ -104,6 +110,56 @@ impl NumericValue {
 pub trait StatsNative: NativeType + SqlOrd {
     fn to_numeric(self) -> NumericValue;
     fn from_numeric(value: NumericValue) -> Option<Self>;
+    /// For a floating point zero, whether it is negative (`std::signbit`); `None` for any
+    /// other value.
+    #[inline]
+    fn zero_sign(self) -> Option<bool> {
+        None
+    }
+    /// Whether this is a floating point zero.
+    #[inline]
+    fn is_float_zero(self) -> bool {
+        self.zero_sign().is_some()
+    }
+    /// Widens `min..=max` by one value (`NumericStats::UpdateValue`).
+    #[inline]
+    fn update_value(value: Self, min: &mut Self, max: &mut Self) {
+        (*min, *max) = widen(*min, *max, std::iter::once(value));
+    }
+    /// Widens `min..=max` by every value of `values`, as [`StatsNative::update_value`] on
+    /// each in turn.
+    #[inline]
+    fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
+        (*min, *max) = widen(*min, *max, values.iter().copied());
+    }
+}
+
+/// `min..=max` widened by each of `values` in turn (`NumericStats::UpdateValue`). The
+/// bounds are carried by value through the loop, which then compiles to vector minima
+/// and maxima (and/or reductions for booleans); updated through `&mut` bounds, the
+/// boolean loop stayed scalar and appends of integers and booleans were 8-20% slower.
+#[inline]
+fn widen<T: StatsNative>(mut min: T, mut max: T, values: impl IntoIterator<Item = T>) -> (T, T) {
+    for value in values {
+        if min.sql_gt(value) {
+            min = value;
+        }
+        if value.sql_gt(max) {
+            max = value;
+        }
+        // `UpdateValue`: -0.0 == 0.0, so -0.0 is preferred as the min and 0.0 as the
+        // max, which lets `IsConstant` detect mixed zeros.
+        if let Some(negative) = value.zero_sign() {
+            if negative {
+                if min.is_float_zero() {
+                    min = value;
+                }
+            } else if max.is_float_zero() {
+                max = value;
+            }
+        }
+    }
+    (min, max)
 }
 
 macro_rules! stats_native {
@@ -126,8 +182,73 @@ macro_rules! stats_native {
 
 stats_native! {
     bool => Bool, i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
-    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128, f32 => F32, f64 => F64,
+    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128,
+    Interval => Interval,
 }
+
+macro_rules! stats_native_float {
+    ($($ty:ty => $variant:ident, $key:ty, $ukey:ty),* $(,)?) => {$(
+        impl StatsNative for $ty {
+            #[inline]
+            fn to_numeric(self) -> NumericValue {
+                NumericValue::$variant(self)
+            }
+            #[inline]
+            fn from_numeric(value: NumericValue) -> Option<Self> {
+                match value {
+                    NumericValue::$variant(v) => Some(v),
+                    _ => None,
+                }
+            }
+            #[inline]
+            fn zero_sign(self) -> Option<bool> {
+                (self == 0.0).then(|| self.is_sign_negative())
+            }
+            /// [`StatsNative::update_value`] on each value is a minimum and maximum
+            /// under one total order: -0.0 below 0.0 (the min prefers -0.0, the max 0.0)
+            /// and every NaN equal and above everything. A value replaces a bound only if
+            /// strictly beyond it, so the first value of the new bound's class is kept,
+            /// as the per-value loop keeps it. The keys are found in one branch-free pass.
+            #[inline]
+            fn update_range(values: &[Self], min: &mut Self, max: &mut Self) {
+                /// The value's place in the total order.
+                #[allow(clippy::inline_always, reason = "the key of every value of a vector")]
+                #[inline(always)]
+                fn total_key(value: $ty) -> $key {
+                    if value.is_nan() {
+                        return <$key>::MAX;
+                    }
+                    #[allow(clippy::cast_possible_wrap, reason = "the sign bit orders the key")]
+                    let bits = value.to_bits() as $key;
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap, reason = "bit flipping")]
+                    let flipped = bits ^ ((((bits >> (<$key>::BITS - 1)) as $ukey) >> 1) as $key);
+                    flipped
+                }
+                if values.is_empty() {
+                    return;
+                }
+                let (low, high) = values
+                    .iter()
+                    .fold((<$key>::MAX, <$key>::MIN), |(low, high), &value| {
+                        let key = total_key(value);
+                        (low.min(key), high.max(key))
+                    });
+                if low < total_key(*min)
+                    && let Some(&value) = values.iter().find(|&&value| total_key(value) == low)
+                {
+                    *min = value;
+                }
+                if high > total_key(*max)
+                    && let Some(&value) = values.iter().find(|&&value| total_key(value) == high)
+                {
+                    *max = value;
+                }
+            }
+        }
+    )*};
+}
+
+stats_native_float! { f32 => F32, i32, u32, f64 => F64, i64, u64 }
 
 /// Minimum and maximum of a numeric column; `None` means unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -138,11 +259,36 @@ pub struct NumericStats {
 
 impl NumericStats {
     /// Statistics of no values: `min` is the type's largest value and `max` its smallest,
-    /// so that any update replaces both (DuckDB's `NumericStats::CreateEmpty`).
+    /// so that any update replaces both (DuckDB 2.0.1's `NumericStats::CreateEmpty`):
+    /// floating point types start at NaN and their minimum, ENUMs at the limits of their
+    /// index type.
     pub fn empty(ty: &LogicalType) -> Self {
-        Self {
-            min: maximum_value(ty),
-            max: minimum_value(ty),
+        match ty.physical_type() {
+            PhysicalType::Float => Self {
+                min: Some(NumericValue::F32(f32::NAN)),
+                max: Some(NumericValue::F32(f32::NEG_INFINITY)),
+            },
+            PhysicalType::Double => Self {
+                min: Some(NumericValue::F64(f64::NAN)),
+                max: Some(NumericValue::F64(f64::NEG_INFINITY)),
+            },
+            _ if ty.id() == LogicalTypeId::Enum => {
+                // `GetEmptyStatsLimitType`: an ENUM's dictionary may be empty or hold one
+                // entry, so the limits of the index type keep the min above the max.
+                let (min, max) = match ty.physical_type() {
+                    PhysicalType::UInt8 => (NumericValue::U8(u8::MAX), NumericValue::U8(0)),
+                    PhysicalType::UInt16 => (NumericValue::U16(u16::MAX), NumericValue::U16(0)),
+                    _ => (NumericValue::U32(u32::MAX), NumericValue::U32(0)),
+                };
+                Self {
+                    min: Some(min),
+                    max: Some(max),
+                }
+            }
+            _ => Self {
+                min: maximum_value(ty),
+                max: minimum_value(ty),
+            },
         }
     }
 
@@ -159,10 +305,19 @@ impl NumericStats {
         }
     }
 
-    /// Whether every value equals the single bound.
+    /// Whether every value equals the single bound (2.0.1 `NumericStats::IsConstant`): a
+    /// zero range is only constant if both bounds have the same sign (`ZeroSignsMatch`).
     pub fn is_constant(&self) -> bool {
         match (self.min, self.max) {
-            (Some(min), Some(max)) => max.compare(min) != Some(Ordering::Greater),
+            (Some(min), Some(max)) if max.compare(min) != Some(Ordering::Greater) => match (min, max) {
+                (NumericValue::F32(min), NumericValue::F32(max)) => {
+                    min != 0.0 || min.is_sign_negative() == max.is_sign_negative()
+                }
+                (NumericValue::F64(min), NumericValue::F64(max)) => {
+                    min != 0.0 || min.is_sign_negative() == max.is_sign_negative()
+                }
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -176,21 +331,36 @@ impl NumericStats {
         ) else {
             return;
         };
-        let (mut min, mut max) = (min, max);
-        for value in values {
-            if min.sql_gt(value) {
-                min = value;
-            }
-            if value.sql_gt(max) {
-                max = value;
-            }
-        }
+        let (min, max) = widen(min, max, values);
         self.min = Some(min.to_numeric());
         self.max = Some(max.to_numeric());
     }
 
-    /// Merges the range of `other` into this one.
+    /// [`NumericStats::update`] with the values of a slice, which floats scan in one
+    /// branch-free pass.
+    #[inline]
+    pub fn update_slice<T: StatsNative>(&mut self, values: &[T]) {
+        let (Some(mut min), Some(mut max)) = (
+            self.min.and_then(T::from_numeric),
+            self.max.and_then(T::from_numeric),
+        ) else {
+            return;
+        };
+        T::update_range(values, &mut min, &mut max);
+        self.min = Some(min.to_numeric());
+        self.max = Some(max.to_numeric());
+    }
+
+    /// Merges the range of `other` into this one (2.0.1 `NumericStats::Merge`): statistics
+    /// whose min is above their max (empty ones) take the other's bounds.
     pub fn merge(&mut self, other: &Self) {
+        if let (Some(min), Some(max)) = (self.min, self.max)
+            && min.compare(max) == Some(Ordering::Greater)
+        {
+            self.min = other.min;
+            self.max = other.max;
+            return;
+        }
         self.min = match (self.min, other.min) {
             (Some(own), Some(theirs)) if theirs.compare(own) == Some(Ordering::Less) => Some(theirs),
             (Some(own), Some(_)) => Some(own),
@@ -334,10 +504,15 @@ pub fn minimum_value(ty: &LogicalType) -> Option<NumericValue> {
         L::Timestamp | L::TimestampTz => NumericValue::I64(timestamp_min()?),
         L::TimestampSec => NumericValue::I64(timestamp_min()? / MICROS_PER_SEC),
         L::TimestampMs => NumericValue::I64(timestamp_min()? / 1000),
-        L::TimestampNs => NumericValue::I64(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
+        L::TimestampNs | L::TimestampTzNs => NumericValue::I64(i64::MIN / NANOS_PER_DAY * NANOS_PER_DAY),
         // `NumericLimits<T>::Minimum`: -infinity for types that have it.
         L::Float => NumericValue::F32(f32::NEG_INFINITY),
         L::Double => NumericValue::F64(f64::NEG_INFINITY),
+        L::Interval => NumericValue::Interval(Interval {
+            months: i32::MIN,
+            days: i32::MIN,
+            micros: i64::MIN,
+        }),
         L::Decimal => return decimal_bound(ty, false),
         L::Enum => match ty.physical_type() {
             PhysicalType::UInt8 => NumericValue::U8(0),
@@ -367,7 +542,7 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
         L::Date => NumericValue::I32(Date::from_ymd(5_881_580, 7, 10)?.0),
         L::Time => NumericValue::I64(MICROS_PER_DAY),
         L::TimeNs => NumericValue::I64(NANOS_PER_DAY),
-        L::Timestamp | L::TimestampTz | L::TimestampNs => NumericValue::I64(timestamp_max),
+        L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampTzNs => NumericValue::I64(timestamp_max),
         L::TimestampSec => NumericValue::I64(timestamp_max / MICROS_PER_SEC),
         L::TimestampMs => NumericValue::I64(timestamp_max / 1000),
         // dtime_tz_t(24:00:00, -15:59:59).
@@ -377,6 +552,11 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
         // `NumericLimits<T>::Maximum`: infinity for types that have it.
         L::Float => NumericValue::F32(f32::INFINITY),
         L::Double => NumericValue::F64(f64::INFINITY),
+        L::Interval => NumericValue::Interval(Interval {
+            months: i32::MAX,
+            days: i32::MAX,
+            micros: i64::MAX,
+        }),
         L::Decimal => return decimal_bound(ty, true),
         L::Enum => {
             let size = ty.enum_values().map_or(0, <[_]>::len) as u64;
@@ -394,6 +574,64 @@ pub fn maximum_value(ty: &LogicalType) -> Option<NumericValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_slices_update_like_value_by_value() {
+        fn check<T: StatsNative + std::fmt::Debug>(values: &[T], start: (T, T), bits: impl Fn(T) -> u64) {
+            let (mut a_min, mut a_max) = start;
+            for &value in values {
+                T::update_value(value, &mut a_min, &mut a_max);
+            }
+            let (mut b_min, mut b_max) = start;
+            T::update_range(values, &mut b_min, &mut b_max);
+            assert_eq!(
+                (bits(a_min), bits(a_max)),
+                (bits(b_min), bits(b_max)),
+                "{values:?} from {start:?}"
+            );
+        }
+        let negative_nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
+        let other_nan = f64::from_bits(0x7FF0_0000_0000_0001);
+        let samples = [
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            negative_nan,
+            other_nan,
+            1e-300,
+            -2.0,
+        ];
+        let starts = [
+            (f64::NAN, f64::NEG_INFINITY),
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (1.5, 1.5),
+            (other_nan, -0.0),
+        ];
+        // Every sequence of up to four samples, from every start.
+        let mut sequence = Vec::new();
+        for length in 0..=4u32 {
+            for code in 0..samples.len().pow(length) {
+                sequence.clear();
+                let mut rest = code;
+                for _ in 0..length {
+                    sequence.push(samples[rest % samples.len()]);
+                    rest /= samples.len();
+                }
+                for &start in &starts {
+                    check(&sequence, start, f64::to_bits);
+                    let narrow: Vec<f32> = sequence.iter().map(|&value| value as f32).collect();
+                    check(&narrow, (start.0 as f32, start.1 as f32), |value: f32| {
+                        u64::from(value.to_bits())
+                    });
+                }
+            }
+        }
+    }
 
     #[test]
     fn empty_stats_widen_on_update() {

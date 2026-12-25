@@ -125,7 +125,7 @@ pub struct JoinCondition<'a> {
     /// `left` (property 100).
     pub left: &'a crate::Expression,
     /// `right` (property 101).
-    pub right: &'a crate::Expression,
+    pub right: Option<&'a crate::Expression>,
     /// `comparison` (property 102).
     pub comparison: roastedduck_ast::ExpressionType,
 }
@@ -133,7 +133,7 @@ pub struct JoinCondition<'a> {
 impl SerializeObject for JoinCondition<'_> {
     fn serialize_fields(&self, serializer: &mut dyn Serializer) -> Result<()> {
         serializer.write_optional(100, "left", false, self.left)?;
-        serializer.write_optional(101, "right", false, self.right)?;
+        serializer.write_property_with_default(101, "right", &self.right)?;
         serializer.write_property(102, "comparison", &self.comparison)?;
         Ok(())
     }
@@ -150,6 +150,8 @@ pub struct ExtraOperatorInfo<'a> {
     pub filtered_files: Option<u64>,
     /// `sample_options` (property 103).
     pub sample_options: Option<&'a roastedduck_ast::SampleOptions>,
+    /// `file_filter_expressions` (property 104).
+    pub file_filter_expressions: Option<&'a [crate::Expression]>,
 }
 
 impl SerializeObject for ExtraOperatorInfo<'_> {
@@ -158,6 +160,11 @@ impl SerializeObject for ExtraOperatorInfo<'_> {
         serializer.write_property(101, "total_files", &OptionalIdx(self.total_files))?;
         serializer.write_property(102, "filtered_files", &OptionalIdx(self.filtered_files))?;
         serializer.write_property_with_default(103, "sample_options", &self.sample_options)?;
+        serializer.write_property_with_default(
+            104,
+            "file_filter_expressions",
+            &self.file_filter_expressions,
+        )?;
         Ok(())
     }
 }

@@ -2,9 +2,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use roastedduck_ast::keyword::sql_identifier_bytes;
 use roastedduck_ast::{
     ColumnRefExpression, ExpressionType, OperatorExpression, ParsedExpression, ParsedExpressionKind,
-    PositionalReferenceExpression, QualifiedColumnName, StarExpression,
+    PositionalReferenceExpression, QualifiedColumnName, SchemaKey, StarExpression,
 };
 use roastedduck_common::string_util::{
     candidates_message_bytes, similarity_rating, top_n_jaro_winkler, top_n_strings,
@@ -48,37 +49,69 @@ pub struct BindContext {
     cte_bindings: Vec<Binding>,
 }
 
-/// `alias`, or `schema.alias`, or the full name: the shortest name telling `alias` apart
-/// from `other` (DuckDB's `MinimumUniqueAlias`).
+/// The shortest name telling `alias` apart from `other` (DuckDB's `MinimumUniqueAlias`): the
+/// alias, else the alias qualified by as many schemas of its path as it takes, innermost
+/// first, else the full name; each part written as an SQL identifier.
 fn minimum_unique_alias(alias: &BindingAlias, other: &BindingAlias) -> ByteString {
+    let mut qualification = sql_identifier_bytes(&alias.alias);
     if !alias.alias.eq_ignore_ascii_case(&other.alias) {
-        return alias.alias.clone();
+        return qualification;
     }
-    if !alias.schema.eq_ignore_ascii_case(&other.schema) {
-        return byte_format!("{}.{}", alias.schema, alias.alias);
+    let path = alias.schema.path();
+    let other_path = other.schema.path();
+    for (i, schema) in path.iter().rev().enumerate() {
+        qualification = byte_format!("{}.{qualification}", sql_identifier_bytes(schema));
+        let other_matches = other_path
+            .len()
+            .checked_sub(1 + i)
+            .is_some_and(|index| other_path[index].eq_ignore_ascii_case(schema));
+        if !other_matches {
+            return qualification;
+        }
     }
     alias.to_bytes()
 }
 
+/// How a candidate table is named next to the reference `main` (DuckDB's
+/// `GetCandidateAlias`): with its catalog if both have one, with as many of its innermost
+/// schemas as `main` names, then its alias.
 fn candidate_alias(main: &BindingAlias, new: &BindingAlias) -> ByteString {
     let mut candidate = ByteString::new();
     if !main.catalog.is_empty() && !new.catalog.is_empty() {
         candidate.push_bytes(&new.catalog);
         candidate.push(b'.');
     }
-    if !main.schema.is_empty() && !new.schema.is_empty() {
-        candidate.push_bytes(&new.schema);
+    let main_path = main.schema.path();
+    let new_path = new.schema.path();
+    for schema in &new_path[new_path.len() - main_path.len().min(new_path.len())..] {
+        candidate.push_bytes(schema);
         candidate.push(b'.');
     }
     candidate.push_bytes(&new.alias);
     candidate
 }
 
-/// The alias part of a qualified column reference (DuckDB's `GetBindingAlias(ColumnRefExpression)`).
+/// The columns a star expands to that resemble a missing EXCLUDE or REPLACE name
+/// (DuckDB's `CandidateColumnMessage`).
+fn candidate_column_message(columns: &[ByteString], missing: &ByteString) -> ByteString {
+    let mut seen = CaseInsensitiveSet::<ByteString>::default();
+    let candidates: Vec<ByteString> = columns
+        .iter()
+        .filter(|name| seen.insert((*name).clone()))
+        .cloned()
+        .collect();
+    candidates_message_bytes(&top_n_jaro_winkler(&candidates, missing), b"Candidate bindings")
+}
+
+/// The alias part of a qualified column reference (DuckDB's `GetBindingAlias(ColumnRefExpression)`):
+/// the last name is the column, the one before it the table, and of four or more the first
+/// is the catalog and the ones between it and the table the (possibly nested) schema path.
 pub fn column_ref_binding_alias(names: &[ByteString]) -> BindingAlias {
     match names {
-        [catalog, schema, table, _, ..] => BindingAlias::qualified(catalog, schema, table),
-        [schema, table, _] => BindingAlias::qualified("", schema, table),
+        [catalog, schema_path @ .., table, _] if names.len() >= 4 => {
+            BindingAlias::qualified(catalog, SchemaKey::from_path(schema_path), table)
+        }
+        [schema, table, _] => BindingAlias::qualified("", SchemaKey::new(schema), table),
         [table, ..] => BindingAlias::new(table),
         [] => BindingAlias::default(),
     }
@@ -183,7 +216,10 @@ impl BindContext {
                 binding.alias_name()
             ))
         })?;
-        Ok(binding.names.get(index as usize).cloned().unwrap_or_default())
+        Ok(binding
+            .registered_column_name(column_name, index)
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// The bindings that have a column called `column_name`.
@@ -200,7 +236,7 @@ impl BindContext {
     pub fn matching_binding(
         &self,
         column_name: impl AsRef<[u8]>,
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Result<Option<&Binding>> {
         let column_name = column_name.as_ref();
         let mut result: Option<&Binding> = None;
@@ -210,13 +246,13 @@ impl BindContext {
             }
             if binding.has_matching_binding(column_name) {
                 if let Some(previous) = result {
+                    let column = roastedduck_types::identifier::sql_identifier_bytes(column_name);
                     return Err(binder_error(byte_format!(
-                        "Ambiguous reference to column name \"{column_name}\" (use: \"{}.{column_name}\" or \
-                         \"{}.{column_name}\")",
+                        "Ambiguous reference to column name \"{column_name}\" (use: '{}.{column}' or '{}.{column}')",
                         minimum_unique_alias(&previous.alias, &binding.alias),
                         minimum_unique_alias(&binding.alias, &previous.alias)
                     ))
-                    .with_position(location));
+                    .with_location(location));
                 }
                 result = Some(binding);
             }
@@ -444,9 +480,7 @@ impl BindContext {
         if !binding.alias.catalog.is_empty() {
             prefix.push(binding.alias.catalog.clone());
         }
-        if !binding.alias.schema.is_empty() {
-            prefix.push(binding.alias.schema.clone());
-        }
+        prefix.extend(binding.alias.schema.path());
         prefix.push(binding.alias.alias.clone());
         let mut qualify = QualifyGenerated {
             table,
@@ -466,26 +500,31 @@ impl BindContext {
         column_name: impl AsRef<[u8]>,
     ) -> ParsedExpression {
         let column_name = column_name.as_ref();
-        let mut names = Vec::new();
-        if !alias.catalog.is_empty() {
-            names.push(alias.catalog.clone());
-        }
-        if !alias.schema.is_empty() {
-            names.push(alias.schema.clone());
-        }
-        names.push(alias.alias.clone());
+        let mut names = alias.qualified_parts();
         names.push(ByteString::from(column_name));
         let mut result = ParsedExpression::column_ref(names);
         if let Ok(Ok(index)) = self.binding_with_column(alias, column_name) {
             let binding = &self.bindings[index];
             if let Some(column_index) = binding.binding_index(column_name)
-                && let Some(actual) = binding.names.get(column_index as usize)
+                && let Some(actual) = binding.registered_column_name(column_name, column_index)
                 && actual.as_bytes() != column_name
             {
                 result.alias.clone_from(actual);
             }
         }
         result
+    }
+
+    /// Whether `t.*` with relation name `name` expands at this level: a binding or a STRUCT
+    /// column has the name (DuckDB's `GetBinding` or `GetMatchingBinding` succeeding); a
+    /// column name that several bindings have is an error.
+    pub fn star_relation_exists(&self, name: &[u8]) -> Result<bool> {
+        if self.binding_index_for(&BindingAlias::new(name))?.is_ok() {
+            return Ok(true);
+        }
+        Ok(self
+            .matching_binding(name, roastedduck_common::QueryLocation::default())?
+            .is_some())
     }
 
     /// Expands `*` / `t.*` / `struct.*` into column references (DuckDB's
@@ -496,10 +535,11 @@ impl BindContext {
         star: &StarExpression,
         mode: BindingMode,
     ) -> Result<Vec<ParsedExpression>> {
-        if self.bindings.is_empty() {
+        if self.bindings.is_empty() && star.relation_name.is_empty() {
             return Err(binder_error("* expression without FROM clause!"));
         }
         let mut list = Vec::new();
+        let mut candidate_columns: Vec<ByteString> = Vec::new();
         let mut excluded_qualified: Vec<QualifiedColumnName> = Vec::new();
         let mut replaced = CaseInsensitiveSet::<ByteString>::default();
         let mut excluded = CaseInsensitiveSet::<ByteString>::default();
@@ -543,6 +583,7 @@ impl BindContext {
             let mut handled_sets: Vec<UsingSetRef> = Vec::new();
             for binding in &self.bindings {
                 for column_name in &binding.names {
+                    candidate_columns.push(column_name.clone());
                     let qualified = qualified_column(&binding.alias, column_name);
                     if check_exclusion(&qualified) {
                         continue;
@@ -582,8 +623,13 @@ impl BindContext {
             let relation = BindingAlias::new(&star.relation_name);
             let (binding, struct_reference) = match self.binding_index_for(&relation)? {
                 Ok(index) => (&self.bindings[index], false),
-                Err(error) => match self.matching_binding(&star.relation_name, None)? {
+                Err(error) => match self
+                    .matching_binding(&star.relation_name, roastedduck_common::QueryLocation::default())?
+                {
                     Some(binding) => (binding, true),
+                    None if self.bindings.is_empty() => {
+                        return Err(binder_error("* expression without FROM clause!"));
+                    }
                     None => return Err(error),
                 },
             };
@@ -596,6 +642,7 @@ impl BindContext {
                     )));
                 }
                 for (field, _) in column_type.struct_children().unwrap_or_default() {
+                    candidate_columns.push(field.clone());
                     let qualified = QualifiedColumnName::column(field.clone());
                     if check_exclusion(&qualified) {
                         continue;
@@ -611,6 +658,7 @@ impl BindContext {
                 }
             } else {
                 for column_name in &binding.names {
+                    candidate_columns.push(column_name.clone());
                     let qualified = qualified_column(&binding.alias, column_name);
                     if check_exclusion(&qualified) {
                         continue;
@@ -636,14 +684,17 @@ impl BindContext {
                 .any(|seen| qualified_matches(entry, seen))
             {
                 return Err(binder_error(byte_format!(
-                    "Column \"{entry}\" in EXCLUDE list not found in {location}"
+                    "Column {} in EXCLUDE list not found in {location}{}",
+                    entry.to_display_string(),
+                    candidate_column_message(&candidate_columns, &entry.column)
                 )));
             }
         }
         for (name, _) in star.replace_list.iter() {
             if !excluded.contains(name) {
                 return Err(binder_error(byte_format!(
-                    "Column \"{name}\" in REPLACE list not found in {location}"
+                    "Column \"{name}\" in REPLACE list not found in {location}{}",
+                    candidate_column_message(&candidate_columns, name)
                 )));
             }
         }
@@ -772,7 +823,8 @@ fn qualified_column(alias: &BindingAlias, column: impl AsRef<[u8]>) -> Qualified
     let column = column.as_ref();
     QualifiedColumnName {
         catalog: alias.catalog.clone(),
-        schema: alias.schema.clone(),
+        // `QualifiedColumnName::schema`: the innermost schema's name.
+        schema: alias.schema.leaf(),
         table: alias.alias.clone(),
         column: ByteString::from(column),
     }
@@ -794,9 +846,7 @@ fn column_ref_with_alias(alias: &BindingAlias, column: impl AsRef<[u8]>) -> Pars
     if !alias.catalog.is_empty() {
         names.push(alias.catalog.clone());
     }
-    if !alias.schema.is_empty() {
-        names.push(alias.schema.clone());
-    }
+    names.extend(alias.schema.path());
     names.push(alias.alias.clone());
     names.push(ByteString::from(column));
     ParsedExpression::column_ref(names)

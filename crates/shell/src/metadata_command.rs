@@ -16,7 +16,6 @@ use roastedduck::Result;
 
 use crate::highlight::{
     self, COLOR_INFO, ColorInfo, HighlightElementType, HighlightMode, PrintColor, PrintIntensity,
-    ShellHighlight,
 };
 use crate::linenoise;
 use crate::output::PrintOutput;
@@ -181,7 +180,7 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
                 roastedduck_common::byte_format!("{like} OR name LIKE {} ESCAPE '\\'", sql_string_bytes(arg));
         }
     }
-    shell.state.print("BEGIN TRANSACTION;\n");
+    shell.state.print_sql("BEGIN TRANSACTION;\n");
     shell.state.show_header = false;
     shell.state.n_err = 0;
     if like.is_empty() {
@@ -198,7 +197,7 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
         for row in 0..result.row_count() {
             let schema = value_to_string(&result.value(0, row));
             let create_schema = format!("CREATE SCHEMA IF NOT EXISTS {};", sql_identifier(&schema));
-            shell.state.print(format!("{create_schema};\n"));
+            shell.state.print_sql(format!("{create_schema};\n"));
         }
     }
     shell.run_schema_dump_query(&roastedduck_common::byte_format!(
@@ -208,13 +207,19 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
     shell.run_table_dump_query(&roastedduck_common::byte_format!(
         "SELECT sql FROM sqlite_schema WHERE ({like}) AND sql NOT NULL  AND type IN ('index','trigger','view')"
     ));
-    shell.state.print(if shell.state.n_err > 0 {
+    let end = if shell.state.n_err > 0 {
         "ROLLBACK; -- due to errors\n"
     } else {
         "COMMIT;\n"
-    });
+    };
+    shell.state.print_sql(end);
     shell.state.show_header = saved_show_header;
     shell.state.shell_flags = saved_shell_flags;
+    Ok(MetadataResult::Success)
+}
+
+fn toggle_auto_format<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    shell.state.auto_format = shell.state.string_to_bool(&args[1]);
     Ok(MetadataResult::Success)
 }
 
@@ -223,15 +228,15 @@ fn toggle_echo<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Metadata
     Ok(MetadataResult::Success)
 }
 
-/// `.exit ?CODE?`: a non-zero code exits at once.
-fn exit_process<S: AsRef<[u8]>>(_shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+/// `.exit ?CODE?`: zero ends this input, nonzero ends all enclosing inputs.
+fn exit_process<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     if args.len() > 2 {
         return Ok(MetadataResult::PrintUsage);
     }
     if let Some(code) = args.get(1) {
         let rc = ShellState::string_to_int(code) as i32;
         if rc != 0 {
-            crate::state::exit(rc);
+            shell.state.exit_status = Some(rc);
         }
     }
     Ok(MetadataResult::Exit)
@@ -301,14 +306,15 @@ fn toggle_highlight_errors<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Res
 }
 
 fn toggle_highlight_mode(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> {
-    shell.state.highlight_mode = match args[1].as_str() {
+    let mode = match args[1].as_str() {
         "mixed" => HighlightMode::MixedMode,
         "dark" => HighlightMode::DarkMode,
         "light" => HighlightMode::LightMode,
         "auto" => HighlightMode::Automatic,
         _ => return Ok(MetadataResult::PrintUsage),
     };
-    highlight::toggle_mode(shell.state.highlight_mode);
+    shell.state.highlight_mode.set(mode);
+    highlight::toggle_mode(mode);
     Ok(MetadataResult::Success)
 }
 
@@ -326,8 +332,12 @@ fn show_help<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
     let args: Vec<roastedduck_common::ByteString> = args.iter().map(|arg| arg.as_ref().into()).collect();
     let state = &shell.state;
     if let Some(pattern) = args.get(1) {
+        if pattern.eq_ignore_ascii_case("agent") {
+            state.agent_help();
+            return Ok(MetadataResult::Success);
+        }
         if pattern.eq_ignore_ascii_case("shortcuts") {
-            let highlighter = ShellHighlight::new(&state.out);
+            let highlighter = state.highlighter();
             let mut current_category: Option<&str> = None;
             for entry in linenoise::shell_shortcuts() {
                 if current_category != Some(entry.category) {
@@ -359,6 +369,17 @@ fn render_last_result(shell: &mut Shell, _args: &[String]) -> Result<MetadataRes
     shell.render_last_result()
 }
 
+/// `OpenProfileWeb`.
+fn open_profile_web(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
+    if shell.state.safe_mode {
+        shell
+            .state
+            .print_err(".web cannot be used in -safe mode\n");
+        return Ok(MetadataResult::Fail);
+    }
+    shell.open_profile_in_browser()
+}
+
 fn toggle_log<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     if shell.state.safe_mode {
         shell.state.print_err(".log cannot be used in -safe mode\n");
@@ -368,6 +389,42 @@ fn toggle_log<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
         log.close();
     }
     shell.state.log = shell.state.open_output_file(&args[1]);
+    Ok(MetadataResult::Success)
+}
+
+fn print_history<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() > 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let rows = shell.query("SELECT id, sql FROM shell_history()")?;
+    let limit = args.get(1).map_or(usize::MAX, |arg| ShellState::string_to_int(arg) as usize);
+    for row in rows.row_count().saturating_sub(limit)..rows.row_count() {
+        let id = rows.value(0, row).to_varchar()?;
+        let sql = rows.value(1, row).to_varchar()?;
+        let prefix = format!("{id:>5}  ");
+        let padding = " ".repeat(prefix.len());
+        let text = shell.state.highlight_sql(sql.as_bytes());
+        let text = String::from_utf8_lossy(&text).replace('\n', &format!("\n{padding}"));
+        shell.state.print(format!("{prefix}{text}\n"));
+    }
+    Ok(MetadataResult::Success)
+}
+
+fn set_max_bytes<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    match args {
+        [_] => shell.state.print(format!("current max bytes: {}\n", shell.state.agent.max_bytes)),
+        [_, count] => shell.state.agent.max_bytes = ShellState::string_to_int(count) as usize,
+        _ => return Ok(MetadataResult::PrintUsage),
+    }
+    Ok(MetadataResult::Success)
+}
+
+fn set_max_cell<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    match args {
+        [_] => shell.state.print(format!("current max cell width: {}\n", shell.state.agent.max_cell)),
+        [_, count] => shell.state.agent.max_cell = ShellState::string_to_int(count) as usize,
+        _ => return Ok(MetadataResult::PrintUsage),
+    }
     Ok(MetadataResult::Success)
 }
 
@@ -516,7 +573,7 @@ fn display_schemas<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Meta
     Ok(success_or_fail_bool(shell.display_schemas(args)?))
 }
 
-/// `.shell` / `.system CMD ARGS...`: arguments without spaces are double-quoted.
+/// `.shell` and `.system` receive the rest of the line verbatim.
 fn run_shell_command(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> {
     let state = &shell.state;
     if state.safe_mode {
@@ -526,19 +583,9 @@ fn run_shell_command(shell: &mut Shell, args: &[String]) -> Result<MetadataResul
     if args.len() < 2 {
         return Ok(MetadataResult::PrintUsage);
     }
-    let quote = |arg: &str| {
-        if arg.contains(' ') {
-            arg.to_owned()
-        } else {
-            format!("\"{arg}\"")
-        }
-    };
-    let command = args[1..]
-        .iter()
-        .map(|arg| quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let rc = crate::state::run_system(&command);
+    crate::output::flush_shell_output();
+    crate::printer::flush_stdout();
+    let rc = crate::state::run_system(&args[1]);
     if rc != 0 {
         state.print_err(format!("System command returns {rc}\n"));
     }
@@ -574,6 +621,22 @@ fn set_startup_text(shell: &mut Shell, args: &[String]) -> Result<MetadataResult
 }
 
 /// `.version`: the library version, then the compiler that built the shell.
+fn show_about(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
+    shell.state.print(format!(
+        "roastedDuck {} ({})\n\n\
+         DuckDB is an in-process analytical database management system designed for fast \
+         execution of complex SQL queries. It runs embedded within its host process with \
+         no external dependencies, and is optimized for OLAP workloads using a columnar, \
+         vectorized execution engine.\n\n\
+         roastedDuck is a Rust port of DuckDB. The original DuckDB is developed and \
+         maintained by the DuckDB Foundation and available under the MIT License.\n\
+         For more information, visit https://duckdb.org or https://github.com/duckdb/duckdb.\n\n",
+        roastedduck::Database::library_version(),
+        roastedduck::Database::release_codename(),
+    ));
+    Ok(MetadataResult::Success)
+}
+
 fn show_version(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
     shell.state.print(format!(
         "roastedDuck {} ({}) {}\n",
@@ -601,6 +664,32 @@ fn show_indexes<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<Metadat
 
 fn show_tables<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
     Ok(shell.display_tables(args))
+}
+
+fn set_connect_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() < 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let mut text = roastedduck_common::ByteString::new();
+    for (i, arg) in args[1..].iter().enumerate() {
+        if i != 0 { text.push(b' '); }
+        text.push_bytes(arg.as_ref());
+    }
+    shell.state.connection_commands.connect = text;
+    Ok(MetadataResult::Success)
+}
+
+fn set_serve_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if args.len() < 2 {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    let mut text = roastedduck_common::ByteString::new();
+    for (i, arg) in args[1..].iter().enumerate() {
+        if i != 0 { text.push(b' '); }
+        text.push_bytes(arg.as_ref());
+    }
+    shell.state.connection_commands.serve = text;
+    Ok(MetadataResult::Success)
 }
 
 fn set_ui_command<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
@@ -829,7 +918,7 @@ fn display_colors(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> 
         }
         luminosity(a.2) < luminosity(b.2)
     });
-    let highlighter = ShellHighlight::new(&shell.state.out);
+    let highlighter = shell.state.highlighter();
     for (_, code, info) in color_list {
         highlighter.print_text_colored(
             info.color_name,
@@ -903,6 +992,10 @@ fn set_pager<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
         }
         b"off" => state.pager_mode = PagerMode::Off,
         b"automatic" => state.pager_mode = PagerMode::Automatic,
+        _ if state.safe_mode => {
+            state.print_err(".pager cannot be used in -safe mode\n");
+            return Ok(MetadataResult::Fail);
+        }
         command => state.pager_command = command.into(),
     }
     Ok(MetadataResult::Success)
@@ -930,6 +1023,17 @@ fn enable_safe_mode(shell: &mut Shell, _args: &[String]) -> Result<MetadataResul
 }
 
 fn toggle_timer<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
+    if !(2..=3).contains(&args.len()) {
+        return Ok(MetadataResult::PrintUsage);
+    }
+    if let Some(value) = args.get(2) {
+        let digits = ShellState::string_to_int(value);
+        if !(0..=9).contains(&digits) {
+            shell.state.print_err(".timer DIGITS must be between 0 and 9\n");
+            return Ok(MetadataResult::Fail);
+        }
+        shell.state.timer_digits = digits as usize;
+    }
     shell.state.enable_timer = shell.state.string_to_bool(&args[1]);
     Ok(MetadataResult::Success)
 }
@@ -957,7 +1061,12 @@ const fn command(
 }
 
 /// `metadata_commands`, in DuckDB's order.
-pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
+pub static METADATA_COMMANDS: [MetadataCommand; 73] = [
+    command("about", 0, Some(show_about), "", "Show information about DuckDB", 0, Some("")),
+    command(
+        "auto_format", 2, Some(toggle_auto_format), "on|off",
+        "Automatically format SQL before execution.  Default OFF", 3, Some(""),
+    ).with_byte_callback(toggle_auto_format),
     command(
         "bail",
         2,
@@ -1007,6 +1116,11 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
         0,
         Some(""),
     ),
+    command(
+        "connect_command", 0, Some(set_connect_command),
+        "COMMAND", "Set the command executed by -connect", 0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
+    ).with_byte_callback(set_connect_command),
     command(
         "comment",
         2,
@@ -1156,7 +1270,7 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
         0,
         Some(show_help),
         "?-all? ?PATTERN?",
-        "Show help text for PATTERN",
+        "Show help text for PATTERN (.help agent: the agent mode)",
         0,
         Some(""),
     )
@@ -1211,6 +1325,10 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
     )
     .with_byte_callback(toggle_highlight_result),
     command(
+        "history", 0, Some(print_history), "?N?", "Show the command history with syntax highlighting", 0,
+        Some("If N is given, only the last N entries are shown.\nUse the shell_history() table function to query the history."),
+    ).with_byte_callback(print_history),
+    command(
         "import",
         0,
         Some(import_data),
@@ -1262,7 +1380,7 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
         1,
         Some(render_last_result),
         "",
-        "Render the last result without truncating",
+        "Render the last result in full (after EXPLAIN ANALYZE: the full, expanded query tree)",
         0,
         Some(""),
     ),
@@ -1287,11 +1405,35 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
     )
     .with_byte_callback(toggle_log),
     command(
+        "manual", 0, Some(crate::manual::display), "FUNCTION", "Show the manual page for a SQL function", 0,
+        Some("Displays the signatures, descriptions and examples of all overloads of FUNCTION.\nFUNCTION may be qualified: [database.][schema.]function."),
+    ).with_byte_callback(crate::manual::display),
+    command(
+        "maxbytes",
+        0,
+        Some(set_max_bytes),
+        "COUNT",
+        "Sets the maximum number of bytes of rows for display (0 = all). Only for markdown mode in -agent mode.",
+        0,
+        Some(""),
+    )
+    .with_byte_callback(set_max_bytes),
+    command(
+        "maxcellwidth",
+        0,
+        Some(set_max_cell),
+        "COUNT",
+        "Sets the maximum number of characters per cell (0 = all). Only for markdown mode in -agent mode.",
+        0,
+        Some(""),
+    )
+    .with_byte_callback(set_max_cell),
+    command(
         "maxrows",
         0,
         Some(set_max_rows),
         "COUNT",
-        "Sets the maximum number of rows for display (default: 40). Only for duckbox mode.",
+        "Sets the maximum number of rows for display (default: 40, -1 = all). Only for duckbox mode and for markdown mode in -agent mode.",
         0,
         Some(""),
     )
@@ -1506,13 +1648,20 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
     )
     .with_byte_callback(set_separator_bytes),
     command(
+        "serve_command", 0, Some(set_serve_command),
+        "COMMAND", "Set the command executed by -serve", 0,
+        Some("Placeholders of the form {parameter|default} are replaced by the -host/-port/-token arguments"),
+    ).with_byte_callback(set_serve_command),
+    command(
         "schema",
         0,
         Some(display_schemas),
         "?PATTERN?",
         "Show the CREATE statements matching PATTERN",
         0,
-        Some("Options:\n\t--indent\tTry to pretty-print the schema"),
+        Some("By default the schema is pretty-printed using the SQL formatter.\nOptions:\n\t--no-indent\tPrint the schema as \
+              it is stored, without formatting\n\t--no-format\tAlias for --no-indent\n\t--indent\tForce pretty-printing (the \
+              default)\n\t--format\tAlias for --indent"),
     )
     .with_byte_callback(display_schemas),
     command(
@@ -1582,10 +1731,10 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
     .with_byte_callback(set_thousand_sep),
     command(
         "timer",
-        2,
+        0,
         Some(toggle_timer),
-        "on|off",
-        "Turn SQL timer on or off",
+        "on|off [DIGITS]",
+        "Turn SQL timer on or off, DIGITS decimals for the real time (default 3)",
         0,
         Some(""),
     )
@@ -1606,6 +1755,15 @@ pub static METADATA_COMMANDS: [MetadataCommand; 64] = [
         Some(show_version),
         "",
         "Show the version",
+        0,
+        Some(""),
+    ),
+    command(
+        "web",
+        1,
+        Some(open_profile_web),
+        "",
+        "Open the last query profile (EXPLAIN ANALYZE) in a web browser",
         0,
         Some(""),
     ),
@@ -1705,7 +1863,7 @@ pub fn print_help(state: &ShellState, pattern: Option<&[u8]>) -> usize {
         .map(|info| info.command_name.len() + info.first_part.len() + MIN_SPACING)
         .max()
         .unwrap_or(0);
-    let highlighter = ShellHighlight::new(&state.out);
+    let highlighter = state.highlighter();
     for info in &print_info_list {
         let lhs_size = info.command_name.len() + info.first_part.len();
         let spaces = if info.second_part.is_empty() {

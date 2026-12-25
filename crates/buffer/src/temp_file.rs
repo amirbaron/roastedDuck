@@ -1,7 +1,7 @@
 //! Temporary files for evicted buffers (DuckDB's `TemporaryFileManager`).
 //!
 //! Buffers of the default block size are written into shared files named
-//! `duckdb_temp_storage_<SIZE>-<index>.tmp`, one slot per buffer. Freed slots are reused,
+//! `duckdb_temp_<pid>_<instance>_storage_<SIZE>-<index>.tmp`, one slot per buffer. Freed slots are reused,
 //! and files shrink (truncate) when their last slots are freed and disappear when empty.
 //! Every growth is checked against `max_temp_directory_size`.
 //!
@@ -19,9 +19,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
+use roastedduck_common::profiling::{track_read, track_write};
 use roastedduck_common::{Error, Result};
 use roastedduck_crypto::{ENCRYPTED_BUFFER_HEADER_SIZE, EncryptionKeyManager};
 
@@ -31,7 +32,9 @@ use crate::block::BlockId;
 use crate::bytes::format_bytes;
 use crate::error::{io_error, out_of_memory};
 use crate::file_buffer::{FileBuffer, FileBufferType};
+use crate::manager::TemporaryFileAccess;
 use crate::os;
+use crate::temp_owner::{TemporaryFileOwner, sweep_abandoned_files};
 
 /// Slot size classes of temporary files (DuckDB's `TemporaryBufferSize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -293,21 +296,34 @@ impl TemporaryFile {
                 .create(true)
                 .truncate(true)
                 .open(&self.path)
-                .map_err(|err| io_error(format!("Cannot open file \"{}\": {err}", self.path.display())))?;
+                .map_err(|err| {
+                    io_error(format!(
+                        "Cannot open file \"{}\": {}",
+                        self.path.display(),
+                        roastedduck_common::os_error_text(&err)
+                    ))
+                })?;
             state.file = Some(Arc::new(file));
         }
-        state.indexes.new_index(self.slot_size, Some(disk)).map(Some)
+        state
+            .indexes
+            .new_index(self.physical_size(), Some(disk))
+            .map(Some)
     }
 
-    /// Where slot `slot` starts (`GetPositionInFile`): encrypted slots have the nonce and
-    /// tag in front.
-    fn position(&self, slot: u64) -> u64 {
+    /// Encrypted slots include a header on disk. Account for it on
+    /// reservation, release, and in the owning memory tag.
+    fn physical_size(&self) -> u64 {
         let metadata = if self.encrypted {
             ENCRYPTED_BUFFER_HEADER_SIZE as u64
         } else {
             0
         };
-        slot * (self.slot_size + metadata)
+        self.slot_size + metadata
+    }
+
+    fn position(&self, slot: u64) -> u64 {
+        slot * self.physical_size()
     }
 
     /// The open file, for I/O outside the lock.
@@ -355,7 +371,10 @@ impl TemporaryFile {
     /// Frees a slot, truncating the file if its tail became free.
     fn free_slot(&self, slot: u64, disk: &DiskUsage) -> Result<()> {
         let mut state = self.lock();
-        if state.indexes.remove_index(slot, self.slot_size, Some(disk))? {
+        if state
+            .indexes
+            .remove_index(slot, self.physical_size(), Some(disk))?
+        {
             let length = self.position(state.indexes.max_index);
             if let Some(file) = &state.file {
                 file.set_len(length).map_err(|err| {
@@ -567,6 +586,9 @@ struct ManagerState {
 /// Owns the shared temporary files of one directory (DuckDB's `TemporaryFileManager`).
 pub(crate) struct TemporaryFileManager {
     directory: PathBuf,
+    /// The start of every file name: whose files they are.
+    file_prefix: String,
+    access: Arc<OnceLock<TemporaryFileAccess>>,
     state: Mutex<ManagerState>,
     pub(crate) disk: DiskUsage,
     adaptivities: Box<[Mutex<CompressionAdaptivity>]>,
@@ -576,11 +598,15 @@ pub(crate) struct TemporaryFileManager {
 impl TemporaryFileManager {
     fn new(
         directory: PathBuf,
+        file_prefix: String,
+        access: Arc<OnceLock<TemporaryFileAccess>>,
         size_on_disk: Arc<AtomicU64>,
         encryption: Arc<TemporaryFileEncryption>,
     ) -> Self {
         Self {
             directory,
+            file_prefix,
+            access,
             encryption,
             state: Mutex::new(ManagerState::default()),
             disk: DiskUsage {
@@ -603,7 +629,8 @@ impl TemporaryFileManager {
 
     fn file_path(&self, file: FileIdentifier) -> PathBuf {
         self.directory.join(format!(
-            "duckdb_temp_storage_{}-{}.tmp",
+            "{}storage_{}-{}.tmp",
+            self.file_prefix,
             file.size.name(),
             file.file_index
         ))
@@ -637,6 +664,9 @@ impl TemporaryFileManager {
             let (file, file_index, slot) = if let Some(target) = target {
                 target
             } else {
+                if let Some(access) = self.access.get() {
+                    access()?;
+                }
                 let file_index = state.file_indexes.entry(size).or_default().new_index(0, None)?;
                 let identifier = FileIdentifier { size, file_index };
                 let files = state.files.entry(size).or_default();
@@ -674,7 +704,7 @@ impl TemporaryFileManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .update(level, started);
-        Ok(size.bytes())
+        Ok(file.physical_size())
     }
 
     pub(crate) fn has_buffer(&self, block_id: BlockId) -> bool {
@@ -724,21 +754,16 @@ impl TemporaryFileManager {
         }
         let mut state = self.lock();
         self.erase_used_block(&mut state, block_id)?;
-        Ok((buffer, location.file.size.bytes()))
+        Ok((buffer, file.physical_size()))
     }
 
     /// Frees the slot of `block_id` without reading it; returns the bytes it occupied.
     pub(crate) fn delete_buffer(&self, block_id: BlockId) -> Result<u64> {
         let mut state = self.lock();
-        let size = state
-            .used_blocks
-            .get(&block_id)
-            .map_or(0, |location| location.file.size.bytes());
-        self.erase_used_block(&mut state, block_id)?;
-        Ok(size)
+        self.erase_used_block(&mut state, block_id)
     }
 
-    fn erase_used_block(&self, state: &mut ManagerState, block_id: BlockId) -> Result<()> {
+    fn erase_used_block(&self, state: &mut ManagerState, block_id: BlockId) -> Result<u64> {
         let location = state.used_blocks.remove(&block_id).ok_or_else(|| {
             Error::internal(format!(
                 "EraseUsedBlock - Block {block_id} not found in used blocks"
@@ -750,7 +775,7 @@ impl TemporaryFileManager {
             .and_then(|files| files.get(&location.file.file_index))
             .cloned()
         else {
-            return Ok(());
+            return Err(Error::internal("missing temporary file while releasing slot"));
         };
         file.free_slot(location.slot, &self.disk)?;
         if file.delete_if_empty()? {
@@ -761,7 +786,7 @@ impl TemporaryFileManager {
                 indexes.remove_index(location.file.file_index, 0, None)?;
             }
         }
-        Ok(())
+        Ok(file.physical_size())
     }
 
     pub(crate) fn temporary_files(&self) -> Vec<TemporaryFileInformation> {
@@ -811,12 +836,14 @@ fn default_max_swap(path: &Path) -> u64 {
 pub(crate) struct TemporaryDirectoryHandle {
     path: PathBuf,
     created_directory: bool,
+    owner: TemporaryFileOwner,
     pub(crate) manager: TemporaryFileManager,
 }
 
 impl TemporaryDirectoryHandle {
     pub(crate) fn new(
         path: PathBuf,
+        access: Arc<OnceLock<TemporaryFileAccess>>,
         size_on_disk: Arc<AtomicU64>,
         max_swap_space: Option<u64>,
         encryption: Arc<TemporaryFileEncryption>,
@@ -863,49 +890,73 @@ impl TemporaryDirectoryHandle {
                     }
                 })?;
         }
-        let manager = TemporaryFileManager::new(path.clone(), size_on_disk, encryption);
+        let owner = TemporaryFileOwner::claim(&path)?;
+        sweep_abandoned_files(&path);
+        let manager = TemporaryFileManager::new(
+            path.clone(),
+            owner.file_prefix(),
+            access,
+            size_on_disk,
+            encryption,
+        );
         manager.set_max_swap_space(max_swap_space)?;
         Ok(Self {
             path,
             created_directory,
+            owner,
             manager,
         })
+    }
+
+    /// The file of a block that is not of the default size (`GetTemporaryPath`).
+    pub(crate) fn block_path(&self, block_id: BlockId) -> PathBuf {
+        self.path
+            .join(format!("{}block-{block_id}.block", self.owner.file_prefix()))
     }
 }
 
 impl Drop for TemporaryDirectoryHandle {
     fn drop(&mut self) {
-        // Cleanup failures leave stray files behind but must not abort shutdown.
+        // Failures leave stray files behind, which a later process removes, but must not abort
+        // shutdown.
+        self.owner.remove_files(&self.path);
         if self.created_directory {
-            let _ = std::fs::remove_dir_all(&self.path);
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(&self.path) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-            if is_file && entry.file_name().to_string_lossy().starts_with("duckdb_temp_") {
-                let _ = std::fs::remove_file(entry.path());
-            }
+            // Fails if anything else is in it: another instance may use it too.
+            let _ = std::fs::remove_dir(&self.path);
         }
     }
 }
 
-#[cfg(unix)]
+/// Writes `data` at `offset`; the running query counts the write.
 pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let started = Instant::now();
+    write_file_at(file, data, offset)?;
+    track_write(data.len() as u64, started.elapsed());
+    Ok(())
+}
+
+/// Fills `data` from `offset` on; the running query counts the read.
+pub(crate) fn read_exact_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let started = Instant::now();
+    read_file_at(file, data, offset)?;
+    track_read(data.len() as u64, started.elapsed());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(data, offset)
 }
 
 #[cfg(unix)]
-pub(crate) fn read_exact_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
+fn read_file_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(data, offset)
 }
 
 #[cfg(windows)]
-pub(crate) fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+fn write_file_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !data.is_empty() {
         let written = file.seek_write(data, offset)?;
@@ -916,7 +967,7 @@ pub(crate) fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> std
 }
 
 #[cfg(windows)]
-pub(crate) fn read_exact_at(file: &File, mut data: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+fn read_file_at(file: &File, mut data: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !data.is_empty() {
         let read = file.seek_read(data, offset)?;
@@ -947,6 +998,7 @@ mod tests {
     fn directory_handle(path: PathBuf) -> Result<TemporaryDirectoryHandle> {
         TemporaryDirectoryHandle::new(
             path,
+            Arc::default(),
             Arc::new(AtomicU64::new(0)),
             Some(1 << 20),
             Arc::new(TemporaryFileEncryption::default()),

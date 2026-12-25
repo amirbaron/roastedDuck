@@ -4,22 +4,25 @@
 //! round by round, probing each round's spilled probe rows.
 //!
 //! The work of each stage (`BUILD`, `PROBE`, `SCAN_HT`) is split into tasks that threads claim;
-//! the thread that sees a stage complete prepares the next one, and threads without work
-//! wait for that.
+//! the thread that sees a stage complete prepares the next one, and tasks without work block
+//! until that (`BlockSource` / `UnblockTasks`): the task is parked, not its thread, so a query
+//! that fails meanwhile drops it instead of waiting for it.
 
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState, TupleDataCollection};
 use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
 
+use super::super::super::FilterState;
 use super::super::{construct_empty_join_result, empty_result_if_rhs_is_empty, propagates_build_side};
-use super::{HashJoinGlobalSinkState, PhysicalHashJoin};
+use super::{HashJoinGlobalSinkState, PhysicalHashJoin, filter_output};
 use crate::join_hashtable::{
     FullOuterScanState, JoinHashTable, ProbeState, ScanStructure, flatten_sequences,
 };
 use crate::operator::SinkState;
+use crate::parallel::ParkedTasks;
 use crate::{ExecutionContext, ExpressionExecutor, Source, SourceResult};
 
 /// Build chunks one task inserts (DuckDB's `HashJoinFinalizeEvent::CHUNKS_PER_TASK`).
@@ -50,6 +53,7 @@ struct Progress {
     stage: Stage,
     build_next: usize,
     build_count: usize,
+    build_per_task: usize,
     build_done: usize,
     probe: Option<Arc<ProbeRound>>,
     probe_count: usize,
@@ -65,9 +69,11 @@ struct Progress {
 pub struct HashJoinGlobalSourceState {
     sink: SinkState,
     progress: Mutex<Progress>,
-    /// Signalled when a stage's progress changes, waking threads without work.
-    changed: Condvar,
+    /// The tasks that found no work in the current stage.
+    parked: ParkedTasks,
     threads: usize,
+    /// `verify_parallelism`: one chunk per build task and per probe thread.
+    verify_parallelism: bool,
 }
 
 /// The work a thread claimed.
@@ -89,6 +95,7 @@ pub struct HashJoinLocalSourceState {
     probe_executor: Option<ExpressionExecutor>,
     probe_chunk: DataChunk,
     join_keys: DataChunk,
+    output_filter: Option<FilterState>,
     scan_structure: ScanStructure,
     probe_state: ProbeState,
     empty_ht_probe_in_progress: bool,
@@ -96,6 +103,21 @@ pub struct HashJoinLocalSourceState {
 
 fn lock(progress: &Mutex<Progress>) -> MutexGuard<'_, Progress> {
     progress.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drops a task's references to the current round: the gathered strings of its last output
+/// keep the round's heap blocks pinned (the vectors own the pins, see
+/// `JoinHashTable::heap_keep_alive`), and its probe scan the round's probe rows. DuckDB's
+/// vectors borrow the table's memory instead, so its rounds free it as soon as they end.
+fn release_round(chunk: &mut DataChunk, local: &mut HashJoinLocalSourceState) {
+    let fresh = chunk
+        .take_columns()
+        .iter()
+        .map(|column| roastedduck_types::Vector::flat(column.logical_type().clone(), STANDARD_VECTOR_SIZE))
+        .collect();
+    chunk.set_columns(fresh, 0);
+    local.round_scan = None;
+    local.round = None;
 }
 
 impl HashJoinGlobalSourceState {
@@ -121,7 +143,8 @@ impl PhysicalHashJoin {
         progress.probe_count = 0;
         progress.probe_done = 0;
         self.try_prepare_next_stage(ctx, global, &mut progress)?;
-        global.changed.notify_all();
+        drop(progress);
+        global.parked.unblock();
         Ok(())
     }
 
@@ -194,6 +217,14 @@ impl PhysicalHashJoin {
         let chunks = table.data_collection().chunk_count();
         progress.build_next = 0;
         progress.build_count = chunks;
+        progress.build_per_task = if global.verify_parallelism {
+            1
+        } else if sink.keys_are_skewed {
+            // One task: threads that insert the same key only wait for each other.
+            chunks.max(1)
+        } else {
+            CHUNKS_PER_TASK
+        };
         progress.build_done = 0;
         table.allocate_pointer_table()?;
         table.initialize_pointer_table(0, table.capacity());
@@ -256,7 +287,7 @@ impl PhysicalHashJoin {
             match progress.stage {
                 Stage::Build if progress.build_next != progress.build_count => {
                     let from = progress.build_next;
-                    progress.build_next = (from + CHUNKS_PER_TASK).min(progress.build_count);
+                    progress.build_next = (from + progress.build_per_task).min(progress.build_count);
                     local.task = Some(Task::Build(from..progress.build_next));
                     return Ok(true);
                 }
@@ -325,7 +356,6 @@ impl PhysicalHashJoin {
                     }
                 }
                 lock(&global.progress).build_done += len;
-                global.changed.notify_all();
             }
             Some(Task::Probe) => {
                 let table = sink.hash_table.read().unwrap_or_else(PoisonError::into_inner);
@@ -334,7 +364,6 @@ impl PhysicalHashJoin {
                 } else {
                     drop(table);
                     lock(&global.progress).probe_done += 1;
-                    global.changed.notify_all();
                 }
             }
             Some(Task::ScanHt(mut scan, chunks)) => {
@@ -344,7 +373,6 @@ impl PhysicalHashJoin {
                 }
                 if chunk.is_empty() {
                     lock(&global.progress).full_outer_done += chunks;
-                    global.changed.notify_all();
                 } else {
                     local.task = Some(Task::ScanHt(scan, chunks));
                 }
@@ -374,6 +402,7 @@ impl PhysicalHashJoin {
                 .scan_structure
                 .next(table, &local.join_keys, &lhs_output, &self.types, chunk)?;
             if !chunk.is_empty() || !local.scan_structure.pointers_exhausted() {
+                filter_output(&mut local.output_filter, chunk)?;
                 return Ok(true);
             }
         }
@@ -390,7 +419,11 @@ impl PhysicalHashJoin {
         flatten_sequences(&mut local.join_keys);
         if table.count() == 0 && !empty_result_if_rhs_is_empty(self.join_type) {
             let right_types = &self.types[self.lhs_output_columns.len().min(self.types.len())..];
-            construct_empty_join_result(self.join_type, table.has_null, &lhs_output, right_types, chunk)?;
+            if let Some(rows) = &table.mark_rows {
+                rows.construct_result(&local.join_keys, &lhs_output, None, chunk)?;
+            } else {
+                construct_empty_join_result(self.join_type, table.has_null, &lhs_output, right_types, chunk)?;
+            }
             local.empty_ht_probe_in_progress = true;
             return Ok(true);
         }
@@ -409,6 +442,7 @@ impl PhysicalHashJoin {
         local
             .scan_structure
             .next(table, &local.join_keys, &lhs_output, &self.types, chunk)?;
+        filter_output(&mut local.output_filter, chunk)?;
         Ok(true)
     }
 }
@@ -429,6 +463,7 @@ impl Source for PhysicalHashJoin {
                 stage: Stage::Init,
                 build_next: 0,
                 build_count: 0,
+                build_per_task: 0,
                 build_done: 0,
                 probe: None,
                 probe_count: 0,
@@ -438,14 +473,16 @@ impl Source for PhysicalHashJoin {
                 full_outer_done: 0,
                 full_outer_per_task: 1,
             }),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             threads: ctx.env.threads().max(1),
+            verify_parallelism: ctx.verify_parallelism(),
         })
     }
 
     fn local_source_state(&self, _: &ExecutionContext, _: &HashJoinGlobalSourceState) -> Result<Self::Local> {
         Ok(HashJoinLocalSourceState {
-            scan_structure: ScanStructure::default(),
+            output_filter: self.output_filter()?,
+            scan_structure: self.new_scan(),
             ..HashJoinLocalSourceState::default()
         })
     }
@@ -463,6 +500,26 @@ impl Source for PhysicalHashJoin {
         let sink = global.sink()?;
         if !sink.external.load(std::sync::atomic::Ordering::Acquire) && !propagates_build_side(self.join_type)
         {
+            if sink.reusable() {
+                return Ok(SourceResult::Finished);
+            }
+            // The probe is done and nothing is left to emit: release the table and the
+            // join's share of memory now rather than with the query, so the operators that
+            // run next can use it (2.0.1's `GetDataInternal`).
+            let mut progress = lock(&global.progress);
+            if progress.stage != Stage::Done {
+                progress.stage = Stage::Done;
+                sink.hash_table
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reset();
+                // The perfect hash table's build columns reference the table's heap.
+                sink.perfect_join_executor
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                sink.temporary_memory.set_zero();
+            }
             return Ok(SourceResult::Finished);
         }
         self.initialize_source(ctx, global)?;
@@ -473,21 +530,29 @@ impl Source for PhysicalHashJoin {
                 self.execute_task(global, local, chunk)?;
                 continue;
             }
+            // No work for this task in this stage: drop what it still references of the
+            // round, before the stage changes and the next round pins its partitions.
+            release_round(chunk, local);
             let mut progress = lock(&global.progress);
             if progress.stage == Stage::Done {
                 break;
             }
-            if self.try_prepare_next_stage(ctx, global, &mut progress)? {
-                global.changed.notify_all();
+            if self.try_prepare_next_stage(ctx, global, &mut progress)? || progress.stage == Stage::Done {
+                drop(progress);
+                global.parked.unblock();
                 continue;
             }
-            // Other threads still work on this stage: wait for them.
-            drop(
-                global
-                    .changed
-                    .wait(progress)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            if !sink.external.load(std::sync::atomic::Ordering::Acquire) && progress.stage == Stage::ScanHt {
+                // Without spilling, the scan of the table is the last stage and all its work
+                // is assigned: this task has nothing left to do. It must not wait for the
+                // others, as its output may be what their sink waits for.
+                return Ok(SourceResult::Finished);
+            }
+            // Other tasks still work on this stage: park this one until the stage changes
+            // (`BlockSource`). A failing query drops parked tasks.
+            if global.parked.park(&ctx.interrupt_state, progress) {
+                return Ok(SourceResult::Blocked);
+            }
         }
         Ok(if chunk.is_empty() {
             SourceResult::Finished
@@ -512,6 +577,11 @@ impl Source for PhysicalHashJoin {
         } else {
             return 1;
         };
-        (count / (STANDARD_VECTOR_SIZE * PARALLEL_SCAN_CHUNK_COUNT)).max(1)
+        let chunks = if global.verify_parallelism {
+            1
+        } else {
+            PARALLEL_SCAN_CHUNK_COUNT
+        };
+        (count / (STANDARD_VECTOR_SIZE * chunks)).max(1)
     }
 }

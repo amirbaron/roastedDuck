@@ -1,0 +1,72 @@
+# name: conformance/regressions/parquet_scan_filters.test
+# description: Apply nested bounds only when they rule out the entire Parquet row group.
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET threads=1;
+
+statement ok
+COPY (SELECT i, [i]::VARIANT AS v, [i,NULL] AS l, MAP{'k': i} m FROM range(8192)t(i))
+TO '{TEST_DIR}/rows.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+
+query II
+EXPLAIN ANALYZE SELECT sum(i) FROM '{TEST_DIR}/rows.parquet' WHERE v[1]::BIGINT BETWEEN 4096 AND 4100;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 4.*
+
+query III
+SELECT count(*),sum(i),count(v[2]) FROM '{TEST_DIR}/rows.parquet' WHERE v[1]::BIGINT BETWEEN 4096 AND 4100;
+----
+5	20490	0
+
+query III
+SELECT count(*) FILTER (WHERE list_contains(l,4096)),
+       count(*) FILTER (WHERE list_position(l,NULL)=2),count(m['missing']) FROM '{TEST_DIR}/rows.parquet';
+----
+1	8192	0
+
+query II
+EXPLAIN ANALYZE SELECT sum(i) FROM '{TEST_DIR}/rows.parquet' WHERE m['k'] BETWEEN 2047 AND 2048;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 2 / 4.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/rows.parquet' WHERE list_position(l,NULL) IS NOT NULL;
+----
+8192
+
+statement ok
+COPY (SELECT i, MAP{'k': ((i%100)*2)::INT} m FROM range(8192)t(i))
+TO '{TEST_DIR}/map.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048, WRITE_BLOOM_FILTER true, DICTIONARY_SIZE_LIMIT 1000);
+
+query II
+EXPLAIN ANALYZE SELECT m,i FROM '{TEST_DIR}/map.parquet' WHERE m['k']=101;
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 0 / 4.*
+
+query I
+SELECT count(*) FROM '{TEST_DIR}/map.parquet' WHERE m['k']+1=101;
+----
+82
+
+query II
+SELECT count(*) FILTER (WHERE m['k'] IN (100,101,NULL)),count(*) FILTER (WHERE m['k'] IS NULL)
+FROM '{TEST_DIR}/map.parquet';
+----
+82	0
+
+statement ok
+COPY (SELECT i, CASE WHEN i<2048 THEN 'A' WHEN i<4096 THEN 'İ' WHEN i<6144 THEN 'K' ELSE 'z' END || i::VARCHAR s
+FROM range(8192)t(i)) TO '{TEST_DIR}/names.parquet' (FORMAT parquet, ROW_GROUP_SIZE 2048);
+
+query II
+SELECT count(*),min(i) FROM '{TEST_DIR}/names.parquet' WHERE s ILIKE 'k%';
+----
+2048	4096
+
+query II
+SELECT count(*),max(i) FROM '{TEST_DIR}/names.parquet' WHERE s ILIKE 'i%';
+----
+2048	4095

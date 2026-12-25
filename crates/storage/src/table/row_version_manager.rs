@@ -9,7 +9,7 @@ use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use super::chunk_info::{ChunkVectorInfo, DeletedRows, ScanOptions, VersionCompression};
 use crate::VECTOR_SIZE;
 use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataWriter};
-use crate::transaction::TransactionData;
+use crate::transaction::{MAX_TRANSACTION_ID, TransactionData};
 
 #[derive(Debug, Default)]
 struct VersionState {
@@ -149,6 +149,26 @@ impl RowVersionManager {
         }
     }
 
+    /// Whether any row is (possibly uncommitted) deleted (`HasDeletes`).
+    pub fn has_deletes(&self) -> bool {
+        self.lock()
+            .vectors
+            .iter()
+            .flatten()
+            .any(ChunkVectorInfo::any_deleted)
+    }
+
+    /// Whether a transaction that has not committed inserted or deleted one of the first
+    /// `count` rows (`HasUncommittedChanges`).
+    pub fn has_uncommitted_changes(&self, count: u64) -> bool {
+        self.lock()
+            .vectors
+            .iter()
+            .take(count.div_ceil(VECTOR_SIZE) as usize)
+            .flatten()
+            .any(ChunkVectorInfo::has_uncommitted_changes)
+    }
+
     /// The metadata blocks the deletes are stored in (`GetStoragePointers`).
     pub fn storage_pointers(&self) -> Vec<MetaBlockPointer> {
         self.lock().storage_pointers.clone()
@@ -196,6 +216,18 @@ impl RowVersionManager {
             Some(Some(info)) => info.fetch(transaction, (row % VECTOR_SIZE) as usize),
             _ => true,
         }
+    }
+
+    /// Keeps the rows of `rows` that are visible to the transaction.
+    pub(crate) fn retain_visible(&self, transaction: TransactionData, rows: &mut Vec<u64>) {
+        let state = self.lock();
+        rows.retain(|&row| {
+            let vector = state
+                .vectors
+                .get((row / VECTOR_SIZE) as usize)
+                .and_then(Option::as_ref);
+            vector.is_none_or(|info| info.fetch(transaction, (row % VECTOR_SIZE) as usize))
+        });
     }
 
     /// Whether this row's deletion has committed, ignoring insertion visibility.
@@ -251,12 +283,14 @@ impl RowVersionManager {
         }
     }
 
-    /// Forgets the versions of rows at and after `new_count` (`RevertAppend`).
+    /// Takes back the rows at and after `new_count` (`RevertAppend`). DuckDB forgets their
+    /// versions, and a scan that started before, with the larger row count, sees them; here
+    /// nobody does until other rows take their place.
     pub fn revert_append(&self, new_count: u64) {
         let mut state = self.lock_change();
         let first_vector = new_count.div_ceil(VECTOR_SIZE) as usize;
-        for slot in state.vectors.iter_mut().skip(first_vector) {
-            *slot = None;
+        for info in state.vectors.iter_mut().skip(first_vector).flatten() {
+            *info = ChunkVectorInfo::new(info.start, MAX_TRANSACTION_ID);
         }
     }
 
@@ -286,14 +320,17 @@ impl RowVersionManager {
     }
 
     /// Collapses per-row ids where possible (`CompressVersionIds`).
-    pub fn compress_version_ids(&self, lowest_active_start: u64) {
+    pub fn compress_version_ids(&self, lowest_active_start: u64, row_count: u64) {
         let mut state = self.lock_change();
         if !state.needs_compression_check {
             return;
         }
         let mut pending = false;
-        for info in state.vectors.iter_mut().flatten() {
-            pending |= info.compress_version_ids(lowest_active_start) == VersionCompression::Pending;
+        for (index, _, count) in vector_ranges(0, row_count) {
+            if let Some(Some(info)) = state.vectors.get_mut(index) {
+                pending |=
+                    info.compress_version_ids(lowest_active_start, count) == VersionCompression::Pending;
+            }
         }
         state.needs_compression_check = pending;
     }
@@ -310,6 +347,7 @@ impl RowVersionManager {
         &self,
         metadata: &MetadataManager,
         checkpoint_id: u64,
+        row_count: u64,
     ) -> Result<Vec<MetaBlockPointer>> {
         let mut state = self.lock();
         if state.uncheckpointed_delete_commit.is_none() {
@@ -317,16 +355,13 @@ impl RowVersionManager {
             metadata.clear_modified_blocks(&state.storage_pointers)?;
             return Ok(state.storage_pointers.clone());
         }
-        let to_serialize: Vec<(usize, Option<Vec<u64>>)> = state
-            .vectors
-            .iter()
-            .enumerate()
-            .filter_map(|(index, info)| {
-                let info = info.as_ref()?;
-                if !info.has_deletes(checkpoint_id) {
+        let to_serialize: Vec<_> = vector_ranges(0, row_count)
+            .filter_map(|(index, _, count)| {
+                let info = state.vectors.get(index)?.as_ref()?;
+                if !info.has_deletes(checkpoint_id, count) {
                     return None;
                 }
-                info.checkpoint_deletes(checkpoint_id)
+                info.checkpoint_deletes(checkpoint_id, count)
                     .map(|deletes| (index, deletes))
             })
             .collect();
@@ -415,7 +450,20 @@ mod tests {
         // the full first vector is cleaned up, the partial second one is kept
         assert_eq!(manager.sel_vector(later, 0, &mut sel, 2048), 2048);
         assert_eq!(sel, Vec::<u32>::new());
+        // no scan sees the rows of an append that was taken back
+        manager.append_version_info(transaction, 3000, 6000);
         manager.revert_append(2048);
-        assert_eq!(manager.sel_vector(other, 1, &mut sel, 10), 10);
+        assert!(manager.has_uncommitted_changes(3000));
+        assert!(!manager.has_uncommitted_changes(2048));
+        for vector in [1, 2] {
+            assert_eq!(manager.sel_vector(later, vector, &mut sel, 10), 0);
+        }
+        // but those that take their place
+        manager.append_version_info(TransactionData::new(TRANSACTION_ID_START + 2, 4), 2048, 2060);
+        assert_eq!(manager.sel_vector(later, 1, &mut sel, 12), 0);
+        manager.commit_append(5, 2048, 12);
+        assert_eq!(manager.sel_vector(later, 1, &mut sel, 12), 0);
+        let latest = ScanOptions::new(TransactionData::new(TRANSACTION_ID_START + 3, 6));
+        assert_eq!(manager.sel_vector(latest, 1, &mut sel, 12), 12);
     }
 }

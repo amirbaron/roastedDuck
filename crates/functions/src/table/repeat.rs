@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
-    TableScanState,
+    FunctionData, KeywordParameter, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+    TableFunctionSet, TableScanState,
 };
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
@@ -48,6 +48,7 @@ fn repeat_scan(
     #[allow(clippy::cast_possible_truncation, reason = "at most STANDARD_VECTOR_SIZE")]
     chunk.set_columns(columns, remaining as usize);
     state.position += remaining;
+    state.progress = Some((state.position, data.target_count));
     Ok(state.position < data.target_count)
 }
 
@@ -94,22 +95,16 @@ fn repeat_row_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBi
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("num_rows"))
         .map(|(_, value)| value)
-        .ok_or_else(|| Error::binder("repeat_rows requires num_rows to be specified"))?;
+        .ok_or_else(|| Error::internal("repeat_row bound without num_rows"))?;
     if input.inputs.is_empty() {
         return Err(Error::binder(
             "repeat_rows requires at least one column to be specified",
         ));
     }
-    // `NumericCast<idx_t>(GetValue<int64_t>())`.
     let rows = num_rows
         .as_i128()
-        .ok_or_else(|| Error::invalid_input("Attempting to get a value of a NULL"))?;
-    let target_count = u64::try_from(rows).map_err(|_| {
-        Error::internal(format!(
-            "Information loss on integer cast: value {rows} outside of target range [0, {}]",
-            u64::MAX
-        ))
-    })?;
+        .ok_or_else(|| Error::binder("num_rows should be an integer value >= 0"))?;
+    let target_count = u64::try_from(rows).map_err(|_| Error::binder("num_rows cannot be less than zero"))?;
     Ok(TableFunctionBindOutput {
         return_types,
         names,
@@ -137,9 +132,11 @@ pub fn repeat_row_functions() -> TableFunctionSet {
         .with_bind(repeat_row_bind)
         .with_scan(repeat_scan);
     function.varargs = Some(LogicalType::ANY);
-    function
-        .named_parameters
-        .push(("num_rows".to_owned(), LogicalType::BIGINT));
+    function.keyword_only.push(KeywordParameter {
+        name: "num_rows",
+        ty: LogicalType::BIGINT,
+        default: None,
+    });
     let mut set = TableFunctionSet::new("repeat_row");
     set.add(function);
     set

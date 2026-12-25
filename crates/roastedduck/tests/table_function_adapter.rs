@@ -1,5 +1,5 @@
 //! Replacing a client adapter must not change a running query's bound plan.
-use roastedduck::{Database, Error, QueryResult, Result};
+use roastedduck::{Database, Error, QueryResult, Result, Streaming};
 use roastedduck_function::{TableFunction, TableFunctionReplacement, TableFunctionSet};
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ fn adapter(offset: i64) -> TableFunctionSet {
     let mut function = TableFunction::new("client_adapter_probe", Vec::new());
     function.bind_replace = Some(Arc::new(move |_| {
         Ok(Some(TableFunctionReplacement {
-            query: format!("SELECT i + {offset} AS i FROM range(10001)t(i)"),
+            query: format!("SELECT i + {offset} AS i FROM range(10001)t(i)").into(),
             error: "Expected adapter query".to_owned(),
         }))
     }));
@@ -23,7 +23,7 @@ fn replacing_adapter_keeps_running_stream_and_changes_subsequent_bind() -> Resul
     original.create_table_function_set(adapter(0))?;
     let sql = "SELECT * FROM client_adapter_probe()";
     let statement = original.extract_statements(sql)?.remove(0);
-    let pending = original.pending_query(sql, statement, true)?;
+    let pending = original.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let QueryResult::Stream(stream) = original.execute_pending(&pending)? else {
         return Err(Error::internal("Expected stream"));
     };

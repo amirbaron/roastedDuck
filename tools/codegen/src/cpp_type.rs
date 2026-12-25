@@ -21,8 +21,12 @@ pub enum CppType {
     /// `uhugeint_t`
     U128,
     String,
+    /// `Identifier`: a name, written as a string (Rust `ByteString`).
+    Identifier,
     /// `optional_idx`
     OptionalIdx,
+    /// `optional<T>`: written as a nullable value.
+    Optional(Box<CppType>),
     /// A class, enum or external type.
     Named(String),
     /// `T*`, `unique_ptr<T>`, `shared_ptr<T>`: a nullable value.
@@ -35,6 +39,8 @@ pub enum CppType {
     CaseInsensitiveMap(Box<CppType>),
     /// `case_insensitive_set_t`: a list of strings.
     CaseInsensitiveSet,
+    /// `identifier_set_t`: a list of identifiers.
+    IdentifierSet,
     /// `unordered_map`, `map`: a list of `{key, value}`.
     Map(Box<CppType>, Box<CppType>),
     /// `pair<A, B>`: `{first, second}`.
@@ -84,11 +90,14 @@ impl CppType {
             };
             return Ok(match name {
                 "unique_ptr" | "shared_ptr" | "optionally_owned_ptr" => Self::Pointer(arg(0)?),
+                "optional" => Self::Optional(arg(0)?),
                 "vector" | "unsafe_vector" | "unordered_set" => Self::Vector(arg(0)?),
                 "IndexVector" => Self::IndexVector(arg(0)?),
                 "set" => Self::Set(arg(0)?),
                 // Keys of DuckDB's insertion-ordered map are case-insensitive too.
-                "case_insensitive_map_t" | "InsertionOrderPreservingMap" => Self::CaseInsensitiveMap(arg(0)?),
+                "case_insensitive_map_t" | "identifier_map_t" | "InsertionOrderPreservingMap" => {
+                    Self::CaseInsensitiveMap(arg(0)?)
+                }
                 "unordered_map" | "map" => Self::Map(arg(0)?, arg(1)?),
                 "qualified_column_map_t" => {
                     Self::Map(Box::new(Self::Named("QualifiedColumnName".into())), arg(0)?)
@@ -106,15 +115,18 @@ impl CppType {
             "int16_t" => Self::I16,
             "uint32_t" => Self::U32,
             "int32_t" | "int" => Self::I32,
-            "uint64_t" | "idx_t" | "column_t" | "size_t" => Self::U64,
+            // `TableIndex` and `ProjectionIndex` are `idx_t`s with a type of their own.
+            "uint64_t" | "idx_t" | "column_t" | "size_t" | "TableIndex" | "ProjectionIndex" => Self::U64,
             "int64_t" => Self::I64,
             "float" => Self::F32,
             "double" => Self::F64,
             "hugeint_t" => Self::I128,
             "uhugeint_t" => Self::U128,
             "string" => Self::String,
+            "Identifier" => Self::Identifier,
             "optional_idx" => Self::OptionalIdx,
             "case_insensitive_set_t" => Self::CaseInsensitiveSet,
+            "identifier_set_t" => Self::IdentifierSet,
             "qualified_column_set_t" => Self::Vector(Box::new(Self::Named("QualifiedColumnName".into()))),
             "create_info_set_t" => Self::Vector(Box::new(Self::Named("LogicalDependency".into()))),
             "GroupingSet" => Self::Set(Box::new(Self::U64)),
@@ -127,6 +139,7 @@ impl CppType {
         match self {
             Self::Named(name) => out.push(name.clone()),
             Self::Pointer(inner)
+            | Self::Optional(inner)
             | Self::Vector(inner)
             | Self::Set(inner)
             | Self::CaseInsensitiveMap(inner)
@@ -147,7 +160,7 @@ impl CppType {
 pub fn has_default_by_default(raw: &str) -> bool {
     let is_pointer = raw.ends_with('*') || raw.starts_with("shared_ptr<");
     let is_container = raw.contains('<') && !raw.contains("CSVOption");
-    if is_pointer {
+    if is_pointer || raw == "identifier_set_t" {
         return true;
     }
     if is_container {
@@ -156,6 +169,10 @@ pub fn has_default_by_default(raw: &str) -> bool {
     matches!(
         raw,
         "string"
+            | "Identifier"
+            | "duckdb::Identifier"
+            | "TableIndex"
+            | "ProjectionIndex"
             | "bool"
             | "int8_t"
             | "int16_t"

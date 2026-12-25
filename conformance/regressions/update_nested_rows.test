@@ -1,0 +1,43 @@
+# name: conformance/regressions/update_nested_rows.test
+# description: Rows with nested columns that an update or an index lookup reads, in and out of order
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS
+SELECT i, [i, i + 1, i % 7] l, {'a': i, 'b': [i], 'c': 'str' || i} s,
+       CASE WHEN i % 5 = 0 THEN NULL ELSE {'k': i % 3, 'z': 'v' || (i % 11)}::VARIANT END v,
+       MAP {i % 4: 'm' || i} m, [i, i * 2]::BIGINT[2] a
+FROM range(10000) r(i)
+
+statement ok
+CREATE INDEX ix ON t(i)
+
+statement ok
+UPDATE t SET l = list_append(l, 9) WHERE i % 3 = 0
+
+statement ok
+UPDATE t SET v = {'n': i}::VARIANT WHERE i % 4 = 1
+
+statement ok
+DELETE FROM t WHERE i % 13 = 0
+
+query IIIIII
+SELECT count(*),
+       count(*) FILTER (WHERE l = CASE WHEN i % 3 = 0 THEN [i, i + 1, i % 7, 9] ELSE [i, i + 1, i % 7] END),
+       count(*) FILTER (WHERE s = {'a': i, 'b': [i], 'c': 'str' || i}),
+       count(*) FILTER (WHERE v::VARCHAR IS NOT DISTINCT FROM CASE
+           WHEN i % 4 = 1 THEN '{''n'': ' || i || '}' WHEN i % 5 = 0 THEN NULL
+           ELSE '{''k'': ' || (i % 3) || ', ''z'': v' || (i % 11) || '}' END),
+       count(*) FILTER (WHERE m = MAP {i % 4: 'm' || i}),
+       count(*) FILTER (WHERE a = [i, i * 2]::BIGINT[2])
+FROM t
+----
+9230	9230	9230	9230	9230	9230
+
+query IIIIII rowsort
+SELECT * FROM t WHERE i IN (9999, 4, 4098, 21)
+----
+21	[21, 22, 0, 9]	{'a': 21, 'b': [21], 'c': str21}	{'n': 21}	{1=m21}	[21, 42]
+4	[4, 5, 4]	{'a': 4, 'b': [4], 'c': str4}	{'k': 1, 'z': v4}	{0=m4}	[4, 8]
+4098	[4098, 4099, 3, 9]	{'a': 4098, 'b': [4098], 'c': str4098}	{'k': 0, 'z': v6}	{2=m4098}	[4098, 8196]
+9999	[9999, 10000, 3, 9]	{'a': 9999, 'b': [9999], 'c': str9999}	{'k': 0, 'z': v0}	{3=m9999}	[9999, 19998]

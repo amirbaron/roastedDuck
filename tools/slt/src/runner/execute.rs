@@ -13,11 +13,16 @@ use std::thread;
 use flate2::read::MultiGzDecoder;
 
 use super::Runner;
-use crate::backend::Engine;
+use crate::backend::{Engine, UserVariable};
 use crate::commands::{Command, CommandKind, ExecuteContext, LoadCommand, LoopCommand, LoopDefinition};
 use crate::config::TestEnvironment;
 use crate::outcome::{Failure, TestResult};
-use crate::parser::{Comparison, Condition};
+use crate::parser::{self, Comparison, Condition};
+
+/// The failure of a query the `set query_timeout` watchdog interrupted.
+fn timeout_message(timeout_seconds: f64) -> String {
+    format!("query_timeout of {timeout_seconds:.3} seconds exceeded")
+}
 
 impl<E: Engine> Runner<'_, E> {
     /// `Command::Execute` for the main thread.
@@ -28,7 +33,10 @@ impl<E: Engine> Runner<'_, E> {
         ctx.sql = self.loop_replacement(&command.sql, &ctx.running_loops)?;
         match &command.kind {
             CommandKind::Statement(statement) => {
-                let result = self.run_sql(command, ctx)?;
+                let result = match statement.close_after {
+                    Some(chunks) => self.run_sql_closing_early(command, ctx, chunks)?,
+                    None => self.run_sql(command, ctx)?,
+                };
                 self.check_statement_result(statement, ctx, &result)
                     .map_err(|message| Failure::new(message).or_at(command.line))
             }
@@ -46,7 +54,8 @@ impl<E: Engine> Runner<'_, E> {
                 self.reconnect()
             }
             CommandKind::Loop(definition) if definition.definition.parallel => {
-                self.execute_concurrent_loop(definition, ctx)
+                let expanded = self.expanded_definition(definition)?;
+                self.execute_concurrent_loop(&expanded, &definition.commands, ctx)
             }
             CommandKind::Loop(definition) => self.execute_loop(definition, ctx),
             CommandKind::Continue => {
@@ -67,28 +76,63 @@ impl<E: Engine> Runner<'_, E> {
         }
     }
 
-    /// Runs the command's SQL on its connection (`CommandConnection` + `ExecuteQuery`).
+    /// Runs the command's SQL on its connection (`CommandConnection` + `ExecuteQuery`). A query the
+    /// `set query_timeout` watchdog interrupted fails the test instead of surfacing as an error.
     fn run_sql(&mut self, command: &Command, ctx: &ExecuteContext) -> TestResult<E::Result> {
         let engine = self.engine;
         let connection = match &command.connection {
             None => self.main_connection_mut()?,
-            Some(name) => {
-                if !self.named_connections.contains_key(name) {
-                    let connection = engine.connect(self.database()?).map_err(Failure::new)?;
-                    self.named_connections.insert(name.clone(), connection);
-                }
-                self.named_connections
-                    .get_mut(name)
-                    .ok_or_else(|| Failure::new("named connection disappeared"))?
-            }
+            Some(name) => self.named_connection(name)?,
         };
-        Ok(engine.query(connection, &ctx.sql))
+        let (result, timed_out) = engine.query_with_timeout(connection, &ctx.sql, command.query_timeout);
+        if timed_out {
+            return Err(Failure::new(timeout_message(command.query_timeout)).or_at(command.line));
+        }
+        Ok(result)
+    }
+
+    /// roastedDuck's `stream` record: runs the SQL as a streaming result closed after `chunks`
+    /// chunks.
+    fn run_sql_closing_early(
+        &mut self,
+        command: &Command,
+        ctx: &ExecuteContext,
+        chunks: u64,
+    ) -> TestResult<E::Result> {
+        let engine = self.engine;
+        let connection = match &command.connection {
+            None => self.main_connection_mut()?,
+            Some(name) => self.named_connection(name)?,
+        };
+        Ok(engine.query_closing_early(connection, &ctx.sql, chunks))
+    }
+
+    /// The loop's definition at execution time: `foreach` tokens are expanded now
+    /// (`LoopCommand::ExecuteInternal`), so `<variable:...>` reads the variable's current value.
+    fn expanded_definition(&mut self, command: &LoopCommand) -> TestResult<LoopDefinition> {
+        let mut definition = command.definition.clone();
+        definition.index = definition.start;
+        if !definition.tokens.is_empty() {
+            let raw = std::mem::take(&mut definition.tokens);
+            for token in &raw {
+                let expanded = parser::expand_foreach_token(token, &mut definition.tokens, &mut |name| {
+                    match self.variable_replacement(name, true)? {
+                        UserVariable::Values(values) => Ok(values),
+                        _ => Err(Failure::new("foreach: unexpected variable value")),
+                    }
+                })?;
+                if !expanded {
+                    definition.tokens.push(token.clone());
+                }
+            }
+            definition.end = definition.tokens.len() as i64;
+        }
+        Ok(definition)
     }
 
     /// Non-concurrent `LoopCommand::ExecuteInternal`.
     fn execute_loop(&mut self, command: &LoopCommand, ctx: &mut ExecuteContext) -> TestResult {
-        let mut definition = command.definition.clone();
-        definition.index = definition.start;
+        let mut definition = self.expanded_definition(command)?;
         loop {
             if self.finished() {
                 break;
@@ -112,42 +156,49 @@ impl<E: Engine> Runner<'_, E> {
 
     /// Concurrent `LoopCommand::ExecuteInternal`: one thread and connection per iteration, in a
     /// random order; the first failing iteration (in launch order) fails the test.
-    fn execute_concurrent_loop(&self, command: &LoopCommand, ctx: &ExecuteContext) -> TestResult {
+    fn execute_concurrent_loop(
+        &self,
+        definition: &LoopDefinition,
+        commands: &[Command],
+        ctx: &ExecuteContext,
+    ) -> TestResult {
         if ctx.running_loops.iter().any(|running| running.parallel) {
             return Err(Failure::new("Nested parallel loop commands not allowed"));
         }
-        if !command.commands.iter().all(Command::supports_concurrent) {
+        if !commands.iter().all(Command::supports_concurrent) {
             return Err(Failure::new("Concurrent loop is not supported over this command"));
         }
-        let definition = &command.definition;
         let mut indexes = vec![definition.start];
         indexes.extend((definition.start + 1)..definition.end);
         shuffle(&mut indexes);
 
         let database = self.database()?;
-        let outcomes: Vec<TestResult> = thread::scope(|scope| {
-            let handles: Vec<_> = indexes
-                .iter()
-                .map(|&index| {
-                    let mut running_loops = ctx.running_loops.clone();
-                    running_loops.push(LoopDefinition {
-                        index,
-                        ..definition.clone()
-                    });
-                    scope.spawn(move || {
-                        self.run_concurrent_iteration(database, &command.commands, running_loops)
+        // One thread per iteration, as C++'s runner starts them, but at most
+        // `max_threads()` at once: a loop's bounds come from the test file.
+        let mut outcomes: Vec<TestResult> = Vec::with_capacity(indexes.len());
+        for wave in indexes.chunks(roastedduck_common::threads::max_threads()) {
+            outcomes.extend(thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|&index| {
+                        let mut running_loops = ctx.running_loops.clone();
+                        running_loops.push(LoopDefinition {
+                            index,
+                            ..definition.clone()
+                        });
+                        scope.spawn(move || self.run_concurrent_iteration(database, commands, running_loops))
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(Failure::new("concurrent loop thread panicked")))
-                })
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err(Failure::new("concurrent loop thread panicked")))
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
         outcomes.into_iter().collect()
     }
 
@@ -175,10 +226,10 @@ impl<E: Engine> Runner<'_, E> {
                     }
                 })?;
         }
-        match ctx.error_line {
-            Some(line) => Err(Failure {
+        match ctx.error {
+            Some((line, message)) => Err(Failure {
                 line,
-                message: format!("{}: concurrent loop iteration failed", self.file_name),
+                message: format!("{}: concurrent loop iteration failed: {message}", self.file_name),
             }),
             None => Ok(()),
         }
@@ -200,14 +251,28 @@ impl<E: Engine> Runner<'_, E> {
         {
             return Err(Failure::new("Named connections not supported in parallel loop"));
         }
+        let query = |connection: &mut E::Connection, sql: &str| {
+            let (result, timed_out) = self
+                .engine
+                .query_with_timeout(connection, sql, command.query_timeout);
+            if timed_out {
+                // QueryTimeoutException: ends the file and fails it with the statement's location.
+                self.finish_processing_file();
+                return Err(Failure::new(timeout_message(command.query_timeout)).or_at(command.line));
+            }
+            Ok(result)
+        };
         let check = match &command.kind {
             CommandKind::Statement(statement) => {
-                let result = self.engine.query(connection, &ctx.sql);
+                let result = match statement.close_after {
+                    Some(chunks) => self.engine.query_closing_early(connection, &ctx.sql, chunks),
+                    None => query(connection, &ctx.sql)?,
+                };
                 self.check_statement_result(statement, ctx, &result)
             }
-            CommandKind::Query(query) => {
-                let result = self.engine.query(connection, &ctx.sql);
-                self.check_query_result(query, ctx, result)
+            CommandKind::Query(query_command) => {
+                let result = query(connection, &ctx.sql)?;
+                self.check_query_result(query_command, ctx, result)
             }
             CommandKind::ResetLabel(label) => return self.reset_label(label),
             CommandKind::Sleep(duration) => {
@@ -234,7 +299,7 @@ impl<E: Engine> Runner<'_, E> {
                 command.line.unwrap_or_default()
             );
             self.finish_processing_file();
-            ctx.error_line = Some(command.line);
+            ctx.error = Some((command.line, message));
         }
         Ok(())
     }
@@ -248,6 +313,22 @@ impl<E: Engine> Runner<'_, E> {
     ) -> TestResult {
         let mut definition = command.definition.clone();
         definition.index = definition.start;
+        if !definition.tokens.is_empty() {
+            // Expanded at execution time like on the main thread; a concurrent iteration cannot
+            // read the main connection's variables here.
+            let raw = std::mem::take(&mut definition.tokens);
+            for token in &raw {
+                let expanded = parser::expand_foreach_token(token, &mut definition.tokens, &mut |_| {
+                    Err(Failure::new(
+                        "foreach over <variable:...> inside a concurrent loop is not supported by the harness",
+                    ))
+                })?;
+                if !expanded {
+                    definition.tokens.push(token.clone());
+                }
+            }
+            definition.end = definition.tokens.len() as i64;
+        }
         loop {
             if self.finished() {
                 break;

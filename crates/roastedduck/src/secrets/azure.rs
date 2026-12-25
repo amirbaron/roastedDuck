@@ -1,6 +1,6 @@
 //! Pinned Azure secret-provider parameter binding. Authentication is deferred to I/O.
 use super::{
-    Arc, BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, LogicalType, Result, SecretManager,
+    Arc, BTreeMap, BTreeSet, CreateSecretInput, Error, KeyValueSecret, Result, SecretManager,
     ValueCast, provider_not_found,
 };
 
@@ -10,40 +10,24 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
     } else {
         &input.provider
     };
-    let specific: &[&str] = match provider {
-        "config" => &["connection_string"],
-        "credential_chain" => &["chain"],
-        "managed_identity" => &["client_id", "object_id", "resource_id"],
-        "service_principal" => &[
-            "tenant_id",
-            "client_id",
-            "client_secret",
-            "client_certificate_path",
-        ],
-        "access_token" => &["access_token"],
-        _ => return Err(provider_not_found("azure", provider, input.provider.is_empty())),
-    };
+    let parameters = super::Parameters::new("azure", provider);
+    if parameters.get("account_name").is_none() {
+        return Err(provider_not_found("azure", provider, input.provider.is_empty()));
+    }
     let mut map = BTreeMap::new();
-    for (key, value) in &input.options {
-        let key = String::from_utf8_lossy(key.to_ascii_lowercase().as_bytes()).into_owned();
-        if ![
-            "account_name",
-            "endpoint",
-            "http_proxy",
-            "proxy_user_name",
-            "proxy_password",
-        ]
-        .contains(&key.as_str())
-            && !specific.contains(&key.as_str())
-        {
-            let default = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(format!(
-                "Unknown parameter '{key}' for secret type 'azure' with {default}provider '{provider}'"
-            )));
-        }
-        let value = value.default_cast_as(&LogicalType::VARCHAR).map_err(|error| {
+    for (name, value) in &input.options {
+        let key = String::from_utf8_lossy(name.to_ascii_lowercase().as_bytes()).into_owned();
+        let Some(ty) = parameters.get(&key) else {
+            return Err(super::unknown_parameter(
+                name,
+                "azure",
+                provider,
+                input.provider.is_empty(),
+            ));
+        };
+        let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(
-                "Failed to cast option '{key}' to type 'VARCHAR': '{}'",
+                "Failed to cast option \"{key}\" to type 'VARCHAR': '{}'",
                 error.raw_message()
             ))
         })?;
@@ -56,7 +40,7 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
         "client_certificate_path",
         "access_token",
     ] {
-        if specific.contains(&key) {
+        if parameters.get(key).is_some() {
             redact_keys.insert(key.into());
         }
     }
@@ -91,6 +75,7 @@ impl roastedduck_httpfs::azure::ResolveAzureSecret for AzureSecretLookup {
             .lookup_secret(path, "azure")?
             .map(|entry| {
                 Ok(roastedduck_httpfs::azure::AzureSecret {
+                    storage: entry.storage,
                     name: String::from_utf8_lossy(entry.secret.name.as_bytes()).into_owned(),
                     provider: entry.secret.provider,
                     values: entry.secret.map,

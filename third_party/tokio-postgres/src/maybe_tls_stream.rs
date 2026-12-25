@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[allow(missing_docs)]
 pub enum MaybeTlsStream<S, T> {
     Raw(S),
     Tls(T),

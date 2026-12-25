@@ -59,7 +59,7 @@ pub fn compare(line: &str) -> Result<()> {
     let rendered = if pattern.has_uuid() {
         ByteString::from("UUID")
     } else {
-        pattern.create_filename(&name, "csv", 42)
+        pattern.create_filename(&name, "csv", 42)?
     };
     if rendered.as_bytes() != unhex(f[3])? {
         return Err(Error::internal("filename pattern path differs"));

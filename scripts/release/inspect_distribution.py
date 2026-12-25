@@ -16,6 +16,8 @@ import zipfile
 
 from packaging.specifiers import SpecifierSet
 
+from wheel_matrix import PLATFORMS, WHEEL_BY_PYTHON, WHEEL_COUNT, WHEELS
+
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = json.loads((ROOT / "release.json").read_text())
 VERSION = RELEASE["version"]
@@ -32,8 +34,7 @@ def metadata(data):
     assert message["Version"] == VERSION
     assert (message["License-Expression"] or message["License"]) == "MIT"
     spec = SpecifierSet(message["Requires-Python"])
-    assert all(f"3.{minor}" in spec for minor in range(10, 15))
-    assert "3.9" not in spec and "3.15" not in spec
+    assert all(version in spec for version in WHEEL_BY_PYTHON) and "3.10" not in spec
     assert message["Description-Content-Type"].split(";", 1)[0].strip() == "text/markdown"
     body = message.get_payload()
     assert isinstance(body, str) and len(body) > 1000
@@ -48,10 +49,10 @@ def metadata(data):
 
 
 def wheel(path):
-    match = re.fullmatch(r"roastedduck-" + re.escape(VERSION) + r"-(cp31[0-4])-\1-(.+)\.whl", path.name)
+    match = re.fullmatch(r"roastedduck-" + re.escape(VERSION) + r"-(cp\d+-[a-z0-9]+)-(.+)\.whl", path.name)
     assert match, f"Unexpected wheel filename: {path.name}"
     abi, platform = match.groups()
-    assert platform in {"macosx_11_0_arm64", "manylinux_2_28_aarch64", "manylinux_2_28_x86_64"}, platform
+    assert abi in WHEELS and platform in PLATFORMS.values(), path.name
     dist = f"roastedduck-{VERSION}.dist-info"
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -68,13 +69,12 @@ def wheel(path):
             data = archive.read(name)
             actual = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
             assert expected == "sha256=" + actual and int(size) == len(data), name
-        assert "_duckdb.py" in names
         assert any(n.startswith("_duckdb-stubs/") for n in names)
         assert "adbc_driver_duckdb/__init__.py" in names
         assert any(n.startswith(dist + "/licenses/") and n.endswith("LICENSE") for n in names)
         assert dist + "/licenses/project/crates/common/data/utf8proc-LICENSE" in names
-        native = [n for n in names if n.startswith("duckdb/_duckdb") and n.endswith(".so")]
-        assert len(native) == 1, native
+        native = [n for n in names if n.endswith(".so")]
+        assert len(native) == 1 and re.fullmatch(r"_duckdb\.[^/]+\.so", native[0]), native
         module = archive.read(native[0])
         if platform.startswith("macos"):
             assert module[:4] == b"\xcf\xfa\xed\xfe"
@@ -126,9 +126,9 @@ def main():
         records.append(record)
     assert records, "No distributions found"
     if args.complete:
-        assert len([r for r in records if "abi" in r]) == 15
+        assert len([r for r in records if "abi" in r]) == WHEEL_COUNT
         assert len([r for r in records if "abi" not in r]) == 1
-        assert len({(r["abi"], r["platform"]) for r in records if "abi" in r}) == 15
+        assert len({(r["abi"], r["platform"]) for r in records if "abi" in r}) == WHEEL_COUNT
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps({"version": VERSION, "distributions": records}, indent=2) + "\n")
     print(f"Validated {len(records)} distributions for {VERSION}")

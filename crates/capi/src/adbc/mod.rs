@@ -1,4 +1,4 @@
-//! Native ADBC driver, ported from DuckDB 1.5.6 `src/common/adbc/adbc.cpp`.
+//! Native ADBC driver, ported from DuckDB 2.0.1 `src/common/adbc/adbc.cpp`.
 //! Callback coverage is tracked in docs/adbc.md; an exported initializer is not full acceptance.
 mod batch;
 mod errors;
@@ -9,6 +9,7 @@ mod init;
 mod manual;
 mod metadata;
 mod options;
+mod progress;
 mod statement;
 mod statistics;
 mod stream;
@@ -20,7 +21,7 @@ use roastedduck_arrow::ffi::{ArrowArray, ArrowArrayStream, ArrowSchema};
 use roastedduck_common::{ByteString, byte_format};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CString, c_char, c_int};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use stream::StreamState;
 const OK: u8 = 0;
@@ -119,21 +120,39 @@ struct ConnectionState {
     connection: AtomicPtr<crate::open::ConnectionWrapper>,
     options: Mutex<BTreeMap<ByteString, ByteString>>,
     streams: Mutex<Vec<Weak<Mutex<StreamState>>>>,
+    /// A cancellation and an exceeded `max_execution_time` raise the same kind of error.
+    /// Cleared when a statement starts executing.
+    cancel_requested: AtomicBool,
+    executions: progress::Executions,
 }
 impl ConnectionState {
     fn handle(&self) -> DuckdbConnection {
         self.connection.load(Ordering::Acquire)
     }
+    /// Reads the open streams into memory: the connection runs one query at a time.
     fn materialize(&self) {
-        let mut streams = lock(&self.streams);
-        streams.retain(|weak| {
-            if let Some(stream) = weak.upgrade() {
-                lock(&stream).materialize();
-                true
-            } else {
-                false
-            }
+        self.for_streams(StreamState::materialize);
+    }
+    /// Ends the open streams, which then fail with `reason`.
+    fn close_streams(&self, reason: &[u8]) {
+        self.for_streams(|stream| stream.close(reason));
+    }
+    fn for_streams(&self, action: impl Fn(&mut StreamState)) {
+        lock(&self.streams).retain(|weak| {
+            weak.upgrade()
+                .inspect(|stream| action(&mut lock(stream)))
+                .is_some()
         });
+    }
+    fn cancel(&self) {
+        self.cancel_requested.store(true, Ordering::SeqCst);
+        // SAFETY: the handle is NULL or live; interrupting does not take the query lock.
+        unsafe { duckdb_interrupt(self.handle()) };
+    }
+    /// Whether an error of `kind` is due to a cancellation the client asked for.
+    fn is_cancellation(&self, kind: DuckdbErrorType) -> bool {
+        const INTERRUPT: DuckdbErrorType = 29;
+        kind == INTERRUPT && self.cancel_requested.load(Ordering::SeqCst)
     }
     fn auto_commit(&self) -> bool {
         let connection = self.handle();
@@ -152,21 +171,23 @@ impl Drop for ConnectionState {
         }
     }
 }
+/// What an ADBC statement's `private_data` points to.
+struct StatementHandle {
+    shared: StatementShared,
+    state: StatementState,
+}
+/// The part of a statement any thread may read while another one executes it.
+struct StatementShared {
+    connection: Arc<ConnectionState>,
+    progress: Arc<progress::StatementProgress>,
+}
 struct StatementState {
-    connection: Option<Arc<ConnectionState>>,
+    connection: Arc<ConnectionState>,
     prepared: DuckdbPreparedStatement,
     input: ArrowArrayStream,
     ingest: options::IngestOptions,
-}
-impl Default for StatementState {
-    fn default() -> Self {
-        Self {
-            connection: None,
-            prepared: std::ptr::null_mut(),
-            input: ArrowArrayStream::empty(),
-            ingest: options::IngestOptions::default(),
-        }
-    }
+    /// The result is completed before it is handed out.
+    eager_result: bool,
 }
 impl Drop for StatementState {
     fn drop(&mut self) {
@@ -191,7 +212,26 @@ unsafe fn connection<'a>(value: *mut AdbcConnection) -> Option<&'a Arc<Connectio
     }
 }
 unsafe fn statement<'a>(value: *mut AdbcStatement) -> Option<&'a mut StatementState> {
-    unsafe { value.as_ref()?.private_data.cast::<StatementState>().as_mut() }
+    // SAFETY: the shared part next to the state is not borrowed, as other threads may read it.
+    unsafe {
+        let handle = value.as_ref()?.private_data.cast::<StatementHandle>();
+        if handle.is_null() {
+            None
+        } else {
+            Some(&mut (*handle).state)
+        }
+    }
+}
+unsafe fn shared<'a>(value: *mut AdbcStatement) -> Option<&'a StatementShared> {
+    // SAFETY: the state next to the shared part is not borrowed: another thread may use it.
+    unsafe {
+        let handle = value.as_ref()?.private_data.cast::<StatementHandle>();
+        if handle.is_null() {
+            None
+        } else {
+            Some(&(*handle).shared)
+        }
+    }
 }
 unsafe extern "C" fn database_new(value: *mut AdbcDatabase, error: *mut AdbcError) -> u8 {
     // SAFETY: the caller owns a writable ADBC database and valid error prefix.
@@ -377,9 +417,10 @@ unsafe extern "C" fn connection_new(value: *mut AdbcConnection, error: *mut Adbc
         OK
     }
 }
-unsafe fn execute_connection(connection: &ConnectionState, sql: &[u8], error: *mut AdbcError) -> u8 {
+unsafe fn execute_connection(connection: &Arc<ConnectionState>, sql: &[u8], error: *mut AdbcError) -> u8 {
     unsafe {
         connection.materialize();
+        let _execution = progress::Execution::begin(connection, None);
         let mut result = empty_result();
         let sql = to_cstring(sql);
         let status = duckdb_query(connection.handle(), sql.as_ptr(), &raw mut result);
@@ -397,9 +438,31 @@ unsafe fn execute_connection(connection: &ConnectionState, sql: &[u8], error: *m
         code
     }
 }
-unsafe fn apply_autocommit(connection: &ConnectionState, enabled: bool, error: *mut AdbcError) -> u8 {
+/// `COMMIT`. The engine rolls back a transaction that an earlier error invalidated and reports
+/// success, so that case is reported here; either way the transaction has ended.
+unsafe fn commit(connection: &Arc<ConnectionState>, error: *mut AdbcError) -> u8 {
+    // Reading an open stream into memory can fail, which invalidates the transaction.
+    connection.materialize();
+    // SAFETY: the handle is NULL or live; the error follows its release contract.
+    unsafe {
+        let invalidated = crate::open::connection_ref(connection.handle())
+            .and_then(|connection| connection.lock().invalidated_transaction_message());
+        let code = execute_connection(connection, b"COMMIT", error);
+        match invalidated {
+            Some(reason) if code == OK => fail(
+                error,
+                INVALID_STATE,
+                byte_format!(
+                    "Failed to commit, the transaction was rolled back after an earlier error: {reason}"
+                ),
+            ),
+            _ => code,
+        }
+    }
+}
+unsafe fn apply_autocommit(connection: &Arc<ConnectionState>, enabled: bool, error: *mut AdbcError) -> u8 {
     if enabled && !connection.auto_commit() {
-        unsafe { execute_connection(connection, b"COMMIT", error) }
+        unsafe { commit(connection, error) }
     } else if !enabled && connection.auto_commit() {
         unsafe { execute_connection(connection, b"START TRANSACTION", error) }
     } else {
@@ -430,6 +493,11 @@ unsafe extern "C" fn connection_init(
         let status = check(status, error, b"Failed to connect to Database");
         if status != OK {
             return status;
+        }
+        if let Some(connection) = crate::open::connection_ref(handle)
+            && let Err(failure) = connection.lock().track_query_progress()
+        {
+            return fail(error, INTERNAL, failure.to_bytes());
         }
         let enabled = lock(&state.options).get(AUTOCOMMIT).is_none_or(|v| v == "true");
         let result = apply_autocommit(state, enabled, error);
@@ -498,7 +566,7 @@ unsafe extern "C" fn connection_set_option(
                 state,
                 &byte_format!(
                     "{prefix}{}",
-                    roastedduck_ast::keyword::write_optionally_quoted_bytes(input)
+                    roastedduck_ast::keyword::sql_identifier_bytes(input)
                 ),
                 error,
             );
@@ -593,12 +661,19 @@ unsafe fn transaction(value: *mut AdbcConnection, commit: bool, error: *mut Adbc
                 },
             );
         }
-        let code = execute_connection(state, if commit { b"COMMIT" } else { b"ROLLBACK" }, error);
-        if code == OK {
-            execute_connection(state, b"START TRANSACTION", error)
+        let code = if commit {
+            self::commit(state, error)
         } else {
-            code
+            // Buffering the open streams would keep rows of a transaction that is rolled back.
+            state.close_streams(b"the stream was closed because its transaction was rolled back");
+            execute_connection(state, b"ROLLBACK", error)
+        };
+        if code != OK && !(commit && code == INVALID_STATE) {
+            return code;
         }
+        // The transaction ended either way, so manual commit mode starts the next one.
+        let restarted = execute_connection(state, b"START TRANSACTION", error);
+        if code == OK { restarted } else { code }
     }
 }
 unsafe extern "C" fn connection_commit(value: *mut AdbcConnection, error: *mut AdbcError) -> u8 {
@@ -615,11 +690,10 @@ unsafe extern "C" fn connection_cancel(value: *mut AdbcConnection, error: *mut A
         let Some(state) = connection(value) else {
             return fail(error, INVALID_ARGUMENT, b"Connection is invalid");
         };
-        let handle = state.handle();
-        if handle.is_null() {
+        if state.handle().is_null() {
             return fail(error, INVALID_STATE, b"Connection is not initialized");
         }
-        duckdb_interrupt(handle);
+        state.cancel();
         OK
     }
 }
@@ -644,6 +718,30 @@ mod tests;
 pub unsafe extern "C" fn roastedduck_adbc_test_connection(value: *mut AdbcConnection) -> DuckdbConnection {
     // SAFETY: test harness passes a live ADBC connection and uses the returned borrow before releasing it.
     unsafe { connection(value).map_or(std::ptr::null_mut(), |state| state.handle()) }
+}
+
+/// Mirror the upstream query helper which drains all outstanding streams
+/// before using the native connection directly.
+#[cfg(feature = "adbc-test-api")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roastedduck_adbc_test_materialize(value: *mut AdbcConnection) {
+    // SAFETY: the helper holds the live connection throughout the call.
+    if let Some(state) = unsafe { connection(value) } {
+        state.materialize();
+    }
+}
+
+/// Read the transaction itself, independently of the configured autocommit option.
+#[cfg(feature = "adbc-test-api")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roastedduck_adbc_test_has_transaction(value: *mut AdbcConnection) -> bool {
+    // SAFETY: only the test harness uses these borrowed handles while the
+    // connection is alive. No handle escapes the test helper.
+    unsafe {
+        connection(value)
+            .and_then(|state| crate::open::connection_ref(state.handle()))
+            .is_some_and(|conn| conn.lock().has_active_transaction())
+    }
 }
 
 /// Database handle for creating the independent Arrow-comparison connection in tests.

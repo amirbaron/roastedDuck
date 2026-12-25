@@ -1,0 +1,36 @@
+# name: conformance/regressions/top_n_nulls.test
+# description: Top-N over dictionary columns with NULLs, in every order
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS
+SELECT i, CASE WHEN i % 50 = 7 THEN NULL ELSE 'value ' || lpad((i * 7919 % 1000)::VARCHAR, 4, '0') END s,
+       CASE WHEN i % 40000 = 1 THEN NULL ELSE i * 7919 % 100003 END n
+FROM range(200000) r(i)
+
+foreach column s n
+
+foreach order ASC DESC
+
+foreach nulls FIRST LAST
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a.i IS DISTINCT FROM b.i)
+FROM (SELECT i, row_number() OVER () r FROM (SELECT i FROM t ORDER BY ${column} ${order} NULLS ${nulls}, i LIMIT 4500)) a
+JOIN (SELECT i, row_number() OVER (ORDER BY ${column} ${order} NULLS ${nulls}, i) r FROM t) b USING (r)
+----
+4500	0
+
+query I
+SELECT count(*) FROM (
+  (SELECT ${column} FROM t ORDER BY ${column} ${order} NULLS ${nulls} LIMIT 4500)
+  EXCEPT ALL
+  (SELECT ${column} FROM (SELECT ${column}, row_number() OVER (ORDER BY ${column} ${order} NULLS ${nulls}) r FROM t) WHERE r <= 4500))
+----
+0
+
+endloop
+
+endloop
+
+endloop

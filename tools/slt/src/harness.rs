@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::TESTING_DIRECTORY_NAME;
+use crate::config::{run_home, run_root};
 use crate::outcome::{Failure, FileResult, Status};
 
 /// Prefix of the line on which `slt exec` reports its verdict.
@@ -45,7 +45,8 @@ pub struct RunOptions {
 }
 
 /// Expands files and directories into test names relative to `root` (`test/...`), sorted.
-/// Directories contribute their `.test` and `.test_slow` files recursively.
+/// Directories contribute their `.test`, `.test_slow` and `.test_coverage` files recursively
+/// (`IsSQLLogicTestFile`).
 pub fn collect_test_files(root: &Path, inputs: &[PathBuf]) -> io::Result<Vec<String>> {
     let root = root.canonicalize()?;
     let mut files = Vec::new();
@@ -83,17 +84,17 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
         let path = entry?.path();
         if path.is_dir() {
             walk(&path, files)?;
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "test" || extension == "test_slow")
-        {
+        } else if path.extension().is_some_and(|extension| {
+            extension == "test" || extension == "test_slow" || extension == "test_coverage"
+        }) {
             files.push(path);
         }
     }
     Ok(())
 }
 
-/// Runs every file on `options.jobs` parallel workers. `on_result` sees results as they finish.
+/// Runs every file on `options.jobs` parallel workers, at most
+/// [`roastedduck_common::threads::max_threads`]. `on_result` sees results as they finish.
 pub fn run_files(
     options: &RunOptions,
     files: &[String],
@@ -103,7 +104,7 @@ pub fn run_files(
     let results = Mutex::new(Vec::with_capacity(files.len()));
     let scratch = std::env::temp_dir().join(format!("slt-{}", std::process::id()));
     thread::scope(|scope| {
-        for _ in 0..options.jobs.max(1) {
+        for _ in 0..options.jobs.clamp(1, roastedduck_common::threads::max_threads()) {
             scope.spawn(|| {
                 loop {
                     // Take the next file in its own statement so the queue lock is released
@@ -149,6 +150,7 @@ fn run_one(options: &RunOptions, scratch: &Path, file: &str) -> FileResult {
             reason: Some(format!("no verdict after {} s", options.timeout.as_secs())),
             failure: None,
             duration_ms: 0,
+            unset_options: Vec::new(),
         },
         (Ok(Some(status)), Ok(output)) => match &options.worker {
             Worker::Slt { .. } => parse_slt_output(file, status, &output),
@@ -168,6 +170,9 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
         fs::create_dir_all(parent)?;
     }
     let log = File::create(log_path)?;
+    // Each worker is one unittest invocation with its own RUN_ID, so the parent knows (and
+    // removes) its temporary directories even if it crashes.
+    let run_id = uuid::Uuid::new_v4().to_string();
     let mut command = match &options.worker {
         Worker::Slt { executable, args } => {
             let mut command = Command::new(executable);
@@ -176,6 +181,8 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
                 .args(args)
                 .arg("--root")
                 .arg(&options.root)
+                .arg("--run-id")
+                .arg(&run_id)
                 .arg(file);
             command
         }
@@ -193,10 +200,10 @@ fn spawn_and_wait(options: &RunOptions, file: &str, log_path: &Path) -> io::Resu
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
-    let pid = child.id();
     let status = wait_with_timeout(child, options.timeout);
-    // A worker that crashed or was killed cannot clean up its temporary directory.
-    let _ = fs::remove_dir_all(options.root.join(TESTING_DIRECTORY_NAME).join(pid.to_string()));
+    // A worker that crashed or was killed cannot clean up its temporary directories.
+    let _ = fs::remove_dir_all(options.root.join(run_root(&run_id)));
+    let _ = fs::remove_dir_all(options.root.join(run_home(&run_id)));
     status
 }
 
@@ -224,6 +231,7 @@ fn crash(file: &str, reason: String) -> FileResult {
         reason: Some(reason),
         failure: None,
         duration_ms: 0,
+        unset_options: Vec::new(),
     }
 }
 
@@ -289,6 +297,7 @@ fn parse_unittest_output(file: &str, status: ExitStatus, output: &str) -> FileRe
         reason,
         failure,
         duration_ms: 0,
+        unset_options: Vec::new(),
     };
     if output.contains("No test cases matched") {
         return result(
@@ -300,12 +309,24 @@ fn parse_unittest_output(file: &str, status: ExitStatus, output: &str) -> FileRe
     if status.code() != Some(0) {
         return result(Status::Fail, None, Some(unittest_failure(file, output)));
     }
-    let skip_reason = output
+    // DuckDB 2.0 also lists the reasons of `mode skip <reason>` blocks, which skip records but
+    // not the test: only "All tests were skipped" is a skipped file, and its reason is the first
+    // listed reason that is not a `mode skip` one.
+    let reasons: Vec<String> = output
         .lines()
         .skip_while(|line| !line.contains("Skipped tests for the following reasons:"))
-        .nth(1)
-        .and_then(|line| line.rsplit_once(": "))
-        .map(|(reason, _count)| strip_ansi(reason));
+        .skip(1)
+        .filter_map(|line| line.rsplit_once(": "))
+        .map(|(reason, _count)| strip_ansi(reason))
+        .collect();
+    let skip_reason = output.contains("All tests were skipped").then(|| {
+        reasons
+            .iter()
+            .find(|reason| !reason.starts_with("mode skip"))
+            .or_else(|| reasons.first())
+            .cloned()
+            .unwrap_or_default()
+    });
     match skip_reason {
         Some(reason) => result(Status::Skip, Some(reason), None),
         None => result(Status::Pass, None, None),
@@ -391,6 +412,22 @@ mod tests {
             "===\nAll tests passed (6 assertions in 1 test case)\n",
         );
         assert_eq!(pass.status, Status::Pass);
+        // a `mode skip <reason>` block is listed but does not skip the file
+        let partial = parse_unittest_output(
+            "t.test",
+            exit(0),
+            "All tests passed (5 assertions in 1 test case)\n\n\nSkipped tests for the following reasons:\nmode skip flaky: 1\n",
+        );
+        assert_eq!(partial.status, Status::Pass);
+        let skipped = parse_unittest_output(
+            "t.test",
+            exit(0),
+            "All tests were skipped (total skipped 1)\n\nSkipped tests for the following reasons:\nmode skip x: 1\nrequire httpfs: 1\n",
+        );
+        assert_eq!(
+            (skipped.status, skipped.reason.as_deref()),
+            (Status::Skip, Some("require httpfs"))
+        );
         let skip = parse_unittest_output(
             "t.test",
             exit(0),

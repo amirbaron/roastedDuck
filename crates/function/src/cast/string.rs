@@ -10,10 +10,14 @@ use super::{BoundCastInfo, CastFunctionSet};
 
 /// `Could not convert string 'abc' to INT32` (DuckDB's `CastExceptionText` for strings).
 pub(super) fn could_not_convert(text: &[u8], physical: PhysicalType) -> RowError {
+    could_not_convert_to(text, physical.name().as_bytes())
+}
+
+pub(super) fn could_not_convert_to(text: &[u8], name: &[u8]) -> RowError {
     let mut message = b"Could not convert string '".to_vec();
     message.extend_from_slice(text);
     message.extend_from_slice(b"' to ");
-    message.extend_from_slice(physical.name().as_bytes());
+    message.extend_from_slice(name);
     RowError::InvalidBytes(message)
 }
 
@@ -66,7 +70,12 @@ pub(super) fn cast_switch(
         L::Float => float_kernel::<f32>(),
         L::Double => float_kernel::<f64>(),
         L::Decimal => return Ok(string_to_decimal_kernel(target)),
-        L::Uuid => parse_kernel::<Uuid>(Uuid::parse),
+        L::Uuid => BoundCastInfo::new(|source, result, count, params| {
+            let strict = params.strict;
+            try_map_strings::<Uuid>(source, result, count, params, |text| {
+                Uuid::parse(text, strict).ok_or_else(|| could_not_convert_to(text, b"UUID"))
+            })
+        }),
         L::Blob => string_kernel(blob::parse_text),
         L::Bit => BoundCastInfo::new(|source, result, count, params| {
             // Bit::TryGetBitStringSize receives only error_message, without the
@@ -84,11 +93,14 @@ pub(super) fn cast_switch(
         | L::TimeTz
         | L::Timestamp
         | L::TimestampTz
+        | L::TimestampTzNs
         | L::TimestampNs
         | L::TimestampMs
         | L::TimestampSec
         | L::Interval => return Ok(super::temporal::from_string(target)),
-        L::List | L::Array | L::Struct | L::Map => return super::string_nested::cast_switch(set, target),
+        L::List | L::Array | L::Struct | L::Tuple | L::Map => {
+            return super::string_nested::cast_switch(set, target);
+        }
         _ => return Ok(None),
     }))
 }

@@ -2,10 +2,12 @@
 
 mod alter;
 mod batch_insert;
-mod batch_memory_manager;
+pub mod batch_memory_manager;
 pub mod buffered_data;
 mod buffered_modify;
 mod column_data_scan;
+mod copy_batch;
+mod copy_partitioned;
 mod copy_to_file;
 mod create_table;
 mod create_type;
@@ -23,6 +25,7 @@ mod filter;
 mod hash_aggregate;
 mod insert;
 pub mod join;
+mod kept_rows;
 mod limit;
 mod merge_into;
 mod modify;
@@ -31,9 +34,13 @@ mod partitioned_aggregate;
 mod perfect_hash_aggregate;
 mod pivot;
 mod projection;
+mod secure_view;
 mod radix_sink;
+mod remote_insert;
 mod remote_modify;
 mod result_collector;
+mod scan_batches;
+pub mod result_unit;
 mod sample;
 mod seq_scan;
 mod streaming_window;
@@ -45,27 +52,34 @@ mod union;
 mod unnest;
 mod update;
 mod vacuum;
+mod verify_vector;
 mod window;
 
 pub use alter::AlterEntryAction;
 pub use batch_insert::{BatchInsertGlobal, PhysicalBatchInsert};
 pub use buffered_modify::PhysicalBufferedModify;
 pub use column_data_scan::PhysicalColumnDataScan;
-pub use copy_to_file::{CopyGlobal, CopyToFileOptions, PhysicalCopyToFile};
+pub use copy_to_file::{CopyGlobal, CopyOrderColumn, CopyToFileOptions, PhysicalCopyToFile};
 pub use create_table::PhysicalCreateTable;
 pub use create_type::{CreateTypeGlobal, PhysicalCreateType};
 pub use cross_product::{CrossProductExecutor, CrossProductGlobal, PhysicalCrossProduct};
+pub(crate) use kept_rows::KeptRows;
+pub(crate) use cte::{Preaggregation, ProbeMetrics, RecursiveKeys, try_key_join};
 pub use cte::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte, RecursiveCteState};
+pub(crate) use ddl::build_options;
 pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,
+    CreateTriggerAction,
     CreateIndexAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction, DdlAction, DropAction,
-    IndexBindIntent, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
+    IndexBindIntent, NoAction, PhysicalDdl, bind_table_indexes, bind_table_indexes_with_intent,
+    dropped_table_references, replaced_table_references,
 };
 pub use delete::PhysicalDelete;
 pub use delim::{DelimData, DelimGlobal, DelimShared, PhysicalDelimJoin, PhysicalDelimScan};
 pub use dummy_scan::PhysicalDummyScan;
 pub use explain_analyze::PhysicalExplainAnalyze;
 pub use export::PhysicalExport;
+pub(crate) use expression_filter::{add_row_group_filters, bind_scan_filters};
 pub use expression_filter::{ExecutableExpressionFilter, bind_expression_filters};
 pub use expression_scan::{ExpressionScanState, PhysicalExpressionScan};
 pub use filter::{FilterState, PhysicalFilter};
@@ -77,9 +91,10 @@ pub use join::{
 };
 pub use limit::{
     BATCH_LIMIT_THRESHOLD, BufferedChunks, LimitBounds, LimitGlobal, LimitLocal, LimitPercentGlobal,
+    LimitPercentRows,
     PhysicalLimit, PhysicalLimitPercent, PhysicalStreamingLimit,
 };
-pub use merge_into::{MergeGlobal, MergeIntoOperator, PhysicalMergeInto};
+pub use merge_into::{MergeGlobal, MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto};
 pub use modify::{ModifyResult, SharedAppend};
 pub use order::{OrderGlobalState, OrderLocalState, OrderSourceState, PhysicalOrder};
 pub use partitioned_aggregate::{
@@ -90,8 +105,11 @@ pub use perfect_hash_aggregate::{
 };
 pub use pivot::PhysicalPivot;
 pub use projection::PhysicalProjection;
+pub use secure_view::PhysicalSecureView;
+pub use remote_insert::{RemoteInsertInput, RemoteInsertPlan};
 pub use remote_modify::{PhysicalRemoteModify, RemoteModifyTarget};
 pub use result_collector::{
+    SinkOrder,
     CollectedResult, CollectedRows, CollectorKind, PhysicalResultCollector, QueryResultMemoryType,
 };
 pub use sample::{BlockingSample, PhysicalReservoirSample, PhysicalStreamingSample};
@@ -108,6 +126,7 @@ pub use union::PhysicalUnion;
 pub use unnest::{PhysicalUnnest, UnnestState};
 pub use update::{PhysicalUpdate, UpdateGlobal};
 pub use vacuum::{PhysicalVacuum, VacuumStatistics};
+pub use verify_vector::{DebugVectorVerification, PhysicalVerifyVector, VerifyVectorState};
 pub use window::{
     PhysicalWindow, WindowGlobalSinkState, WindowGlobalSourceState, WindowLocalSinkState,
     WindowLocalSourceState,

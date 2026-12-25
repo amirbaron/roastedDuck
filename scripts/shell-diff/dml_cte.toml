@@ -1,0 +1,56 @@
+# Data-modifying CTEs whose result the shell does not read to its end (M3 part 1 review, B1). The
+# shell streams only a query that writes nothing (StreamsByDefault with reads_to_the_end = false);
+# any other statement runs to its end. A statement that returns changed rows (a body without
+# RETURNING) prints nothing. Each case runs the statement, then counts the table, in every mode.
+
+[[case]]
+name = "dml-cte{mode}-c"
+vary = { mode = ["-csv", "-json", "-line", "-list", "-box", "-markdown", "-table", "-noheader"] }
+args = [
+  "{mode}",
+  "-c", "CREATE TABLE u(i INTEGER); INSERT INTO u VALUES (1), (2), (3)",
+  "-c", "WITH d AS (DELETE FROM u WHERE i = 1) SELECT 'done'",
+  "-c", "SELECT count(*) AS after_delete FROM u",
+  "-c", "WITH x AS (INSERT INTO u VALUES (10) RETURNING *) SELECT 42",
+  "-c", "SELECT count(*) AS after_returning FROM u",
+  "-c", "WITH x AS (UPDATE u SET i = -i WHERE i = 2) SELECT * FROM range(3000)",
+  "-c", "SELECT sum(i) AS after_update FROM u",
+]
+
+[[case]]
+name = "dml-cte-duckbox-c"
+args = [
+  "-c", "CREATE TABLE u(i INTEGER); INSERT INTO u VALUES (1), (2), (3)",
+  "-c", "WITH d AS (DELETE FROM u WHERE i = 1) SELECT 'done'",
+  "-c", "SELECT count(*) AS after_delete FROM u",
+  "-c", "WITH x AS (INSERT INTO u VALUES (10) RETURNING *) SELECT 42",
+  "-c", "SELECT count(*) AS after_returning FROM u",
+  "-c", "WITH x AS (UPDATE u SET i = -i WHERE i = 2) SELECT * FROM range(3000)",
+  "-c", "SELECT sum(i) AS after_update FROM u",
+]
+
+[[case]]
+name = "dml-cte-{mode}-stdin"
+vary = { mode = ["csv", "json", "line", "list", "duckbox"] }
+stdin = '''
+.mode {mode}
+CREATE TABLE u(i INTEGER);
+INSERT INTO u VALUES (1), (2), (3);
+WITH d AS (DELETE FROM u WHERE i = 1) SELECT 'done';
+SELECT count(*) AS after_delete FROM u;
+WITH a AS (INSERT INTO u VALUES (10) RETURNING *), b AS (DELETE FROM u WHERE i = 2) SELECT * FROM a;
+SELECT count(*) AS after_two_bodies, sum(i) AS s FROM u;
+.changes on
+WITH x AS (INSERT INTO u VALUES (20)) SELECT 7;
+.changes off
+BEGIN;
+WITH x AS (INSERT INTO u VALUES (30) RETURNING *) SELECT * FROM range(5000);
+COMMIT;
+SELECT count(*) AS after_transaction, sum(i) AS s FROM u;
+CREATE TABLE lg(w VARCHAR);
+CREATE TABLE tt(i INTEGER);
+CREATE TRIGGER a_ins AFTER INSERT ON tt INSERT INTO lg VALUES ('ai');
+WITH x AS (INSERT INTO tt VALUES (5)) SELECT 1;
+INSERT INTO tt VALUES (6) RETURNING *;
+SELECT count(*) AS fired FROM lg;
+'''

@@ -109,8 +109,62 @@ impl LineError {
     }
 }
 
+/// The position of each row of the chunk in the file (`line_positions_per_row`, an
+/// `unordered_map<idx_t, FullLinePosition>` whose integer hash is the identity). Set for every
+/// row; the rows of a chunk are dense from 0, so they are kept by index, and a row number
+/// outside that range in a map.
+#[derive(Debug, Default)]
+pub struct RowLinePositions {
+    rows: Vec<Option<FullLinePosition>>,
+    other: HashMap<u64, FullLinePosition>,
+}
+
+impl RowLinePositions {
+    /// The rows kept by index (a chunk has at most `STANDARD_VECTOR_SIZE`).
+    const DENSE_ROWS: u64 = 1 << 16;
+
+    #[inline]
+    pub fn insert(&mut self, row: u64, position: FullLinePosition) {
+        if row < Self::DENSE_ROWS {
+            let index = row as usize;
+            if index >= self.rows.len() {
+                self.rows.resize(index + 1, None);
+            }
+            self.rows[index] = Some(position);
+        } else {
+            self.other.insert(row, position);
+        }
+    }
+
+    pub fn get(&self, row: u64) -> Option<FullLinePosition> {
+        if row < Self::DENSE_ROWS {
+            self.rows.get(row as usize).copied().flatten()
+        } else {
+            self.other.get(&row).copied()
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.rows.clear();
+        self.other.clear();
+    }
+}
+
+/// Where the values of a parse vector are (an entry of DuckDB's `vector_ptr`).
+#[derive(Clone, Copy, Debug)]
+struct ValueSlot {
+    data: std::ptr::NonNull<u8>,
+    bytes: usize,
+}
+
+// SAFETY: a slot points into the values of a vector owned by the same `StringValueResult`,
+// which moves between threads with it; it is only written through `&mut StringValueResult`.
+unsafe impl Send for ValueSlot {}
+// SAFETY: as above; a shared `StringValueResult` gives no access to the slots.
+unsafe impl Sync for ValueSlot {}
+
 /// How a column is parsed (DuckDB's `ParseTypeInfo`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ParseTypeInfo {
     validate_utf8: bool,
     type_id: LogicalTypeId,
@@ -131,7 +185,8 @@ impl ParseTypeInfo {
             validate_utf8,
             type_id: ty.id(),
             physical: ty.physical_type(),
-            numeric: ty.is_numeric(),
+            // BIGNUM is logically numeric, though stored as a string.
+            numeric: ty.is_numeric() || ty.id() == LogicalTypeId::Bignum,
             scale,
             width,
         }
@@ -150,6 +205,9 @@ pub struct StringValueResult {
     extra_delimiter_bytes: u64,
     null_str: Vec<Vec<u8>>,
     pub parse_chunk: Vec<Vector>,
+    /// Where the values of each `parse_chunk` vector are (DuckDB's `vector_ptr`), so a value
+    /// is stored without `Vector::values_mut`'s per-call checks (an `Arc::make_mut`).
+    value_slots: Vec<ValueSlot>,
     /// Input buffers already retained by each string vector in the current chunk.
     string_buffer_references: HashSet<(usize, u64)>,
     parse_types_logical: Vec<LogicalType>,
@@ -157,7 +215,7 @@ pub struct StringValueResult {
     pub cur_col_id: u64,
     pub figure_out_new_line: bool,
     pub current_line_position: FullLinePosition,
-    pub line_positions_per_row: HashMap<u64, FullLinePosition>,
+    pub line_positions_per_row: RowLinePositions,
     store_line_size: bool,
     pub added_last_line: bool,
     pub quoted_new_line: bool,
@@ -213,6 +271,43 @@ impl StringValueResult {
             .iter()
             .map(|ty| Vector::flat(ty.clone(), capacity))
             .collect();
+        self.take_value_slots();
+    }
+
+    /// Records where the values of the parse vectors are, making each vector's values its
+    /// own first (a copy if the previous chunk's output still shares them). Runs whenever
+    /// `parse_chunk` is created and at the start of every chunk, so the slots always belong
+    /// to the current vectors, which are cloned only once the chunk is parsed.
+    fn take_value_slots(&mut self) {
+        self.value_slots.clear();
+        for vector in &mut self.parse_chunk {
+            let bytes = vector.values_bytes_mut();
+            self.value_slots.push(ValueSlot {
+                data: std::ptr::NonNull::from(&mut *bytes).cast::<u8>(),
+                bytes: bytes.len(),
+            });
+        }
+    }
+
+    /// Stores `value` in row `row` of parse vector `column` (`static_cast<T *>(vector_ptr[
+    /// chunk_col_id])[number_of_rows] = value`).
+    #[inline]
+    fn set_value<T: roastedduck_types::NativeType>(&mut self, column: usize, row: usize, value: T) {
+        let slot = self.value_slots[column];
+        debug_assert_eq!(
+            T::PHYSICAL,
+            self.parse_chunk[column].logical_type().physical_type(),
+            "CSV value of the wrong native type"
+        );
+        assert!(
+            (row + 1) * size_of::<T>() <= slot.bytes,
+            "CSV row {row} outside of its parse vector"
+        );
+        // SAFETY: the slot was taken from `parse_chunk[column]` after making its values unique,
+        // and the vector has not been replaced, resized or shared since (`take_value_slots`);
+        // the row is inside the values (checked above), the buffer is 16-byte aligned, and
+        // `T` is the vector's native type, a plain value.
+        unsafe { slot.data.cast::<T>().as_ptr().add(row).write(value) }
     }
 }
 
@@ -257,10 +352,13 @@ pub fn can_directly_cast(ty: &LogicalType, icu_loaded: bool) -> bool {
         | LogicalTypeId::SmallInt
         | LogicalTypeId::Integer
         | LogicalTypeId::BigInt
+        | LogicalTypeId::HugeInt
         | LogicalTypeId::UTinyInt
         | LogicalTypeId::USmallInt
         | LogicalTypeId::UInteger
         | LogicalTypeId::UBigInt
+        | LogicalTypeId::UHugeInt
+        | LogicalTypeId::Bignum
         | LogicalTypeId::Double
         | LogicalTypeId::Float
         | LogicalTypeId::Date
@@ -343,12 +441,13 @@ impl StringValueScanner {
                 .map(|s| s.as_bytes().to_vec())
                 .collect(),
             parse_chunk: Vec::new(),
+            value_slots: Vec::new(),
             parse_types_logical: Vec::new(),
             number_of_rows: 0,
             cur_col_id: 0,
             figure_out_new_line: false,
             current_line_position: FullLinePosition::default(),
-            line_positions_per_row: HashMap::new(),
+            line_positions_per_row: RowLinePositions::default(),
             store_line_size: false,
             added_last_line: false,
             quoted_new_line: false,
@@ -549,8 +648,18 @@ impl StringValueScanner {
         self.base.state_machine.state_machine_options.strict_mode.value()
     }
 
-    /// `HandleTooManyColumnsError`.
+    /// `HandleTooManyColumnsError`, checked for every value: the common case inline.
+    #[inline]
     fn handle_too_many_columns_error(&mut self, value: &[u8]) -> bool {
+        if self.result.cur_col_id < u64::from(self.result.number_of_columns) {
+            return false;
+        }
+        self.handle_extra_column(value)
+    }
+
+    /// `HandleTooManyColumnsError` for a value past the last column.
+    #[cold]
+    fn handle_extra_column(&mut self, value: &[u8]) -> bool {
         let r = &mut self.result;
         if r.cur_col_id >= u64::from(r.number_of_columns) {
             if self.base.state_machine.state_machine_options.strict_mode.value() {
@@ -586,9 +695,36 @@ impl StringValueScanner {
         sanitize_error(&message)
     }
 
-    /// `AddValueToVector`.
-    #[allow(clippy::too_many_lines)]
+    /// `AddValueToVector` of bytes that are not a slice of the current buffer.
     fn add_value_to_vector(&mut self, value: &[u8], allocate: bool) -> Result<()> {
+        let buffer = self.result.buffer.take();
+        let result = self.add_value_with_buffer(value, allocate, buffer.as_ref());
+        self.result.buffer = buffer;
+        result
+    }
+
+    /// `AddValueToVector` of the bytes `start..end` of the current buffer. The buffer handle
+    /// is moved out of the result for the call instead of cloned: every thread scanning a
+    /// boundary of the same buffer shares its reference count, so an `Arc` clone per value
+    /// made the threads contend on one cache line.
+    #[inline]
+    fn add_buffer_value_to_vector(&mut self, start: usize, end: usize) -> Result<()> {
+        let buffer = self.result.buffer.take();
+        let data = buffer.as_ref().map_or(&[][..], |buffer| buffer.data());
+        let result = self.add_value_with_buffer(&data[start..end], false, buffer.as_ref());
+        self.result.buffer = buffer;
+        result
+    }
+
+    /// `AddValueToVector`; `buffer` is the current buffer (`StringValueResult::buffer`),
+    /// which unescaped values may reference instead of being copied.
+    #[allow(clippy::too_many_lines)]
+    fn add_value_with_buffer(
+        &mut self,
+        value: &[u8],
+        allocate: bool,
+        current_buffer: Option<&CsvBufferHandle>,
+    ) -> Result<()> {
         if self.handle_too_many_columns_error(value) {
             return Ok(());
         }
@@ -640,8 +776,7 @@ impl StringValueScanner {
                     let empty = options.force_not_null.get(chunk_col).copied().unwrap_or(false);
                     if empty {
                         if self.result.parse_types[chunk_col].type_id == LogicalTypeId::Varchar {
-                            self.result.parse_chunk[chunk_col].values_mut::<StringT>()[row] =
-                                StringT::inline(b"");
+                            self.result.set_value(chunk_col, row, StringT::inline(b""));
                         } else {
                             let r = &mut self.result;
                             r.current_errors.insert(
@@ -663,7 +798,7 @@ impl StringValueScanner {
                 }
             }
         }
-        let parse_type = self.result.parse_types[chunk_col].clone();
+        let parse_type = self.result.parse_types[chunk_col];
         let stripped;
         let value = if parse_type.numeric && options.thousands_separator != 0 {
             stripped = BaseScanner::remove_separator(value, options.thousands_separator);
@@ -677,12 +812,11 @@ impl StringValueScanner {
             .first()
             .copied()
             .unwrap_or(b'.');
-        let vector = &mut self.result.parse_chunk[chunk_col];
         macro_rules! store {
             ($ty:ty, $parsed:expr) => {{
                 match $parsed {
                     Some(parsed) => {
-                        vector.values_mut::<$ty>()[row] = parsed;
+                        self.result.set_value::<$ty>(chunk_col, row, parsed);
                         true
                     }
                     None => false,
@@ -695,10 +829,23 @@ impl StringValueScanner {
             LogicalTypeId::SmallInt => store!(i16, i16::parse_integer(value)),
             LogicalTypeId::Integer => store!(i32, i32::parse_integer(value)),
             LogicalTypeId::BigInt => store!(i64, i64::parse_integer(value)),
+            LogicalTypeId::HugeInt => store!(i128, i128::parse_integer(value)),
             LogicalTypeId::UTinyInt => store!(u8, u8::parse_integer(value)),
             LogicalTypeId::USmallInt => store!(u16, u16::parse_integer(value)),
             LogicalTypeId::UInteger => store!(u32, u32::parse_integer(value)),
             LogicalTypeId::UBigInt => store!(u64, u64::parse_integer(value)),
+            LogicalTypeId::UHugeInt => store!(u128, u128::parse_integer(value)),
+            LogicalTypeId::Bignum => {
+                let trimmed = value.trim_ascii();
+                match roastedduck_types::bignum::from_text(trimmed) {
+                    Some(bignum) => {
+                        let stored = self.result.parse_chunk[chunk_col].add_string(&bignum);
+                        self.result.set_value(chunk_col, row, stored);
+                        true
+                    }
+                    None => false,
+                }
+            }
             LogicalTypeId::Double => store!(f64, f64::parse_float(value, decimal_separator)),
             LogicalTypeId::Float => store!(f32, f32::parse_float(value, decimal_separator)),
             LogicalTypeId::Date => {
@@ -750,8 +897,7 @@ impl StringValueScanner {
                         r.chunk_col_id,
                         r.last_position,
                     );
-                    let vector = &mut self.result.parse_chunk[chunk_col];
-                    vector.values_mut::<StringT>()[row] = StringT::inline(b"");
+                    self.result.set_value(chunk_col, row, StringT::inline(b""));
                     self.result.cur_col_id += 1;
                     self.result.chunk_col_id += 1;
                     return Ok(());
@@ -760,7 +906,7 @@ impl StringValueScanner {
                 // reference that buffer, as in DuckDB's StringValueResult. Some
                 // callers pass temporary decoded bytes even with `allocate=false`,
                 // so verify containment rather than trusting that flag alone.
-                let buffer = self.result.buffer.as_ref().filter(|buffer| {
+                let buffer = current_buffer.filter(|buffer| {
                     !allocate
                         && value.len() > StringT::INLINE_LENGTH
                         && (value.as_ptr() as usize)
@@ -769,6 +915,7 @@ impl StringValueScanner {
                                 offset <= buffer.data().len() && value.len() <= buffer.data().len() - offset
                             })
                 });
+                let vector = &mut self.result.parse_chunk[chunk_col];
                 let string = if let Some(buffer) = buffer {
                     if self
                         .result
@@ -784,7 +931,7 @@ impl StringValueScanner {
                 } else {
                     vector.add_string(value)
                 };
-                vector.values_mut::<StringT>()[row] = string;
+                self.result.set_value(chunk_col, row, string);
                 true
             }
         };
@@ -828,6 +975,7 @@ impl StringValueScanner {
     fn add_possibly_escaped_value(&mut self, value: &[u8], empty: bool) -> Result<()> {
         if self.result.escaped {
             if self.result.projecting_columns
+                && self.result.cur_col_id < u64::from(self.result.number_of_columns)
                 && !self.result.projected_columns[self.result.cur_col_id as usize]
             {
                 self.result.cur_col_id += 1;
@@ -871,8 +1019,6 @@ impl StringValueScanner {
                 r.last_position,
             );
         }
-        let buffer = self.result.buffer.clone();
-        let data = buffer.as_ref().map_or(&[][..], |buffer| buffer.data());
         let start = (self.result.quoted_position + 1) as usize;
         if buffer_pos <= self.result.quoted_position + 1 {
             let empty = buffer_pos < self.result.last_position.buffer_pos + 2;
@@ -881,6 +1027,7 @@ impl StringValueScanner {
             return Ok(());
         }
         let mut length = buffer_pos - self.result.quoted_position - 1;
+        let data = self.result.buffer_bytes();
         while length > 0 && self.result.ignore_empty_values && data[start + length as usize - 1] == b' ' {
             length -= 1;
         }
@@ -920,15 +1067,14 @@ impl StringValueScanner {
         if self.result.quoted {
             self.add_quoted_value(buffer_pos - self.result.extra_delimiter_bytes)?;
         } else if self.result.escaped {
+            let size = self.handle_multi_delimiter(buffer_pos)?;
             let start = self.result.last_position.buffer_pos as usize;
-            let value = self.result.buffer_bytes()[start..buffer_pos as usize].to_vec();
+            let value = self.result.buffer_bytes()[start..start + size as usize].to_vec();
             self.add_possibly_escaped_value(&value, false)?;
         } else {
             let size = self.handle_multi_delimiter(buffer_pos)?;
             let start = self.result.last_position.buffer_pos as usize;
-            let buffer = self.result.buffer.clone();
-            let data = buffer.as_ref().map_or(&[][..], |buffer| buffer.data());
-            self.add_value_to_vector(&data[start..start + size as usize], false)?;
+            self.add_buffer_value_to_vector(start, start + size as usize)?;
         }
         self.result.last_position.buffer_pos = buffer_pos + 1;
         Ok(())
@@ -1028,11 +1174,12 @@ impl StringValueScanner {
                         Some(byte_position),
                         path,
                     );
-                    if let Some(file_scan) = &self.csv_file_scan
-                        && let Some(ty) = file_scan.file_types.get(col_idx as usize)
-                        && !can_directly_cast(ty, self.result.icu_loaded)
-                    {
-                        self.result.number_of_rows -= 1;
+                    // The value is invalid: make it NULL so that casting the column does not
+                    // report a second error for it.
+                    let chunk_idx = cur_error.chunk_idx as usize;
+                    if chunk_idx < self.result.parse_chunk.len() {
+                        let row = self.result.number_of_rows as usize;
+                        self.result.validity_set_invalid(chunk_idx, row);
                     }
                     error
                 }
@@ -1125,6 +1272,18 @@ impl StringValueScanner {
 
     /// `AddRowInternal`.
     #[allow(clippy::too_many_lines)]
+    /// `InvalidateUnwrittenColumns`: a borked row is sliced out of the chunk later on, but
+    /// the slice still spans it, so the columns never written must not be left valid.
+    fn invalidate_unwritten_columns(&mut self, first_unwritten_col: u64) {
+        let row = self.result.number_of_rows as u64;
+        if !self.result.borked_rows.contains(&row) {
+            return;
+        }
+        for column in first_unwritten_col as usize..self.result.parse_chunk.len() {
+            self.result.validity_set_invalid(column, row as usize);
+        }
+    }
+
     fn add_row_internal(&mut self) -> Result<bool> {
         let current_line_start = LinePosition::new(
             self.base.iterator.pos.buffer_idx,
@@ -1156,11 +1315,7 @@ impl StringValueScanner {
         let chunk_col_id_before = self.result.chunk_col_id;
         if self.handle_errors()? {
             let row = self.result.number_of_rows as u64;
-            if self.result.borked_rows.contains(&row) {
-                for column in chunk_col_id_before as usize..self.result.parse_chunk.len() {
-                    self.result.validity_set_invalid(column, row as usize);
-                }
-            }
+            self.invalidate_unwritten_columns(chunk_col_id_before);
             let position = self.result.current_line_position;
             self.result.line_positions_per_row.insert(row, position);
             self.result.number_of_rows += 1;
@@ -1188,8 +1343,7 @@ impl StringValueScanner {
                     let row = self.result.number_of_rows as usize;
                     let chunk_col = self.result.chunk_col_id as usize;
                     if empty {
-                        self.result.parse_chunk[chunk_col].values_mut::<StringT>()[row] =
-                            StringT::inline(b"");
+                        self.result.set_value(chunk_col, row, StringT::inline(b""));
                     } else {
                         self.result.validity_set_invalid(chunk_col, row);
                     }
@@ -1260,14 +1414,11 @@ impl StringValueScanner {
                 self.add_quoted_value(buffer_pos)?;
             } else {
                 let start = self.result.last_position.buffer_pos as usize;
-                let buffer = self.result.buffer.clone();
-                let data = buffer.as_ref().map_or(&[][..], |buffer| buffer.data());
-                let value = &data[start..buffer_pos as usize];
                 if self.result.escaped {
-                    let value = value.to_vec();
+                    let value = self.result.buffer_bytes()[start..buffer_pos as usize].to_vec();
                     self.add_possibly_escaped_value(&value, value.is_empty())?;
                 } else {
-                    self.add_value_to_vector(value, false)?;
+                    self.add_buffer_value_to_vector(start, buffer_pos as usize)?;
                 }
             }
             if self.base.new_line() == NewLineIdentifier::CarryOn {
@@ -1330,8 +1481,9 @@ impl StringValueScanner {
             self.result.last_position.buffer_pos += 1;
         }
         if self.result.number_of_columns == 1 {
-            let null_count = self.result.null_str.iter().filter(|null| null.is_empty()).count();
-            for _ in 0..null_count {
+            // One line can contribute at most one row, regardless of how
+            // many configured null markers match the empty field.
+            if self.result.null_str.iter().any(Vec::is_empty) {
                 let empty = self
                     .base
                     .state_machine
@@ -1342,7 +1494,7 @@ impl StringValueScanner {
                     .unwrap_or(false);
                 let row = self.result.number_of_rows as usize;
                 if empty {
-                    self.result.parse_chunk[0].values_mut::<StringT>()[row] = StringT::inline(b"");
+                    self.result.set_value(0, row, StringT::inline(b""));
                 } else {
                     self.result.validity_set_invalid(0, row);
                 }
@@ -1429,6 +1581,8 @@ impl StringValueScanner {
     /// `ParseChunk`: parses up to a chunk of rows.
     pub fn parse_chunk(&mut self) -> Result<()> {
         self.reset_result();
+        // The vectors of a chunk without rows are kept, and may be shared with its output.
+        self.result.take_value_slots();
         if self.base.iterator.done {
             return Ok(());
         }
@@ -1576,6 +1730,7 @@ impl StringValueScanner {
             .state_machine_options
             .quote
             .value();
+        let start_pos = iterator.pos.buffer_pos;
         while iterator.pos.buffer_pos < to_pos {
             let byte = buffer[iterator.pos.buffer_pos as usize];
             iterator.pos.buffer_pos += 1;
@@ -1584,7 +1739,13 @@ impl StringValueScanner {
                 || current_state.is_state(CsvState::CarriageReturn)
                 || current_state.is_state(CsvState::RecordSeparator)
             {
-                return iterator.pos.buffer_pos >= 2 && buffer[iterator.pos.buffer_pos as usize - 2] == quote;
+                // A value that also starts with a quote is a regular quoted value.
+                let Some(value_end) = iterator.pos.buffer_pos.checked_sub(2) else {
+                    return false;
+                };
+                return value_end > start_pos
+                    && buffer[value_end as usize] == quote
+                    && buffer[start_pos as usize] != quote;
             }
         }
         false
@@ -1916,6 +2077,7 @@ impl StringValueScanner {
             && sm.dialect_options.state_machine_options.new_line.value() == NewLineIdentifier::CarryOn
         {
             if self.base.iterator.is_boundary_set() {
+                let pre_carry_pos = self.base.iterator.pos.buffer_pos;
                 while self.base.iterator.pos.buffer_pos < current.actual_size()
                     && matches!(
                         current_data[self.base.iterator.pos.buffer_pos as usize],
@@ -1951,6 +2113,15 @@ impl StringValueScanner {
                     let byte = current_data[self.base.iterator.pos.buffer_pos as usize];
                     sm.transition(&mut self.base.states, byte);
                     self.base.iterator.pos.buffer_pos += 1;
+                }
+                // Avoid double-counting when \r\r\n line endings split across the buffer
+                // boundary: the first \r added the row in the previous buffer, the rest is
+                // here. The first consumed character must be \r (not \n).
+                if self.base.iterator.pos.buffer_pos > pre_carry_pos
+                    && self.result.last_position.buffer_pos > previous.actual_size()
+                    && current_data[pre_carry_pos as usize] == b'\r'
+                {
+                    return Ok(());
                 }
             } else if current_data.get(self.base.iterator.pos.buffer_pos as usize) == Some(&b'\n') {
                 self.base.iterator.pos.buffer_pos += 1;
@@ -1988,11 +2159,25 @@ impl StringValueScanner {
             j += 1;
             self.base.iterator.pos.buffer_pos += 1;
         }
+        if current.is_last_buffer
+            && self.base.iterator.pos.buffer_pos >= current.actual_size()
+            && self.base.states.is_quoted_current()
+            && sm.dialect_options.state_machine_options.strict_mode.value()
+        {
+            // The file ended inside a quoted value: record that before the value itself is
+            // added.
+            let r = &mut self.result;
+            r.current_errors.insert(
+                CsvErrorType::UnterminatedQuotes,
+                r.cur_col_id,
+                r.chunk_col_id,
+                r.last_position,
+            );
+        }
         let mut skip_value = false;
         if self.result.projecting_columns
-            && (self.result.cur_col_id as usize) < self.result.projected_columns.len()
+            && self.result.cur_col_id < u64::from(self.result.number_of_columns)
             && !self.result.projected_columns[self.result.cur_col_id as usize]
-            && self.result.cur_col_id != u64::from(self.result.number_of_columns)
         {
             self.result.cur_col_id += 1;
             skip_value = true;
@@ -2006,6 +2191,13 @@ impl StringValueScanner {
             let strict = sm.dialect_options.state_machine_options.strict_mode.value();
             let escape = sm.dialect_options.state_machine_options.escape.value();
             let quote = sm.dialect_options.state_machine_options.quote.value();
+            let delimiter = sm.dialect_options.state_machine_options.delimiter.get();
+            let extra_delimiter_bytes = if states.is_delimiter() && !delimiter.is_empty() {
+                delimiter.len() - 1
+            } else {
+                0
+            };
+            let mut removed_extra_delimiter_bytes = false;
             let value = if self.result.quoted && !self.result.comment {
                 let quoted_position = self.result.quoted_position as usize;
                 let mut length = (over_buffer.len() as u64).saturating_sub(1 + self.result.quoted_position);
@@ -2015,18 +2207,28 @@ impl StringValueScanner {
                 {
                     length -= 1;
                 }
-                let mut quoted_value = over_buffer[quoted_position.min(over_buffer.len())
-                    ..(quoted_position + length as usize).min(over_buffer.len())]
-                    .to_vec();
-                if self.result.escaped && !self.handle_too_many_columns_error(&over_buffer.clone()) {
-                    let chunk_col = self.result.chunk_col_id as usize;
-                    if self.result.parse_chunk[chunk_col].logical_type().id() != LogicalTypeId::Varchar {
-                        self.escaped_cast_error(&over_buffer.clone());
-                        return Ok(());
+                // Remove the extra delimiter bytes before removing escapes, which can change
+                // the length of the value.
+                if extra_delimiter_bytes as u64 > length {
+                    return Err(Error::internal(
+                        "Value size is lower than the number of extra delimiter bytes in the ProcessOverBufferValue()",
+                    ));
+                }
+                length -= extra_delimiter_bytes as u64;
+                removed_extra_delimiter_bytes = true;
+                let end = (quoted_position + length as usize).min(over_buffer.len());
+                let mut quoted_value = over_buffer[quoted_position.min(end)..end].to_vec();
+                if self.result.escaped {
+                    if self.result.cur_col_id >= u64::from(self.result.number_of_columns) && !strict {
+                        self.base.used_unstrictness = true;
+                    } else if !self.handle_too_many_columns_error(&over_buffer.clone()) {
+                        let chunk_col = self.result.chunk_col_id as usize;
+                        if self.result.parse_chunk[chunk_col].logical_type().id() != LogicalTypeId::Varchar {
+                            self.escaped_cast_error(&over_buffer.clone());
+                            return Ok(());
+                        }
+                        quoted_value = remove_escape(&over_buffer[quoted_position.min(end)..end], escape, quote, strict);
                     }
-                    let end = (quoted_position + over_buffer.len().saturating_sub(2)).min(over_buffer.len());
-                    quoted_value =
-                        remove_escape(&over_buffer[quoted_position.min(end)..end], escape, quote, strict);
                 }
                 quoted_value
             } else {
@@ -2049,15 +2251,13 @@ impl StringValueScanner {
                 self.empty_line_impl(self.base.iterator.pos.buffer_pos);
             } else if !states.is_not_set() && (!self.result.comment || !value.is_empty()) {
                 let mut value_size = value.len();
-                let delimiter = sm.dialect_options.state_machine_options.delimiter.get();
-                if states.is_delimiter() && !delimiter.is_empty() {
-                    let extra = delimiter.len() - 1;
-                    if extra > value_size {
+                if !removed_extra_delimiter_bytes {
+                    if extra_delimiter_bytes > value_size {
                         return Err(Error::internal(
                             "Value size is lower than the number of extra delimiter bytes in the ProcessOverBufferValue()",
                         ));
                     }
-                    value_size -= extra;
+                    value_size -= extra_delimiter_bytes;
                 }
                 self.add_value_to_vector(&value[..value_size], true)?;
             }
@@ -2094,6 +2294,64 @@ impl StringValueScanner {
         Ok(())
     }
 
+    /// `FinishBoundaryScan`: completes the row a boundary scan ends in.
+    fn finish_boundary_scan(&mut self, moved: bool) -> Result<()> {
+        if let Some(handle) = self.base.cur_buffer_handle.clone() {
+            if !moved || self.result.cur_col_id > 0 {
+                self.process_extra_row()?;
+            }
+            if handle.is_last_buffer && self.base.iterator.pos.buffer_pos >= handle.actual_size() {
+                // The last buffer has no next buffer to wait for.
+                self.move_to_next_buffer()?;
+            }
+        }
+        let found_error = self
+            .result
+            .current_errors
+            .has_error_type(CsvErrorType::UnterminatedQuotes)
+            || self
+                .result
+                .current_errors
+                .has_error_type(CsvErrorType::InvalidState);
+        if self.base.states.is_quoted_current() && !found_error {
+            if !self
+                .base
+                .state_machine
+                .dialect_options
+                .state_machine_options
+                .strict_mode
+                .value()
+            {
+                self.base.used_unstrictness = true;
+            } else if self.base.cur_buffer_handle.is_some() {
+                // A row still open in a quoted state after its buffer has unterminated
+                // quotes; once the file has ended, the end-of-file handling of
+                // `TryMoveToNextBuffer` has already finished that row.
+                let r = &mut self.result;
+                r.current_errors.insert(
+                    CsvErrorType::UnterminatedQuotes,
+                    r.cur_col_id,
+                    r.chunk_col_id,
+                    r.last_position,
+                );
+            }
+        }
+        // The errors all belong to the row being finished, so this appends at most one row.
+        let chunk_col_id_before = self.result.chunk_col_id;
+        if self.handle_errors()? {
+            self.invalidate_unwritten_columns(chunk_col_id_before);
+            self.result.number_of_rows += 1;
+        }
+        if !self.base.iterator.done
+            && (self.base.iterator.pos.buffer_pos >= self.base.iterator.end_pos()
+                || self.base.iterator.pos.buffer_idx > self.base.iterator.buffer_idx()
+                || self.base.finished_file())
+        {
+            self.base.iterator.done = true;
+        }
+        Ok(())
+    }
+
     /// `MoveToNextBuffer`.
     #[allow(clippy::too_many_lines)]
     fn move_to_next_buffer(&mut self) -> Result<bool> {
@@ -2123,6 +2381,23 @@ impl StringValueScanner {
                 if self.result.cur_col_id == u64::from(self.result.number_of_columns)
                     && !self.base.states.is_state(CsvState::Invalid)
                 {
+                    // The last value was already added: this row ends at the end of the file.
+                    let line_end = LinePosition::new(
+                        self.base.iterator.pos.buffer_idx,
+                        previous_size,
+                        self.result.buffer_size,
+                    );
+                    self.result.current_line_position.begin = self.result.current_line_position.end;
+                    self.result.current_line_position.end = line_end;
+                    // Handle the errors recorded for the row before counting it, as
+                    // `AddRowInternal` does.
+                    let chunk_col_id_before = self.result.chunk_col_id;
+                    if self.handle_errors()? {
+                        self.invalidate_unwritten_columns(chunk_col_id_before);
+                    }
+                    let row = self.result.number_of_rows as u64;
+                    let position = self.result.current_line_position;
+                    self.result.line_positions_per_row.insert(row, position);
                     self.result.number_of_rows += 1;
                 }
                 self.result.cur_col_id = 0;
@@ -2206,8 +2481,6 @@ impl StringValueScanner {
             return Ok(());
         }
         if self.base.iterator.is_boundary_set() {
-            let mut found_error = false;
-            let mut error_type = CsvErrorType::UnterminatedQuotes;
             if !self
                 .result
                 .current_errors
@@ -2218,76 +2491,13 @@ impl StringValueScanner {
                     .has_error_type(CsvErrorType::InvalidState)
             {
                 self.base.iterator.done = true;
-            } else {
-                found_error = true;
-                error_type = if self
-                    .result
-                    .current_errors
-                    .has_error_type(CsvErrorType::UnterminatedQuotes)
-                {
-                    CsvErrorType::UnterminatedQuotes
-                } else {
-                    CsvErrorType::InvalidState
-                };
             }
+            // Read until the next line or until there is nothing else to read.
             if self.base.cur_buffer_handle.is_none() {
                 return Ok(());
             }
             let moved = self.move_to_next_buffer()?;
-            if let Some(handle) = self.base.cur_buffer_handle.clone() {
-                if !moved || self.result.cur_col_id > 0 {
-                    self.process_extra_row()?;
-                }
-                if handle.is_last_buffer && self.base.iterator.pos.buffer_pos >= handle.actual_size() {
-                    self.move_to_next_buffer()?;
-                }
-            }
-            if self
-                .result
-                .current_errors
-                .has_error_type(CsvErrorType::UnterminatedQuotes)
-            {
-                found_error = true;
-                error_type = CsvErrorType::UnterminatedQuotes;
-            } else if self
-                .result
-                .current_errors
-                .has_error_type(CsvErrorType::InvalidState)
-            {
-                found_error = true;
-                error_type = CsvErrorType::InvalidState;
-            }
-            if self.handle_errors()? {
-                self.result.number_of_rows += 1;
-            }
-            if self.base.states.is_quoted_current() && !found_error {
-                if self
-                    .base
-                    .state_machine
-                    .dialect_options
-                    .state_machine_options
-                    .strict_mode
-                    .value()
-                {
-                    error_type = CsvErrorType::UnterminatedQuotes;
-                    let r = &mut self.result;
-                    r.current_errors
-                        .insert(error_type, r.cur_col_id, r.chunk_col_id, r.last_position);
-                    if self.handle_errors()? {
-                        self.result.number_of_rows += 1;
-                    }
-                } else {
-                    self.base.used_unstrictness = true;
-                }
-            }
-            let _ = error_type;
-            if !self.base.iterator.done
-                && (self.base.iterator.pos.buffer_pos >= self.base.iterator.end_pos()
-                    || self.base.iterator.pos.buffer_idx > self.base.iterator.buffer_idx()
-                    || self.base.finished_file())
-            {
-                self.base.iterator.done = true;
-            }
+            self.finish_boundary_scan(moved)?;
         } else {
             while !self.base.finished_file() && (self.result.number_of_rows as u64) < self.result.result_size
             {
@@ -2387,8 +2597,7 @@ impl StringValueScanner {
                             let position = self
                                 .result
                                 .line_positions_per_row
-                                .get(&(line_error as u64))
-                                .copied()
+                                .get(line_error as u64)
                                 .unwrap_or_default();
                             let borked_line = position.reconstruct_current_line(
                                 &mut first_nl,

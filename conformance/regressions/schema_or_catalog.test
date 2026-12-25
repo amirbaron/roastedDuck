@@ -1,0 +1,38 @@
+# name: conformance/regressions/schema_or_catalog.test
+# description: A single qualifier that names a schema and a catalog is ambiguous, also for the catalog in use.
+# group: [regressions]
+
+statement ok
+ATTACH ':memory:' AS other;
+
+statement ok
+CREATE TABLE other.main.u AS SELECT 'catalog' w;
+
+query I
+SELECT * FROM other.u;
+----
+catalog
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE memory.other.u AS SELECT 'schema' w;
+
+statement error
+SELECT * FROM other.u;
+----
+Ambiguous reference to catalog or schema "other" - use a fully qualified path like 'memory.other'
+
+query I
+SELECT * FROM memory.other.u;
+----
+schema
+
+statement ok
+DROP SCHEMA memory.other CASCADE;
+
+query I
+SELECT * FROM other.u;
+----
+catalog

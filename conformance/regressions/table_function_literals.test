@@ -1,0 +1,54 @@
+# name: conformance/regressions/table_function_literals.test
+# description: Select table function overloads using the bound argument before value folding.
+# group: [regressions]
+
+query I
+SELECT sum(range) FROM range('3');
+----
+3
+
+query I
+SELECT sum(range) FROM range('1','4');
+----
+6
+
+statement error
+SELECT * FROM range('a');
+----
+Failed to cast value: Could not convert string 'a' to INT64
+
+statement error
+SELECT * FROM range('3'::VARCHAR);
+----
+range(VARCHAR)
+
+statement error
+SELECT * FROM range(NULL::VARCHAR);
+----
+range(VARCHAR)
+
+query I
+SELECT count(*) FROM range(NULL);
+----
+0
+
+statement ok
+SET legacy_disable_null_type = true;
+
+statement error
+SELECT * FROM query(NULL);
+----
+Cannot use NULL as function argument
+
+statement error
+SELECT * FROM range(NULL::VARCHAR);
+----
+range(VARCHAR)
+
+statement ok
+CREATE TABLE after_binding AS SELECT NULL AS x FROM range(1);
+
+query I
+SELECT typeof(x) FROM after_binding;
+----
+INTEGER

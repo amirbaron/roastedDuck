@@ -13,23 +13,30 @@ use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 mod alter;
+pub(crate) use alter::bind_alter;
 mod alter_struct;
-mod copy;
+pub(super) mod copy;
 mod create;
 mod create_index;
 mod create_macro;
+mod create_trigger;
+mod trigger_expansion;
 mod export;
-mod merge_into;
-mod modify;
+mod external_resource;
+pub(super) mod merge_into;
+pub(super) mod modify;
 mod table;
+pub(crate) use table::bind_constraints;
 
+pub(crate) use create::bind_create_table_info;
+pub use create::{bind_remote_table, bind_view, rebind_table_dependencies};
 pub use create_index::bind_index_expressions;
 
 use super::query_node::{bind_node, bind_statement_with_ctes};
 use super::{BindScope, Binder, BoundStatement};
 use crate::expression::BoundParameterData;
 use crate::expression_binder::{ConstantBinder, ExpressionBinder};
-use crate::operator::{LogicalKind, LogicalOperator};
+use crate::operator::{LogicalGet, LogicalKind, LogicalOperator};
 use crate::planner::Planner;
 use crate::prepared::StatementReturnType;
 
@@ -37,15 +44,33 @@ fn success(plan: LogicalOperator) -> BoundStatement {
     BoundStatement::new(plan, vec!["Success".into()], vec![LogicalType::BOOLEAN])
 }
 
+/// The table function of a plan that only passes on its rows (`GetPassthroughTableFunctionGet`).
+fn passthrough_get(plan: &LogicalOperator) -> Option<&LogicalGet> {
+    match (&plan.kind, plan.children.as_slice()) {
+        (LogicalKind::Get(get), _) => Some(get),
+        (LogicalKind::Projection { .. }, [child]) => passthrough_get(child),
+        _ => None,
+    }
+}
+
 /// Binds any statement (DuckDB's `Binder::Bind(SQLStatement &)`).
 pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -> Result<BoundStatement> {
     match &mut statement.kind {
         SqlStatementKind::Select(select) => {
-            scope.with_properties(|properties| {
-                properties.allow_stream_result = true;
-                properties.return_type = StatementReturnType::QueryResult;
-            });
-            bind_node(scope, &mut select.node)
+            // A data-modifying CTE body binds as its statement and sets the return type
+            // after this (`Bind(SelectStatement &)`): without `RETURNING`, the statement
+            // returns changed rows.
+            scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
+            let bound = bind_node(scope, &mut select.node)?;
+            // A command that a function runs elsewhere has no rows to show.
+            let return_type = passthrough_get(&bound.plan)
+                .and_then(|get| get.bind_data.as_deref())
+                .map(roastedduck_function::FunctionData::call_return_type)
+                .unwrap_or_default();
+            if return_type != StatementReturnType::QueryResult {
+                scope.with_properties(|properties| properties.return_type = return_type);
+            }
+            Ok(bound)
         }
         SqlStatementKind::Explain(explain) => bind_explain(scope, explain),
         SqlStatementKind::Set(set) => bind_set(scope, set),
@@ -79,6 +104,17 @@ pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -
         SqlStatementKind::Call(call) => bind_call(scope, call),
         SqlStatementKind::Alter(info) => alter::bind_alter(scope, info),
         SqlStatementKind::Attach(info) => bind_attach(scope, info),
+        SqlStatementKind::Connect(statement) => bind_connect(scope, statement),
+        SqlStatementKind::Disconnect => {
+            scope.with_properties(|properties| {
+                properties.requires_valid_transaction = false;
+                properties.return_type = StatementReturnType::Nothing;
+            });
+            Ok(success(LogicalOperator::new(LogicalKind::Disconnect)))
+        }
+        SqlStatementKind::ExternalResource(statement) => {
+            external_resource::bind_external_resource(scope, statement)
+        }
         SqlStatementKind::Detach(info) => Ok(bind_detach(scope, info)),
         SqlStatementKind::Load(info) => Ok(bind_load(scope, info)),
         SqlStatementKind::UpdateExtensions(info) => Ok(BoundStatement::new(
@@ -213,6 +249,7 @@ fn bind_call(scope: &mut BindScope<'_>, call: &mut roastedduck_ast::CallStatemen
             column_name_alias: Vec::new(),
             with_ordinality: OrdinalityType::WithoutOrdinality,
         }),
+        query_location_length: 0,
     };
     let mut node = QueryNode {
         modifiers: Vec::new(),
@@ -235,12 +272,46 @@ fn bind_call(scope: &mut BindScope<'_>, call: &mut roastedduck_ast::CallStatemen
 
 /// `EXPLAIN statement` (DuckDB's `Binder::Bind(ExplainStatement &)`).
 fn bind_explain(scope: &mut BindScope<'_>, explain: &mut ExplainStatement) -> Result<BoundStatement> {
+    let explain_sql = explain.explain_type == roastedduck_ast::ExplainType::ExplainSql;
+    if explain_sql
+        && !matches!(
+            explain.statement.kind,
+            SqlStatementKind::Select(_)
+                | SqlStatementKind::Insert(_)
+                | SqlStatementKind::Update(_)
+                | SqlStatementKind::Delete(_)
+                | SqlStatementKind::MergeInto(_)
+        )
+    {
+        return Err(Error::not_implemented(
+            "EXPLAIN (SQL) supports SELECT, VALUES, WITH, INSERT, UPDATE, DELETE and MERGE INTO statements only",
+        ));
+    }
+    let config =
+        roastedduck_function::text_renderer_config(scope.binder.context.function_client.settings().as_deref());
+    explain
+        .explain_format
+        .check_presenter(config.presenter.is_some())?;
     let bound = bind_statement(scope, &mut explain.statement)?;
-    let logical_plan_unopt = bound.plan.to_explain_string(explain.explain_format)?;
+    // The unoptimized plan is rendered only when it is shown.
+    let logical_plan_unopt = if explain.explain_type == roastedduck_ast::ExplainType::ExplainStandard
+        && !explain.explain_format.renders_single_plan()
+    {
+        bound.plan.to_explain_string(explain.explain_format, &config)?
+    } else {
+        roastedduck_common::ByteString::new()
+    };
+    let (sql_output_names, allow_unsupported_sql) = if explain_sql {
+        (bound.names.clone(), explain.allow_unsupported_sql)
+    } else {
+        (Vec::new(), false)
+    };
     let plan = LogicalOperator::new(LogicalKind::Explain {
         explain_type: explain.explain_type,
         explain_format: explain.explain_format,
         logical_plan_unopt,
+        sql_output_names,
+        allow_unsupported_sql,
     })
     .with_children(vec![bound.plan]);
     scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
@@ -271,6 +342,7 @@ fn bind_set(scope: &mut BindScope<'_>, set: &mut SetStatement) -> Result<BoundSt
                 sample: None,
                 query_location: None,
                 kind: roastedduck_ast::TableRefKind::Empty,
+                query_location_length: 0,
             }),
             where_clause: None,
             group_expressions: Vec::new(),
@@ -316,11 +388,24 @@ fn bind_set(scope: &mut BindScope<'_>, set: &mut SetStatement) -> Result<BoundSt
 /// `ATTACH path AS name (options)` (DuckDB's `Binder::Bind(AttachStatement &)`): the
 /// options are evaluated; a bare identifier is its own name as a string.
 fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo) -> Result<BoundStatement> {
+    // Not in an aborted transaction (`requires_valid_transaction` stays set).
     scope.with_properties(|properties| {
         properties.return_type = StatementReturnType::Nothing;
-        properties.requires_valid_transaction = false;
     });
     let mut bound_info = info.clone();
+    // Resolve the path expression, if the parser set one.
+    if let Some(mut parsed_path) = bound_info.parsed_path.take() {
+        let bound = {
+            let (inner, outer) = scope.split();
+            let mut binder = ConstantBinder::new(inner, outer, "Attach path");
+            binder.bind(&mut parsed_path, true)?
+        };
+        let path = scope.context.evaluator.evaluate_scalar(&bound)?;
+        if path.is_null() {
+            return Err(Error::binder("ATTACH path expression must not evaluate to NULL"));
+        }
+        bound_info.path = path.to_varchar_bytes()?;
+    }
     let parsed = std::mem::take(&mut bound_info.parsed_options);
     for (name, expression) in parsed.iter() {
         let value = if let roastedduck_ast::ParsedExpressionKind::ColumnRef(column) = &expression.kind {
@@ -346,27 +431,94 @@ fn bind_attach(scope: &mut BindScope<'_>, info: &mut roastedduck_ast::AttachInfo
         }
         bound_info.options.insert(name.to_ascii_lowercase(), value);
     }
+    // The external resource clause (`ATTACH TO [NEW TEMPORARY] EXTERNAL RESOURCE ...`).
+    if let Some(external_resource) = bound_info.external_resource.as_deref_mut() {
+        external_resource::bind_attach_external_resource(scope, external_resource)?;
+    }
     Ok(success(LogicalOperator::new(LogicalKind::Attach(Box::new(
         bound_info,
     )))))
 }
 
+fn bind_connect(
+    scope: &mut BindScope<'_>,
+    statement: &roastedduck_ast::ConnectStatement,
+) -> Result<BoundStatement> {
+    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
+    let mut target = statement.info.clone();
+    for (key, expr) in statement.parsed_options.iter() {
+        let mut expr = expr.clone();
+        let bound = {
+            let (inner, outer) = scope.split();
+            let mut binder = ConstantBinder::new(inner, outer, "Connect parameter");
+            binder.bind(&mut expr, true)?
+        };
+        let value = scope.context.evaluator.evaluate_scalar(&bound)?;
+        if value.is_null() {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "NULL is not supported as a valid option for CONNECT option \"{key}\""
+            )));
+        }
+        target.options.insert(
+            key.to_str()
+                .map_err(|_| Error::binder("Invalid CONNECT option name"))?
+                .to_owned(),
+            value,
+        );
+    }
+    if let Some(resource) = target.external_resource.as_deref_mut() {
+        external_resource::bind_attach_external_resource(scope, resource)?;
+    }
+    Ok(success(LogicalOperator::new(LogicalKind::Connect(Box::new(
+        target,
+    )))))
+}
+
 /// `DETACH name` (DuckDB's `Binder::Bind(DetachStatement &)`).
 fn bind_detach(scope: &BindScope<'_>, info: &roastedduck_ast::DetachInfo) -> BoundStatement {
+    // Not in an aborted transaction (`requires_valid_transaction` stays set).
     scope.with_properties(|properties| {
         properties.return_type = StatementReturnType::Nothing;
-        properties.requires_valid_transaction = false;
     });
     success(LogicalOperator::new(LogicalKind::Detach(info.clone())))
 }
 
 /// `LOAD` / `INSTALL` (DuckDB's `Binder::Bind(LoadStatement &)`).
 fn bind_load(scope: &BindScope<'_>, info: &roastedduck_ast::LoadInfo) -> BoundStatement {
+    // `CREATE EXTENSION REPOSITORY` reports the repository as stored (`LoadInfo::GetResultTypes`).
+    let creates_repository = info.load_type == roastedduck_ast::LoadType::CreateRepository;
     scope.with_properties(|properties| {
-        properties.allow_stream_result = false;
-        properties.return_type = StatementReturnType::Nothing;
+        properties.return_type = if creates_repository {
+            StatementReturnType::QueryResult
+        } else {
+            StatementReturnType::Nothing
+        };
     });
-    success(LogicalOperator::new(LogicalKind::Load(Box::new(info.clone()))))
+    let plan = LogicalOperator::new(LogicalKind::Load(Box::new(info.clone())));
+    if creates_repository {
+        return BoundStatement::new(
+            plan,
+            vec![
+                "repository_name".into(),
+                "prefix".into(),
+                "key_fingerprints".into(),
+            ],
+            load_types(info),
+        );
+    }
+    success(plan)
+}
+
+/// `LoadInfo::GetResultTypes`.
+pub fn load_types(info: &roastedduck_ast::LoadInfo) -> Vec<LogicalType> {
+    if info.load_type == roastedduck_ast::LoadType::CreateRepository {
+        return vec![
+            LogicalType::VARCHAR,
+            LogicalType::VARCHAR,
+            LogicalType::list(LogicalType::VARCHAR),
+        ];
+    }
+    vec![LogicalType::BOOLEAN]
 }
 
 /// `BEGIN` / `COMMIT` / `ROLLBACK` (DuckDB's `Bind(TransactionStatement &)`).
@@ -421,27 +573,24 @@ fn bind_pragma(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> Result<Bou
 /// DuckDB's `Binder::BindPragma`: the arguments are constants, and the catalog must hold
 /// the pragma with an overload for them.
 pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> Result<BoundPragmaInfo> {
-    let constant = |scope: &mut BindScope<'_>, parameter: &mut roastedduck_ast::ParsedExpression| {
-        let bound = {
-            let (inner, outer) = scope.split();
-            let mut binder = ConstantBinder::new(inner, outer, "PRAGMA value");
-            binder.bind(parameter, true)?
-        };
-        scope.context.evaluator.evaluate_scalar(&bound)
+    let mut bind = |parameter: &mut roastedduck_ast::ParsedExpression| {
+        let (inner, outer) = scope.split();
+        ConstantBinder::new(inner, outer, "PRAGMA value").bind(parameter, true)
     };
-    let mut parameters = Vec::with_capacity(pragma.parameters.len());
+    let mut arguments = Vec::with_capacity(pragma.parameters.len() + pragma.named_parameters.len());
     for parameter in &mut pragma.parameters {
-        parameters.push(constant(scope, parameter)?);
+        arguments.push(bind(parameter)?);
     }
-    let mut named_parameters = Vec::with_capacity(pragma.named_parameters.len());
+    let mut names = vec![roastedduck_common::ByteString::new(); arguments.len()];
     for (name, parameter) in pragma.named_parameters.iter_mut() {
-        named_parameters.push((name.to_owned(), constant(scope, parameter)?));
+        arguments.push(bind(parameter)?);
+        names.push(name.to_owned());
     }
     let context = Arc::clone(&scope.context);
     let lookup = |if_exists| {
         context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::PragmaFunction,
             &pragma.name,
             if_exists,
@@ -452,7 +601,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
     } else {
         let table_function = context.get_entry(
             "",
-            roastedduck_catalog::DEFAULT_SCHEMA,
+            &roastedduck_ast::SchemaKey::main(),
             roastedduck_catalog::CatalogType::TableFunction,
             &pragma.name,
             true,
@@ -461,7 +610,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
             return Err(Error::catalog(roastedduck_common::byte_format!(
                 "Pragma Function with name {0} does not exist, but a table function with the same name \
                  exists, try `CALL {0}(...)`",
-                pragma.name
+                roastedduck_types::identifier::write_quoted_bytes(pragma.name.as_bytes(), b'"')
             )));
         }
         // The lookup again, for its error.
@@ -473,33 +622,25 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
             pragma.name
         )));
     };
-    let types: Vec<LogicalType> = parameters
-        .iter()
-        .map(|value| value.logical_type().clone())
-        .collect();
-    let index = crate::function_binder::FunctionBinder::new(&context).bind_function(
+    let call = crate::function_binder::FunctionBinder::new(&context).bind_constant_call(
         entry.entry.name(),
         &functions.functions,
-        &types,
+        &arguments,
+        &names,
     )??;
-    let function = &functions.functions[index];
-    super::tableref::bind_named_parameters(
-        &function.named_parameters,
-        &mut named_parameters,
-        None,
-        &function.name,
-    )?;
     Ok(BoundPragmaInfo {
-        named_parameters,
-        function: function.clone(),
-        parameters,
+        named_parameters: call.named_parameters,
+        function: functions.functions[call.overload].clone(),
+        parameters: call.parameters,
     })
 }
 
 /// `PREPARE name AS statement` (DuckDB's `Bind(PrepareStatement &)`).
 fn bind_prepare(scope: &mut BindScope<'_>, prepare: &mut PrepareStatement) -> Result<BoundStatement> {
     let planner = Planner::new(Arc::clone(&scope.context));
-    let prepared = planner.prepare((*prepare.statement).clone())?;
+    let kept_binds = scope.binder.lend_kept_binds().preparing();
+    let prepared = planner.prepare_with_binds((*prepare.statement).clone(), kept_binds)?;
+    scope.binder.keep_binds(&prepared.kept_binds);
     scope.with_properties(|properties| {
         properties.requires_valid_transaction = false;
         properties.bound_all_parameters = true;
@@ -514,36 +655,51 @@ fn bind_prepare(scope: &mut BindScope<'_>, prepare: &mut PrepareStatement) -> Re
 
 /// `PreparedStatement::VerifyParameters`: the supplied values name exactly the
 /// statement's parameters (`MissingValuesException` / `ExcessValuesException`).
-pub fn verify_parameters<V, E, K: AsRef<[u8]>, L: AsRef<[u8]>>(
+/// `expected` maps each parameter to its position in the statement.
+pub fn verify_parameters<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
     provided: &roastedduck_common::CaseInsensitiveMap<V, K>,
-    expected: &roastedduck_common::CaseInsensitiveMap<E, L>,
+    expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
 ) -> Result<()> {
-    let missing: Vec<_> = expected
-        .iter_keys()
-        .filter(|(name, _)| !provided.contains_key(name.as_ref()))
-        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
-        .collect();
-    if expected.len() >= provided.len() {
-        if !missing.is_empty() {
-            let mut names = missing;
-            names.sort_unstable();
-            names.dedup();
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Values were not provided for the following prepared statement parameters: {}",
-                roastedduck_common::ByteString::join(&names, b", ")
-            )));
-        }
-        return Ok(());
-    }
-    let mut names: Vec<_> = provided
+    verify_parameters_with_variables(provided, expected, |_| false)
+}
+
+/// [`verify_parameters`] where a named parameter without a value may read a user variable
+/// (`VerifyParameters` with a context): `has_variable` says whether one of that name
+/// exists.
+pub fn verify_parameters_with_variables<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
+    provided: &roastedduck_common::CaseInsensitiveMap<V, K>,
+    expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
+    has_variable: impl Fn(&[u8]) -> bool,
+) -> Result<()> {
+    let mut excess: Vec<_> = provided
         .iter_keys()
         .filter(|(name, _)| !expected.contains_key(name.as_ref()))
         .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
         .collect();
-    names.sort_unstable();
-    names.dedup();
+    if !excess.is_empty() {
+        excess.sort_unstable();
+        excess.dedup();
+        return Err(Error::invalid_input(roastedduck_common::byte_format!(
+            "Parameter argument/count mismatch, identifiers of the excess parameters: {}",
+            roastedduck_common::ByteString::join(&excess, b", ")
+        )));
+    }
+    let mut missing: Vec<_> = expected
+        .iter_keys()
+        .filter(|(name, _)| !provided.contains_key(name.as_ref()))
+        .filter(|(name, _)| {
+            !(crate::binder::expression::allows_user_variable_fallback(name.as_ref()) && has_variable(name.as_ref()))
+        })
+        .map(|(name, &position)| (position, roastedduck_common::ByteString::from(name.as_ref())))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // In the order the statement declares them.
+    missing.sort_by_key(|(position, _)| *position);
+    let names: Vec<_> = missing.into_iter().map(|(_, name)| name).collect();
     Err(Error::invalid_input(roastedduck_common::byte_format!(
-        "Parameter argument/count mismatch, identifiers of the excess parameters: {}",
+        "Values were not provided for the following parameters: {}",
         roastedduck_common::ByteString::join(&names, b", ")
     )))
 }
@@ -557,7 +713,30 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
             execute.name
         )));
     };
-    verify_parameters(&execute.named_values, &prepared.unbound_statement.named_param_map)?;
+    let variables = scope.context.user_variables.clone();
+    verify_parameters_with_variables(
+        &execute.named_values,
+        &prepared.unbound_statement.named_param_map,
+        |name| variables.get(name).is_some(),
+    )?;
+    // `PopulateMissingParameterValues`: a named parameter without a value takes the user
+    // variable of its name.
+    let names: Vec<roastedduck_common::ByteString> = prepared
+        .unbound_statement
+        .named_param_map
+        .iter_keys()
+        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
+        .collect();
+    for name in names {
+        if execute.named_values.get(&name).is_none()
+            && crate::binder::expression::allows_user_variable_fallback(&name)
+            && let Some(value) = variables.get(&name)
+        {
+            execute
+                .named_values
+                .insert(name, roastedduck_ast::ParsedExpression::constant(value.clone()));
+        }
+    }
     prepared.check_parameter_count(execute.named_values.len())?;
     // DuckDB's `PreparedStatementData::Bind`: every parameter needs a value.
     for (identifier, _) in prepared.value_map.iter() {
@@ -599,8 +778,10 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
         };
         values.insert(name.to_owned(), data);
     }
-    let planner = Planner::new(Arc::clone(&scope.context));
-    let (rebound, plan) = planner.prepare_with_values(prepared.unbound_statement.clone(), values)?;
+    let planner = Planner::new(prepared.binding_context(Arc::clone(&scope.context)));
+    let (rebound, plan) =
+        planner.prepare_with_values_and_binds(&prepared, values, scope.binder.lend_kept_binds())?;
+    scope.binder.keep_binds(&rebound.kept_binds);
     let parameter_count = execute.named_values.len();
     scope.with_properties(|properties| {
         *properties = rebound.properties.clone();

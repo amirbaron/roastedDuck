@@ -2,12 +2,14 @@ mod serialization;
 mod sql;
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 
 use crate::format::{self, NestedQuoting};
+use crate::variant::{VariantAccess, VariantData};
 use crate::{
     Date, Interval, LogicalType, LogicalTypeId, PhysicalType, StringT, Time, TimeNs, TimeTz, Timestamp, Uuid,
     Vector,
@@ -140,6 +142,42 @@ macro_rules! payload_accessors {
 }
 
 impl Value {
+    /// `ParseStateParameters`: the argument types of a state type's `parameters` property,
+    /// and the constants of the arguments that were bound to one.
+    pub fn aggregate_state_parameters(&self) -> Result<(Vec<LogicalType>, BTreeMap<usize, Value>)> {
+        let mut argument_types = Vec::new();
+        let mut constants = BTreeMap::new();
+        for value in self.children().unwrap_or_default() {
+            let index = argument_types.len();
+            if let Some(ty) = value.as_type().filter(|_| !value.is_null()) {
+                argument_types.push(ty.clone());
+                continue;
+            }
+            if !value.is_null() && value.logical_type().id() == LogicalTypeId::Struct {
+                let children = value.children().unwrap_or_default();
+                let ty = children.first().and_then(Value::as_type);
+                let (Some(ty), Some(constant)) = (ty, children.get(1)) else {
+                    return Err(Error::internal(
+                        "Aggregate state parameter entry should be a (type, value) pair",
+                    ));
+                };
+                argument_types.push(ty.clone());
+                if !constant.is_null()
+                    && let Some(variant) = VariantData::from_value(constant)?
+                {
+                    // The constant as it was bound (not cast to the declared argument type),
+                    // `VariantValue::GetValue`.
+                    constants.insert(index, variant.to_sql_value(0)?);
+                }
+                continue;
+            }
+            return Err(Error::internal(
+                "Aggregate state object should have a property called parameters that is a list of types",
+            ));
+        }
+        Ok((argument_types, constants))
+    }
+
     /// A NULL of type `ty`.
     pub fn null(ty: LogicalType) -> Self {
         Self {
@@ -211,6 +249,14 @@ impl Value {
         Self {
             ty: LogicalType::TIMESTAMP_TZ,
             payload: Payload::I64(value.0),
+        }
+    }
+
+    /// A `TIMESTAMPTZ_NS` of `nanos` nanoseconds since the epoch (`Value::TIMESTAMPTZNS`).
+    pub fn timestamp_tz_ns(nanos: i64) -> Self {
+        Self {
+            ty: LogicalType::TIMESTAMP_TZ_NS,
+            payload: Payload::I64(nanos),
         }
     }
 
@@ -307,6 +353,12 @@ impl Value {
         Self::from_children(ty, fields.into_iter().map(|(_, value)| value).collect())
     }
 
+    /// A TUPLE value of `values` (`Value::TUPLE`).
+    pub fn tuple(values: Vec<Value>) -> Self {
+        let ty = LogicalType::tuple(values.iter().map(|value| value.ty.clone()).collect());
+        Self::from_children(ty, values)
+    }
+
     /// A MAP value from key/value pairs.
     pub fn map(key_type: LogicalType, value_type: LogicalType, entries: Vec<(Value, Value)>) -> Self {
         let ty = LogicalType::map(key_type, value_type);
@@ -345,6 +397,24 @@ impl Value {
     pub fn reinterpret(mut self, ty: LogicalType) -> Self {
         self.ty = ty;
         self
+    }
+
+    /// The same value as type `ty`, which is its type but for the case of the names of fields, on
+    /// every level.
+    pub(crate) fn with_names_of(self, ty: &LogicalType) -> Self {
+        let Some(children) = self.children() else {
+            return self.reinterpret(ty.clone());
+        };
+        let fields = ty.struct_children();
+        let children = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let child_type = fields.map_or_else(|| ty.child_type(), |fields| Some(&fields.get(index)?.1));
+                child_type.map_or_else(|| child.clone(), |ty| child.clone().with_names_of(ty))
+            })
+            .collect();
+        Self::from_children(ty.clone(), children)
     }
 
     /// The value as a signed 128-bit integer, for any integral or decimal (unscaled) value.
@@ -453,7 +523,7 @@ impl Value {
 
     /// A value of integral type `ty` holding `value` (wrapping like a C cast), as produced
     /// by sequence vectors.
-    pub(crate) fn from_i64_as(ty: &LogicalType, value: i64) -> Self {
+    pub fn from_i64_as(ty: &LogicalType, value: i64) -> Self {
         let payload = match ty.physical_type() {
             PhysicalType::Int8 => Payload::I8(value as i8),
             PhysicalType::Int16 => Payload::I16(value as i16),
@@ -550,7 +620,7 @@ impl Value {
                 let bytes = roastedduck_serde::binary::BinarySerializer::serialize(
                     ty,
                     roastedduck_serde::SerializationOptions {
-                        compatibility: roastedduck_serde::SerializationCompatibility::latest(),
+                        compatibility: roastedduck_serde::StorageCompatibility::latest(),
                         ..roastedduck_serde::SerializationOptions::default()
                     },
                 )
@@ -619,12 +689,13 @@ impl Value {
             (Payload::F64(v), L::Double) => format::write_f64(*v, out),
             (Payload::Bytes(bytes), L::Varchar | L::Char) => out.extend_from_slice(bytes),
             (Payload::I32(v), L::Date) => Date(*v).write_to(out),
-            (Payload::I64(v), L::Time) => Time(*v).write_to(out),
-            (Payload::I64(v), L::TimeNs) => TimeNs(*v).write_to(out),
-            (Payload::I64(v), L::TimeTz) => TimeTz(*v as u64).write_to(out),
+            (Payload::I64(v), L::Time) => Time(*v).write_to(out)?,
+            (Payload::I64(v), L::TimeNs) => TimeNs(*v).write_to(out)?,
+            (Payload::I64(v), L::TimeTz) => TimeTz(*v as u64).write_to(out)?,
             (Payload::I64(v), L::Timestamp) => Timestamp(*v).write_to(out)?,
             (Payload::I64(v), L::TimestampTz) => Timestamp(*v).write_tz_to(out)?,
             (Payload::I64(v), L::TimestampNs) => Timestamp::write_ns_to(*v, out)?,
+            (Payload::I64(v), L::TimestampTzNs) => Timestamp::write_tz_ns_to(*v, out)?,
             (Payload::I64(v), L::TimestampMs) => crate::timestamp::write_ms_to(*v, out)?,
             (Payload::I64(v), L::TimestampSec) => crate::timestamp::write_sec_to(*v, out)?,
             (Payload::Interval(v), L::Interval) => v.write_to(out),
@@ -638,22 +709,20 @@ impl Value {
             (Payload::Type(ty), L::Type) => out.extend_from_slice(ty.to_bytes().as_bytes()),
             (Payload::Nested(items), L::List | L::Array) => {
                 let quoting = Self::child_quoting(self.list_element_type());
-                let raw_array = self.ty.id() == L::Array;
                 out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.extend_from_slice(b", ");
                     }
-                    // ARRAY elements are never quoted (DuckDB's `ArrayToVarcharCast`).
-                    item.write_element(if raw_array { None } else { quoting }, out)?;
+                    item.write_element(quoting, out)?;
                 }
                 out.push(b']');
             }
             (Payload::Nested(entries), L::Map) => self.write_map(entries, out)?,
-            (Payload::Nested(fields), L::Struct) => self.write_struct(fields, out)?,
+            (Payload::Nested(fields), L::Struct | L::Tuple) => self.write_struct(fields, out)?,
             (Payload::Nested(_), L::Variant) => {
                 // VARIANT -> VARCHAR: the converted value's text (`CastFromVARIANT`).
-                let data = crate::variant::VariantData::from_value(self)?
+                let data = VariantData::from_value(self)?
                     .ok_or_else(|| Error::internal("VARIANT value without data"))?;
                 let value = data.to_sql_value(0)?;
                 if value.is_null() {
@@ -694,6 +763,19 @@ impl Value {
             out.extend_from_slice(b"NULL");
             return Ok(());
         }
+        if self.ty.id() == LogicalTypeId::Union
+            && let Some((_, member)) = self.union_tag_and_value()
+        {
+            return member.write_element(Self::child_quoting(Some(member.logical_type())), out);
+        }
+        // Mirror NestedToVarcharCast::WrapChildCast for materialized values.
+        // A VARIANT's physical layout is nested even when it holds a scalar.
+        if self.ty.id() == LogicalTypeId::Variant {
+            let data = VariantData::from_value(self)?
+                .ok_or_else(|| Error::internal("VARIANT value without data"))?;
+            let value = data.to_sql_value(0)?;
+            return value.write_element(Self::child_quoting(Some(value.logical_type())), out);
+        }
         match quoting {
             None => self.write_text(out),
             Some(quoting) => {
@@ -718,6 +800,11 @@ impl Value {
                 out.extend_from_slice(b": ");
             }
             field.write_element(Self::child_quoting(Some(field_type)), out)?;
+        }
+        // A single-element tuple gets a trailing comma so it round-trips: `(x,)`
+        // (`TupleToVarcharCast`).
+        if unnamed && fields.len() == 1 {
+            out.push(b',');
         }
         out.push(if unnamed { b')' } else { b'}' });
         Ok(())
@@ -811,6 +898,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sql_text_of_null_has_its_type() {
+        for (ty, text) in [
+            (LogicalType::SQLNULL, "NULL"),
+            (LogicalType::INTEGER, "NULL::INTEGER"),
+            (LogicalType::array(LogicalType::FLOAT, 2), "NULL::FLOAT[2]"),
+        ] {
+            assert_eq!(Value::null(ty).try_to_sql_string().unwrap(), text);
+        }
+    }
+
+    #[test]
     fn byte_varchar_construction_validates_without_changing_storage_bytes() {
         for bytes in [b"".as_slice(), b"ascii", b"a\0b", "café🦆".as_bytes()] {
             let value = Value::try_varchar(bytes).unwrap();
@@ -869,7 +967,7 @@ mod tests {
             LogicalType::VARCHAR,
             vec![Value::varchar("x,y"), Value::varchar("")],
         );
-        assert_eq!(array.to_varchar().unwrap(), "[x,y, ]");
+        assert_eq!(array.to_varchar().unwrap(), "['x,y', '']");
         let row = Value::struct_value(vec![
             ("k y".into(), Value::varchar("v,w")),
             ("b".into(), Value::null(LogicalType::INTEGER)),

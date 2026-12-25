@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use common::{Rng, TestValue, buffer_manager, build_chunks, random_value, struct_type};
 use roastedduck_buffer::MemoryTag;
@@ -11,9 +12,9 @@ use roastedduck_common::Result;
 use roastedduck_function::AggregateFunction;
 use roastedduck_function::aggregate::{Unary, UnaryAggregate};
 use roastedduck_row::{
-    ChunkFormat, MatchPredicate, PinProperties, RowAggregate, RowMatcher, RowOperationsState, RowPtr,
-    TupleDataCollection, TupleDataLayout, ValidityType, combine_states, destroy_states, finalize_states,
-    initialize_states, update_states,
+    ChunkFormat, MatchPredicate, PartitionedTupleData, PinProperties, RowAggregate, RowMatcher,
+    RowOperationsState, RowPtr, TupleDataCollection, TupleDataLayout, ValidityType, combine_states,
+    destroy_states, finalize_states, initialize_states, update_states,
 };
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
@@ -259,6 +260,90 @@ fn aggregate_states_live_in_rows() {
                 Value::bigint(70)
             ]
         );
+        assert!(groups.take_states());
         destroy_states(&mut state, &layout, &rows, 4).unwrap();
     }
+}
+
+/// The [`Counted`] states that were created and not destroyed yet.
+static LIVE_STATES: AtomicIsize = AtomicIsize::new(0);
+
+struct Counted;
+
+impl Default for Counted {
+    fn default() -> Self {
+        LIVE_STATES.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        LIVE_STATES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// An aggregate that only counts its states.
+struct CountStates;
+
+impl UnaryAggregate for CountStates {
+    type Input = i64;
+    type State = Counted;
+    type Output = i64;
+
+    fn update(_: &mut Counted, _: i64) -> Result<()> {
+        Ok(())
+    }
+
+    fn combine(_: &Counted, _: &mut Counted) -> Result<()> {
+        Ok(())
+    }
+
+    fn finalize(_: &Counted) -> Result<Option<i64>> {
+        Ok(None)
+    }
+}
+
+/// Nobody has to read rows for their states to be destroyed: a `LIMIT`, an error or a
+/// cancelled query drops the rows as they are.
+#[test]
+fn rows_destroy_their_aggregate_states() -> Result<()> {
+    let function = AggregateFunction::new(
+        "count_states",
+        vec![LogicalType::BIGINT],
+        LogicalType::BIGINT,
+        Unary::<CountStates>::default(),
+    );
+    let layout = Arc::new(TupleDataLayout::with_aggregates(
+        vec![LogicalType::BIGINT, LogicalType::UBIGINT],
+        vec![RowAggregate::new(function, None, 1)],
+        ValidityType::CanHaveNull,
+    )?);
+    let live = || LIVE_STATES.load(Ordering::Relaxed);
+    let mut keys = Vector::flat(LogicalType::BIGINT, 1000);
+    let mut hashes = Vector::flat(LogicalType::UBIGINT, 1000);
+    for row in 0..1000u64 {
+        keys.set_value(row as usize, &Value::bigint(row as i64))?;
+        hashes.values_mut::<u64>()[row as usize] = row << 54;
+    }
+    let chunk = DataChunk::new(vec![keys, hashes], 1000);
+
+    let mut rows = PartitionedTupleData::new(buffer_manager(), layout, MemoryTag::HashTable, 1, 1)?;
+    let mut append = rows.initialize_append_state(PinProperties::KeepEverythingPinned);
+    rows.append(&mut append, &chunk)?;
+    rows.flush_append_state(&mut append);
+    assert_eq!(live(), 1000);
+    // Moved rows take their states along.
+    let mut finer = rows.with_radix_bits(3)?;
+    rows.repartition(&mut finer)?;
+    assert_eq!(live(), 1000);
+    drop(rows);
+    assert_eq!(live(), 1000);
+    let mut append = finer.initialize_append_state(PinProperties::KeepEverythingPinned);
+    finer.append(&mut append, &chunk)?;
+    finer.flush_append_state(&mut append);
+    assert_eq!(live(), 2000);
+    drop(finer);
+    assert_eq!(live(), 0);
+    Ok(())
 }

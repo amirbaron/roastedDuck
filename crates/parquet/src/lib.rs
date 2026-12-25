@@ -18,6 +18,7 @@ pub mod filter;
 pub mod geo;
 pub mod lz4;
 pub mod metadata;
+pub mod page_index;
 pub mod reader;
 pub mod scan;
 pub mod schema;
@@ -25,6 +26,7 @@ pub mod snappy;
 pub mod statistics;
 pub mod thrift;
 pub mod variant;
+mod variant_reader;
 pub mod writer;
 
 use roastedduck_function::{ScalarFunctionSet, TableFunctionSet};
@@ -32,6 +34,7 @@ use roastedduck_function::{ScalarFunctionSet, TableFunctionSet};
 /// The table functions of the extension.
 pub fn parquet_table_functions() -> Vec<TableFunctionSet> {
     let mut functions = scan::read_parquet_functions();
+    functions.push(scan::single_file_function());
     functions.extend(metadata::metadata_functions());
     functions
 }

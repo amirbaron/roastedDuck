@@ -132,23 +132,25 @@ fn configured_extension_options_load_early_and_disabled_defaults_allow_explicit_
 
 #[test]
 fn startup_config_rejects_custom_local_settings_but_accepts_generic_defaults() -> Result<()> {
+    // DuckDB 2.0.1's DUCKDB_LOCAL custom options: no DBConfig global setter.
     for (name, value) in [
-        ("custom_profiling_settings", "{}"),
-        ("debug_force_external", "true"),
-        ("enable_caching_operators", "true"),
-        ("enable_http_logging", "false"),
+        ("active_grammar_extensions", "[]"),
+        ("current_dialect", "duckdb"),
         ("enable_profiling", "json"),
         ("enable_progress_bar", "true"),
         ("enable_progress_bar_print", "false"),
-        ("http_logging_output", ""),
+        ("max_streaming_buffer_size", "1MB"),
+        ("operator_memory_limit", "1GB"),
         ("profile_output", ""),
         ("profiling_coverage", "ALL"),
         ("profiling_mode", "standard"),
+        ("profiling_output", ""),
+        ("profiling_renderer_settings", "{}"),
         ("progress_bar_time", "1"),
         ("schema", "main"),
         ("search_path", "main"),
         ("streaming_buffer_size", "1MB"),
-        ("profiling_output", ""),
+        ("tracked_metrics", "*"),
         ("SCHEMA", "main"),
     ] {
         let error = Config::default()
@@ -160,6 +162,17 @@ fn startup_config_rejects_custom_local_settings_but_accepts_generic_defaults() -
             "{name}: {error}"
         );
     }
+    // Settings DuckDB 2.0.1 removed are unrecognized: the database refuses to open.
+    for name in ["custom_profiling_settings", "enable_http_logging", "http_logging_output"] {
+        let mut config = Config::default();
+        config.set_option_by_name(name, Value::varchar(""))?;
+        assert!(Database::open("", &config).is_err(), "{name}");
+    }
+    // Generic settings whose default scope is local still take a database-wide default.
+    let mut config = Config::default();
+    config.set_option_by_name("debug_force_external", Value::boolean(true))?;
+    config.set_option_by_name("enable_caching_operators", Value::boolean(true))?;
+    Database::open("", &config)?;
     let mut config = Config::default();
     config.set_option_by_name("default_order", Value::varchar("desc"))?;
     config.set_option_by_name("arrow_large_buffer_size", Value::boolean(true))?;
@@ -224,11 +237,15 @@ fn invalid_external_thread_count_fails_before_changing_the_setting() -> Result<(
 fn disabling_persistent_secrets_does_not_read_configured_files() -> Result<()> {
     let directory = std::env::temp_dir().join(format!("roastedduck-secret-settings-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("create isolated secret fixture");
-    std::fs::write(
-        directory.join("bad.duckdb_secret"),
-        b"malformed synthetic fixture",
-    )
-    .expect("write isolated secret fixture");
+    let fixture = directory.join("bad.duckdb_secret");
+    std::fs::write(&fixture, b"malformed synthetic fixture").expect("write isolated secret fixture");
+    // Only a private file is read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o600))
+            .expect("make the secret fixture private");
+    }
     let mut config = Config::default();
     config.set_option_by_name("secret_directory", Value::varchar(directory.to_string_lossy()))?;
     config.set_option_by_name("allow_persistent_secrets", Value::boolean(false))?;
@@ -267,6 +284,113 @@ fn progress_time_enables_tracking_and_reset_restores_default() -> Result<()> {
             .query("SELECT current_setting('enable_progress_bar')")?
             .value(0, 0),
         Value::boolean(false)
+    );
+    Ok(())
+}
+
+/// A session value is read first (`Settings::Get`): a global `SET` or `RESET`, or a
+/// `RESET` without a scope of an option that resets globally, leaves it; a session
+/// `RESET` clears it, and the global value applies again (`PhysicalReset`).
+#[test]
+fn global_changes_leave_the_session_value() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    let setting = |connection: &mut roastedduck::Connection, name: &str| -> Result<Value> {
+        Ok(connection
+            .query(format!("SELECT current_setting('{name}')"))?
+            .value(0, 0))
+    };
+    connection.query("SET SESSION default_order = 'DESC'")?;
+    connection.query("SET GLOBAL default_order = 'ASC'")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("DESC"));
+    connection.query("RESET GLOBAL default_order")?;
+    connection.query("RESET default_order")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("DESC"));
+    connection.query("RESET SESSION default_order")?;
+    assert_eq!(setting(&mut connection, "default_order")?, Value::varchar("ASCENDING"));
+    // Extension options: the session reset clears the session value.
+    connection.query("SET SESSION binary_as_string = true")?;
+    connection.query("SET GLOBAL binary_as_string = false")?;
+    assert_eq!(setting(&mut connection, "binary_as_string")?, Value::boolean(true));
+    connection.query("RESET binary_as_string")?;
+    let scope = connection
+        .query("SELECT value, scope FROM duckdb_settings() WHERE name = 'binary_as_string'")?;
+    assert_eq!(
+        (scope.value(0, 0), scope.value(1, 0)),
+        (Value::varchar("false"), Value::varchar("GLOBAL"))
+    );
+    // `catalog_error_max_schemas` accepts NULL and reads it back.
+    connection.query("SET catalog_error_max_schemas = NULL")?;
+    assert!(setting(&mut connection, "catalog_error_max_schemas")?.is_null());
+    // A format that does not exist leaves profiling off.
+    assert!(connection.query("SET enable_profiling = ''").is_err());
+    assert!(setting(&mut connection, "enable_profiling")?.is_null());
+    Ok(())
+}
+
+/// The checks DuckDB 2.0.1's callbacks make on the settings M6 added (`custom_settings.cpp`).
+#[test]
+fn new_settings_are_validated_as_in_duckdb() -> Result<()> {
+    let database = Database::open_in_memory()?;
+    let mut connection = database.connect()?;
+    let error =
+        |connection: &mut roastedduck::Connection, sql: &str| connection.query(sql).unwrap_err().to_string();
+    assert_eq!(
+        error(&mut connection, "SET allow_extension_repositories = 'abc'"),
+        "Invalid Input Error: Invalid value 'abc' for allow_extension_repositories: expected 'hosts', 'allowed', \
+         'hosts_only' or 'forbidden'"
+    );
+    connection.query("SET allow_extension_repositories = 'hosts_only'")?;
+    let loosen = "Invalid Input Error: allow_extension_repositories can only be tightened while the database is \
+                  running: 'hosts' -> 'allowed' -> 'hosts_only' -> 'forbidden'";
+    assert_eq!(error(&mut connection, "SET allow_extension_repositories = 'allowed'"), loosen);
+    assert_eq!(error(&mut connection, "RESET allow_extension_repositories"), loosen);
+    connection.query("SET allow_extension_repositories = 'FORBIDDEN'")?;
+    assert_eq!(
+        error(&mut connection, "SET current_dialect = 'duckdb'"),
+        "Invalid Input Error: Dialect \"duckdb\" is not installed"
+    );
+    assert_eq!(
+        error(&mut connection, "SET extension_repository_directory = '/tmp/repository'"),
+        "Invalid Input Error: extension_repository_directory can only be set at startup while signature checking \
+         is enabled (allow_unsigned_extensions=false)"
+    );
+    assert_eq!(
+        error(&mut connection, "SET initial_column_segment_size = 7"),
+        "Invalid Input Error: The initial column segment size must be at least 8 bytes (default block header \
+         storage size)"
+    );
+    assert_eq!(
+        error(&mut connection, "SET initial_column_segment_size = 24"),
+        "Invalid Input Error: The initial column segment size must be a power of two"
+    );
+    for option in ["max_streaming_buffer_size", "allocator_bulk_deallocation_flush_threshold"] {
+        assert_eq!(
+            error(&mut connection, &format!("SET {option} = 'abc'")),
+            "Parser Error: Memory must have a number (e.g. 1GB)"
+        );
+        connection.query(format!("SET {option} = '1GB'"))?;
+        assert_eq!(
+            connection
+                .query(format!("SELECT current_setting('{option}')"))?
+                .value(0, 0),
+            Value::varchar("953.6 MiB")
+        );
+    }
+    assert_eq!(
+        error(&mut connection, "RESET standard_vector_size"),
+        "Invalid Input Error: standard_vector_size is a read-only setting determined at compile time"
+    );
+    assert_eq!(
+        error(&mut connection, "SET logging_sink = 'abc'"),
+        "Invalid Input Error: Log sink 'abc' is not yet registered"
+    );
+    connection.query("SET debug_checkpoint_abort = 'before_wal_flush'")?;
+    connection.query("RESET debug_checkpoint_abort")?;
+    assert!(
+        error(&mut connection, "SET debug_order_verification = 'abc'").starts_with(
+            "Not implemented Error: Enum value: unrecognized value \"ABC\" for enum \"DebugOrderVerification\""
+        )
     );
     Ok(())
 }

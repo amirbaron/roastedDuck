@@ -1,0 +1,30 @@
+# Fixed arrays quote embedded delimiters and empty strings in both text paths.
+query TT
+SELECT ['x,y','']::VARCHAR[2], (['x,y','']::VARCHAR[2])::VARCHAR
+----
+['x,y', '']	['x,y', '']
+
+statement ok
+SET debug_verify_statement='explain_sql_strict'
+
+statement ok
+SET pivot_filter_threshold=0
+
+# The two keys have identical display names but must produce independent cells.
+query III rowsort
+FROM (VALUES (1,'a_b','c',10),(2,'a','b_c',20)) t(g,k1,k2,v)
+PIVOT (sum(v) FOR (k1,k2) IN (('a_b','c'),('a','b_c')))
+----
+1	10	NULL
+2	NULL	20
+
+query TT
+SELECT k, s[:k] FROM (VALUES (1, 'cat'), (3, 'dog')) t(k,s) ORDER BY k
+----
+1	c
+3	dog
+
+query T
+SELECT typeof(NULL::GEOMETRY('OGC:CRS84'))
+----
+GEOMETRY('OGC:CRS84')

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 roastedduck-common.workspace = true
+roastedduck-serde.workspace = true
 roastedduck-types.workspace = true
 roastedduck-ast.workspace = true
 roastedduck-planner = { path = "../planner" }

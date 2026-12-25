@@ -262,7 +262,10 @@ fn native_projection_filter_and_dynamic_requests_match_cpp() -> Result<()> {
     connection.query("CREATE VIEW native_source AS SELECT*FROM native_factory()")?;
     connection.query("PREPARE factory_prepared AS SELECT v.c FROM native_source v JOIN keys k ON v.a=k.id WHERE k.flag=$1 ORDER BY v.c")?;
     let mut differences = Vec::new();
-    for line in include_str!("data/arrow_factory_1.5.6.jsonl").lines() {
+    // Recorded from 1.5.6, then changed to what 2.0.1 pushes down: an IN list replaces the
+    // min/max pair (`JoinFilterPushdownInfo::FinalizeFilters`), and `dynamic_profile` holds the
+    // filters as 2.0.1 renders them in profiles.
+    for line in include_str!("data/arrow_factory_2.0.1.jsonl").lines() {
         let expected: Json = serde_json::from_str(line).unwrap();
         let name = expected["case"].as_str().unwrap();
         let sql = match name {

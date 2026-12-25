@@ -1,203 +1,262 @@
-//! Shared execution for vector joins, with a bounded exact fallback when required.
+//! Nearest-neighbor searches as a transaction sees the table.
+//!
+//! The graph has the committed rows, also those that the transaction does not see. The rows that
+//! the transaction added are not in it, and are compared one by one.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_planner::{ClientContext, Expression};
-use roastedduck_storage::DataTable;
-use roastedduck_storage::index::IndexEntry;
-use roastedduck_storage::index::hnsw::HnswIndex;
+use roastedduck_planner::ClientContext;
+use roastedduck_storage::MAX_ROW_ID;
+use roastedduck_storage::checkpoint_lock::SharedCheckpointGuard;
+use roastedduck_storage::index::hnsw::{HnswSearcher, Metric, Neighbor, vectors};
+use roastedduck_storage::index::{SecondaryIndex, SecondaryIndexSpec};
 use roastedduck_storage::table::{StorageIndex, TableScanState};
-use roastedduck_types::{DataChunk, LogicalType, Value};
+use roastedduck_types::{DataChunk, SelectionVector, Vector};
 
-pub(super) fn current_index(table: &DataTable, index: &Arc<IndexEntry>) -> bool {
-    table
-        .indexes()
-        .find(index.name())
-        .is_some_and(|current| Arc::ptr_eq(&current, index))
+use super::row_set::RowSet;
+use super::target::{Target, as_hnsw};
+
+pub(super) const ADDED_ROWS: &str = "Exact scan of transaction-local rows";
+pub(super) const STALE_INDEX: &str = "Exact scan (index replaced or dropped)";
+
+fn ef_search(context: &ClientContext) -> Option<usize> {
+    let settings = context.function_client.settings()?;
+    let value = settings.current_setting("hnsw_ef_search").ok()?.as_i64()?;
+    usize::try_from(value).ok().filter(|&value| value > 0)
 }
 
 #[derive(Debug)]
-struct RankedRow {
-    distance: Option<f64>,
-    row_id: i64,
+pub(super) struct Search {
+    context: Arc<ClientContext>,
+    target: Target,
+    spec: SecondaryIndexSpec,
+    metric: Metric,
+    /// The setting `hnsw_ef_search`.
+    expansion: Option<usize>,
+    /// `None` if the index was dropped since the query was planned.
+    graph: Option<HnswSearcher>,
+    /// The rows that a filter accepts.
+    allowed: Option<RowSet>,
+    /// The rows that the transaction sees, once a search has found others.
+    visible: Option<RowSet>,
+    /// Row identifiers stay valid until the rows are fetched.
+    _vacuum_guard: Option<SharedCheckpointGuard>,
 }
-impl PartialEq for RankedRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+
+impl Search {
+    pub fn new(context: Arc<ClientContext>, target: Target, allowed: Option<RowSet>) -> Result<Self> {
+        let vacuum_guard = target.table.io().index_scan_vacuum_guard();
+        let (spec, metric, searcher) = {
+            let state = target.index.lock();
+            let index = as_hnsw(state.index.as_secondary())
+                .ok_or_else(|| Error::internal("an HNSW search reads another type of index"))?;
+            (index.spec().clone(), index.metric(), index.searcher())
+        };
+        // A dropped index leaves the list before it loses its graph.
+        let is_current = target
+            .table
+            .indexes()
+            .find_id(target.index.id())
+            .is_some_and(|current| Arc::ptr_eq(&current, &target.index));
+        Ok(Self {
+            expansion: ef_search(&context),
+            context,
+            target,
+            spec,
+            metric,
+            graph: is_current.then_some(searcher),
+            allowed,
+            visible: None,
+            _vacuum_guard: vacuum_guard,
+        })
+    }
+
+    fn has_added_rows(&self) -> bool {
+        self.context
+            .transaction
+            .local_storage()
+            .storage(&self.target.table)
+            .is_some()
+    }
+
+    /// How the search differs from a traversal of the graph.
+    pub fn exact_part(&self) -> Option<&'static str> {
+        if self.graph.is_none() {
+            return Some(STALE_INDEX);
+        }
+        self.has_added_rows().then_some(ADDED_ROWS)
+    }
+
+    /// The rows nearest to each query, nearest first.
+    pub fn nearest(&mut self, queries: &[&[f32]], limit: usize) -> Result<Vec<Vec<i64>>> {
+        let mut found = match self.graph.clone() {
+            Some(graph) => self.traverse(&graph, queries, limit)?,
+            None => vec![Vec::new(); queries.len()],
+        };
+        if self.graph.is_none() || self.has_added_rows() {
+            for (found, compared) in found.iter_mut().zip(self.compare(queries, limit)?) {
+                found.extend(compared);
+                found.sort_by(|left, right| left.distance.total_cmp(&right.distance));
+                found.truncate(limit);
+            }
+        }
+        let rows = |found: Vec<Neighbor>| found.into_iter().map(|neighbor| neighbor.key).collect();
+        Ok(found.into_iter().map(rows).collect())
+    }
+
+    fn traverse(
+        &mut self,
+        graph: &HnswSearcher,
+        queries: &[&[f32]],
+        limit: usize,
+    ) -> Result<Vec<Vec<Neighbor>>> {
+        let search = |rows: Option<&RowSet>| {
+            queries
+                .iter()
+                .map(|query| {
+                    graph.search(query, limit, self.expansion, |row| {
+                        rows.is_none_or(|rows| rows.contains(row))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        if let Some(rows) = self.allowed.as_ref().or(self.visible.as_ref()) {
+            return search(Some(rows));
+        }
+        let found = search(None)?;
+        if self.sees_all(&found)? {
+            return Ok(found);
+        }
+        // Rows of other transactions took the places of rows that this one sees.
+        let visible = RowSet::scan(&self.context, &self.target.table, &[], None, None)?;
+        let found = search(Some(&visible));
+        self.visible = Some(visible);
+        found
+    }
+
+    fn sees_all(&self, found: &[Vec<Neighbor>]) -> Result<bool> {
+        let rows: Vec<i64> = found.iter().flatten().map(|neighbor| neighbor.key).collect();
+        let mut chunk = DataChunk::default();
+        for rows in rows.chunks(STANDARD_VECTOR_SIZE) {
+            self.fetch(&[StorageIndex::row_id()], rows, &mut chunk)?;
+            if chunk.len() < rows.len() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The nearest of the rows that the graph does not have.
+    fn compare(&self, queries: &[&[f32]], limit: usize) -> Result<Vec<Vec<Neighbor>>> {
+        let table = &self.target.table;
+        let transaction = &self.context.transaction;
+        let mut columns: Vec<StorageIndex> = self
+            .spec
+            .column_ids
+            .iter()
+            .copied()
+            .map(StorageIndex::from)
+            .collect();
+        let row_id = columns.len();
+        columns.push(StorageIndex::row_id());
+        let mut state = TableScanState::default();
+        if self.graph.is_some() {
+            table.initialize_local_scan(transaction, &mut state, columns, None)?;
+        } else {
+            table.initialize_scan(transaction, &mut state, columns, None)?;
+        }
+        let unread: Vec<Vector> = table.types().into_iter().map(Vector::constant_null).collect();
+        let mut nearest: Vec<BinaryHeap<Farthest>> = queries.iter().map(|_| BinaryHeap::new()).collect();
+        let mut chunk = DataChunk::default();
+        loop {
+            table.scan(transaction, &mut chunk, &mut state)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let mut columns = unread.clone();
+            for (position, &column) in self.spec.column_ids.iter().enumerate() {
+                columns[column] = chunk.column(position).clone();
+            }
+            let keys = self
+                .spec
+                .execute_expressions(&DataChunk::new(columns, chunk.len()))?;
+            let ids = chunk.column(row_id).flattened(chunk.len());
+            let ids = ids.values::<i64>();
+            vectors(
+                keys.column(0),
+                chunk.len(),
+                self.target.dimensions,
+                &mut |row, vector| {
+                    let key = ids[row];
+                    if self.allowed.as_ref().is_some_and(|rows| !rows.contains(key)) {
+                        return;
+                    }
+                    for (query, nearest) in queries.iter().zip(&mut nearest) {
+                        let distance = self.metric.distance(query, vector);
+                        nearest.push(Farthest(Neighbor { key, distance }));
+                        if nearest.len() > limit {
+                            nearest.pop();
+                        }
+                    }
+                },
+            )?;
+        }
+        let sorted = |nearest: BinaryHeap<Farthest>| {
+            let sorted = nearest.into_sorted_vec();
+            sorted.into_iter().map(|Farthest(neighbor)| neighbor).collect()
+        };
+        Ok(nearest.into_iter().map(sorted).collect())
+    }
+
+    /// Reads rows that a search returned, in their order. At most one vector of them.
+    pub fn fetch(&self, columns: &[StorageIndex], rows: &[i64], output: &mut DataChunk) -> Result<()> {
+        let table = &self.target.table;
+        table.fetch(&self.context.transaction, output, columns, rows)?;
+        // The rows of the table come before the added ones.
+        let is_added = |row: i64| row as u64 >= MAX_ROW_ID;
+        if output.len() == rows.len() && !rows.is_sorted_by_key(|&row| is_added(row)) {
+            let mut next = [0, rows.iter().filter(|&&row| !is_added(row)).count() as u32];
+            let order: Vec<u32> = rows
+                .iter()
+                .map(|&row| {
+                    let position = &mut next[usize::from(is_added(row))];
+                    *position += 1;
+                    *position - 1
+                })
+                .collect();
+            let order = SelectionVector::new(order);
+            output.set_columns(Vector::slice_all(output.columns(), &order), rows.len());
+        }
+        Ok(())
     }
 }
-impl Eq for RankedRow {}
-impl PartialOrd for RankedRow {
+
+/// The farthest neighbor, and of equal ones the latest row, is the greatest.
+#[derive(Debug)]
+struct Farthest(Neighbor);
+
+impl Ord for Farthest {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .distance
+            .total_cmp(&other.0.distance)
+            .then(self.0.key.cmp(&other.0.key))
+    }
+}
+
+impl PartialOrd for Farthest {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
-impl Ord for RankedRow {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let distance = match (self.distance, other.distance) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(left), Some(right)) if left.is_nan() || right.is_nan() => {
-                left.is_nan().cmp(&right.is_nan())
-            }
-            (Some(left), Some(right)) => left.partial_cmp(&right).unwrap_or(Ordering::Equal),
-        };
-        distance.then_with(|| self.row_id.cmp(&other.row_id))
+
+impl PartialEq for Farthest {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
     }
 }
 
-fn exact_candidates(
-    context: &ClientContext,
-    table: &Arc<DataTable>,
-    index: &Arc<IndexEntry>,
-    query: &[f32],
-    limit: usize,
-) -> Result<Vec<i64>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let (spec, function) = {
-        let state = index.lock();
-        let graph = state
-            .index
-            .as_secondary()
-            .and_then(|index| index.as_any().downcast_ref::<HnswIndex>())
-            .ok_or_else(|| Error::internal("VSS exact fallback references another index type"))?;
-        let function = match graph.metric() {
-            "l2sq" => "array_distance",
-            "cosine" => "array_cosine_distance",
-            "ip" => "array_negative_inner_product",
-            _ => return Err(Error::internal("VSS exact fallback has an unknown metric")),
-        };
-        (graph.spec().clone(), function)
-    };
-    let client = super::catalog::current_context(&context.function_client)?;
-    let binder =
-        roastedduck_optimizer::Optimizer::new(client, roastedduck_optimizer::OptimizerConfig::default());
-    let query = Value::array(
-        LogicalType::FLOAT,
-        query.iter().copied().map(Value::float).collect(),
-    );
-    let physical_count = table.columns().len();
-    let columns: Vec<_> = (0..physical_count)
-        .map(StorageIndex::from)
-        .chain(std::iter::once(StorageIndex::row_id()))
-        .collect();
-    let mut scan = TableScanState::default();
-    table.initialize_scan(&context.transaction, &mut scan, columns, None)?;
-    let mut heap = BinaryHeap::new();
-    let mut chunk = DataChunk::default();
-    loop {
-        table.scan(&context.transaction, &mut chunk, &mut scan)?;
-        if chunk.is_empty() {
-            break;
-        }
-        let table_chunk = DataChunk::new(chunk.columns()[..physical_count].to_vec(), chunk.len());
-        let keys = spec.execute_expressions(&table_chunk)?;
-        for row in 0..chunk.len() {
-            let expression = binder.bind_scalar_function(
-                function,
-                vec![
-                    Expression::constant(keys.column(0).get_value(row)),
-                    Expression::constant(query.clone()),
-                ],
-            )?;
-            let value = context.evaluator.evaluate_scalar(&expression)?;
-            let distance = if value.is_null() {
-                None
-            } else {
-                Some(
-                    value
-                        .as_f32()
-                        .map(f64::from)
-                        .or_else(|| value.as_f64())
-                        .ok_or_else(|| {
-                            Error::internal("VSS exact SQL distance returned a nonnumeric value")
-                        })?,
-                )
-            };
-            let row_id = chunk
-                .column(physical_count)
-                .get_value(row)
-                .as_i64()
-                .ok_or_else(|| Error::internal("VSS exact scan returned a non-rowid"))?;
-            let ranked = RankedRow { distance, row_id };
-            if heap.len() < limit {
-                heap.push(ranked);
-            } else if heap.peek().is_some_and(|worst| ranked < *worst) {
-                heap.pop();
-                heap.push(ranked);
-            }
-        }
-    }
-    Ok(heap.into_sorted_vec().into_iter().map(|row| row.row_id).collect())
-}
-
-/// Actual graph traversal and transactional fetch, or an explicitly reported
-/// exact fallback when local writes/stale index handles require one. Returned
-/// rows retain candidate rank order, including mixed local and base row IDs.
-pub(super) fn search_rows(
-    context: &ClientContext,
-    table: &Arc<DataTable>,
-    index: &Arc<IndexEntry>,
-    query: &[f32],
-    limit: usize,
-    columns: &[StorageIndex],
-) -> Result<(DataChunk, bool)> {
-    let _guard = table.io().index_scan_vacuum_guard();
-    let mut exact =
-        context.transaction.local_storage().storage(table).is_some() || !current_index(table, index);
-    let mut row_ids = if exact {
-        exact_candidates(context, table, index, query, limit)?
-    } else {
-        super::scan::visible_candidates(context, table, index, query, limit)?
-    };
-    // DROP may have reset the retained index handle between the initial lookup
-    // and traversal. Already copied row IDs survive later drops, but a reset
-    // during traversal must not turn this snapshot's result into an empty set.
-    if !exact && !current_index(table, index) {
-        exact = true;
-        row_ids = exact_candidates(context, table, index, query, limit)?;
-    }
-    let mut fetch_columns = columns.to_vec();
-    fetch_columns.push(StorageIndex::row_id());
-    let mut output = DataChunk::default();
-    let mut emitted = 0;
-    for ids in row_ids.chunks(STANDARD_VECTOR_SIZE) {
-        let mut fetched = DataChunk::default();
-        table.fetch(&context.transaction, &mut fetched, &fetch_columns, ids)?;
-        if output.column_count() == 0 {
-            let types = fetched.columns()[..columns.len()]
-                .iter()
-                .map(|column| column.logical_type().clone())
-                .collect::<Vec<_>>();
-            output = DataChunk::with_types(&types, row_ids.len().max(1));
-        }
-        let mut positions = HashMap::new();
-        for row in 0..fetched.len() {
-            let row_id = fetched
-                .column(columns.len())
-                .get_value(row)
-                .as_i64()
-                .ok_or_else(|| Error::internal("HNSW aligned fetch returned a non-rowid"))?;
-            positions.insert(row_id, row);
-        }
-        for id in ids {
-            let Some(&position) = positions.get(id) else {
-                continue;
-            };
-            for column in 0..columns.len() {
-                output
-                    .column_mut(column)
-                    .set_value(emitted, &fetched.column(column).get_value(position))?;
-            }
-            emitted += 1;
-        }
-    }
-    output.set_len(emitted);
-    Ok((output, exact))
-}
+impl Eq for Farthest {}

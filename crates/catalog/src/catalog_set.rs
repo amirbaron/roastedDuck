@@ -3,9 +3,13 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use roastedduck_ast::SchemaKey;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 
-use crate::transaction::{StorageHook, TRANSACTION_ID_START, Transaction, TransactionExt};
+use crate::dependency_manager::{DependencyManager, Link};
+use crate::transaction::{
+    CommitCheck, DatabaseId, StorageHook, TRANSACTION_ID_START, Transaction, TransactionData, TransactionExt,
+};
 use crate::{CatalogEntry, WalRecord};
 
 /// One version in an entry chain.
@@ -19,6 +23,17 @@ pub(crate) struct Version {
     /// INVALID/DELETED catalog nodes have identities too, although they are not
     /// visible named entries. Keep that identity with the real version node.
     _internal_oid: Option<u64>,
+}
+
+impl Drop for Version {
+    /// The last version holding an entry drops its stored trees, recursively: on the stack
+    /// they take ([`CatalogEntry::stack_size`]), on whichever thread cleans up, rolls back
+    /// or closes the catalog.
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            roastedduck_common::stack::grow_to(entry.stack_size(), move || drop(entry));
+        }
+    }
 }
 
 impl Version {
@@ -86,7 +101,8 @@ struct EntryChain {
 }
 
 impl EntryChain {
-    fn committed(entry: CatalogEntry) -> Self {
+    fn committed(mut entry: CatalogEntry) -> Self {
+        entry.measure_trees();
         Self {
             name: entry.name().to_owned(),
             versions: vec![Version::new(0, Some(Arc::new(entry)))],
@@ -116,12 +132,15 @@ pub struct CatalogSet {
     chains: Mutex<BTreeMap<ByteString, EntryChain>>,
     /// The catalog the set belongs to.
     catalog: CatalogName,
-    /// The schema the set belongs to (empty for the set of schemas).
-    schema: ByteString,
+    /// The key of the schema the set belongs to (empty for the set of schemas).
+    schema: SchemaKey,
     /// `DefaultTypeGenerator` belongs only to a schema's type set.
     default_types: bool,
     all_default_types: AtomicBool,
     defaults: Mutex<Vec<DeferredEntry>>,
+    /// Whether `defaults` holds entries a scan has not created yet (DuckDB's
+    /// `DefaultGenerator::created_all_entries`, cleared again by a new default).
+    pending_defaults: AtomicBool,
 }
 
 struct DeferredEntry {
@@ -138,11 +157,34 @@ impl std::fmt::Debug for DeferredEntry {
     }
 }
 
+/// The schema with key `schema` as the subject of a dependency (`CatalogEntryInfo` of a
+/// `SchemaCatalogEntry`): its name, in the schema containing it.
+pub fn schema_info(schema: &SchemaKey) -> roastedduck_ast::CatalogEntryInfo {
+    roastedduck_ast::CatalogEntryInfo {
+        catalog_type: roastedduck_ast::CatalogType::SchemaEntry,
+        schema: schema.parent().unwrap_or_default(),
+        name: schema.leaf(),
+        table: ByteString::new(),
+    }
+}
+
 /// The name of a catalog, shared by its sets: `ALTER DATABASE ... SET ALIAS TO` renames
 /// the attached database, and DuckDB's catalog name is the attached database's
-/// (`Catalog::GetName`).
-#[derive(Clone, Debug, Default)]
-pub struct CatalogName(Arc<std::sync::RwLock<Arc<[u8]>>>, Arc<crate::OidAllocator>);
+/// (`Catalog::GetName`). The sets also share the catalog's object ids and its dependency
+/// manager.
+#[derive(Clone, Debug)]
+pub struct CatalogName(
+    Arc<std::sync::RwLock<Arc<[u8]>>>,
+    Arc<crate::OidAllocator>,
+    Arc<DependencyManager>,
+    DatabaseId,
+);
+
+impl Default for CatalogName {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
 
 impl CatalogName {
     pub fn new(name: impl AsRef<[u8]>) -> Self {
@@ -151,7 +193,30 @@ impl CatalogName {
 
     pub fn with_oid_allocator(name: impl AsRef<[u8]>, allocator: Arc<crate::OidAllocator>) -> Self {
         let name = name.as_ref();
-        Self(Arc::new(std::sync::RwLock::new(Arc::from(name))), allocator)
+        let database = if name.eq_ignore_ascii_case(b"system") {
+            DatabaseId::SYSTEM
+        } else {
+            DatabaseId::unique()
+        };
+        Self(
+            Arc::new(std::sync::RwLock::new(Arc::from(name))),
+            allocator,
+            Arc::new(DependencyManager::new(
+                name.eq_ignore_ascii_case(crate::TEMP_CATALOG.as_bytes()),
+                database,
+            )),
+            database,
+        )
+    }
+
+    /// The database of the catalog, whatever its name is.
+    pub fn database(&self) -> DatabaseId {
+        self.3
+    }
+
+    /// The catalog's dependency manager.
+    pub(crate) fn dependency_manager(&self) -> &Arc<DependencyManager> {
+        &self.2
     }
 
     pub fn next_oid(&self) -> u64 {
@@ -179,12 +244,12 @@ fn key(name: impl AsRef<[u8]>) -> ByteString {
 }
 
 /// We created this version, or it was committed before we started.
-fn visible(transaction: &Transaction, timestamp: u64) -> bool {
+fn visible(transaction: TransactionData, timestamp: u64) -> bool {
     timestamp == transaction.transaction_id || timestamp < transaction.start_time
 }
 
 /// Another transaction wrote this version and it is not part of our snapshot.
-fn conflicts(transaction: &Transaction, timestamp: u64) -> bool {
+fn conflicts(transaction: TransactionData, timestamp: u64) -> bool {
     let other_active = timestamp >= TRANSACTION_ID_START && timestamp != transaction.transaction_id;
     let committed_after_start = timestamp < TRANSACTION_ID_START && timestamp > transaction.start_time;
     other_active || committed_after_start
@@ -192,25 +257,29 @@ fn conflicts(transaction: &Transaction, timestamp: u64) -> bool {
 
 impl CatalogSet {
     /// An empty set of schema `schema` of catalog `catalog`.
-    pub fn new(catalog: &CatalogName, schema: impl Into<ByteString>) -> Self {
+    pub fn new(catalog: &CatalogName, schema: SchemaKey) -> Self {
         Self {
             chains: Mutex::default(),
             catalog: catalog.clone(),
-            schema: schema.into(),
+            schema,
             default_types: false,
             all_default_types: AtomicBool::new(false),
             defaults: Mutex::default(),
+            pending_defaults: AtomicBool::new(false),
         }
     }
 
     /// A type set with DuckDB's lazy builtin generator in `main`.
-    pub fn with_default_types(catalog: &CatalogName, schema: impl AsRef<[u8]>) -> Self {
-        let schema = schema.as_ref();
-
+    pub fn with_default_types(catalog: &CatalogName, schema: &SchemaKey) -> Self {
         Self {
-            default_types: schema == crate::DEFAULT_SCHEMA.as_bytes(),
-            ..Self::new(catalog, schema)
+            default_types: schema.is_named(crate::DEFAULT_SCHEMA),
+            ..Self::new(catalog, schema.clone())
         }
+    }
+
+    /// The database the set belongs to.
+    pub(crate) fn database(&self) -> DatabaseId {
+        self.catalog.database()
     }
 
     /// The name of the catalog the set belongs to.
@@ -218,8 +287,8 @@ impl CatalogSet {
         self.catalog.get()
     }
 
-    /// The schema the set belongs to (empty for the set of schemas).
-    pub fn schema_name(&self) -> &ByteString {
+    /// The key of the schema the set belongs to (empty for the set of schemas).
+    pub fn schema_name(&self) -> &SchemaKey {
         &self.schema
     }
 
@@ -236,6 +305,7 @@ impl CatalogSet {
                 name: name.into(),
                 create,
             });
+        self.pending_defaults.store(true, Ordering::Release);
     }
 
     fn create_default(&self, name: &[u8]) {
@@ -257,7 +327,12 @@ impl CatalogSet {
         }
     }
 
+    /// Creates the defaults no scan created yet (`CreateDefaultEntries`); a default created
+    /// stays, so later scans skip this.
     fn create_defaults(&self) {
+        if !self.pending_defaults.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let names: Vec<_> = self
             .defaults
             .lock()
@@ -310,23 +385,83 @@ impl CatalogSet {
         }
     }
 
-    /// Adds an entry visible to every transaction (built-in objects).
+    /// Adds an entry visible to every transaction (built-in objects, and entries of a
+    /// loaded checkpoint, whose dependency links are committed with them).
     pub fn create_committed(&self, entry: CatalogEntry) -> Result<()> {
-        let mut chains = self.lock();
-        let name = key(entry.name());
-        if chains.contains_key(&name) {
-            return Err(Error::internal(roastedduck_common::byte_format!(
-                "Entry with name \"{}\" already exists",
-                entry.name()
-            )));
+        let links = if entry.internal {
+            Vec::new()
+        } else {
+            self.entry_links(&entry)
+        };
+        {
+            let mut chains = self.lock();
+            let name = key(entry.name());
+            if chains.contains_key(&name) {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "Entry with name \"{}\" already exists",
+                    entry.name()
+                )));
+            }
+            chains.insert(name, EntryChain::committed(entry));
         }
-        chains.insert(name, EntryChain::committed(entry));
+        for link in links {
+            self.links().create_dependency(None, link)?;
+        }
         Ok(())
+    }
+
+    /// The catalog's dependency manager.
+    fn links(&self) -> &Arc<DependencyManager> {
+        self.catalog.dependency_manager()
+    }
+
+    /// `entry` of this set as the dependency manager names it.
+    fn entry_info(&self, entry: &CatalogEntry) -> roastedduck_ast::CatalogEntryInfo {
+        entry.info(&self.schema)
+    }
+
+    /// The links the dependency manager records for `entry` (`AddEntryInternal` with
+    /// `CreateDependencies`): one on its schema, which every entry depends on (without
+    /// flags for an index, `CreateDependencies`' legacy correction), one per entry it
+    /// depends on in this catalog, and the ownership of its owner. A nested schema depends
+    /// on its parent (`DuckSchemaEntry::CreateSchema`) the same way.
+    fn entry_links(&self, entry: &CatalogEntry) -> Vec<Link> {
+        use roastedduck_ast::{CatalogType as AstCatalogType, LogicalDependency};
+        let dependent = self.entry_info(entry);
+        let mut links = Vec::new();
+        // A trigger goes into its table's set, not through its schema
+        // (`DuckTableEntry::CreateTrigger`), so it does not depend on the schema.
+        if !self.schema.is_empty() && entry.catalog_type() != crate::CatalogType::Trigger {
+            let flags = if entry.catalog_type() == crate::CatalogType::Index {
+                LogicalDependency::NO_FLAGS
+            } else {
+                LogicalDependency::BLOCKING
+            };
+            links.push(Link::dependency(&dependent, schema_info(&self.schema), flags));
+        }
+        let catalog = self.catalog.get();
+        for dependency in &entry.dependencies {
+            let other_catalog =
+                !dependency.catalog.is_empty() && !dependency.catalog.eq_ignore_ascii_case(&catalog);
+            if other_catalog || dependency.entry.catalog_type == AstCatalogType::SchemaEntry {
+                continue;
+            }
+            links.push(Link::dependency(
+                &dependent,
+                dependency.entry.clone(),
+                dependency.flags,
+            ));
+        }
+        if let Some(owner) = &entry.owned_by {
+            links.push(Link::ownership(owner, &dependent));
+        }
+        links
     }
 
     /// Bootstrap's ordinary `CreateEntry` has an INVALID chain root too; generated
     /// defaults and loaded committed entries use `create_committed` directly.
-    pub fn create_committed_chain(&self, entry: CatalogEntry) -> Result<()> {
+    pub fn create_committed_chain(&self, mut entry: CatalogEntry) -> Result<()> {
+        entry.measure_trees();
         self.create_default(entry.name());
         let mut chains = self.lock();
         let name = key(entry.name());
@@ -351,7 +486,8 @@ impl CatalogSet {
     /// Replaces the built-in entry of that name by `entry`, or adds it, visible to every
     /// transaction (an extension altering a built-in, DuckDB's `ALTER_ON_CONFLICT` on the
     /// system catalog). Transactions holding the old entry keep it.
-    pub fn replace_committed(&self, entry: CatalogEntry) {
+    pub fn replace_committed(&self, mut entry: CatalogEntry) {
+        entry.measure_trees();
         let mut chains = self.lock();
         let name = key(entry.name());
         if let Some(chain) = chains.get_mut(&name) {
@@ -395,22 +531,34 @@ impl CatalogSet {
     fn create_logged(
         self: &Arc<Self>,
         transaction: &Transaction,
-        entry: CatalogEntry,
+        mut entry: CatalogEntry,
         wal: WalRecord,
     ) -> Result<bool> {
+        entry.measure_trees();
         let name = key(entry.name());
         let original_name = entry.name().to_owned();
         // StartChain checks generated defaults before constructing a new root.
         // A default is committed independently of the user's transaction.
         self.create_default(&original_name);
+        // `CatalogSet::CreateEntry`: the dependency manager records the new entry's links
+        // before the entry is added (`AddObject`).
+        if !entry.internal {
+            for link in self.entry_links(&entry) {
+                self.links().create_dependency(Some(transaction), link)?;
+            }
+        }
         let hook = match &entry.kind {
             crate::EntryKind::Index(index) => index.storage.as_ref().map_or(StorageHook::None, |info| {
-                StorageHook::CreatedIndex(Arc::clone(info), entry.name().to_owned())
+                StorageHook::CreatedIndex(
+                    Arc::clone(info),
+                    roastedduck_storage::index::IndexId::Catalog(entry.oid),
+                )
             }),
             _ => StorageHook::None,
         };
         let version = Version::new(transaction.transaction_id, Some(Arc::new(entry)));
         {
+            let snapshot = transaction.snapshot(self.catalog.database());
             let mut chains = self.lock();
             self.create_default_type(&mut chains, &original_name, &name);
             match chains.get_mut(&name) {
@@ -427,7 +575,7 @@ impl CatalogSet {
                 }
                 Some(chain) => {
                     let head = &chain[0];
-                    if conflicts(transaction, head.timestamp()) {
+                    if conflicts(snapshot, head.timestamp()) {
                         return Err(Error::new_bytes(
                             ErrorKind::Transaction,
                             roastedduck_common::byte_format!(
@@ -477,16 +625,19 @@ impl CatalogSet {
         if old == new_name {
             return self.alter_with_hook(transaction, name, entry, hook, info);
         }
+        entry.measure_trees();
         self.create_default(entry.name());
         let renamed_old;
         let tombstone;
         let renamed_new;
         let replacement;
+        let mut renamed_links = None;
         {
+            let snapshot = transaction.snapshot(self.catalog.database());
             let mut chains = self.lock();
             if let Some(chain) = chains.get(&new_name) {
                 let head = &chain[0];
-                if conflicts(transaction, head.timestamp()) {
+                if conflicts(snapshot, head.timestamp()) {
                     return Err(Error::new(
                         ErrorKind::Transaction,
                         "Catalog write-write conflict on rename",
@@ -503,7 +654,7 @@ impl CatalogSet {
                 return Ok(false);
             };
             let head = &chain[0];
-            if conflicts(transaction, head.timestamp()) {
+            if conflicts(snapshot, head.timestamp()) {
                 return Err(Error::new_bytes(
                     ErrorKind::Transaction,
                     roastedduck_common::byte_format!(
@@ -517,6 +668,9 @@ impl CatalogSet {
             };
             // A renamed entry keeps its identity.
             entry.oid = current.oid;
+            if !current.internal {
+                renamed_links = Some((self.entry_info(current), self.entry_info(&entry)));
+            }
             renamed_old = Version::renamed(transaction.transaction_id, Arc::clone(current), &self.catalog);
             tombstone = Version::tombstone(transaction.transaction_id, &self.catalog);
             chain.insert(0, Arc::clone(&renamed_old));
@@ -548,6 +702,10 @@ impl CatalogSet {
         );
         let wal = info.map_or(WalRecord::None, |info| WalRecord::Alter(Box::new(info)));
         transaction.push_catalog_change(Arc::clone(self), new_name, replacement, StorageHook::None, wal);
+        // `AlterEntry` then `AlterObject`: the links follow the new name.
+        if let Some((old, new)) = renamed_links {
+            self.links().alter_object(transaction, &old, &new, None)?;
+        }
         Ok(true)
     }
 
@@ -561,18 +719,47 @@ impl CatalogSet {
         hook: StorageHook,
         info: Option<roastedduck_ast::AlterInfo>,
     ) -> Result<bool> {
+        self.alter_versioned(transaction, name, entry, hook, info, None)
+    }
+
+    /// `ALTER ... OWNED BY` (`CatalogSet::AlterOwnership`): the entry `name` gets the
+    /// version `entry`, which `owner` owns. Its links are not written again: the dependency
+    /// manager only adds the ownership (`AddOwnership`).
+    pub(crate) fn alter_ownership(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        entry: CatalogEntry,
+        owner: roastedduck_ast::CatalogEntryInfo,
+        info: Option<roastedduck_ast::AlterInfo>,
+    ) -> Result<bool> {
+        self.alter_versioned(transaction, name, entry, StorageHook::None, info, Some(owner))
+    }
+
+    fn alter_versioned(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        entry: CatalogEntry,
+        hook: StorageHook,
+        info: Option<roastedduck_ast::AlterInfo>,
+        owner: Option<roastedduck_ast::CatalogEntryInfo>,
+    ) -> Result<bool> {
         let name = name.as_ref();
 
         let name = key(name);
         let mut entry = entry;
+        entry.measure_trees();
         let version;
+        let mut links = None;
         {
+            let snapshot = transaction.snapshot(self.catalog.database());
             let mut chains = self.lock();
             let Some(chain) = chains.get_mut(&name) else {
                 return Ok(false);
             };
             let head = &chain[0];
-            if conflicts(transaction, head.timestamp()) {
+            if conflicts(snapshot, head.timestamp()) {
                 return Err(Error::new_bytes(
                     ErrorKind::Transaction,
                     roastedduck_common::byte_format!(
@@ -586,15 +773,42 @@ impl CatalogSet {
             };
             // An altered entry keeps its identity.
             entry.oid = current.oid;
+            if !current.internal {
+                let new_dependencies = (current.dependencies != entry.dependencies).then(|| {
+                    self.entry_links(&entry)
+                        .into_iter()
+                        .filter(|link| !link.ownership)
+                        .collect()
+                });
+                links = Some((
+                    self.entry_info(current),
+                    self.entry_info(&entry),
+                    new_dependencies,
+                ));
+            }
             version = Version::new(transaction.transaction_id, Some(Arc::new(entry)));
             chain.insert(0, Arc::clone(&version));
         }
         let wal = info.map_or(WalRecord::None, |info| WalRecord::Alter(Box::new(info)));
         transaction.push_catalog_change(Arc::clone(self), name, version, hook, wal);
+        match (links, owner) {
+            (Some((_, owned, _)), Some(owner)) => {
+                self.links()
+                    .create_dependency(Some(transaction), Link::ownership(&owner, &owned))?;
+            }
+            // `AlterEntry` then `AlterObject`: the links are written again, with the
+            // entry's new dependencies if binding it again changed them.
+            (Some((old, new, new_dependencies)), None) => {
+                self.links()
+                    .alter_object(transaction, &old, &new, new_dependencies)?;
+            }
+            (None, _) => {}
+        }
         Ok(true)
     }
 
-    /// Drops the entry called `name`. Returns `false` if no visible entry exists.
+    /// Drops the entry called `name` with its links. Returns `false` if no visible entry
+    /// exists.
     pub fn drop_entry(
         self: &Arc<Self>,
         transaction: &Transaction,
@@ -603,17 +817,50 @@ impl CatalogSet {
     ) -> Result<bool> {
         let name = name.as_ref();
 
-        let name = key(name);
+        self.drop_links(transaction, name)?;
+        self.drop_entry_internal(transaction, name, allow_internal)
+    }
+
+    /// `DependencyManager::CleanupDependencies`: drops the links of the entry called `name`
+    /// that this transaction sees, before the entry itself is dropped.
+    pub(crate) fn drop_links(&self, transaction: &Transaction, name: impl AsRef<[u8]>) -> Result<()> {
+        let name = key(name.as_ref());
+        let visible = {
+            let snapshot = transaction.snapshot(self.catalog.database());
+            let chains = self.lock();
+            let Some(chain) = chains.get(&name) else {
+                return Ok(());
+            };
+            version_for(snapshot, chain).0.entry.clone()
+        };
+        if let Some(entry) = visible
+            && !entry.internal
+        {
+            self.links().cleanup(transaction, &self.entry_info(&entry))?;
+        }
+        Ok(())
+    }
+
+    /// `CatalogSet::DropEntryInternal`: replaces the entry called `name` by a tombstone of
+    /// this transaction. Returns `false` if no visible entry exists.
+    pub(crate) fn drop_entry_internal(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+        allow_internal: bool,
+    ) -> Result<bool> {
+        let name = key(name.as_ref());
         let version;
         let mut hook = StorageHook::None;
         let dropped;
         {
+            let snapshot = transaction.snapshot(self.catalog.database());
             let mut chains = self.lock();
             let Some(chain) = chains.get_mut(&name) else {
                 return Ok(false);
             };
             let head = &chain[0];
-            if conflicts(transaction, head.timestamp()) {
+            if conflicts(snapshot, head.timestamp()) {
                 return Err(Error::new_bytes(
                     ErrorKind::Transaction,
                     roastedduck_common::byte_format!(
@@ -642,7 +889,10 @@ impl CatalogSet {
                 }
                 crate::EntryKind::Index(index) => {
                     if let Some(info) = &index.storage {
-                        hook = StorageHook::DroppedIndex(Arc::clone(info), entry.name().to_owned());
+                        hook = StorageHook::DroppedIndex(
+                            Arc::clone(info),
+                            roastedduck_storage::index::IndexId::Catalog(entry.oid),
+                        );
                     }
                 }
                 _ => {}
@@ -650,7 +900,17 @@ impl CatalogSet {
             version = Version::tombstone(transaction.transaction_id, &self.catalog);
             chain.insert(0, Arc::clone(&version));
         }
+        let check = (!dropped.internal).then(|| CommitCheck::Dropped {
+            manager: Arc::clone(self.links()),
+            object: self.entry_info(&dropped),
+            name: dropped.name().to_owned(),
+        });
         transaction.push_catalog_change(Arc::clone(self), name, version, hook, WalRecord::Drop(dropped));
+        // `CatalogSet::CommitDrop`: the drop commits only if no other transaction committed
+        // an entry depending on the dropped one since this one started.
+        if let Some(check) = check {
+            transaction.push_catalog_undo(Box::new(check));
+        }
         Ok(true)
     }
 
@@ -663,11 +923,12 @@ impl CatalogSet {
     ) -> Result<()> {
         let name = name.as_ref();
 
+        let snapshot = transaction.snapshot(self.catalog.database());
         let chains = self.lock();
         let Some(head) = chains.get(&key(name)).and_then(|chain| chain.first()) else {
             return Ok(());
         };
-        if conflicts(transaction, head.timestamp()) {
+        if conflicts(snapshot, head.timestamp()) {
             return Err(Error::new_bytes(
                 ErrorKind::Transaction,
                 roastedduck_common::byte_format!(
@@ -679,33 +940,46 @@ impl CatalogSet {
         Ok(())
     }
 
-    /// The name of an entry matching `filter` that another transaction committed into
-    /// this set after `start_time`.
-    pub(crate) fn created_since(
-        &self,
-        start_time: u64,
-        filter: impl Fn(&CatalogEntry) -> bool,
-    ) -> Option<ByteString> {
-        self.lock().values().find_map(|chain| {
-            let head = chain.first()?;
-            let timestamp = head.timestamp();
-            let entry = head.entry.as_ref()?;
-            (timestamp < TRANSACTION_ID_START && timestamp > start_time && filter(entry))
-                .then(|| entry.name().to_owned())
-        })
-    }
-
-    /// Whether another transaction committed a drop of `name` after `start_time`.
-    pub(crate) fn dropped_since(&self, name: impl AsRef<[u8]>, start_time: u64) -> bool {
+    /// `name` as the catalog holds it once every running transaction has committed or
+    /// rolled back, without what they changed: the newest committed version
+    /// (`CatalogTransaction(MAX_TRANSACTION_ID, VisibilityBound::Through(commit_id))`, the
+    /// view `VerifyExistenceOfDependency` checks with). Commits run one at a time, so a
+    /// committing transaction sees every earlier commit.
+    pub(crate) fn lookup_committed(&self, name: impl AsRef<[u8]>) -> Lookup {
         let name = name.as_ref();
 
-        self.lock()
-            .get(&key(name))
-            .and_then(|chain| chain.first())
-            .is_some_and(|head| {
-                let timestamp = head.timestamp();
-                head.is_tombstone() && timestamp < TRANSACTION_ID_START && timestamp > start_time
-            })
+        let chains = self.lock();
+        let Some(chain) = chains.get(&key(name)) else {
+            return Lookup::NotPresent;
+        };
+        match chain
+            .iter()
+            .find(|version| version.timestamp() < TRANSACTION_ID_START)
+            .map(|version| &version.entry)
+        {
+            Some(Some(entry)) => Lookup::Found(Arc::clone(entry)),
+            Some(None) => Lookup::Deleted,
+            None => Lookup::Invisible,
+        }
+    }
+
+    /// The entry called `name` that `transaction` sees (as [`CatalogSet::get`]), and
+    /// whether `transaction` wrote that version itself.
+    pub(crate) fn get_with_origin(
+        &self,
+        transaction: &Transaction,
+        name: impl AsRef<[u8]>,
+    ) -> Option<(Arc<CatalogEntry>, bool)> {
+        let name = name.as_ref();
+
+        self.create_default(name);
+        let snapshot = transaction.snapshot(self.catalog.database());
+        let mut chains = self.lock();
+        let name_key = key(name);
+        self.create_default_type(&mut chains, name, &name_key);
+        let (version, _) = version_for(snapshot, chains.get(&name_key)?);
+        let entry = Arc::clone(version.entry.as_ref()?);
+        Some((entry, version.timestamp() == transaction.transaction_id))
     }
 
     /// Looks up `name` as seen by `transaction`.
@@ -714,13 +988,14 @@ impl CatalogSet {
 
         self.create_default(name);
 
+        let snapshot = transaction.snapshot(self.catalog.database());
         let mut chains = self.lock();
         let name_key = key(name);
         self.create_default_type(&mut chains, name, &name_key);
         let Some(chain) = chains.get(&name_key) else {
             return Lookup::NotPresent;
         };
-        let (version, is_visible) = version_for(transaction, chain);
+        let (version, is_visible) = version_for(snapshot, chain);
         match (&version.entry, is_visible) {
             (Some(entry), _) => Lookup::Found(Arc::clone(entry)),
             (None, true) => Lookup::Deleted,
@@ -740,13 +1015,68 @@ impl CatalogSet {
 
     /// Every entry visible to `transaction`, in name order.
     pub fn scan(&self, transaction: &Transaction) -> Vec<Arc<CatalogEntry>> {
+        let mut entries = Vec::new();
+        self.for_each(transaction, |entry| entries.push(Arc::clone(entry)));
+        entries
+    }
+
+    /// Calls `f` with every entry visible to `transaction`, in name order: [`CatalogSet::scan`]
+    /// without collecting the entries. `f` runs with the set locked, so it must not use the
+    /// set.
+    pub fn for_each(&self, transaction: &Transaction, mut f: impl FnMut(&Arc<CatalogEntry>)) {
         self.create_defaults();
+        let snapshot = transaction.snapshot(self.catalog.database());
         let mut chains = self.lock();
         self.create_default_types(&mut chains);
+        for chain in chains.values() {
+            if let Some(entry) = &version_for(snapshot, chain).0.entry {
+                f(entry);
+            }
+        }
+    }
+
+    /// Calls `visible` with every entry visible to `transaction`, and first `conflict` with
+    /// every head version `transaction` does not see (another transaction's uncommitted
+    /// version, or one committed after it started) that is not a drop (DuckDB 2.0.1's
+    /// `CatalogSet::ScanWithConflictDetection`). The callbacks run with the set locked.
+    pub fn scan_with_conflict_detection(
+        &self,
+        transaction: &Transaction,
+        mut visible: impl FnMut(&Arc<CatalogEntry>),
+        mut conflict: impl FnMut(&Arc<CatalogEntry>) -> Result<()>,
+    ) -> Result<()> {
+        self.create_defaults();
+        let snapshot = transaction.snapshot(self.catalog.database());
+        let mut chains = self.lock();
+        self.create_default_types(&mut chains);
+        for chain in chains.values() {
+            if let Some(head) = chain.first()
+                && conflicts(snapshot, head.timestamp())
+                && let Some(entry) = &head.entry
+            {
+                conflict(entry)?;
+            }
+            if let Some(entry) = &version_for(snapshot, chain).0.entry {
+                visible(entry);
+            }
+        }
+        Ok(())
+    }
+
+    /// The timestamp of the head version of `name`, unless it is a drop.
+    pub(crate) fn head_timestamp(&self, name: impl AsRef<[u8]>) -> Option<u64> {
+        let chains = self.lock();
         chains
-            .values()
-            .filter_map(|chain| version_for(transaction, chain).0.entry.clone())
-            .collect()
+            .get(&key(name.as_ref()))
+            .and_then(|chain| chain.first())
+            .filter(|head| head.entry.is_some())
+            .map(|head| head.timestamp())
+    }
+
+    /// Whether the set never held an entry, or holds none any more: then no transaction
+    /// sees one, and a scan finds nothing.
+    pub fn is_empty(&self) -> bool {
+        !self.pending_defaults.load(Ordering::Acquire) && !self.default_types && self.lock().is_empty()
     }
 
     /// `CatalogSet::SimilarEntry`: materializes defaults and compares map keys,
@@ -801,7 +1131,7 @@ impl CatalogSet {
 /// The version of a chain that `transaction` should use (DuckDB's
 /// `GetEntryForTransaction`): the newest visible one, falling back to the chain's oldest
 /// version, which is reported as not visible.
-fn version_for<'a>(transaction: &Transaction, chain: &'a [Arc<Version>]) -> (&'a Version, bool) {
+fn version_for<'a>(transaction: TransactionData, chain: &'a [Arc<Version>]) -> (&'a Version, bool) {
     let (root, newer) = chain
         .split_last()
         .unwrap_or_else(|| unreachable!("chains are never empty"));
@@ -872,7 +1202,7 @@ mod tests {
     #[test]
     fn default_types_preserve_first_spelling_and_survive_rollback() {
         let manager = TransactionManager::default();
-        let set = CatalogSet::with_default_types(&CatalogName::new("memory"), "main");
+        let set = CatalogSet::with_default_types(&CatalogName::new("memory"), &SchemaKey::main());
         let transaction = manager.begin();
         let integer = set.get(&transaction, "INTEGER").unwrap();
         assert_eq!(integer.name(), "INTEGER");
@@ -901,7 +1231,10 @@ mod tests {
 
     #[test]
     fn default_types_are_created_once_under_concurrent_lookup() {
-        let set = Arc::new(CatalogSet::with_default_types(&CatalogName::new("temp"), "main"));
+        let set = Arc::new(CatalogSet::with_default_types(
+            &CatalogName::new("temp"),
+            &SchemaKey::main(),
+        ));
         let entries = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|_| {
@@ -915,7 +1248,7 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert!(entries.iter().all(|entry| Arc::ptr_eq(&entries[0], entry)));
-        let other = CatalogSet::with_default_types(&CatalogName::new("memory"), "other");
+        let other = CatalogSet::with_default_types(&CatalogName::new("memory"), &SchemaKey::new("other"));
         assert!(other.get(&Transaction::system(), "INTEGER").is_none());
         assert!(other.scan(&Transaction::system()).is_empty());
     }

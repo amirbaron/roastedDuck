@@ -16,6 +16,12 @@ struct Frame<'a> {
 pub struct JsonDeserializer<'a> {
     stack: Vec<Frame<'a>>,
     current_tag: &'static str,
+    statement: bool,
+}
+
+fn checked_integer<I: std::fmt::Display + Copy, T: TryFrom<I>>(value: I, name: &str) -> Result<T> {
+    T::try_from(value)
+        .map_err(|_| Error::serialization(format!("Value {value} is out of range for type '{name}'")))
 }
 
 impl<'a> JsonDeserializer<'a> {
@@ -25,12 +31,21 @@ impl<'a> JsonDeserializer<'a> {
         Self {
             stack: vec![Frame { value: root, next: 0 }],
             current_tag: "",
+            statement: false,
         }
     }
 
     /// Reads the properties of `root` as a `T` (DuckDB's `T::Deserialize(json_deserializer)`).
     pub fn deserialize<T: DeserializeObject>(root: &'a JsonValue) -> Result<T> {
         let mut deserializer = Self::new(root);
+        T::deserialize_fields(&mut deserializer)
+    }
+
+    /// Serialized SQL can describe native constants, but cannot supply a
+    /// pointer. Apply the restriction recursively during typed reads only.
+    pub fn deserialize_statement<T: DeserializeObject>(root: &'a JsonValue) -> Result<T> {
+        let mut deserializer = Self::new(root);
+        deserializer.statement = true;
         T::deserialize_fields(&mut deserializer)
     }
 
@@ -125,6 +140,9 @@ impl<'a> JsonDeserializer<'a> {
         if !check(value) {
             return Err(self.type_error(value, expected));
         }
+        if self.stack.len() >= super::MAX_NESTING_DEPTH {
+            return Err(super::nesting_error());
+        }
         self.stack.push(Frame { value, next: 0 });
         Ok(value)
     }
@@ -141,6 +159,16 @@ impl<'a> JsonDeserializer<'a> {
 impl Deserializer for JsonDeserializer<'_> {
     fn deserialize_enum_from_string(&self) -> bool {
         true
+    }
+
+    fn check_enum_name(&self, kind: &str, name: &str) -> Result<()> {
+        if self.statement
+            && matches!(kind, "LogicalTypeId" | "LiteralKind")
+            && name.eq_ignore_ascii_case("POINTER")
+        {
+            return Err(Error::serialization("Deserialization of POINTER is not allowed"));
+        }
+        Ok(())
     }
 
     fn on_property_begin(&mut self, _field_id: FieldId, tag: &'static str) -> Result<()> {
@@ -207,27 +235,27 @@ impl Deserializer for JsonDeserializer<'_> {
     }
 
     fn read_u8(&mut self) -> Result<u8> {
-        self.read_unsigned("uint8_t").map(|v| v as u8)
+        checked_integer(self.read_unsigned("uint8_t")?, "uint8_t")
     }
 
     fn read_i8(&mut self) -> Result<i8> {
-        self.read_signed("int8_t").map(|v| v as i8)
+        checked_integer(self.read_signed("int8_t")?, "int8_t")
     }
 
     fn read_u16(&mut self) -> Result<u16> {
-        self.read_unsigned("uint16_t").map(|v| v as u16)
+        checked_integer(self.read_unsigned("uint16_t")?, "uint16_t")
     }
 
     fn read_i16(&mut self) -> Result<i16> {
-        self.read_signed("int16_t").map(|v| v as i16)
+        checked_integer(self.read_signed("int16_t")?, "int16_t")
     }
 
     fn read_u32(&mut self) -> Result<u32> {
-        self.read_unsigned("uint32_t").map(|v| v as u32)
+        checked_integer(self.read_unsigned("uint32_t")?, "uint32_t")
     }
 
     fn read_i32(&mut self) -> Result<i32> {
-        self.read_signed("int32_t").map(|v| v as i32)
+        checked_integer(self.read_signed("int32_t")?, "int32_t")
     }
 
     fn read_u64(&mut self) -> Result<u64> {
@@ -266,17 +294,21 @@ impl Deserializer for JsonDeserializer<'_> {
         self.read_real("double")
     }
 
+    /// A string ends at its first NUL, as DuckDB reads it (`ReadString` builds the
+    /// `std::string` from yyjson's C string).
     fn read_string_bytes(&mut self) -> Result<Vec<u8>> {
         let value = self.next_value()?;
-        match value {
-            JsonValue::Str(s) => Ok(s.as_bytes().to_vec()),
-            JsonValue::ByteStr(s) => Ok(s.as_bytes().to_vec()),
-            _ => Err(self.type_error(value, "string")),
-        }
+        let bytes = match value {
+            JsonValue::Str(s) => s.as_bytes(),
+            JsonValue::ByteStr(s) => s.as_bytes(),
+            _ => return Err(self.type_error(value, "string")),
+        };
+        Ok(until_nul(bytes).to_vec())
     }
 
     fn read_string(&mut self) -> Result<String> {
-        self.read_str().map(str::to_owned)
+        self.read_str()
+            .map(|s| String::from_utf8_lossy(until_nul(s.as_bytes())).into_owned())
     }
 
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>> {
@@ -290,4 +322,12 @@ impl Deserializer for JsonDeserializer<'_> {
         }
         Ok(bytes)
     }
+}
+
+/// The bytes of a C string: those before the first NUL.
+fn until_nul(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .map_or(bytes, |end| &bytes[..end])
 }

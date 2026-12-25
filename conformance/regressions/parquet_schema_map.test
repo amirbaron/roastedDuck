@@ -1,0 +1,57 @@
+# name: conformance/regressions/parquet_schema_map.test
+# description: Resolve Parquet defaults by field id while retaining parent validity.
+# group: [regressions]
+
+require parquet
+
+statement ok
+COPY (
+ SELECT * FROM (VALUES (1,{'n':{'x':1}}),(2,{'n':NULL}),(3,NULL),(4,{'n':{'x':NULL}})) t(id,s)
+) TO '{TEST_DIR}/fields.parquet' (FORMAT parquet, FIELD_IDS {id:1,s:{__duckdb_field_id:2,n:{__duckdb_field_id:3,x:4}}});
+
+statement ok
+CREATE VIEW fields AS SELECT * FROM read_parquet('{TEST_DIR}/fields.parquet',schema=MAP {
+ 1:{name:'id',type:'INTEGER',default_value:NULL,children:NULL},
+ 2:{name:'s',type:'STRUCT(n STRUCT(y INTEGER))',default_value:NULL,children:MAP {
+  3:{name:'n',type:'STRUCT(y INTEGER)',default_value:NULL,children:MAP {
+   5:{name:'y',type:'INTEGER',default_value:5,children:NULL}
+  }}
+ }}
+});
+
+query IIII
+SELECT id,s IS NULL,s.n IS NULL,s.n.y FROM fields ORDER BY id;
+----
+1	false	false	5
+2	false	true	NULL
+3	true	true	NULL
+4	false	false	5
+
+query I
+SELECT id FROM fields WHERE s.n.y = 5 ORDER BY id;
+----
+1
+4
+
+query I
+SELECT id FROM fields WHERE s.n.y IS NULL ORDER BY id;
+----
+2
+3
+
+statement ok
+COPY (SELECT 1 id, [NULL::"NULL"] l, {'v':NULL::"NULL"} s, MAP {'key':NULL::"NULL"} m) TO '{TEST_DIR}/old.parquet';
+
+statement ok
+COPY (SELECT 2 id,[v] l,{'v':v} s,MAP {'key':v} m FROM (SELECT {'n':42,'s':'ok'} v)) TO '{TEST_DIR}/new.parquet';
+
+foreach first,second old,new new,old
+
+query IIII
+SELECT id,l[1] IS NULL,s.v IS NULL,m['key'] IS NULL FROM read_parquet(
+ ['{TEST_DIR}/{first}.parquet','{TEST_DIR}/{second}.parquet'],union_by_name=true) ORDER BY id;
+----
+1	true	true	true
+2	false	false	false
+
+endloop

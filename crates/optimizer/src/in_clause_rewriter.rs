@@ -15,6 +15,25 @@ use roastedduck_types::{DataChunk, LogicalType};
 use crate::expression_util::try_evaluate_scalar;
 use crate::optimizer::Optimizer;
 
+/// The number of children (the input and its values) from which a constant IN list
+/// becomes a MARK join (DuckDB's `IN_CLAUSE_REWRITE_THRESHOLD`).
+pub const IN_CLAUSE_REWRITE_THRESHOLD: usize = 6;
+
+/// Whether `expression` holds an IN list this rewriter turns into a MARK join (DuckDB's
+/// `InClauseRewriter::HasRewritableInClause`).
+pub fn has_rewritable_in_clause(expression: &Expression) -> bool {
+    if matches!(
+        expression.expression_type,
+        ExpressionType::CompareIn | ExpressionType::CompareNotIn
+    ) && let ExpressionKind::Operator(operator) = &expression.kind
+        && operator.children.len() >= IN_CLAUSE_REWRITE_THRESHOLD
+        && operator.children[1..].iter().all(Expression::is_foldable)
+    {
+        return true;
+    }
+    expression.children().into_iter().any(has_rewritable_in_clause)
+}
+
 /// Rewrites the IN lists of the filters and projections in `op` (DuckDB's
 /// `InClauseRewriter::Rewrite`).
 pub fn rewrite_in_clauses(optimizer: &Optimizer, op: &mut LogicalOperator) -> Result<()> {
@@ -64,25 +83,40 @@ fn rewrite_expression(
     root: &mut LogicalOperator,
     mark_indexes: &mut Vec<u64>,
 ) -> Result<()> {
-    let is_in = matches!(
-        expression.expression_type,
-        ExpressionType::CompareIn | ExpressionType::CompareNotIn
-    );
-    if !is_in {
-        let mut result = Ok(());
-        expression.for_each_child_mut(|child| {
-            if result.is_ok() {
-                result = rewrite_expression(optimizer, child, root, mark_indexes);
-            }
-        });
-        return result;
+    if expression.expression_type == ExpressionType::OperatorTry {
+        // A join would evaluate the probe outside the error handler.
+        return Ok(());
     }
     let is_regular_in = expression.expression_type == ExpressionType::CompareIn;
+    if !is_regular_in && expression.expression_type != ExpressionType::CompareNotIn {
+        // Only the first child is evaluated unconditionally. Later CASE,
+        // COALESCE and conjunction arms can skip rows that would throw.
+        let guarded = matches!(
+            expression.kind,
+            ExpressionKind::Case(_) | ExpressionKind::Conjunction(_)
+        ) || expression.expression_type == ExpressionType::OperatorCoalesce;
+        let mut first = true;
+        return expression.try_for_each_child_mut(|child| {
+            if !guarded || first {
+                first = false;
+                rewrite_expression(optimizer, child, root, mark_indexes)?;
+            }
+            Ok(())
+        });
+    }
     let ExpressionKind::Operator(operator) = &mut expression.kind else {
         return Ok(());
     };
     if operator.children.len() < 2 {
         return Ok(());
+    }
+    let mark_join = operator.children.len() >= IN_CLAUSE_REWRITE_THRESHOLD
+        && operator.children[1..].iter().all(Expression::is_foldable);
+    if !mark_join {
+        // A nonconstant outer list may itself contain a constant IN list.
+        for child in &mut operator.children {
+            rewrite_expression(optimizer, child, root, mark_indexes)?;
+        }
     }
     let comparison = if is_regular_in {
         ExpressionType::CompareEqual
@@ -98,8 +132,11 @@ fn rewrite_expression(
         }
         return Ok(());
     }
-    let all_scalar = operator.children[1..].iter().all(Expression::is_foldable);
-    if operator.children.len() < 6 || !all_scalar {
+    if !mark_join {
+        // Expanding the probe into multiple comparisons would repeat side effects.
+        if operator.children[0].is_volatile() {
+            return Ok(());
+        }
         // A short or non-constant list: `x = 1 OR x = 2 ...`.
         let mut children = std::mem::take(&mut operator.children).into_iter();
         let Some(input) = children.next() else {
@@ -141,11 +178,7 @@ fn rewrite_expression(
         chunks.push(chunk);
     }
     let chunk_index = optimizer.generate_table_index();
-    let chunk_scan = LogicalOperator::new(LogicalKind::ChunkGet {
-        table_index: chunk_index,
-        chunk_types: vec![in_type.clone()],
-        collection: Arc::from(chunks),
-    });
+    let chunk_scan = LogicalOperator::chunk_get(chunk_index, vec![in_type.clone()], Arc::from(chunks));
     let mark_index = optimizer.generate_table_index();
     let mut join = LogicalComparisonJoin::new(JoinType::Mark, LogicalOperatorType::LogicalComparisonJoin);
     join.mark_index = mark_index;

@@ -12,27 +12,30 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     AlterInfo, AlterInfoKind, AlterTableInfo, CatalogType as AstCatalogType, CreateInfo, DropInfo,
-    OnEntryNotFound, SqlStatement, SqlStatementKind,
+    OnEntryNotFound, QualifiedName, SchemaKey, SqlStatement, SqlStatementKind,
 };
 use roastedduck_catalog::checkpoint::{read_create_info_property, replay_create_index};
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind, Transaction};
-use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_execution::operators::{
     CatalogTableCreator, CreateEntryAction, CreateSchemaAction, CreateSequenceAction, CreateViewAction,
     DdlAction, DropAction, TableCreator,
 };
 use roastedduck_function::registered_files::OpenFlags;
-use roastedduck_serde::Deserializer;
+use roastedduck_serde::{DeserializeObject, Deserializer};
 use roastedduck_storage::DataTable;
-use roastedduck_storage::checkpoint::pointers::{
-    PersistentCollectionData, deserialize_index_storage_info, deserialize_meta_block_pointer,
-};
+use roastedduck_storage::checkpoint::pointers::{PersistentCollectionData, deserialize_index_storage_info};
 use roastedduck_storage::checkpoint::vector_serde::deserialize_chunk;
 use roastedduck_storage::file_system::StorageFile;
 use roastedduck_storage::index::{IndexBufferWriter, UnboundIndexStorage};
 use roastedduck_storage::metadata::MetaBlockPointer;
 use roastedduck_storage::storage_manager::{CheckpointAbort, StorageManager};
-use roastedduck_storage::wal::{WAL_ENCRYPTED_VERSION_NUMBER, WAL_VERSION_NUMBER, WalReader, WalType};
+use roastedduck_storage::wal::{
+    WAL_ENCRYPTED_VERSION_NUMBER, WAL_VERSION_NUMBER, WalCheckpoint, WalCreateMacro, WalCreateSchema,
+    WalCreateSequence, WalCreateTable, WalCreateTableMacro, WalCreateType, WalCreateView, WalDropIndex,
+    WalDropMacro, WalDropSchema, WalDropSequence, WalDropTable, WalDropTableMacro, WalDropType, WalDropView,
+    WalReader, WalSequenceValue, WalType, WalUseTable,
+};
 use roastedduck_types::DataChunk;
 
 use crate::attached::AttachedDatabase;
@@ -74,7 +77,7 @@ pub(crate) fn replay(database: &Database, attached: &Arc<AttachedDatabase>) -> R
     };
     // `SingleFileStorageManager::LoadDatabase` times the replay.
     let _timer = roastedduck_common::profiling::start_timer(
-        roastedduck_common::profiling::MetricType::AttachReplayWalLatency,
+        roastedduck_common::profiling::metric::STORAGE_ATTACH_REPLAY_WAL_LATENCY,
     );
     let replayed = match WalReader::open_for(storage.wal_path(), storage.block_manager())? {
         None => None,
@@ -111,6 +114,12 @@ struct ScanState {
     /// The WAL belongs to the previous checkpoint iteration: a checkpoint must have
     /// completed (`expected_checkpoint_id`).
     expected_checkpoint: Option<u64>,
+    /// The end of the last `WAL_FLUSH` (`last_wal_flush_end`): the replay stops there, as
+    /// the entries after it belong to a commit that never completed.
+    last_flush_end: u64,
+    /// The blocks the `ROW_GROUP_DATA` entries of the completed commits refer to
+    /// (`row_group_blocks`, cut to `last_wal_flush_row_group_blocks`).
+    row_group_blocks: Vec<roastedduck_buffer::BlockId>,
 }
 
 /// Checks the header against the database file (`ReplayVersion`); returns the WAL's
@@ -121,7 +130,32 @@ fn check_header(
     file: WalFile,
     state: &mut ScanState,
 ) -> Result<u64> {
-    let header = reader.read_header()?;
+    // The header is checked before the end of its entry is read (`ReplayVersion` within
+    // `ReplayEntry`): a WAL of another file or checkpoint iteration is that error, never a
+    // torn entry the replay would cut off.
+    let header = reader.read_header_checked(|header| {
+        let (Some(identifier), Some(iteration)) = (header.db_identifier, header.checkpoint_iteration) else {
+            return Ok(());
+        };
+        let block_manager = storage.block_manager();
+        if identifier != block_manager.db_identifier() {
+            return Err(io_error("WAL does not match database file."));
+        }
+        let expected = block_manager.checkpoint_iteration();
+        if expected != iteration {
+            if iteration.wrapping_add(1) == expected {
+                // The WAL was checkpointed, but not removed before the process stopped.
+                state.expected_checkpoint = Some(expected);
+                return Ok(());
+            }
+            // The checkpoint WAL of a checkpoint that did not write its header yet.
+            if file == WalFile::Checkpoint && iteration == expected.wrapping_add(1) {
+                return Ok(());
+            }
+            return Err(version_error(iteration, expected));
+        }
+        Ok(())
+    })?;
     if !matches!(
         header.version,
         1 | WAL_VERSION_NUMBER | WAL_ENCRYPTED_VERSION_NUMBER
@@ -131,34 +165,57 @@ fn check_header(
             header.version
         )));
     }
-    let (Some(identifier), Some(iteration)) = (header.db_identifier, header.checkpoint_iteration) else {
-        return Ok(header.version);
-    };
-    let block_manager = storage.block_manager();
-    if identifier != block_manager.db_identifier() {
-        return Err(io_error("WAL does not match database file."));
-    }
-    let expected = block_manager.checkpoint_iteration();
-    if expected != iteration {
-        if iteration + 1 == expected {
-            // The WAL was checkpointed, but not removed before the process stopped.
-            state.expected_checkpoint = Some(expected);
-            return Ok(header.version);
-        }
-        // The checkpoint WAL of a checkpoint that did not write its header yet.
-        if file == WalFile::Checkpoint && iteration == expected + 1 {
-            return Ok(header.version);
-        }
-        return Err(version_error(iteration, expected));
-    }
     Ok(header.version)
+}
+
+/// The schema and name of the catalog entry a WAL entry names by its `qualified_name`: the
+/// schema path, which has no catalog, and the name (`ReplayEntryName`).
+fn wal_entry_name(qualified_name: QualifiedName) -> (SchemaKey, ByteString) {
+    let mut path = qualified_name.path;
+    let name = path.pop().unwrap_or_default();
+    (SchemaKey::from_path(&path), name)
+}
+
+/// The schema a `CREATE SCHEMA` or `DROP SCHEMA` entry names: the legacy `schema` property
+/// before v2.0.0, else the schema's path, parents first (`ReplayCreateSchema`,
+/// `ReplayDropSchema`).
+fn wal_schema_name(schema: ByteString, qualified_name: QualifiedName) -> SchemaKey {
+    let mut path = qualified_name.path;
+    if path.is_empty() {
+        path.push(schema);
+    }
+    SchemaKey::from_path(&path)
+}
+
+/// The `CreateInfo` of a `CREATE` entry, which must be there and create an entry of type
+/// `expected` (`CheckedCreateInfo`).
+fn checked_create_info(info: Option<Box<CreateInfo>>, expected: AstCatalogType) -> Result<CreateInfo> {
+    let info = info.ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataCorruption,
+            "Corrupt WAL file: entry is missing its catalog information",
+        )
+    })?;
+    if info.catalog_type() != expected {
+        return Err(Error::new(
+            ErrorKind::DataCorruption,
+            "Corrupt WAL file: entry carries catalog information of an unexpected type",
+        ));
+    }
+    Ok(*info)
 }
 
 /// Opens an entry and reads its type.
 fn entry_type(d: &mut dyn Deserializer) -> Result<WalType> {
     d.on_object_begin()?;
     let value: u8 = d.read_property(100, "wal_type")?;
-    WalType::from_u8(value).ok_or_else(|| Error::internal("Invalid WAL entry type!"))
+    // `ReplayEntry`'s default case (`wal_replay.cpp:795`).
+    WalType::from_u8(value).ok_or_else(|| {
+        Error::new_bytes(
+            ErrorKind::DataCorruption,
+            roastedduck_common::byte_format!("Invalid WAL entry type {value} - corrupt WAL?"),
+        )
+    })
 }
 
 /// What the first pass needs of an entry.
@@ -185,11 +242,7 @@ fn scan_entry(d: &mut dyn Deserializer, whole: bool) -> Result<ScannedEntry> {
     }
     Ok(match entry_type(d)? {
         WalType::WalFlush => ScannedEntry::Flush,
-        WalType::Checkpoint => ScannedEntry::Checkpoint(d.read_object_property(
-            101,
-            "meta_block",
-            deserialize_meta_block_pointer,
-        )?),
+        WalType::Checkpoint => ScannedEntry::Checkpoint(WalCheckpoint::deserialize_fields(d)?.meta_block),
         WalType::RowGroupData => ScannedEntry::RowGroupData(read_row_group_data(d)?),
         _ => ScannedEntry::Other,
     })
@@ -205,9 +258,15 @@ fn read_row_group_data(d: &mut dyn Deserializer) -> Result<PersistentCollectionD
 }
 
 /// The first pass (`ReplayLog` with `deserialize_only`).
-fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> Result<ScanState> {
+fn scan_log(
+    reader: &mut WalReader,
+    storage: &StorageManager,
+    file: WalFile,
+    abort_on_failure: bool,
+) -> Result<ScanState> {
     let mut state = ScanState::default();
-    let mut last_flush_end = 0;
+    // The blocks of the `ROW_GROUP_DATA` entries since the last `WAL_FLUSH`.
+    let mut pending_blocks = Vec::new();
     // DuckDB's loop also counts the version entry `check_header` reads.
     let mut replay_entry_count = 1;
     let outcome = (|| -> Result<()> {
@@ -219,26 +278,21 @@ fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> 
             match reader.read_entry(|d| scan_entry(d, whole))? {
                 ScannedEntry::Checkpoint(meta_block) => {
                     if state.checkpoint.is_some() {
-                        return Err(io_error("WAL cannot contain more than one checkpoint marker"));
+                        return Err(Error::new(
+                            ErrorKind::DataCorruption,
+                            "WAL cannot contain more than one checkpoint marker",
+                        ));
                     }
                     state.checkpoint = Some((meta_block, state.current_position, reader.offset()));
-                    state.checkpoint_truncate_offset = last_flush_end;
+                    state.checkpoint_truncate_offset = state.last_flush_end;
                 }
-                ScannedEntry::RowGroupData(data) => {
-                    // The blocks are in use once the WAL is replayed; mark them now, so
-                    // that nothing the replay writes reuses them (`ReplayRowGroupData` in
-                    // `deserialize_only` mode).
-                    let block_manager = storage.block_manager();
-                    for block in data.block_ids() {
-                        block_manager.mark_block_as_used(block);
-                        block_manager.mark_block_as_checkpointed(block);
-                    }
-                }
+                ScannedEntry::RowGroupData(data) => pending_blocks.extend(data.block_ids()),
                 ScannedEntry::Flush => {
-                    last_flush_end = reader.offset();
+                    state.last_flush_end = reader.offset();
+                    state.row_group_blocks.append(&mut pending_blocks);
                     if reader.finished() {
                         roastedduck_common::profiling::add_to_counter(
-                            roastedduck_common::profiling::MetricType::WalReplayEntryCount,
+                            roastedduck_common::profiling::metric::STORAGE_WAL_REPLAY_ENTRY_COUNT,
                             replay_entry_count,
                         );
                         return Ok(());
@@ -250,8 +304,9 @@ fn scan_log(reader: &mut WalReader, storage: &StorageManager, file: WalFile) -> 
     })();
     match outcome {
         Ok(()) => Ok(state),
-        // A torn tail: everything before it is replayed.
-        Err(error) if error.kind() == ErrorKind::Serialization => Ok(state),
+        // A torn tail: everything before it is replayed, unless `debug_abort_on_wal_failure`
+        // says to fail.
+        Err(error) if error.kind() == ErrorKind::Serialization && !abort_on_failure => Ok(state),
         Err(error) => Err(error),
     }
 }
@@ -293,7 +348,10 @@ fn replay_log(
             ),
         )
     };
-    let scan = scan_log(&mut reader, storage, file).map_err(prefix)?;
+    // `debug_abort_on_wal_failure` (`DBConfigOptions::abort_on_wal_failure`): a torn WAL
+    // fails the replay instead of being cut off.
+    let abort_on_failure = database.instance().global_flag("debug_abort_on_wal_failure");
+    let scan = scan_log(&mut reader, storage, file, abort_on_failure).map_err(prefix)?;
     let mut truncate_failed_checkpoint = false;
     // The checkpoint WAL a read-only database replays after this one.
     let mut checkpoint_wal = None;
@@ -305,7 +363,10 @@ fn replay_log(
             )));
         }
         if scan.current_position != checkpoint_end {
-            return Err(io_error("WAL checkpoint marker must be at the end of the WAL"));
+            return Err(Error::new(
+                ErrorKind::DataCorruption,
+                "WAL checkpoint marker must be at the end of the WAL",
+            ));
         }
         // `IsCheckpointClean`: the header points at the checkpoint the marker announced.
         let checkpoint_succeeded = storage.meta_block().block_pointer == meta_block.block_pointer;
@@ -405,8 +466,21 @@ fn replay_log(
         }
         reader = open_wal(storage, &path)?;
     }
+    // The blocks the replayed `ROW_GROUP_DATA` entries refer to are in use, marked before
+    // the replay so that nothing it writes reuses them; those of the commit that never
+    // completed stay free.
+    let block_manager = storage.block_manager();
+    for &block in &scan.row_group_blocks {
+        block_manager.mark_block_as_used(block);
+        block_manager.mark_block_as_checkpointed(block);
+    }
+    if scan.last_flush_end == 0 {
+        // No commit completed: the WAL is cut off entirely.
+        return Ok(Some((0, true)));
+    }
     reader.reset()?;
     let mut connection = database.connect()?;
+    connection.set_replaying_wal();
     let mut replayer = Replayer {
         catalog: Arc::clone(&attached.catalog),
         storage: Arc::clone(storage),
@@ -425,8 +499,10 @@ fn replay_log(
                     pending.table.indexes().publish_replayed(pending.index);
                 }
                 successful_offset = reader.offset();
-                if reader.finished() {
-                    all_succeeded = true;
+                // The entries after the last `WAL_FLUSH` never committed: they are not
+                // replayed, and the WAL is cut off after the last commit.
+                if reader.finished() || successful_offset >= scan.last_flush_end {
+                    all_succeeded = reader.finished();
                     return Ok(());
                 }
                 connection.query("BEGIN TRANSACTION")?;
@@ -435,8 +511,9 @@ fn replay_log(
     })();
     if let Err(error) = outcome {
         let _ = connection.query("ROLLBACK");
-        // A serialization error is a torn tail (`abort_on_wal_failure` is off).
-        if error.kind() != ErrorKind::Serialization {
+        // A serialization error is a torn tail, which is cut off unless
+        // `abort_on_wal_failure` is on.
+        if abort_on_failure || error.kind() != ErrorKind::Serialization {
             return Err(prefix(error));
         }
     }
@@ -623,28 +700,37 @@ enum WalEntry {
     CreateTable(CreateInfo),
     CreateView(CreateInfo),
     CreateSequence(CreateInfo),
-    CreateSchema(String),
+    CreateSchema(SchemaKey),
     CreateIndex(CreateInfo, UnboundIndexStorage),
     /// Macros, table macros and types.
     CreateEntry(CreateInfo),
+    /// `CREATE_TRIGGER`: a trigger, created on its table.
+    CreateTrigger(CreateInfo),
+    /// `DROP_TRIGGER`: trigger `name` of table `table` of the schema with key `schema`.
+    DropTrigger {
+        schema: SchemaKey,
+        table: ByteString,
+        name: ByteString,
+    },
     Drop {
         catalog_type: AstCatalogType,
-        schema: String,
-        name: String,
+        schema: SchemaKey,
+        name: ByteString,
     },
     Alter(
         Box<AlterInfo>,
         Option<roastedduck_storage::index::art::ArtStorageInfo>,
     ),
     SequenceValue {
-        schema: String,
-        name: String,
+        schema: SchemaKey,
+        name: ByteString,
         usage_count: u64,
         counter: i64,
+        last_value: Option<i64>,
     },
     UseTable {
-        schema: String,
-        name: String,
+        schema: SchemaKey,
+        name: ByteString,
     },
     Insert(DataChunk),
     RowGroupData(PersistentCollectionData),
@@ -664,29 +750,74 @@ fn parse_entry(
     storage: Option<&StorageManager>,
 ) -> Result<WalEntry> {
     let wal_type = entry_type(d)?;
-    let create_info = |d: &mut dyn Deserializer, expected: AstCatalogType, tag: &'static str| {
-        let mut info = read_create_info_property(d, 101, expected, tag)?;
+    // The `CreateInfo` of a `CREATE` entry goes to `catalog`, keeping its (possibly nested)
+    // schema path (`ReplayQualifiedName`).
+    let create = |info: Option<Box<CreateInfo>>, expected: AstCatalogType| {
+        let mut info = checked_create_info(info, expected)?;
         info.catalog = catalog.into();
+        // The dependencies are read into the replayed catalog too.
+        info.dependencies.set =
+            roastedduck_catalog::dependencies::read_dependencies(&info.dependencies.set, catalog);
         Ok::<_, Error>(info)
     };
     let entry = match wal_type {
         WalType::WalFlush => WalEntry::Flush,
-        WalType::CreateTable => WalEntry::CreateTable(create_info(d, AstCatalogType::TableEntry, "table")?),
-        WalType::CreateView => WalEntry::CreateView(create_info(d, AstCatalogType::ViewEntry, "view")?),
-        WalType::CreateSequence => {
-            WalEntry::CreateSequence(create_info(d, AstCatalogType::SequenceEntry, "sequence")?)
+        WalType::CreateTable => {
+            WalEntry::CreateTable(create(WalCreateTable::deserialize_fields(d)?.table, AstCatalogType::TableEntry)?)
         }
-        WalType::CreateSchema => WalEntry::CreateSchema(d.read_property(101, "schema")?),
+        WalType::CreateView => {
+            WalEntry::CreateView(create(WalCreateView::deserialize_fields(d)?.view, AstCatalogType::ViewEntry)?)
+        }
+        WalType::CreateSequence => WalEntry::CreateSequence(create(
+            WalCreateSequence::deserialize_fields(d)?.sequence,
+            AstCatalogType::SequenceEntry,
+        )?),
+        WalType::CreateSchema => {
+            let entry = WalCreateSchema::deserialize_fields(d)?;
+            WalEntry::CreateSchema(wal_schema_name(entry.schema, entry.qualified_name))
+        }
         WalType::CreateIndex => {
-            let info = create_info(d, AstCatalogType::IndexEntry, "index_catalog_entry")?;
-            WalEntry::CreateIndex(info, UnboundIndexStorage::Disk(read_index_storage(d, storage)?))
+            let mut info = read_create_info_property(d, 101, AstCatalogType::IndexEntry, "index_catalog_entry")?;
+            info.catalog = catalog.into();
+            info.dependencies.set =
+                roastedduck_catalog::dependencies::read_dependencies(&info.dependencies.set, catalog);
+            WalEntry::CreateIndex(info, read_index_storage(d, storage)?)
         }
         // `ReplayCreateMacro`, `ReplayCreateTableMacro` and `ReplayCreateType`.
-        WalType::CreateMacro => WalEntry::CreateEntry(create_info(d, AstCatalogType::MacroEntry, "macro")?),
-        WalType::CreateTableMacro => {
-            WalEntry::CreateEntry(create_info(d, AstCatalogType::TableMacroEntry, "table")?)
+        WalType::CreateMacro => {
+            WalEntry::CreateEntry(create(WalCreateMacro::deserialize_fields(d)?.info, AstCatalogType::MacroEntry)?)
         }
-        WalType::CreateType => WalEntry::CreateEntry(create_info(d, AstCatalogType::TypeEntry, "type")?),
+        WalType::CreateTableMacro => WalEntry::CreateEntry(create(
+            WalCreateTableMacro::deserialize_fields(d)?.table_macro,
+            AstCatalogType::TableMacroEntry,
+        )?),
+        WalType::CreateType => {
+            WalEntry::CreateEntry(create(WalCreateType::deserialize_fields(d)?.info, AstCatalogType::TypeEntry)?)
+        }
+        // `ReplayCreateTrigger`: the trigger goes into the schema of its base table.
+        WalType::CreateTrigger => {
+            let mut info = create(
+                roastedduck_storage::wal::WalCreateTrigger::deserialize_fields(d)?.trigger,
+                AstCatalogType::TriggerEntry,
+            )?;
+            info.on_conflict = roastedduck_ast::OnCreateConflict::IgnoreOnConflict;
+            WalEntry::CreateTrigger(info)
+        }
+        // `ReplayDropTrigger`.
+        WalType::DropTrigger => {
+            let entry = roastedduck_storage::wal::WalDropTrigger::deserialize_fields(d)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
+            if entry.table.is_empty() {
+                return Err(Error::internal(roastedduck_common::byte_format!(
+                    "WAL replay: DROP TRIGGER entry has an empty table name for trigger {name}"
+                )));
+            }
+            WalEntry::DropTrigger {
+                schema,
+                table: entry.table,
+                name,
+            }
+        }
         WalType::DropTable
         | WalType::DropView
         | WalType::DropSequence
@@ -694,28 +825,47 @@ fn parse_entry(
         | WalType::DropMacro
         | WalType::DropTableMacro
         | WalType::DropType => {
-            let schema: String = d.read_property(101, "schema")?;
-            let name: String = d.read_property(102, "name")?;
-            let catalog_type = match wal_type {
-                WalType::DropTable => AstCatalogType::TableEntry,
-                WalType::DropView => AstCatalogType::ViewEntry,
-                WalType::DropSequence => AstCatalogType::SequenceEntry,
-                WalType::DropIndex => AstCatalogType::IndexEntry,
-                WalType::DropMacro => AstCatalogType::MacroEntry,
-                WalType::DropTableMacro => AstCatalogType::TableMacroEntry,
-                _ => AstCatalogType::TypeEntry,
+            let (catalog_type, qualified_name) = match wal_type {
+                WalType::DropTable => (
+                    AstCatalogType::TableEntry,
+                    WalDropTable::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropView => (AstCatalogType::ViewEntry, WalDropView::deserialize_fields(d)?.qualified_name),
+                WalType::DropSequence => (
+                    AstCatalogType::SequenceEntry,
+                    WalDropSequence::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropIndex => (
+                    AstCatalogType::IndexEntry,
+                    WalDropIndex::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropMacro => (
+                    AstCatalogType::MacroEntry,
+                    WalDropMacro::deserialize_fields(d)?.qualified_name,
+                ),
+                WalType::DropTableMacro => (
+                    AstCatalogType::TableMacroEntry,
+                    WalDropTableMacro::deserialize_fields(d)?.qualified_name,
+                ),
+                _ => (AstCatalogType::TypeEntry, WalDropType::deserialize_fields(d)?.qualified_name),
             };
+            let (schema, name) = wal_entry_name(qualified_name);
             WalEntry::Drop {
                 catalog_type,
                 schema,
                 name,
             }
         }
-        WalType::DropSchema => WalEntry::Drop {
-            catalog_type: AstCatalogType::SchemaEntry,
-            schema: String::new(),
-            name: d.read_property(101, "schema")?,
-        },
+        WalType::DropSchema => {
+            let entry = WalDropSchema::deserialize_fields(d)?;
+            // The schema by its parent and its own name, as `DropInfo` names it.
+            let schema = wal_schema_name(entry.schema, entry.qualified_name);
+            WalEntry::Drop {
+                catalog_type: AstCatalogType::SchemaEntry,
+                name: schema.leaf(),
+                schema: schema.parent().unwrap_or_default(),
+            }
+        }
         WalType::AlterInfo => {
             d.on_property_begin(101, "info")?;
             if !d.on_nullable_begin()? {
@@ -727,32 +877,39 @@ fn parse_entry(
             let roastedduck_ast::ParseInfo::Alter(alter) = info else {
                 return Err(Error::serialization("ALTER entry with another statement"));
             };
-            let index = if is_add_primary_key(&alter) {
-                Some(read_index_storage(d, storage)?)
+            // An index kept in memory (a read-only database) is built from the table again.
+            let index = if is_add_unique_constraint(&alter) {
+                match read_index_storage(d, storage)? {
+                    UnboundIndexStorage::Disk(info) => Some(info),
+                    _ => None,
+                }
             } else {
                 None
             };
             WalEntry::Alter(alter, index)
         }
-        WalType::SequenceValue => WalEntry::SequenceValue {
-            schema: d.read_property(101, "schema")?,
-            name: d.read_property(102, "name")?,
-            usage_count: d.read_property(103, "usage_count")?,
-            counter: d.read_property(104, "counter")?,
-        },
-        WalType::UseTable => WalEntry::UseTable {
-            schema: d.read_property(101, "schema")?,
-            name: d.read_property(102, "table")?,
-        },
+        WalType::SequenceValue => {
+            let entry = WalSequenceValue::deserialize_fields(d)?;
+            let (schema, name) = wal_entry_name(entry.qualified_name);
+            WalEntry::SequenceValue {
+                schema,
+                name,
+                usage_count: entry.usage_count,
+                counter: entry.counter,
+                last_value: entry.last_value,
+            }
+        }
+        WalType::UseTable => {
+            let (schema, name) = wal_entry_name(WalUseTable::deserialize_fields(d)?.qualified_name);
+            WalEntry::UseTable { schema, name }
+        }
         WalType::InsertTuple => WalEntry::Insert(d.read_object_property(101, "chunk", deserialize_chunk)?),
         WalType::DeleteTuple => WalEntry::Delete(d.read_object_property(101, "chunk", deserialize_chunk)?),
         WalType::UpdateTuple => WalEntry::Update {
             column_path: d.read_property(101, "column_indexes")?,
             chunk: d.read_object_property(102, "chunk", deserialize_chunk)?,
         },
-        WalType::Checkpoint => {
-            WalEntry::Checkpoint(d.read_object_property(101, "meta_block", deserialize_meta_block_pointer)?)
-        }
+        WalType::Checkpoint => WalEntry::Checkpoint(WalCheckpoint::deserialize_fields(d)?.meta_block),
         WalType::RowGroupData => WalEntry::RowGroupData(read_row_group_data(d)?),
         WalType::WalVersion => return Err(Error::internal("Invalid WAL entry type!")),
     };
@@ -772,15 +929,31 @@ struct Replayer {
 struct PendingIndex {
     table: Arc<roastedduck_storage::DataTableInfo>,
     index: roastedduck_storage::index::IndexSlot,
-    schema: roastedduck_common::ByteString,
+    schema: SchemaKey,
     table_name: roastedduck_common::ByteString,
 }
 
 impl Replayer {
-    /// Applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Reads and applies one entry; returns whether it was a `WAL_FLUSH` (`ReplayEntry`).
+    /// Creating an entry copies the trees it stores and dropping it recurses along them,
+    /// on the stack they take ([`roastedduck_ast::visit::create_info_depth`]); rows of the
+    /// current table are read and appended on the stack its nested columns add
+    /// ([`DataTable::stack_size`]).
     fn replay_entry(&mut self, connection: &mut Connection, d: &mut dyn Deserializer) -> Result<bool> {
-        let entry = parse_entry(d, &self.catalog.name(), Some(&self.storage))?;
-        self.apply(connection, entry)
+        let rows = self.current_table.as_ref().map_or(0, |table| table.stack_size());
+        let catalog = self.catalog.name();
+        let mut entry =
+            roastedduck_common::stack::grow_to(rows, || parse_entry(d, &catalog, Some(&self.storage)))?;
+        let stack = match &mut entry {
+            WalEntry::CreateTable(info)
+            | WalEntry::CreateView(info)
+            | WalEntry::CreateSequence(info)
+            | WalEntry::CreateIndex(info, _)
+            | WalEntry::CreateEntry(info)
+            | WalEntry::CreateTrigger(info) => roastedduck_ast::visit::create_info_depth(info).stack_size(),
+            _ => rows,
+        };
+        roastedduck_common::stack::grow_to(stack, move || self.apply(connection, entry))
     }
 
     /// Applies a parsed entry; returns whether it was a `WAL_FLUSH`.
@@ -794,6 +967,7 @@ impl Replayer {
                     schema: info.schema.clone(),
                     info,
                     io: Arc::clone(self.storage.io()),
+                    replaced: Vec::new(),
                 };
                 creator.create(&transaction)?;
             }
@@ -842,18 +1016,37 @@ impl Replayer {
                 }
                 .execute(&transaction)?;
             }
+            WalEntry::CreateTrigger(info) => {
+                if !matches!(&info.kind, roastedduck_ast::CreateInfoKind::Trigger(_)) {
+                    return Err(Error::new_bytes(
+                        ErrorKind::DataCorruption,
+                        &b"Corrupt WAL file: trigger entry is missing its base table"[..],
+                    ));
+                }
+                self.catalog.create_trigger(&transaction, &info.schema, &info)?;
+            }
+            WalEntry::DropTrigger { schema, table, name } => {
+                self.catalog.drop_trigger(&transaction, &schema, &table, &name)?;
+            }
             WalEntry::Drop {
                 catalog_type,
                 schema,
                 name,
             } => {
+                let dropped_index = if catalog_type == AstCatalogType::IndexEntry {
+                    self.catalog
+                        .get_entry(&transaction, CatalogType::Index, &schema, &name)
+                        .map(|entry| roastedduck_storage::index::IndexId::Catalog(entry.oid))
+                } else {
+                    None
+                };
                 self.pending_indexes.retain(|pending| {
                     if !pending.schema.eq_ignore_ascii_case(&schema) {
                         return true;
                     }
                     match catalog_type {
                         AstCatalogType::TableEntry => !pending.table_name.eq_ignore_ascii_case(&name),
-                        AstCatalogType::IndexEntry => !pending.index.name().eq_ignore_ascii_case(&name),
+                        AstCatalogType::IndexEntry => Some(pending.index.id()) != dropped_index,
                         _ => true,
                     }
                 });
@@ -865,7 +1058,7 @@ impl Replayer {
                 {
                     self.current_table = None;
                 }
-                self.drop(&transaction, catalog_type, schema, name)?;
+                self.drop(connection, &transaction, catalog_type, schema, name)?;
             }
             WalEntry::Alter(mut alter, index) => self.alter(connection, &mut alter, index)?,
             WalEntry::SequenceValue {
@@ -873,6 +1066,7 @@ impl Replayer {
                 name,
                 usage_count,
                 counter,
+                last_value,
             } => {
                 let entry = self
                     .catalog
@@ -885,7 +1079,13 @@ impl Replayer {
                 let EntryKind::Sequence(sequence) = &entry.kind else {
                     return Err(Error::internal("expected a sequence"));
                 };
-                sequence.replay_value(usage_count, counter);
+                sequence.replay_value(usage_count, counter, last_value);
+                // `ReplaySequenceValue`: logs before v2.0.0 do not record the value
+                // `currval` returns.
+                if self.storage.block_manager().storage_version() < roastedduck_serde::StorageVersion::V2_0_0
+                {
+                    sequence.derive_last_value();
+                }
             }
             WalEntry::UseTable { schema, name } => {
                 let entry = self
@@ -907,20 +1107,28 @@ impl Replayer {
                 let table = self.current_table("insert")?;
                 // Appended without verifying constraints (`LocalWALAppend`).
                 table.append_wal_chunk(&transaction, &chunk)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::RowGroupData(data) => {
                 // The stored row groups join the table directly (`ReplayRowGroupData`).
-                self.current_table("insert")?.replay_row_group_data(data)?;
+                let table = self.current_table("insert")?;
+                table.replay_row_group_data(data)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::Delete(chunk) => {
                 let table = self.current_table("delete")?;
                 let ids = chunk.column(0).flattened(chunk.len());
                 let row_ids = &ids.values::<i64>()[..chunk.len()];
-                let total_rows = table.total_rows();
-                if row_ids.iter().any(|&id| id < 0 || id as u64 >= total_rows) {
-                    return Err(Error::serialization("invalid row ID delete in WAL"));
+                // Row ids address the table's rows, row-id gaps included.
+                let next_row_id = table.next_row_id();
+                if row_ids.iter().any(|&id| id < 0 || id as u64 >= next_row_id) {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::DataCorruption,
+                        "Corrupt WAL: row ID for delete out of bounds",
+                    ));
                 }
                 table.delete(&transaction, row_ids)?;
+                table.indexes().note_replayed_changes();
             }
             WalEntry::Update { column_path, chunk } => {
                 let table = self.current_table("update")?;
@@ -958,46 +1166,75 @@ impl Replayer {
 
     fn drop(
         &self,
-        transaction: &Transaction,
+        connection: &Connection,
+        transaction: &Arc<Transaction>,
         catalog_type: AstCatalogType,
-        schema: String,
-        name: String,
+        schema: SchemaKey,
+        name: ByteString,
     ) -> Result<()> {
+        let info = DropInfo {
+            catalog_type,
+            catalog: (&*self.catalog.name()).into(),
+            schema,
+            name,
+            if_not_found: OnEntryNotFound::ThrowException,
+            cascade: false,
+            allow_drop_internal: false,
+            extra_drop_info: None,
+            qualified_name: roastedduck_ast::QualifiedName::default(),
+        };
+        let referenced_dependencies = roastedduck_execution::operators::dropped_table_references(
+            &connection.client_context(Arc::clone(transaction)),
+            &self.catalog,
+            transaction,
+            &info,
+        )?;
         DropAction {
             catalog: Arc::clone(&self.catalog),
-            info: DropInfo {
-                catalog_type,
-                catalog: (&*self.catalog.name()).into(),
-                schema: schema.into(),
-                name: name.into(),
-                if_not_found: OnEntryNotFound::ThrowException,
-                cascade: false,
-                allow_drop_internal: false,
-                extra_drop_info: None,
-            },
+            info,
+            referenced_dependencies,
         }
         .execute(transaction)
     }
 
-    /// Replays an `ALTER` through the binder (`Catalog::Alter`). Foreign key bookkeeping
-    /// on the referenced table is skipped: replaying the referencing table's `CREATE` and
-    /// `DROP` redoes it.
+    /// Replays an `ALTER` (`Catalog::Alter` with `AlterBindMode::SKIP_BINDING`): through
+    /// the binder, except the foreign key changes of a referenced table, which go to the
+    /// catalog as they are; like DuckDB, the reference is added again although replaying
+    /// the referencing table's `CREATE` already added it.
     fn alter(
         &mut self,
         connection: &mut Connection,
         info: &mut AlterInfo,
         index: Option<roastedduck_storage::index::art::ArtStorageInfo>,
     ) -> Result<()> {
-        if matches!(
-            &info.kind,
-            AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(_))
-        ) {
-            return Ok(());
-        }
         info.catalog = (&*self.catalog.name()).into();
+        if let AlterInfoKind::AlterTable(AlterTableInfo::ForeignKeyConstraint(fk)) = &info.kind {
+            let transaction = connection.current_transaction();
+            let rebound = match fk.alter_fk_type {
+                roastedduck_ast::AlterForeignKeyType::AftAdd => None,
+                roastedduck_ast::AlterForeignKeyType::AftDelete => self
+                    .catalog
+                    .get_entry(&transaction, CatalogType::Table, &info.schema, &info.name)
+                    .map(|parent| match &parent.kind {
+                        EntryKind::Table(table) => roastedduck_planner::rebind_table_dependencies(
+                            &connection.client_context(Arc::clone(&transaction)),
+                            &self.catalog.name(),
+                            &info.schema,
+                            parent.name(),
+                            table,
+                            parent.temporary,
+                            true,
+                            true,
+                        ),
+                        _ => Ok(parent.logical_dependencies.clone()),
+                    })
+                    .transpose()?,
+            };
+            return self.catalog.alter_foreign_key(Some(&transaction), info, rebound);
+        }
         // Missing legacy storage retains the ordinary rebuild/commit append path.
         if let Some(index) = index.filter(|index| !index.allocator_infos.is_empty()) {
-            let (table, index) = connection.replay_primary_key(info.clone(), &index)?;
+            let (table, index) = connection.replay_unique_constraint(info.clone(), &index)?;
             self.pending_indexes.push(PendingIndex {
                 table,
                 index,
@@ -1012,31 +1249,33 @@ impl Replayer {
     }
 }
 
-/// Whether `info` is `ADD PRIMARY KEY` (`AlterInfo::IsAddPrimaryKey`).
-fn is_add_primary_key(info: &AlterInfo) -> bool {
+/// Whether `info` is `ADD PRIMARY KEY or ADD UNIQUE` (`AlterInfo::IsAddUniqueConstraint`).
+fn is_add_unique_constraint(info: &AlterInfo) -> bool {
     matches!(
         &info.kind,
         AlterInfoKind::AlterTable(AlterTableInfo::AddConstraint(add))
-            if matches!(add.constraint.as_ref(), roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key)
+            if matches!(add.constraint.as_ref(), roastedduck_ast::Constraint::Unique(_))
     )
 }
 
 /// Reads the stored index data of an index entry: its description and the bytes of its
-/// buffers per allocator (`ReplayIndexData`).
-fn read_index_storage(
-    d: &mut dyn Deserializer,
-    storage: Option<&StorageManager>,
-) -> Result<roastedduck_storage::index::art::ArtStorageInfo> {
+/// buffers per allocator (`ReplayIndexData`). The buffers are written to new blocks; a
+/// database opened read-only keeps them in memory instead, as 2.0.1 keeps them in
+/// transient blocks.
+fn read_index_storage(d: &mut dyn Deserializer, storage: Option<&StorageManager>) -> Result<UnboundIndexStorage> {
     let mut info = d.read_object_property(102, "index_storage_info", deserialize_index_storage_info)?;
     d.on_property_begin(103, "index_storage")?;
     let count = d.on_list_begin()?;
     if count != info.allocator_infos.len() {
         return Err(Error::serialization("index WAL allocator count mismatch"));
     }
-    let mut writer = storage.map(|storage| {
+    let read_only = storage.is_some_and(|storage| storage.block_manager().is_read_only());
+    let mut writer = storage.filter(|_| !read_only).map(|storage| {
         roastedduck_storage::checkpoint::table_writer::BlockWriter::new(Arc::clone(storage.block_manager()))
     });
+    let mut buffers = Vec::new();
     for allocator in &mut info.allocator_infos {
+        let mut allocator_buffers = Vec::new();
         for (position, &size) in allocator.allocation_sizes.iter().enumerate() {
             let size = usize::try_from(size).map_err(|_| Error::serialization("index buffer too large"))?;
             let bytes = d.read_data(size)?;
@@ -1046,13 +1285,70 @@ fn read_index_storage(
                     Some(slot) => *slot = pointer,
                     None => allocator.block_pointers.push(pointer),
                 }
+            } else if read_only {
+                allocator_buffers.push(bytes);
             }
         }
+        buffers.push(allocator_buffers);
     }
     d.on_list_end()?;
     d.on_property_end()?;
     if let Some(writer) = &mut writer {
         writer.flush()?;
+        // The blocks hold the index's data as the checkpoint on disk holds its own: once
+        // a checkpoint writes the index elsewhere (it was bound and changed), they are
+        // freed, as DuckDB's allocator marks the blocks of rewritten buffers modified.
+        if let Some(storage) = storage {
+            for &block in writer.take_references().used_blocks.keys() {
+                storage.block_manager().mark_block_as_checkpointed(block);
+            }
+        }
     }
-    Ok(info)
+    if read_only {
+        return Ok(UnboundIndexStorage::Wal(info, buffers));
+    }
+    Ok(UnboundIndexStorage::Disk(info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(path: &[&str]) -> QualifiedName {
+        QualifiedName {
+            path: path.iter().map(|part| ByteString::from(*part)).collect(),
+        }
+    }
+
+    #[test]
+    fn nested_schema_paths_replay_as_schema_keys() {
+        let (schema, entry) = wal_entry_name(name(&["s", "t"]));
+        assert_eq!((schema, entry.as_bytes()), (SchemaKey::new("s"), &b"t"[..]));
+        let (schema, entry) = wal_entry_name(name(&["a", "b", "t"]));
+        assert_eq!(
+            (schema, entry.as_bytes()),
+            (SchemaKey::from_path(&["a", "b"]), &b"t"[..])
+        );
+        assert_eq!(wal_schema_name("b".into(), name(&[])), SchemaKey::new("b"));
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["b"])),
+            SchemaKey::new("b")
+        );
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["a", "b"])),
+            SchemaKey::from_path(&["a", "b"])
+        );
+        // A name holding a NUL is one schema.
+        assert_eq!(
+            wal_schema_name(ByteString::new(), name(&["a\0b"])),
+            SchemaKey::new("a\0b")
+        );
+    }
+
+    #[test]
+    fn create_entries_need_their_catalog_information() {
+        let error = checked_create_info(None, AstCatalogType::TableEntry).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DataCorruption);
+        assert!(error.to_string().contains("entry is missing its catalog information"));
+    }
 }

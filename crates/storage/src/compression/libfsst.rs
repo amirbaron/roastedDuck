@@ -61,6 +61,14 @@ fn load_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(raw)
 }
 
+/// `fsst_unaligned_load` of the 8 bytes at `offset`, which `bytes` holds.
+#[allow(clippy::inline_always, reason = "per-byte hot loop of FSST training")]
+#[inline(always)]
+fn load_u64_exact(bytes: &[u8], offset: usize) -> u64 {
+    let word: [u8; 8] = bytes[offset..offset + 8].try_into().unwrap_or([0; 8]);
+    u64::from_le_bytes(word)
+}
+
 /// A symbol of up to 8 bytes with its code and length (`Symbol`): `icl` holds
 /// `length:4 << 28 | code:12 << 16 | ignored bits`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -524,7 +532,7 @@ fn compress_count(st: &SymbolTable, counters: &mut Counters, lines: &[&[u8]], sa
             start = cur;
             let code2;
             if cur + 7 < end {
-                let mut word = load_u64(line, cur);
+                let mut word = load_u64_exact(line, cur);
                 let code = word & 0xFF_FFFF;
                 let index = (fsst_hash(code) & (HASH_TAB_SIZE as u64 - 1)) as usize;
                 let symbol = st.hash_tab[index];
@@ -755,14 +763,14 @@ impl FsstEncoder {
     }
 
     /// `duckdb_fsst_compress`: compresses every string (`compressAuto` / `compressBulk`).
-    pub(crate) fn compress(&self, strings: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub(crate) fn compress(&self, strings: &[&[u8]]) -> CompressedStrings {
         self.compress_with_limit(strings, usize::MAX)
     }
 
     /// `duckdb_fsst_compress` into an output buffer of `size` bytes: compression stops at the
-    /// first string whose next 511-byte chunk may not fit (`2 * chunk + 7` bytes); only the
-    /// strings compressed completely are returned.
-    pub(crate) fn compress_with_limit(&self, strings: &[&[u8]], size: usize) -> Vec<Vec<u8>> {
+    /// first string that may not fit (`2 * length + 7` bytes); only the strings compressed
+    /// completely are returned.
+    pub(crate) fn compress_with_limit(&self, strings: &[&[u8]], size: usize) -> CompressedStrings {
         let st = &self.table;
         let mut no_suffix_opt = false;
         let mut avoid_branch = false;
@@ -776,77 +784,150 @@ impl FsstEncoder {
         {
             avoid_branch = true;
         }
-        let mut buf = [0u8; 512 + 8];
-        let mut used = 0usize;
-        let mut result = Vec::with_capacity(strings.len());
-        'lines: for string in strings {
-            let mut out = Vec::with_capacity(string.len() * 2 + 7);
-            let mut offset = 0;
-            loop {
-                let chunk = (string.len() - offset).min(511);
-                if 2 * chunk + 7 > size.saturating_sub(used + out.len()) {
-                    break 'lines;
-                }
-                buf[..chunk].copy_from_slice(&string[offset..offset + chunk]);
-                buf[chunk] = st.terminator as u8;
-                compress_chunk(st, &buf, chunk, no_suffix_opt, avoid_branch, &mut out);
-                offset += chunk;
-                if offset >= string.len() {
-                    break;
-                }
+        // `compressBulk` (2.0.1): each string is compressed in place up to 8 bytes before
+        // its end, so that every 8-byte load stays inside it; the rest (at most 8 bytes) is
+        // staged in `buf`, followed by the terminator, which no multibyte symbol contains.
+        let mut buf = [0u8; 8 + 1 + 8];
+        // `compress`: the variant chosen by the symbol table's statistics, with its choices
+        // fixed at compile time.
+        let compress = match (no_suffix_opt, avoid_branch) {
+            (true, _) => compress_range::<true, false>,
+            (false, true) => compress_range::<false, true>,
+            (false, false) => compress_range::<false, false>,
+        };
+        let mut result = CompressedStrings {
+            bytes: Vec::new(),
+            ends: Vec::with_capacity(strings.len()),
+        };
+        for string in strings {
+            let length = string.len();
+            if 2 * length + 7 > size.saturating_sub(result.bytes.len()) {
+                break;
             }
-            used += out.len();
-            result.push(out);
+            let out = &mut result.bytes;
+            let stopped = compress(st, string, length.saturating_sub(8), out);
+            let tail = length - stopped;
+            buf[..tail].copy_from_slice(&string[stopped..]);
+            buf[tail] = st.terminator as u8;
+            compress(st, &buf, tail, out);
+            result.ends.push(out.len());
         }
         result
     }
 }
 
-/// `compressVariant` of `compressBulk` over `buf[..end]` (followed by the terminator).
-fn compress_chunk(
+/// Compressed strings, one after another in one buffer.
+#[derive(Debug)]
+pub(crate) struct CompressedStrings {
+    bytes: Vec<u8>,
+    /// Where each string ends in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl CompressedStrings {
+    /// The number of strings.
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The bytes of all strings.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// String `index`.
+    pub(crate) fn get(&self, index: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(index)?;
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        Some(&self.bytes[start..end])
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let starts = std::iter::once(&0).chain(&self.ends);
+        starts
+            .zip(&self.ends)
+            .map(|(&start, &end)| &self.bytes[start..end])
+    }
+}
+
+/// `compressVariant` of `compressBulk`: compresses `data[..end]` (appending to `out`) and
+/// returns where it stopped (at most 7 bytes past `end`). Every position reads the 8 bytes
+/// from it, so `data` holds at least `end + 7` bytes.
+#[allow(
+    clippy::inline_always,
+    reason = "monomorphized per variant like compressBulk's lambdas; the hot loop of FSST encoding"
+)]
+#[inline(always)]
+fn compress_range<const NO_SUFFIX_OPT: bool, const AVOID_BRANCH: bool>(
     st: &SymbolTable,
-    buf: &[u8; 520],
+    data: &[u8],
     end: usize,
-    no_suffix_opt: bool,
-    avoid_branch: bool,
     out: &mut Vec<u8>,
-) {
+) -> usize {
+    if end == 0 {
+        return 0;
+    }
+    assert!(end + 7 <= data.len(), "FSST compression reads past its input");
+    // Fixed-size views, so that the masked indexes below need no bounds checks.
+    #[allow(clippy::expect_used, reason = "both tables are created at these sizes")]
+    let (short_codes, hash_tab): (&[u16; 65_536], &[Symbol; HASH_TAB_SIZE]) = (
+        st.short_codes
+            .as_slice()
+            .try_into()
+            .expect("FSST short code table"),
+        st.hash_tab.as_slice().try_into().expect("FSST hash table"),
+    );
     let suffix_lim = st.suffix_lim;
     let byte_lim = (u32::from(st.n_symbols) + u32::from(st.zero_terminated))
         .wrapping_sub(u32::from(st.len_histo[0])) as u8;
+    // Each step consumes at least one byte and writes at most two (the escaped literal is
+    // written speculatively, as in DuckDB): `2 * end + 1` bytes suffice.
+    out.reserve(2 * end + 1);
+    let start = out.len();
+    let base = out.as_mut_ptr();
+    let mut written = start;
     let mut cur = 0;
     while cur < end {
-        let mut word = load_u64(buf, cur);
-        let code = u32::from(st.short_codes[(word & 0xFFFF) as usize]);
-        if no_suffix_opt && u16::from(code as u8) < suffix_lim {
-            out.push(code as u8);
+        // SAFETY: `cur < end` and `end + 7 <= data.len()`, so the 8 bytes at `cur` are in
+        // `data`.
+        let mut word = u64::from_le(unsafe { data.as_ptr().add(cur).cast::<u64>().read_unaligned() });
+        let code = u32::from(short_codes[(word & 0xFFFF) as usize]);
+        // SAFETY (every write below): at most two bytes per step, `end` steps at most, into
+        // the `2 * end + 1` bytes reserved after `start`.
+        if NO_SUFFIX_OPT && u16::from(code as u8) < suffix_lim {
+            unsafe { base.add(written).write(code as u8) };
+            written += 1;
             cur += 2;
             continue;
         }
         let index = (fsst_hash(word & 0xFF_FFFF) & (HASH_TAB_SIZE as u64 - 1)) as usize;
-        let symbol = st.hash_tab[index];
-        let literal = word as u8;
+        let symbol = hash_tab[index];
+        // Speculatively write out the escaped byte.
+        unsafe { base.add(written + 1).write(word as u8) };
         word &= keep_mask(symbol.ignored_bits());
         if symbol.icl < FSST_ICL_FREE && symbol.val == word {
-            out.push(symbol.code() as u8);
+            unsafe { base.add(written).write(symbol.code() as u8) };
+            written += 1;
             cur += symbol.length() as usize;
-        } else if avoid_branch {
-            out.push(code as u8);
-            if code & FSST_CODE_BASE != 0 {
-                out.push(literal);
-            }
-            cur += (code >> FSST_LEN_BITS) as usize;
-        } else if (code as u8) < byte_lim {
-            out.push(code as u8);
-            cur += 2;
+        } else if AVOID_BRANCH || (code as u8) >= byte_lim {
+            // A 1-byte code, or an escape followed by its literal; with `AVOID_BRANCH` also
+            // a 2-byte code, which consumes two bytes.
+            unsafe { base.add(written).write(code as u8) };
+            written += 1 + ((code & FSST_CODE_BASE) >> 8) as usize;
+            cur += if AVOID_BRANCH {
+                (code >> FSST_LEN_BITS) as usize
+            } else {
+                1
+            };
         } else {
-            out.push(code as u8);
-            if code & FSST_CODE_BASE != 0 {
-                out.push(literal);
-            }
-            cur += 1;
+            unsafe { base.add(written).write(code as u8) };
+            written += 1;
+            cur += 2;
         }
     }
+    // SAFETY: the bytes up to `written` were written above (or were there before `start`).
+    unsafe { out.set_len(written) };
+    cur
 }
 
 /// An FSST decoder (`duckdb_fsst_decoder_t`).
@@ -859,18 +940,47 @@ pub(crate) struct FsstDecoder {
     symbol: [u64; 256],
 }
 
+/// `DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`: an escape code without its literal byte.
+pub(crate) const FSST_DECOMPRESS_INVALID_INPUT: usize = usize::MAX;
+
+/// What `duckdb_fsst_import` found (2.0.1's `DUCKDB_FSST_IMPORT_*` results).
+#[derive(Debug)]
+pub(crate) enum FsstImport {
+    Imported(Box<FsstDecoder>, usize),
+    VersionMismatch,
+    OutOfBounds,
+}
+
+/// `FSSTPrimitives::ThrowInvalidCompressedString`.
+pub(crate) fn invalid_compressed_string() -> roastedduck_common::Error {
+    super::segment_reader::data_corruption(
+        "Failed to decompress FSST string - escape code has no following byte",
+    )
+}
+
 /// `FSST_CORRUPT`: "corrupt" in little endian, the symbol of unused codes.
 const FSST_CORRUPT: u64 = 32_774_747_032_022_883;
 
 impl FsstDecoder {
-    /// `duckdb_fsst_import`: reads a serialized symbol table; `None` when `buf` holds no
-    /// symbol table (a version mismatch, e.g. the zeroed table of an all-empty segment).
-    /// Returns the decoder and the number of bytes read.
-    pub(crate) fn import(buf: &[u8]) -> Option<(Self, usize)> {
-        let version = u64::from_le_bytes(buf.get(..8)?.try_into().ok()?);
-        if version >> 32 != FSST_VERSION {
-            return None;
+    /// `duckdb_fsst_import` with DuckDB 2.0.1's outcomes: a buffer too short for the header
+    /// or the symbols the histogram describes is `DUCKDB_FSST_IMPORT_OUT_OF_BOUNDS`, a
+    /// version mismatch (no symbol table) `DUCKDB_FSST_IMPORT_VERSION_MISMATCH`.
+    pub(crate) fn import_checked(buf: &[u8]) -> FsstImport {
+        if buf.len() < 17 {
+            return FsstImport::OutOfBounds;
         }
+        let version = u64::from_le_bytes(buf[..8].try_into().unwrap_or_default());
+        if version >> 32 != FSST_VERSION {
+            return FsstImport::VersionMismatch;
+        }
+        match Self::import_symbols(buf) {
+            Some((decoder, consumed)) => FsstImport::Imported(Box::new(decoder), consumed),
+            None => FsstImport::OutOfBounds,
+        }
+    }
+
+    /// The symbols of a serialized table whose header was checked.
+    fn import_symbols(buf: &[u8]) -> Option<(Self, usize)> {
         let zero_terminated = buf.get(8)? & 1 == 1;
         let mut len_histo = [0u8; 8];
         len_histo.copy_from_slice(buf.get(9..17)?);
@@ -910,68 +1020,82 @@ impl FsstDecoder {
 
     /// `duckdb_fsst_decompress` into `out` (appending the whole decoded string). Like
     /// DuckDB, every symbol is written as a whole 8-byte word and the end advanced by its
-    /// length, so no per-symbol copy of a variable length is needed.
-    pub(crate) fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) {
+    /// length, so no per-symbol copy of a variable length is needed. Fails with 2.0.1's
+    /// `FSSTPrimitives::ThrowInvalidCompressedString` on an escape without its byte.
+    #[inline]
+    pub(crate) fn decompress_into(&self, input: &[u8], out: &mut Vec<u8>) -> roastedduck_common::Result<()> {
         let start = out.len();
         // A code decodes to at most 8 bytes; the last word written may extend 8 bytes past
         // the decoded end.
         out.reserve(input.len() * 8 + 8);
         // SAFETY: the reserve above leaves `input.len() * 8 + 8` spare bytes at `start`.
         let written = unsafe { self.decompress_to(input, out.as_mut_ptr().add(start)) };
+        if written == FSST_DECOMPRESS_INVALID_INPUT {
+            return Err(invalid_compressed_string());
+        }
         // SAFETY: `decompress_to` initialised `written` bytes after `start`.
         unsafe { out.set_len(start + written) };
+        Ok(())
     }
 
     /// [`FsstDecoder::decompress_into`] without the capacity check: decodes `input` to
-    /// `out` and returns the decoded length.
+    /// `out` and returns the decoded length, or [`FSST_DECOMPRESS_INVALID_INPUT`] when an
+    /// escape has no byte after it.
     ///
     /// # Safety
     /// `out` must be valid for writes of `input.len() * 8 + 8` bytes.
     #[inline]
     pub(crate) unsafe fn decompress_to(&self, input: &[u8], out: *mut u8) -> usize {
         let mut written = 0;
-        let mut pos = 0;
-        let store = |at: usize, symbol: u64| {
-            // SAFETY: every code advances `written` by at most 8 (lengths are 1..=8), so
-            // `at + 8 <= input.len() * 8 + 8`, within `out` (the caller's contract).
-            unsafe { out.add(at).cast::<u64>().write_unaligned(symbol.to_le()) };
+        let mut emit = |symbol: u64, length: u8| {
+            // SAFETY: every input byte emits at most one symbol and advances `written` by at
+            // most 8 (lengths are 1..=8), so `written + 8 <= input.len() * 8 + 8`, within `out`
+            // (the caller's contract).
+            unsafe { out.add(written).cast::<u64>().write_unaligned(symbol.to_le()) };
+            written += usize::from(length);
         };
-        loop {
-            // Four codes at a time while none of them is an escape (`fsst_decompress`'s
-            // unrolled loop with its `escapeMask` test, which flags 0xFF bytes).
-            while let Some(block) = input.get(pos..pos + 4) {
-                let codes = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-                let escapes =
-                    (codes & 0x8080_8080) & ((!codes & 0x7F7F_7F7F).wrapping_add(0x7F7F_7F7F) ^ 0x8080_8080);
-                if escapes != 0 {
-                    break;
+        let symbol = |code: u8| (self.symbol[usize::from(code)], self.len[usize::from(code)]);
+        let mut rest = input;
+        // Four codes at a time (`fsst_decompress`'s unrolled loop); `escapes` flags the 0xFF
+        // bytes.
+        while let Some((&block, after)) = rest.split_first_chunk::<4>() {
+            let codes = u32::from_le_bytes(block);
+            let escapes =
+                (codes & 0x8080_8080) & ((!codes & 0x7F7F_7F7F).wrapping_add(0x7F7F_7F7F) ^ 0x8080_8080);
+            if escapes == 0 {
+                for code in block {
+                    let (symbol, length) = symbol(code);
+                    emit(symbol, length);
                 }
-                for &code in block {
-                    let index = usize::from(code);
-                    store(written, self.symbol[index]);
-                    written += usize::from(self.len[index]);
-                }
-                pos += 4;
+                rest = after;
+                continue;
             }
-            if pos >= input.len() {
-                break;
+            // The codes before the first escape, then the literal byte after it.
+            let first = escapes.trailing_zeros() as usize / 8;
+            for &code in &block[..first] {
+                let (symbol, length) = symbol(code);
+                emit(symbol, length);
             }
-            // One code (an escape among the next four, or the last few codes).
-            let code = input[pos];
-            pos += 1;
+            let Some(&byte) = rest.get(first + 1) else {
+                return FSST_DECOMPRESS_INVALID_INPUT;
+            };
+            emit(u64::from(byte), 1);
+            rest = &rest[first + 2..];
+        }
+        while let Some((&code, after)) = rest.split_first() {
+            rest = after;
             if code < FSST_ESC {
-                let index = usize::from(code);
-                store(written, self.symbol[index]);
-                written += usize::from(self.len[index]);
-            } else {
-                // An escaped literal byte (a truncated escape decodes to nothing).
-                if let Some(&byte) = input.get(pos) {
-                    // SAFETY: as in `store`, `written < input.len() * 8 + 8`.
-                    unsafe { out.add(written).write(byte) };
-                    written += 1;
-                }
-                pos += 1;
+                let (symbol, length) = symbol(code);
+                emit(symbol, length);
+                continue;
             }
+            // An escaped literal byte; an escape without one is invalid input
+            // (`DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`).
+            let Some((&byte, after)) = rest.split_first() else {
+                return FSST_DECOMPRESS_INVALID_INPUT;
+            };
+            emit(u64::from(byte), 1);
+            rest = after;
         }
         let _ = self.zero_terminated;
         written
@@ -981,7 +1105,7 @@ impl FsstDecoder {
     #[cfg(test)]
     pub(crate) fn decompress(&self, input: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len() * 3);
-        self.decompress_into(input, &mut out);
+        self.decompress_into(input, &mut out).expect("valid FSST input");
         out
     }
 }
@@ -990,14 +1114,16 @@ impl FsstDecoder {
 mod tests {
     use super::*;
 
-    fn round_trip(strings: &[&[u8]]) -> Vec<Vec<u8>> {
+    fn round_trip(strings: &[&[u8]]) -> CompressedStrings {
         let encoder = FsstEncoder::create(strings);
         let table = encoder.export();
         assert!(table.len() <= FSST_DECODER_SIZE);
-        let (decoder, read) = FsstDecoder::import(&table).expect("symbol table");
+        let FsstImport::Imported(decoder, read) = FsstDecoder::import_checked(&table) else {
+            panic!("symbol table");
+        };
         assert_eq!(read, table.len());
         let compressed = encoder.compress(strings);
-        for (original, packed) in strings.iter().zip(&compressed) {
+        for (original, packed) in strings.iter().zip(compressed.iter()) {
             assert_eq!(&decoder.decompress(packed), original);
         }
         compressed
@@ -1026,9 +1152,11 @@ mod tests {
 
     #[test]
     fn nul_length_candidates_match_frozen_fsst_table_and_records() {
-        // DuckDB 1.5.6's independently compiled vendored encoder. This was a
-        // real counterexample: sorting equal-priority lengths produced 8 symbols
-        // instead of 7 and different compressed rows (cross-decodes still passed).
+        // DuckDB's independently compiled vendored encoder (the symbol table of 1.5.6 and
+        // 2.0.1; the rows of 2.0.1, whose compressBulk no longer restarts every 511 bytes,
+        // from its libfsst.cpp compiled natively). This was a real counterexample:
+        // sorting equal-priority lengths produced 8 symbols instead of 7 and different
+        // compressed rows (cross-decodes still passed).
         let strings: Vec<Vec<u8>> = (1..1000)
             .map(|i| {
                 let mut value = b"a\0".repeat(i);
@@ -1061,10 +1189,12 @@ mod tests {
         {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         }
-        assert_eq!(hash, 0xabf2_5866_aef9_48ffu64);
-        let (decoder, _) = FsstDecoder::import(&header).unwrap();
-        for (original, packed) in strings.iter().zip(compressed) {
-            assert_eq!(decoder.decompress(&packed), *original);
+        assert_eq!(hash, 0x200a_9879_d633_d34cu64);
+        let FsstImport::Imported(decoder, _) = FsstDecoder::import_checked(&header) else {
+            panic!("symbol table");
+        };
+        for (original, packed) in strings.iter().zip(compressed.iter()) {
+            assert_eq!(decoder.decompress(packed), *original);
         }
     }
 
@@ -1076,7 +1206,7 @@ mod tests {
         let strings: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
         let compressed = round_trip(&strings);
         let input: usize = strings.iter().map(|s| s.len()).sum();
-        let output: usize = compressed.iter().map(Vec::len).sum();
+        let output = compressed.bytes().len();
         assert!(output * 3 < input, "{output} vs {input}");
     }
 

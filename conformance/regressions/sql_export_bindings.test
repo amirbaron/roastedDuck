@@ -1,0 +1,54 @@
+# Scalar specialization is independent of optional optimization.
+statement ok
+SET debug_disable_optimizer=true
+
+query III
+SELECT datepart(ts := ts, part := 'year'), date_part('epoch', ts), epoch_ms(ts)
+FROM (VALUES (TIMESTAMP '1969-12-31 23:59:59.999999')) t(ts)
+----
+1969	-0.000001	0
+
+query II
+SELECT i, epoch_ms(make_timestamp(i))
+FROM (VALUES (-1500),(-500),(-499),(499),(500),(1500)) t(i)
+ORDER BY i
+----
+-1500	-2
+-500	-1
+-499	0
+499	0
+500	1
+1500	2
+
+statement error
+SELECT epoch_ms(TIMESTAMP_NS '2023-01-01')
+----
+Unimplemented type for cast (INT64 -> INT64)
+
+statement ok
+SET debug_disable_optimizer=false
+
+# Execution of a recursive term is possible even with an empty anchor.
+query I
+WITH RECURSIVE c(x) AS
+(SELECT 1 WHERE false UNION ALL SELECT count(*) FROM c WHERE false)
+SELECT x FROM c LIMIT 2
+----
+0
+0
+
+# A fully materialized recursion cannot be stopped by a downstream LIMIT.
+statement error
+WITH RECURSIVE c(x) AS MATERIALIZED (
+  SELECT 1 UNION ALL SELECT CASE WHEN x=2 THEN error('recursive step')::INTEGER ELSE x+1 END FROM c WHERE x<3
+) SELECT x FROM c LIMIT 1
+----
+recursive step
+
+statement ok
+SET debug_verify_statement='explain_sql_strict'
+
+query TII
+SELECT * FROM summary((SELECT 10 AS a, 20 AS b))
+----
+[10, 20]	10	20

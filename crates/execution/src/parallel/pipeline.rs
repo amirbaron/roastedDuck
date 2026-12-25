@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
 
+use super::cte_exchange::CteExchange;
 use crate::operator::{OrderPreservationType, PhysicalRef};
 
 /// A type-erased operator state shared by the threads of a pipeline.
@@ -17,6 +18,15 @@ pub(crate) type SharedState = Arc<dyn Any + Send + Sync>;
 /// (`PipelineBuildState::BATCH_INCREMENT`).
 pub(crate) const BATCH_INCREMENT: u64 = 10_000_000_000_000;
 
+/// How operators may hold rows back to combine small chunks (`OperatorCachingMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachingMode {
+    None,
+    /// The rows of the pipeline keep their order.
+    Ordered,
+    Unordered,
+}
+
 /// One pipeline of a query (DuckDB's `Pipeline`): its operators are fixed once the plan
 /// is built; the source state and the batch indices in flight change while it runs.
 #[derive(Debug)]
@@ -25,6 +35,15 @@ pub(crate) struct Pipeline {
     /// Streaming operators in execution order (source side first).
     pub operators: Vec<PhysicalRef>,
     pub sink: PhysicalRef,
+    /// Direct CTE consumers use their producer's tasks. Their own pipeline
+    /// events stay in the graph to finalize the sinks after the producer.
+    pub direct_consumers: Vec<Arc<Pipeline>>,
+    pub materialized_consumers: usize,
+    pub preferred_batch_size: Option<u64>,
+    pub(super) cte_materialization: Option<super::cte_delivery::Reason>,
+    pub external_input: bool,
+    pub(super) buffered_output: Option<Arc<CteExchange>>,
+    pub(super) buffered_input: Option<(Arc<CteExchange>, usize)>,
     /// The first batch index of this pipeline's batches.
     pub base_batch_index: u64,
     /// Pipelines of other meta pipelines that must be complete before this one starts.
@@ -34,6 +53,7 @@ pub(crate) struct Pipeline {
     pub intra_dependencies: Vec<usize>,
     /// The source's global state, created when the pipeline is scheduled.
     source_state: Mutex<Option<SharedState>>,
+    pub(super) progress_trace: std::sync::OnceLock<Mutex<super::progress::Run>>,
     /// The batch index every thread is working on, with multiplicity (`batch_indexes`).
     batch_indexes: Mutex<BTreeMap<u64, usize>>,
 }
@@ -51,12 +71,176 @@ impl Pipeline {
             source,
             operators,
             sink,
+            direct_consumers: Vec::new(),
+            materialized_consumers: 0,
+            preferred_batch_size: None,
+            cte_materialization: None,
+            external_input: false,
+            buffered_input: None,
+            buffered_output: None,
             base_batch_index,
             dependencies,
             intra_dependencies,
             source_state: Mutex::new(None),
+            progress_trace: std::sync::OnceLock::new(),
             batch_indexes: Mutex::default(),
         }
+    }
+
+    /// Only advertise fan-out after resolving actual pipeline dependencies.
+    pub fn profile_cte(&self, profiler: &crate::QueryProfiler) {
+        let direct = self.direct_consumers.len();
+        let buffered = self.buffered_output.as_ref().map_or(0, |exchange| exchange.count);
+        let count = direct + buffered;
+        let materialized = self.materialized_consumers;
+        let mode = if count == 0 {
+            "MATERIALIZED"
+        } else if materialized == 0 {
+            "STREAMING_FANOUT"
+        } else {
+            "HYBRID_FANOUT"
+        };
+        let mut params = vec![("Execution Mode".into(), mode.into())];
+        if count > 0 {
+            let mode = if direct == 0 {
+                "BUFFERED"
+            } else if buffered == 0 {
+                "DIRECT"
+            } else {
+                "MIXED"
+            };
+            params.extend([
+                ("Fanout Mode".into(), mode.into()),
+                ("Consumers".into(), count.to_string().into()),
+                ("Direct Consumers".into(), direct.to_string().into()),
+                ("Buffered Consumers".into(), buffered.to_string().into()),
+                (
+                    "Chunk Storage".into(),
+                    if buffered == 0 { "NONE" } else { "CHUNK" }.into(),
+                ),
+            ]);
+            if self.sink.required_partition_info().batch_index {
+                params.push(("Order Mode".into(), "BATCH_INDEX".into()));
+                if let Some(size) = self.preferred_batch_size {
+                    params.push(("Preferred Batch Size".into(), size.to_string().into()));
+                }
+            }
+            for consumer in &self.direct_consumers {
+                profiler.record_extra_info(
+                    crate::profiler::operator_key(consumer.source.as_ref()),
+                    vec![("CTE Mode".into(), "DIRECT".into())],
+                );
+            }
+        }
+        if materialized > 0 {
+            params.push(("Materialized Consumers".into(), materialized.to_string().into()));
+        }
+        profiler.record_extra_info(crate::profiler::operator_key(self.sink.as_ref()), params);
+    }
+
+    pub fn batch_sink_size(&self) -> Option<u64> {
+        self.sink
+            .as_ref()
+            .as_any()
+            .downcast_ref::<crate::operators::PhysicalBatchInsert>()
+            .map(crate::operators::PhysicalBatchInsert::preferred_batch_size)
+            .or_else(|| {
+                self.sink
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<crate::operators::PhysicalCopyToFile>()?
+                    .preferred_batch_size()
+            })
+    }
+
+    /// A batch insert or COPY can block. It can be attached directly only when
+    /// retrying a push cannot repeat delivery to any other consumer.
+    pub fn can_push_batches(&self) -> bool {
+        self.batch_sink_size().is_some()
+            && self.intra_dependencies.is_empty()
+            && self
+                .operators
+                .iter()
+                .all(|op| op.supports_external_input() && op.parallel_operator())
+    }
+
+    /// Whether operators of this pipeline may hold rows back to combine small chunks
+    /// (`PhysicalOperator::SelectOperatorCachingMode`).
+    pub fn caching_mode(&self, client: &crate::QueryClient) -> CachingMode {
+        // DuckDB also caches within a batch of a sink that needs batch indices, between two
+        // outputs of a join for the same input. Our joins fill their chunks themselves.
+        if !client.combine_small_chunks
+            || self.can_stop_source_early()
+            || self.sink.required_partition_info().any_required()
+        {
+            return CachingMode::None;
+        }
+        let ordered = is_order_dependent(
+            Some(&self.source),
+            &self.operators,
+            Some(&self.sink),
+            client.preserve_insertion_order,
+        );
+        if ordered {
+            CachingMode::Ordered
+        } else {
+            CachingMode::Unordered
+        }
+    }
+
+    pub fn can_stop_source_early(&self) -> bool {
+        self.sink
+            .as_ref()
+            .as_any()
+            .is::<crate::operators::PhysicalLimit>()
+            || self.operators.iter().any(|op| {
+                op.as_ref()
+                    .as_any()
+                    .is::<crate::operators::PhysicalStreamingLimit>()
+            })
+    }
+
+    /// A single reader can stream even when its sink needs its own task.
+    /// For shared scans buffer only readers that may stop early.
+    pub fn can_buffer_cte(&self, single_reader: bool) -> bool {
+        use crate::operators::{
+            PhysicalCrossProduct, PhysicalExplainAnalyze, PhysicalInsert, PhysicalLimit,
+            PhysicalResultCollector, PhysicalStreamingLimit, PhysicalTopN,
+        };
+        let sink = self.sink.as_ref().as_any();
+        let limit = |op: &PhysicalRef| op.as_ref().as_any().is::<PhysicalStreamingLimit>();
+        (single_reader || self.can_stop_source_early())
+            && !self.sink.required_partition_info().requires_partition_columns()
+            && self.intra_dependencies.is_empty()
+            && (self.sink.supports_external_input()
+                || sink.is::<PhysicalTopN>()
+                || sink.is::<crate::operators::PhysicalWindow>()
+                || sink.is::<PhysicalCrossProduct>()
+                || sink.is::<PhysicalLimit>()
+                || self.batch_sink_size().is_some()
+                || sink.is::<PhysicalInsert>()
+                || sink.is::<PhysicalExplainAnalyze>()
+                || self.sink.is_cte()
+                || sink.is::<PhysicalResultCollector>())
+            && self
+                .operators
+                .iter()
+                .all(|op| op.supports_external_input() || limit(op))
+    }
+
+    pub fn can_use_external_input(&self) -> bool {
+        self.sink.supports_external_input()
+            && self.sink.parallel_sink()
+            && !self.sink.sink_order_dependent()
+            && !self.sink.required_partition_info().any_required()
+            && self.intra_dependencies.is_empty()
+            && self.operators.iter().all(|op| {
+                op.supports_external_input()
+                    && op.parallel_operator()
+                    && op
+                        .as_operator()
+                        .is_some_and(|role| !role.requires_final_execute())
+            })
     }
 
     /// The source's global state, if the pipeline was scheduled.
@@ -89,13 +273,40 @@ impl Pipeline {
         Ok(created)
     }
 
+    fn uses_exchange_batches(&self) -> bool {
+        self.external_input
+            || self.buffered_input.is_some()
+            || self.buffered_output.is_some()
+            || !self.direct_consumers.is_empty()
+    }
+
+    /// Reserve all batch claims before scheduling an exchange. An early
+    /// LIMIT may finish one task before another has even been constructed.
+    /// Without its reservation the late task can start at the end marker.
+    pub fn reserve_exchange_workers(&self, count: usize) {
+        if self.uses_exchange_batches() && self.sink.required_partition_info().batch_index {
+            let mut indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(indexes.is_empty());
+            indexes.insert(self.base_batch_index, count);
+        }
+    }
+
     /// Registers a thread starting on the pipeline and returns its first batch index:
     /// the lowest one still in flight (`RegisterNewBatchIndex`).
     pub fn register_new_batch_index(&self) -> u64 {
+        if self.uses_exchange_batches() {
+            return self.base_batch_index;
+        }
         let mut indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
         let minimum = indexes.keys().next().copied().unwrap_or(self.base_batch_index);
         *indexes.entry(minimum).or_default() += 1;
         minimum
+    }
+
+    /// The oldest active claim, including workers that have not started.
+    pub fn minimum_batch_index(&self) -> u64 {
+        let indexes = self.batch_indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        indexes.keys().next().copied().unwrap_or(self.base_batch_index)
     }
 
     /// Moves a thread from batch `old_index` to `new_index` and returns the lowest batch

@@ -1,0 +1,25 @@
+# name: conformance/regressions/cross/parquet_variant_bytes.read.test
+# description: Check string boundaries and the original decimal values after Parquet rewriting.
+# group: [regressions]
+
+require parquet
+
+require-env REGRESSION_CROSS_DIR
+
+query III
+SELECT i,strlen(v::VARCHAR),len(v::VARCHAR) FROM read_parquet('${REGRESSION_CROSS_DIR}/strings.parquet')
+ORDER BY i;
+----
+1	1	1
+2	1	1
+3	1	1
+4	63	63
+5	64	32
+6	65	65
+7	NULL	NULL
+
+query III
+SELECT count(*) FILTER (WHERE v::DECIMAL(4,2)=9.00),max(v::DECIMAL(4,2)),count(DISTINCT v::VARCHAR)
+FROM read_parquet('${REGRESSION_CROSS_DIR}/merged.parquet');
+----
+20000	9.00	20

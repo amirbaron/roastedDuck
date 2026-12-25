@@ -1,4 +1,5 @@
-//! Native parser statement codecs checked against frozen C++ 1.5.6.
+//! Native parser statement codecs checked against frozen C++ DuckDB 2.0.1 (`legacy_parser`
+//! extension; records written by `tools/cpp-records`, `statements`).
 use roastedduck_ast::{CopyInfo, ParseInfo, SqlStatementKind};
 use roastedduck_common::{Error, Result};
 use roastedduck_serde::{
@@ -22,8 +23,17 @@ fn unhex(text: &str) -> Result<Vec<u8>> {
         })
         .collect()
 }
+/// The records are written at storage version v0.10.2.
+fn fixture_options() -> SerializationOptions {
+    SerializationOptions {
+        compatibility: roastedduck_serde::StorageCompatibility::from_index(
+            roastedduck_serde::StorageVersion::V0_10_2,
+        ),
+        ..SerializationOptions::default()
+    }
+}
 fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     (&mut writer as &mut dyn Serializer).write_property(100, "payload", value)?;
     writer.end();
@@ -46,7 +56,7 @@ fn copy_round_trip(bytes: &[u8]) -> Result<()> {
     let value: ParseInfo = deserializer.read_property(100, "payload")?;
     let names: Vec<roastedduck_common::ByteString> = deserializer.read_property(101, "parsed_names")?;
     reader.end()?;
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     let serializer = &mut writer as &mut dyn Serializer;
     serializer.write_property(100, "payload", &value)?;
@@ -58,7 +68,7 @@ fn copy_round_trip(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 fn copy_wire(value: &CopyInfo) -> Result<Vec<u8>> {
-    let mut writer = BinarySerializer::new(SerializationOptions::default());
+    let mut writer = BinarySerializer::new(fixture_options());
     writer.begin();
     let serializer = &mut writer as &mut dyn Serializer;
     serializer.write_property(100, "payload", &ParseInfo::Copy(Box::new(value.clone())))?;
@@ -73,12 +83,12 @@ pub fn compare(line: &str) -> Result<()> {
         return Err(Error::invalid_input("invalid statement oracle record"));
     }
     let query = unhex(fields[1])?;
-    let result = roastedduck_parser::parse_bytes(&query);
+    let result = roastedduck_parser::legacy::parse_bytes(&query);
     if fields[0] == "error" {
         let error = result
             .err()
             .ok_or_else(|| Error::internal("C++ rejected, Rust accepted"))?;
-        if error.into_json().to_bytes() != unhex(fields[2])? {
+        if !crate::error_json::matches(&error.into_json().to_bytes(), &unhex(fields[2])?) {
             return Err(Error::internal(
                 "native statement exception bytes/metadata differ",
             ));
@@ -107,7 +117,23 @@ pub fn compare(line: &str) -> Result<()> {
     }
     let expected = unhex(fields[2])?;
     if actual != expected {
-        return Err(Error::internal("native statement wire differs"));
+        let hex = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .flat_map(|&byte| {
+                    [
+                        b"0123456789abcdef"[usize::from(byte >> 4)],
+                        b"0123456789abcdef"[usize::from(byte & 15)],
+                    ]
+                })
+                .map(char::from)
+                .collect::<String>()
+        };
+        return Err(Error::internal(format!(
+            "native statement wire differs: expected {} actual {}",
+            hex(&expected),
+            hex(&actual)
+        )));
     }
     match kind {
         "select" => round_trip::<roastedduck_ast::SelectStatement>(&expected)?,
