@@ -46,9 +46,16 @@ Also fixed:
 
 The [compatibility guide](compatibility.md) lists what differs from DuckDB.
 
+- [GitHub release and SHA256SUMS](https://github.com/amirbaron/roastedDuck/releases/tag/v2.0.1).
 - [Build and qualification of all packages](https://github.com/amirbaron/roastedDuck/actions/runs/51688214891).
 - [Source checks on Linux x86_64 and arm64](https://github.com/amirbaron/roastedDuck/actions/runs/51541075810),
   with the same engine source.
+- [Publication on PyPI and 15 installs from it](https://github.com/amirbaron/roastedDuck/actions/runs/51806967536),
+  on three platforms with five versions of Python.
+- [Install checks of the public SDKs and Python packages](https://github.com/amirbaron/roastedDuck/actions/runs/51806967425).
+- [Homebrew bottle builds](https://github.com/amirbaron/homebrew-roastedduck/actions/runs/51807040904) and
+  [installs of the public bottles](https://github.com/amirbaron/homebrew-roastedduck/actions/runs/51808640248)
+  on macOS arm64 and Linux arm64 and x86_64.
 
 The signed Apple archive passed 133 Swift tests on macOS and 133 on the iOS Simulator. The library for iOS
 devices was compiled and signed, but not run on a device, and is not notarized.

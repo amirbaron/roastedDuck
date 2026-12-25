@@ -15,7 +15,7 @@ A 2.0 release also opens the files of DuckDB 1.5 and older. See the
 | Linux arm64 | SQL, C API, ADBC, Python, Go, Swift | No published benchmark |
 | Linux x86_64 | Same as Linux arm64 | Needs a CPU with AVX2 and FMA (x86-64-v3), like DuckDB 2.0 |
 | Python | CPython 3.11 to 3.15 | Wheels are built from source and tested on each platform |
-| iOS arm64 simulator | 133 Swift tests and encrypted databases, with 1.5.6 | Simulator only |
+| iOS arm64 simulator | 133 Swift tests and encrypted databases | Simulator only |
 | iOS arm64 device | Signed build | Never run on a physical device |
 | Windows, Intel Macs, other clients | Not tested | Not supported |
 

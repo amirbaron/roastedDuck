@@ -72,6 +72,13 @@ Linux wheels use `manylinux_2_28_aarch64` or `manylinux_2_28_x86_64` tags;
 they require a compatible glibc environment. Free-threaded Python, PyPy, Windows,
 and Intel Mac wheels are outside this preview.
 
+!!! warning "If pip starts to compile"
+    Without a matching wheel, pip downloads the source and compiles the whole engine, which takes long and
+    needs many gigabytes of memory. On a Mac this happens with an Intel Python, also on Apple Silicon,
+    where it runs through Rosetta. `python -c "import platform; print(platform.machine())"` must print
+    `arm64`. To get an error instead of a compilation, use
+    `python -m pip install --only-binary :all: roastedduck`.
+
 The distribution name is `roastedduck`; the import name is `duckdb`. Install
 in a fresh virtual environment and do not co-install the official `duckdb`
 package. To pin this release, use `python -m pip install roastedduck==2.0.1`.
