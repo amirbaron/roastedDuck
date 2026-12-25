@@ -71,8 +71,8 @@ Where roastedDuck gives another result than DuckDB on purpose, the
 [release notes](https://amirbaron.github.io/roastedDuck/releases/) link to the test runs, and the
 [compatibility guide](https://amirbaron.github.io/roastedDuck/compatibility/) has the exceptions.
 
-**It has never run on a physical iOS device**; the iOS simulator was tested with 1.5.6. Windows, Intel
-Macs and other clients are not supported.
+**It has never run on a physical iOS device**, only in the iOS simulator. Windows, Intel Macs and other
+clients are not supported.
 
 ## The memory tradeoff
 
